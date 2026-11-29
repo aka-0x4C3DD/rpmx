@@ -1,0 +1,372 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+
+use rpmx_core::adapter::{
+    BackendError, CommandOutput, CommandRequest, CommandRunner, ListFilter, MutatingOp, adapter_for,
+};
+use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
+
+struct MockResponse {
+    expect_program: &'static str,
+    expect_args_contain: &'static [&'static str],
+    expect_elevate: Option<bool>,
+    output: CommandOutput,
+}
+
+struct StubRunner {
+    responses: RefCell<VecDeque<MockResponse>>,
+    recorded: RefCell<Vec<CommandRequest>>,
+}
+
+impl StubRunner {
+    fn new(responses: Vec<MockResponse>) -> Self {
+        Self {
+            responses: RefCell::new(VecDeque::from(responses)),
+            recorded: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<CommandRequest> {
+        self.recorded.borrow().clone()
+    }
+}
+
+impl CommandRunner for StubRunner {
+    fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+        self.recorded.borrow_mut().push(req.clone());
+        let expected = self
+            .responses
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected command call");
+        assert_eq!(req.program, expected.expect_program);
+        for arg in expected.expect_args_contain {
+            assert!(
+                req.args.iter().any(|a| a == arg),
+                "expected arg `{arg}` in {:?} for {}",
+                req.args,
+                req.program
+            );
+        }
+        if let Some(elevate) = expected.expect_elevate {
+            assert_eq!(req.elevate, elevate);
+        }
+        Ok(expected.output)
+    }
+}
+
+fn ok(stdout: &str) -> CommandOutput {
+    CommandOutput {
+        exit_code: 0,
+        stdout: stdout.to_owned(),
+        stderr: String::new(),
+    }
+}
+
+fn distro(pm: PackageManager, upgrade_mode: UpgradeMode, is_immutable: bool) -> DistroInfo {
+    DistroInfo {
+        id: "test".to_owned(),
+        family: match pm {
+            PackageManager::Dnf | PackageManager::Dnf5 | PackageManager::RpmOstree => {
+                DistroFamily::Fedora
+            }
+            PackageManager::Zypper | PackageManager::TransactionalUpdate => DistroFamily::OpenSuse,
+        },
+        variant: None,
+        version_id: None,
+        pretty_name: "Test Distro".to_owned(),
+        is_immutable,
+        package_manager: pm,
+        upgrade_mode,
+        supports_rollback: true,
+    }
+}
+
+#[test]
+fn dnf5_parses_search_info_list_updates_and_two_phase_install() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["search", "ripgrep"],
+            expect_elevate: Some(false),
+            output: ok("Matched fields: name\nripgrep.x86_64\tLine oriented search tool\n"),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["info", "ripgrep"],
+            expect_elevate: Some(false),
+            output: ok("Name            : ripgrep\nVersion         : 14.1.1\nArchitecture    : x86_64\nRepository      : fedora\nLicense         : MIT\nSummary         : Line oriented search tool\n"),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["check-update"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 100,
+                stdout: "ripgrep.x86_64 14.1.2-1.fc41 updates\n".to_owned(),
+                stderr: String::new(),
+            },
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["install", "--assumeno", "ripgrep"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: "Installing:\n ripgrep x86_64 14.1.1-1.fc41 fedora 1.5 MiB\nOperation aborted.\n"
+                    .to_owned(),
+                stderr: String::new(),
+            },
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["install", "-y", "ripgrep"],
+            expect_elevate: Some(true),
+            output: ok("Complete!\n"),
+        },
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+        &runner,
+    );
+
+    let hits = adapter.search("ripgrep").expect("search");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "ripgrep");
+    assert_eq!(
+        hits[0].summary.as_deref(),
+        Some("Line oriented search tool")
+    );
+
+    let details = adapter.info("ripgrep").expect("info");
+    assert_eq!(details.version, "14.1.1");
+    assert_eq!(details.license.as_deref(), Some("MIT"));
+
+    let updates = adapter.list(ListFilter::Updates).expect("updates");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].name, "ripgrep");
+    assert_eq!(updates[0].version.as_deref(), Some("14.1.2-1.fc41"));
+
+    let plan = adapter
+        .plan(&MutatingOp::Install {
+            target: "ripgrep".to_owned(),
+        })
+        .expect("plan");
+    assert!(!plan.reboot_required);
+    assert_eq!(plan.changes[0].name, "ripgrep");
+
+    let applied = adapter
+        .apply(&MutatingOp::Install {
+            target: "ripgrep".to_owned(),
+        })
+        .expect("apply");
+    assert!(!applied.staged);
+    assert!(!applied.reboot_required);
+    assert_eq!(runner.calls().len(), 5);
+}
+
+#[test]
+fn dnf4_uses_dnf_binary_and_maps_missing_package_to_not_found() {
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "dnf",
+        expect_args_contain: &["info", "nonexistent-pkg"],
+        expect_elevate: Some(false),
+        output: CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "Error: No matching Packages to list".to_owned(),
+        },
+    }]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Dnf, UpgradeMode::Upgrade, false),
+        &runner,
+    );
+    let err = adapter.info("nonexistent-pkg").expect_err("should fail");
+    assert!(matches!(err, BackendError::NotFound(_)));
+}
+
+#[test]
+fn zypper_uses_dup_on_tumbleweed_up_on_leap_and_parses_xmlout() {
+    let xml_search = r#"<?xml version='1.0'?>
+<stream>
+<search-result version="0.0">
+<solvable-list>
+<solvable status="not-installed" name="ripgrep" kind="package" edition="14.1.1-1.1" summary="Fast search tool"/>
+<solvable status="installed" name="fd" kind="package" edition="10.2.0-1.1" summary="Find replacement"/>
+</solvable-list>
+</search-result>
+</stream>"#;
+
+    let runner_tw = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "se", "-s", "ripgrep"],
+            expect_elevate: Some(false),
+            output: ok(xml_search),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "dup", "-y"],
+            expect_elevate: Some(true),
+            output: ok("Nothing to do.\n"),
+        },
+    ]);
+
+    let tw = adapter_for(
+        &distro(PackageManager::Zypper, UpgradeMode::Dup, false),
+        &runner_tw,
+    );
+    let hits = tw.search("ripgrep").expect("xml search");
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].name, "ripgrep");
+    assert!(!hits[0].installed);
+    assert_eq!(hits[1].name, "fd");
+    assert!(hits[1].installed);
+
+    let res = tw.apply(&MutatingOp::Upgrade).expect("dup");
+    assert!(!res.reboot_required);
+
+    let runner_leap = StubRunner::new(vec![MockResponse {
+        expect_program: "zypper",
+        expect_args_contain: &["--non-interactive", "up", "-y"],
+        expect_elevate: Some(true),
+        output: ok("Nothing to do.\n"),
+    }]);
+    let leap = adapter_for(
+        &distro(PackageManager::Zypper, UpgradeMode::Up, false),
+        &runner_leap,
+    );
+    leap.apply(&MutatingOp::Upgrade).expect("up");
+}
+
+#[test]
+fn rpm_ostree_models_staged_reboot_required_and_parses_status_json() {
+    let status_json = r#"{
+      "deployments": [
+        {
+          "id": "fedora-41-abc",
+          "version": "41.20241101.0",
+          "timestamp": 1730419200,
+          "booted": true,
+          "requested-packages": ["htop", "ripgrep"]
+        },
+        {
+          "id": "fedora-41-prev",
+          "version": "41.20241030.0",
+          "timestamp": 1730246400,
+          "booted": false,
+          "requested-packages": ["htop"]
+        }
+      ]
+    }"#;
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["install", "vim"],
+            expect_elevate: Some(true),
+            output: ok("Staging deployment... done\nRun \"systemctl reboot\" to start a reboot\n"),
+        },
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        &runner,
+    );
+    assert!(adapter.is_immutable());
+
+    let installed = adapter.list(ListFilter::Installed).expect("installed");
+    assert_eq!(installed.len(), 2);
+    assert_eq!(installed[0].name, "htop");
+
+    let history = adapter.history().expect("history");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].id, "fedora-41-abc");
+
+    let out = adapter
+        .apply(&MutatingOp::Install {
+            target: "vim".to_owned(),
+        })
+        .expect("install");
+    assert!(out.staged);
+    assert!(out.reboot_required);
+}
+
+#[test]
+fn transactional_update_delegates_queries_to_zypper_and_sets_reboot_required() {
+    let xml_repos = r#"<?xml version='1.0'?>
+<stream>
+<repo-list>
+<repo alias="repo-oss" name="Main Repository (OSS)" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo>
+</repo-list>
+</stream>"#;
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "lr"],
+            expect_elevate: Some(false),
+            output: ok(xml_repos),
+        },
+        MockResponse {
+            expect_program: "transactional-update",
+            expect_args_contain: &["--non-interactive", "pkg", "install", "-y", "ripgrep"],
+            expect_elevate: Some(true),
+            output: ok("Please reboot your machine to activate the changes.\n"),
+        },
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::TransactionalUpdate, UpgradeMode::Dup, true),
+        &runner,
+    );
+    assert!(adapter.is_immutable());
+
+    let repos = adapter.sources_list().expect("repos");
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0].id, "repo-oss");
+    assert!(repos[0].enabled);
+
+    let out = adapter
+        .apply(&MutatingOp::Install {
+            target: "ripgrep".to_owned(),
+        })
+        .expect("apply");
+    assert!(out.staged);
+    assert!(out.reboot_required);
+}
+
+#[test]
+fn contract_all_adapters_reject_missing_local_rpm_before_running_backend() {
+    for (pm, mode, imm) in [
+        (PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+        (PackageManager::Dnf, UpgradeMode::Upgrade, false),
+        (PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        (PackageManager::Zypper, UpgradeMode::Dup, false),
+        (PackageManager::TransactionalUpdate, UpgradeMode::Dup, true),
+    ] {
+        let runner = StubRunner::new(vec![]);
+        let adapter = adapter_for(&distro(pm, mode, imm), &runner);
+        let err = adapter
+            .plan(&MutatingOp::Install {
+                target: "./definitely-missing-pkg.rpm".to_owned(),
+            })
+            .expect_err("missing local rpm should error before spawn");
+        assert!(matches!(err, BackendError::NotFound(_)));
+        assert!(runner.calls().is_empty());
+    }
+}

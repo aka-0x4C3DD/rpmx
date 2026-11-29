@@ -1,0 +1,378 @@
+//! openSUSE mutable package adapter (`zypper`).
+
+use std::collections::BTreeMap;
+
+use crate::adapter::{
+    ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
+    ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
+    looks_like_not_found, op_action_and_changes, run_checked, upgrade_summary, validate_op,
+};
+use crate::distro::{PackageManager, UpgradeMode};
+
+/// Adapter for openSUSE Leap/Tumbleweed `zypper`.
+pub struct ZypperAdapter<'r> {
+    upgrade_mode: UpgradeMode,
+    runner: &'r dyn CommandRunner,
+}
+
+impl<'r> ZypperAdapter<'r> {
+    #[must_use]
+    pub const fn new(upgrade_mode: UpgradeMode, runner: &'r dyn CommandRunner) -> Self {
+        Self {
+            upgrade_mode,
+            runner,
+        }
+    }
+
+    pub(crate) fn run_zypper(
+        &self,
+        args: &[String],
+        elevate: bool,
+    ) -> Result<String, BackendError> {
+        let mut full = vec!["--non-interactive".to_owned()];
+        full.extend(args.iter().cloned());
+        let out = self.runner.run(&CommandRequest {
+            program: "zypper".to_owned(),
+            args: full,
+            elevate,
+        })?;
+        // zypper exit 100 = updates available / info; 104 = capability not found.
+        if out.exit_code == 0 || out.exit_code == 100 {
+            return Ok(out.stdout);
+        }
+        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+        if out.exit_code == 104 || looks_like_not_found(&combined) {
+            return Err(BackendError::NotFound(first_non_empty(
+                &out.stderr,
+                &out.stdout,
+            )));
+        }
+        Err(BackendError::CommandFailed {
+            program: "zypper".to_owned(),
+            exit_code: out.exit_code,
+            stderr: first_non_empty(&out.stderr, &out.stdout),
+        })
+    }
+
+    fn build_mutating_args(
+        &self,
+        op: &MutatingOp,
+        dry_run: bool,
+    ) -> Result<Vec<String>, BackendError> {
+        let mut args = vec!["--non-interactive".to_owned()];
+        match op {
+            MutatingOp::Install { target } => {
+                args.push("in".to_owned());
+                if dry_run {
+                    args.push("--dry-run".to_owned());
+                } else {
+                    args.push("-y".to_owned());
+                }
+                args.push(target.clone());
+            }
+            MutatingOp::Remove { pkg } => {
+                args.push("rm".to_owned());
+                if dry_run {
+                    args.push("--dry-run".to_owned());
+                } else {
+                    args.push("-y".to_owned());
+                }
+                args.push(pkg.clone());
+            }
+            MutatingOp::Update { pkg: Some(pkg) } => {
+                args.push("up".to_owned());
+                if dry_run {
+                    args.push("--dry-run".to_owned());
+                } else {
+                    args.push("-y".to_owned());
+                }
+                args.push(pkg.clone());
+            }
+            MutatingOp::Update { pkg: None } | MutatingOp::Upgrade => {
+                args.push(match self.upgrade_mode {
+                    UpgradeMode::Dup => "dup".to_owned(),
+                    UpgradeMode::Up | UpgradeMode::Upgrade => "up".to_owned(),
+                });
+                if dry_run {
+                    args.push("--dry-run".to_owned());
+                } else {
+                    args.push("-y".to_owned());
+                }
+            }
+            MutatingOp::SourceAdd { name, uri } => {
+                let target_uri = uri.as_deref().ok_or_else(|| {
+                    BackendError::UnsupportedOp("adding a zypper repo requires a URI".to_owned())
+                })?;
+                if dry_run {
+                    return Ok(vec!["--non-interactive".to_owned(), "lr".to_owned()]);
+                }
+                args.extend(["ar".to_owned(), target_uri.to_owned(), name.clone()]);
+            }
+            MutatingOp::SourceRemove { name } => {
+                if dry_run {
+                    return Ok(vec!["--non-interactive".to_owned(), "lr".to_owned()]);
+                }
+                args.extend(["rr".to_owned(), name.clone()]);
+            }
+            MutatingOp::Rollback { .. } => {
+                return Err(BackendError::UnsupportedOp(
+                    "mutable zypper systems use snapper rollback when configured".to_owned(),
+                ));
+            }
+        }
+        Ok(args)
+    }
+}
+
+impl DistroAdapter for ZypperAdapter<'_> {
+    fn backend(&self) -> PackageManager {
+        PackageManager::Zypper
+    }
+
+    fn is_immutable(&self) -> bool {
+        false
+    }
+
+    fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        let stdout = self.run_zypper(
+            &[
+                "--xmlout".to_owned(),
+                "se".to_owned(),
+                "-s".to_owned(),
+                query.to_owned(),
+            ],
+            false,
+        )?;
+        Ok(parse_zypper_solvables(&stdout))
+    }
+
+    fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+        let stdout = self.run_zypper(&["info".to_owned(), pkg.to_owned()], false)?;
+        parse_zypper_info(&stdout).ok_or_else(|| BackendError::NotFound(pkg.to_owned()))
+    }
+
+    fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
+        match filter {
+            ListFilter::Installed => {
+                let stdout = self.run_zypper(
+                    &["--xmlout".to_owned(), "se".to_owned(), "-i".to_owned()],
+                    false,
+                )?;
+                Ok(parse_zypper_solvables(&stdout))
+            }
+            ListFilter::Updates => {
+                let stdout = self.run_zypper(&["--xmlout".to_owned(), "lu".to_owned()], false)?;
+                Ok(parse_zypper_updates(&stdout))
+            }
+        }
+    }
+
+    fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
+        let stdout = self.run_zypper(&["--xmlout".to_owned(), "lr".to_owned()], false)?;
+        Ok(parse_zypper_repos(&stdout))
+    }
+
+    fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
+        let out = run_checked(
+            self.runner,
+            "snapper",
+            &["--csvout".to_owned(), "list".to_owned()],
+            false,
+        )?;
+        Ok(parse_snapper_csv(&out.stdout))
+    }
+
+    fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        validate_op(op)?;
+        let args = self.build_mutating_args(op, true)?;
+        let _ = run_checked(self.runner, "zypper", &args, false)?;
+        let (_action, summary, changes) = op_action_and_changes(op, "native");
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary,
+            changes,
+        })
+    }
+
+    fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        validate_op(op)?;
+        let args = self.build_mutating_args(op, false)?;
+        let _ = run_checked(self.runner, "zypper", &args, true)?;
+        let (_action, base_summary, changes) = op_action_and_changes(op, "native");
+        let summary = if matches!(op, MutatingOp::Upgrade) {
+            upgrade_summary(self.upgrade_mode, false).to_owned()
+        } else {
+            base_summary
+        };
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary,
+            changes,
+        })
+    }
+}
+
+fn parse_zypper_solvables(xml: &str) -> Vec<PackageSummary> {
+    extract_xml_tags(xml, "solvable")
+        .into_iter()
+        .filter_map(|tag| {
+            let name = xml_attr(tag, "name")?;
+            let status = xml_attr(tag, "status").unwrap_or_default();
+            Some(PackageSummary {
+                name,
+                version: xml_attr(tag, "edition"),
+                source: "native".to_owned(),
+                installed: status == "installed",
+                summary: xml_attr(tag, "summary"),
+            })
+        })
+        .collect()
+}
+
+fn parse_zypper_updates(xml: &str) -> Vec<PackageSummary> {
+    let from_updates: Vec<PackageSummary> = extract_xml_tags(xml, "update")
+        .into_iter()
+        .filter_map(|tag| {
+            Some(PackageSummary {
+                name: xml_attr(tag, "name")?,
+                version: xml_attr(tag, "edition"),
+                source: "native".to_owned(),
+                installed: false,
+                summary: xml_attr(tag, "summary"),
+            })
+        })
+        .collect();
+    if from_updates.is_empty() {
+        return parse_zypper_solvables(xml);
+    }
+    from_updates
+}
+
+fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
+    let mut repos = Vec::new();
+    let mut cursor = xml;
+    while let Some(start) = cursor.find("<repo ") {
+        let after = &cursor[start..];
+        let Some(tag_end) = after.find('>') else {
+            break;
+        };
+        let open_tag = &after[..=tag_end];
+        let id = xml_attr(open_tag, "alias").unwrap_or_default();
+        let name = xml_attr(open_tag, "name").unwrap_or_else(|| id.clone());
+        let enabled = xml_attr(open_tag, "enabled").is_none_or(|v| v == "1" || v == "true");
+
+        let mut uri = None;
+        if open_tag.ends_with("/>") {
+            cursor = &after[tag_end + 1..];
+        } else if let Some(close_idx) = after.find("</repo>") {
+            let body = &after[tag_end + 1..close_idx];
+            if let Some(u_start) = body.find("<url>") {
+                let rest = &body[u_start + 5..];
+                if let Some(u_end) = rest.find("</url>") {
+                    let raw_url = rest[..u_end].trim();
+                    if !raw_url.is_empty() {
+                        uri = Some(raw_url.to_owned());
+                    }
+                }
+            }
+            cursor = &after[close_idx + 7..];
+        } else {
+            cursor = &after[tag_end + 1..];
+        }
+
+        if !id.is_empty() {
+            repos.push(RepoSource {
+                id,
+                name,
+                enabled,
+                uri,
+            });
+        }
+    }
+    repos
+}
+
+fn parse_zypper_info(stdout: &str) -> Option<PackageDetails> {
+    let mut fields = BTreeMap::new();
+    for line in stdout.lines() {
+        if let Some((raw_k, raw_v)) = line.split_once(':') {
+            let key = raw_k.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                fields.insert(key, raw_v.trim().to_owned());
+            }
+        }
+    }
+    let name = fields.get("name")?.clone();
+    let installed = fields
+        .get("installed")
+        .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+    Some(PackageDetails {
+        name,
+        version: fields.get("version").cloned().unwrap_or_default(),
+        source: "native".to_owned(),
+        installed,
+        summary: fields.get("summary").cloned(),
+        description: fields.get("description").cloned(),
+        arch: fields.get("arch").cloned(),
+        repo: fields.get("repository").cloned(),
+        license: fields.get("license").cloned(),
+    })
+}
+
+pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
+    let mut records = Vec::new();
+    for (idx, line) in csv.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || (idx == 0 && trimmed.starts_with("config,")) {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        if cols.len() >= 7 {
+            records.push(HistoryRecord {
+                id: cols[1].trim().to_owned(),
+                timestamp: Some(cols[4].trim().to_owned()),
+                command: cols[6].trim().to_owned(),
+                summary: cols.get(5).map(|s| s.trim().to_owned()),
+            });
+        }
+    }
+    records
+}
+
+fn extract_xml_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {
+    let prefix = format!("<{tag_name} ");
+    let mut tags = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find(&prefix) {
+        let slice = &rest[pos..];
+        let Some(end) = slice.find('>') else {
+            break;
+        };
+        tags.push(&slice[..=end]);
+        rest = &slice[end + 1..];
+    }
+    tags
+}
+
+fn xml_attr(tag: &str, name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{name}={quote}");
+        if let Some(start) = tag.find(&needle) {
+            let value_part = &tag[start + needle.len()..];
+            if let Some(end) = value_part.find(quote) {
+                return Some(unescape_xml(&value_part[..end]));
+            }
+        }
+    }
+    None
+}
+
+fn unescape_xml(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}

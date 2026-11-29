@@ -1,0 +1,249 @@
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn fixture_path(name: &str) -> String {
+    format!(
+        "{}/../../tests/fixtures/os-release/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+struct MockEnv {
+    dir: PathBuf,
+}
+
+impl MockEnv {
+    fn new(os_release_fixture: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rpmx-cli-test-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create mock dir");
+        fs::copy(fixture_path(os_release_fixture), dir.join("os-release")).expect("copy fixture");
+        Self { dir }
+    }
+
+    fn write_script(&self, name: &str, body: &str) {
+        let path = self.dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+}
+
+impl Drop for MockEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn parse_ndjson(bytes: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid ndjson line"))
+        .collect()
+}
+
+fn run_rpmx(mock: &Path, extra_env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rpmx"));
+    cmd.args(args)
+        .env("MOCK_BACKEND", mock)
+        .env_remove("RPMX_OS_RELEASE")
+        .env_remove("RPMX_OSTREE_BOOTED")
+        .env_remove("RPMX_ROOT_RO")
+        .env_remove("RPMX_ASSUME_ROOT")
+        .env_remove("RPMX_PKEXEC");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run rpmx")
+}
+
+#[test]
+fn search_and_updates_emit_v1_items_on_fedora_dnf5() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+case "$1" in
+  search)
+    echo "ripgrep.x86_64 : Fast line search"
+    ;;
+  check-update)
+    echo "ripgrep.x86_64 14.1.2-1.fc41 updates"
+    exit 100
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+    );
+
+    let search_out = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "search", "ripgrep"],
+    );
+    assert_eq!(search_out.status.code(), Some(0));
+    let lines = parse_ndjson(&search_out.stdout);
+    assert_eq!(lines[0]["type"], "start");
+    assert_eq!(lines[1]["type"], "item");
+    assert_eq!(lines[1]["kind"], "package");
+    assert_eq!(lines[1]["data"]["name"], "ripgrep");
+    assert_eq!(lines[2]["type"], "done");
+
+    let updates_out = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "list", "--updates"],
+    );
+    assert_eq!(updates_out.status.code(), Some(0));
+    let u_lines = parse_ndjson(&updates_out.stdout);
+    assert_eq!(u_lines[1]["data"]["version"], "14.1.2-1.fc41");
+}
+
+#[test]
+fn install_requires_confirmation_then_elevates_with_pkexec_on_yes() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+echo "$@" >> "$(dirname "$0")/dnf5.log"
+if [ "$1" = "install" ] && [ "$2" = "--assumeno" ]; then
+  echo "Installing:"
+  echo " ripgrep x86_64 14.1.1-1.fc41 fedora 1.5 MiB"
+  echo "Operation aborted."
+  exit 1
+fi
+exit 0
+"#,
+    );
+    mock.write_script(
+        "pkexec",
+        r#"
+echo "$@" >> "$(dirname "$0")/pkexec.log"
+exec "$@"
+"#,
+    );
+
+    // Phase 1: without --yes, plans unprivileged and exits 10 with confirm-required.
+    let plan_out = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "install", "ripgrep"],
+    );
+    assert_eq!(plan_out.status.code(), Some(10));
+    let lines = parse_ndjson(&plan_out.stdout);
+    assert_eq!(lines[1]["type"], "confirm-required");
+    assert_eq!(lines[1]["requires_elevation"], true);
+    assert_eq!(lines[2]["type"], "done");
+    assert_eq!(lines[2]["exit_code"], 10);
+    assert!(!mock.dir.join("pkexec.log").exists());
+
+    // Phase 2: with --yes, invokes pkexec once and exits 0.
+    let apply_out = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "--yes", "install", "ripgrep"],
+    );
+    assert_eq!(apply_out.status.code(), Some(0));
+    let a_lines = parse_ndjson(&apply_out.stdout);
+    assert_eq!(a_lines[1]["type"], "done");
+    assert_eq!(a_lines[1]["ok"], true);
+    let pkexec_log = fs::read_to_string(mock.dir.join("pkexec.log")).expect("pkexec invoked");
+    assert!(pkexec_log.contains("install -y ripgrep"));
+}
+
+#[test]
+fn pkexec_dismissal_maps_to_exit_code_12() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    mock.write_script("pkexec", "echo 'Dismissed' >&2\nexit 126");
+
+    let out = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "--yes", "install", "ripgrep"],
+    );
+    assert_eq!(out.status.code(), Some(12));
+    let lines = parse_ndjson(&out.stdout);
+    assert_eq!(lines[1]["type"], "error");
+    assert_eq!(lines[1]["code"], "elevation_failed");
+    assert_eq!(lines[2]["exit_code"], 12);
+}
+
+#[test]
+fn zypper_upgrade_uses_dup_on_tumbleweed_and_up_on_leap() {
+    let tw = MockEnv::new("opensuse-tumbleweed");
+    tw.write_script(
+        "zypper",
+        r#"echo "$@" >> "$(dirname "$0")/zypper.log"
+exit 0"#,
+    );
+    let tw_out = run_rpmx(&tw.dir, &[], &["--output", "json", "--yes", "upgrade"]);
+    assert_eq!(tw_out.status.code(), Some(0));
+    let tw_log = fs::read_to_string(tw.dir.join("zypper.log")).expect("tw log");
+    assert!(tw_log.contains("--non-interactive dup -y"));
+
+    let leap = MockEnv::new("opensuse-leap-15.6");
+    leap.write_script(
+        "zypper",
+        r#"echo "$@" >> "$(dirname "$0")/zypper.log"
+exit 0"#,
+    );
+    let leap_out = run_rpmx(&leap.dir, &[], &["--output", "json", "--yes", "upgrade"]);
+    assert_eq!(leap_out.status.code(), Some(0));
+    let leap_log = fs::read_to_string(leap.dir.join("zypper.log")).expect("leap log");
+    assert!(leap_log.contains("--non-interactive up -y"));
+}
+
+#[test]
+fn immutable_backends_report_staged_and_reboot_required() {
+    let sb = MockEnv::new("fedora-41-silverblue");
+    sb.write_script("rpm-ostree", "exit 0");
+    let sb_out = run_rpmx(
+        &sb.dir,
+        &[("RPMX_OSTREE_BOOTED", "1")],
+        &["--output", "json", "--yes", "install", "vim"],
+    );
+    assert_eq!(sb_out.status.code(), Some(0));
+    let sb_lines = parse_ndjson(&sb_out.stdout);
+    assert_eq!(sb_lines[1]["type"], "done");
+    assert_eq!(sb_lines[1]["staged"], true);
+    assert_eq!(sb_lines[1]["reboot_required"], true);
+
+    let aeon = MockEnv::new("opensuse-aeon");
+    aeon.write_script("transactional-update", "exit 0");
+    let aeon_out = run_rpmx(
+        &aeon.dir,
+        &[],
+        &["--output", "json", "--yes", "remove", "ripgrep"],
+    );
+    assert_eq!(aeon_out.status.code(), Some(0));
+    let aeon_lines = parse_ndjson(&aeon_out.stdout);
+    assert_eq!(aeon_lines[1]["staged"], true);
+    assert_eq!(aeon_lines[1]["reboot_required"], true);
+}
+
+#[test]
+fn rejects_phase_2_source_override_with_clear_error() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    let out = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "search", "obs", "--from", "flatpak"],
+    );
+    assert_eq!(out.status.code(), Some(15));
+    let lines = parse_ndjson(&out.stdout);
+    assert_eq!(lines[1]["type"], "error");
+    assert_eq!(lines[1]["code"], "unknown_source");
+}

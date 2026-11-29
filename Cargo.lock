@@ -152,6 +152,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "rpmx-core",
+ "serde",
  "serde_json",
 ]
 
