@@ -394,7 +394,7 @@ fn contract_all_adapters_reject_missing_local_rpm_before_running_backend() {
             })
             .expect_err("missing local rpm should error before spawn");
         assert!(matches!(err, BackendError::NotFound(_)));
-        assert!(runner.calls().is_empty());
+        assert_eq!(runner.calls(), Vec::new());
     }
 }
 

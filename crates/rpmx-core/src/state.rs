@@ -535,9 +535,7 @@ impl StateStore {
         if scope == StateScope::User
             && is_effective_root()
             && env::var_os("PKEXEC_UID").is_some()
-            && env::var_os("RPMX_USER_STATE_DB")
-                .filter(|v| !v.is_empty())
-                .is_none()
+            && env::var_os("RPMX_USER_STATE_DB").is_none_or(|v| v.is_empty())
         {
             return Err(BackendError::UnsupportedOp(
                 "refusing to write user state database as root under pkexec".to_owned(),

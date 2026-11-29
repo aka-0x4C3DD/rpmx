@@ -35,13 +35,13 @@ jobs:
         run: cargo run -p rpmx -- --version
 
   msrv:
-    name: MSRV (1.89)
+    name: MSRV (1.93)
     runs-on: ubuntu-latest
     env:
-      RUSTUP_TOOLCHAIN: "1.89"
+      RUSTUP_TOOLCHAIN: "1.93.0"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: dtolnay/rust-toolchain@1.93.0
       - uses: Swatinem/rust-cache@v2
       - name: Check workspace on MSRV
         run: cargo check --workspace --all-targets
@@ -68,7 +68,7 @@ jobs:
             install_cmd: dnf install -y rust cargo gcc tar rpm-build
           - image: registry.opensuse.org/opensuse/tumbleweed:latest
             install_cmd: zypper --non-interactive install -y rust cargo gcc tar rpm-build
-          - image: registry.opensuse.org/opensuse/leap:15.6
+          - image: registry.opensuse.org/opensuse/leap:16.0
             install_cmd: zypper --non-interactive install -y rust cargo gcc tar rpm-build
     container:
       image: ${{ matrix.image }}

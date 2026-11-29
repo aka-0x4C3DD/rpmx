@@ -2,9 +2,9 @@
 
 ## 1. Crate Boundaries
 
-1. **`rpmx-core`** (`crates/rpmx-core`): headless Rust library holding OS detection (`distro`), frozen `v1` NDJSON schema (`events`), layered config (`config`), embedded SQLite manifest/history persistence (`state`), redacted rotated logging & issue URL builder (`diagnostics`), native package-manager wrappers (`adapter`), and multi-source providers (`source`).
-2. **`rpmx`** (`crates/rpmx`): single CLI binary (`io.github.aka_0x4C3DD.rpmx`). Handles signal trapping (`ctrlc`), CLI parsing (`clap`), provider routing by `config.priority`/`enabled`, two-phase confirmation (`ConfirmRequired` exit `10` -> `--yes`), and single `pkexec` elevation.
-3. **`rpmx-gui`** (`crates/rpmx-gui`): future Relm4 + GTK4/libadwaita frontend (Phase 3). **Never links backend adapters directly** — it spawns `rpmx --output json` (or `flatpak-spawn --host rpmx --output json` inside Flatpak) and renders `v1` NDJSON events.
+1. **`rpmx-core`** (`crates/rpmx-core`): headless Rust library holding OS detection (`distro`), frozen `v1` NDJSON schema (`events`), layered config (`config`), embedded SQLite manifest/history persistence (`state`), redacted rotated logging & issue URL builder (`diagnostics`), resource-aware headless `ExecutionScheduler` (`scheduler`), native package-manager wrappers (`adapter`), and multi-source providers (`source`).
+2. **`rpmx`** (`crates/rpmx`): single CLI binary (`io.github.aka_0x4C3DD.rpmx`). Handles signal trapping (`ctrlc`), CLI parsing (`clap`), provider routing by `config.priority`/`enabled`, strict `ask` scope enforcement on `--yes`, two-phase confirmation (`ConfirmRequired` exit `10` -> `--yes`), safe commit-stage signal deferral, and single `pkexec` elevation.
+3. **`rpmx-gui`** (`crates/rpmx-gui`): Relm4 `0.11` + GTK4/libadwaita (`gnome_48`) frontend enabled via `--features gtk`. **Never links backend adapters directly** — it drives `rpmx --output json` (or `flatpak-spawn --host rpmx --output json` inside Flatpak) through `ExecutionScheduler` and renders `v1` NDJSON events.
 
 ## 2. Two-Phase Execution & Privilege Model
 

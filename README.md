@@ -4,10 +4,10 @@
 
 **rpmX (`io.github.aka_0x4C3DD.rpmx`)** is a native Linux software manager for **Fedora** and **openSUSE** — supporting mutable systems (`dnf`/`dnf5`, `zypper`) and immutable/atomic desktops (`rpm-ostree`, `transactional-update`) alongside multi-source routing (`flatpak`, `copr`, `obs`, `appimage`, `tarball`).
 
-- **Rust workspace (Edition `2024`, MSRV `1.89`, `#![forbid(unsafe_code)]`):**
-  - [`rpmx-core`](crates/rpmx-core/src/lib.rs) — OS detection, adapter/provider traits, embedded `rusqlite` state store, layered TOML config, redacted logging/diagnostics, and the `v1` NDJSON event schema.
-  - [`rpmx`](crates/rpmx/src/main.rs) — Single-binary CLI (`rpmx --output json|text`) with two-phase `confirm-required` -> `--yes` confirmation, single `pkexec` elevation, live progress streaming, and `SIGINT`/`SIGTERM` cancellation (`exit 14`).
-  - [`rpmx-gui`](crates/rpmx-gui/src/main.rs) — Phase 3 Relm4 + GTK4/libadwaita frontend spawning the CLI (scaffolding ready behind upcoming `gtk` feature).
+- **Rust workspace (Edition `2024`, MSRV `1.93`, `#![forbid(unsafe_code)]`):**
+  - [`rpmx-core`](crates/rpmx-core/src/lib.rs) — OS detection, adapter/provider traits, embedded `rusqlite` state store, layered TOML config, redacted logging/diagnostics, headless `ExecutionScheduler`, and the `v1` NDJSON event schema.
+  - [`rpmx`](crates/rpmx/src/main.rs) — Single-binary CLI (`rpmx --output json|text`) with two-phase `confirm-required` -> `--yes` confirmation, single `pkexec` elevation, live progress streaming, and safe `SIGINT`/`SIGTERM` cancellation (`exit 14`).
+  - [`rpmx-gui`](crates/rpmx-gui/src/main.rs) — Relm4 `0.11` + GTK4/libadwaita (`gnome_48`) frontend behind `--features gtk`, spawning `rpmx --output json` via `ExecutionScheduler`.
 
 ## Quick Start
 
@@ -35,11 +35,11 @@ cargo run -p rpmx -- diagnostics --export rpmx-diagnostics.md
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p rpmx --no-default-features -- -D warnings
-cargo test --workspace
+cargo test --workspace --all-features
 cargo test -p rpmx-core --no-default-features
-cargo-deny check licenses bans sources
+cargo-deny --offline --all-features check
 ```
 
 Container non-mock smoke checks:

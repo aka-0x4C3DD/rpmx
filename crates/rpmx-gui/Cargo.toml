@@ -10,6 +10,11 @@ description = "Relm4 / GTK4 GUI for rpmX (spawns the rpmx CLI)"
 [lints]
 workspace = true
 
+[features]
+default = []
+gtk = ["dep:relm4"]
+
 [dependencies]
 clap.workspace = true
+relm4 = { version = "0.11.0", features = ["libadwaita", "gnome_48"], optional = true }
 rpmx-core = { path = "../rpmx-core", version = "0.1.0" }

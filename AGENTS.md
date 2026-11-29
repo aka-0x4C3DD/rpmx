@@ -4,11 +4,11 @@ Repository instructions for AI coding assistants working in `rpmx`. Keep changes
 
 ## Repository Map
 
-- [`Cargo.toml`](Cargo.toml) — Workspace members, `edition = "2024"`, `rust-version = "1.89"`, `unsafe_code = "forbid"`, `clippy::pedantic`.
-- [`deny.toml`](deny.toml) — License allowlist (`MIT`, `Apache-2.0`, `Unicode-3.0`); no wildcard/git/unknown-registry deps.
-- [`crates/rpmx-core/`](crates/rpmx-core/) — Core library: `distro`, `events`, `config`, `state` (`rusqlite` bundled), `diagnostics`, `adapter/`, `source/`.
+- [`Cargo.toml`](Cargo.toml) — Workspace members, `edition = "2024"`, `rust-version = "1.93"`, `unsafe_code = "forbid"`, `clippy::pedantic`.
+- [`deny.toml`](deny.toml) — License allowlist (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Unicode-3.0`); no advisory ignores; no wildcard/git/unknown-registry deps.
+- [`crates/rpmx-core/`](crates/rpmx-core/) — Core library: `distro`, `events`, `config`, `state` (`rusqlite` bundled `0.43`), `diagnostics`, `scheduler`, `adapter/`, `source/`.
 - [`crates/rpmx/`](crates/rpmx/) — CLI frontend wrapping `rpmx-core`.
-- [`crates/rpmx-gui/`](crates/rpmx-gui/) — GUI consumer crate (spawns `rpmx --output json`, never links adapters directly).
+- [`crates/rpmx-gui/`](crates/rpmx-gui/) — GUI consumer crate (`Relm4 0.11` + `GTK4` + `libadwaita` behind `--features gtk`; spawns `rpmx --output json` via `ExecutionScheduler`, never links adapters directly).
 - [`dist/polkit/io.github.aka_0x4C3DD.rpmx.policy`](dist/polkit/io.github.aka_0x4C3DD.rpmx.policy) — App-specific Polkit `pkexec` policy.
 - [`docs/events.md`](docs/events.md) — Frozen `v1` NDJSON event schema & exit code contract.
 
@@ -25,15 +25,15 @@ Repository instructions for AI coding assistants working in `rpmx`. Keep changes
 
 ## Verification Gate (Run Before Every Final Response)
 
-Always verify against the MSRV toolchain (`1.89`) when possible:
+Always verify against the MSRV toolchain (`1.93.0`) and `stable` when possible:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p rpmx --no-default-features -- -D warnings
-cargo test --workspace
+cargo test --workspace --all-features
 cargo test -p rpmx-core --no-default-features
-cargo-deny check licenses bans sources
+cargo-deny --offline --all-features check
 ```
 
 Do not claim checks passed unless you executed them after your final edit and observed zero failures. Append a brief `Before / During / End` entry to [`docs/journal.md`](docs/journal.md) when completing a task milestone.

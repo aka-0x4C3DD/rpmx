@@ -272,7 +272,7 @@ fn tarball_verifies_sha256_installs_fhs_records_sqlite_and_cleans_on_remove() {
     assert!(info.description.unwrap_or_default().contains("2 file(s)"));
 
     let hist = provider.history().expect("history");
-    assert!(!hist.is_empty());
+    assert_ne!(hist, Vec::new());
 
     let _ = provider
         .apply(&MutatingOp::Remove {
@@ -284,11 +284,9 @@ fn tarball_verifies_sha256_installs_fhs_records_sqlite_and_cleans_on_remove() {
     assert!(!installed_man.exists());
     assert!(!prefix.join("share/man/man1").exists());
     assert!(prefix.join("bin/keep-me").is_file());
-    assert!(
-        provider
-            .list(ListFilter::Installed)
-            .expect("empty")
-            .is_empty()
+    assert_eq!(
+        provider.list(ListFilter::Installed).expect("empty"),
+        Vec::new()
     );
 
     let _ = fs::remove_dir_all(&base);

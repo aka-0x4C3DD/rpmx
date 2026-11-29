@@ -669,8 +669,9 @@ pub(crate) fn validate_op(op: &MutatingOp) -> Result<(), BackendError> {
                 )));
             }
         }
-        MutatingOp::Remove { pkg } => validate_non_flag(pkg, "package name")?,
-        MutatingOp::Update { pkg: Some(pkg) } => validate_non_flag(pkg, "package name")?,
+        MutatingOp::Remove { pkg } | MutatingOp::Update { pkg: Some(pkg) } => {
+            validate_non_flag(pkg, "package name")?;
+        }
         MutatingOp::Update { pkg: None }
         | MutatingOp::Upgrade
         | MutatingOp::Rollback { tx_id: None } => {}
@@ -877,7 +878,7 @@ fn resolve_program(
         let req_path = Path::new(program);
         if req_path.is_absolute() {
             let is_installed_self = req_path == Path::new("/usr/bin/rpmx");
-            let is_current_self = env::current_exe().ok().is_some_and(|exe| exe == req_path);
+            let is_current_self = env::current_exe().is_ok_and(|exe| exe == req_path);
             if is_installed_self || is_current_self {
                 return Ok(req_path.to_path_buf());
             }

@@ -50,17 +50,13 @@ fn read_only_queries_do_not_create_missing_dbs_and_work_on_readonly_dir() {
     let sys_db = base.join("nested-sys/state.db");
 
     let store = StateStore::with_paths(user_db.clone(), sys_db.clone());
-    assert!(
-        store
-            .read_merged_history()
-            .expect("empty history")
-            .is_empty()
+    assert_eq!(
+        store.read_merged_history().expect("empty history"),
+        Vec::new()
     );
-    assert!(
-        store
-            .list_tarballs(None)
-            .expect("empty tarballs")
-            .is_empty()
+    assert_eq!(
+        store.list_tarballs(None).expect("empty tarballs"),
+        Vec::new()
     );
     assert!(!user_db.exists());
     assert!(!sys_db.exists());
@@ -247,11 +243,9 @@ fn corrupt_or_empty_state_db_returns_clear_error_without_panic() {
     let store = StateStore::with_paths(user_db.clone(), sys_db);
 
     fs::write(&user_db, b"").expect("write zero-byte db");
-    assert!(
-        store
-            .read_merged_history()
-            .expect("empty file reads empty")
-            .is_empty()
+    assert_eq!(
+        store.read_merged_history().expect("empty file reads empty"),
+        Vec::new()
     );
 
     fs::write(&user_db, b"NOT A SQLITE FILE AT ALL").expect("write garbage bytes");

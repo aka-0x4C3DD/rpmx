@@ -407,7 +407,7 @@ fn stress_concurrent_sqlite_and_rotated_logs_do_not_deadlock_or_corrupt() {
     assert_eq!(pkgs.len(), 80);
 
     let log_files = logger.list_log_files();
-    assert!(!log_files.is_empty());
+    assert_ne!(log_files, Vec::<std::path::PathBuf>::new());
     assert!(log_files.len() <= 4);
     for line in logger.read_recent_lines(200) {
         assert!(!line.contains("stressuser"));

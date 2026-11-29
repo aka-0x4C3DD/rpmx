@@ -70,14 +70,14 @@ fn rotates_logs_under_retention_limit_and_handles_concurrent_writers() {
     }
 
     let files = logger.list_log_files();
-    assert!(!files.is_empty());
+    assert_ne!(files, Vec::<std::path::PathBuf>::new());
     assert!(
         files.len() <= 4,
         "retention=4 must cap log files at 4, saw {files:?}",
     );
 
     let recent = logger.read_recent_lines(50);
-    assert!(!recent.is_empty());
+    assert_ne!(recent, Vec::<String>::new());
     for line in &recent {
         assert!(!line.contains("tester"), "unredacted user in log: {line}");
         assert!(!line.contains("secret_"), "unredacted token in log: {line}");
