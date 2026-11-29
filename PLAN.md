@@ -7,7 +7,7 @@ A universal software manager for Fedora and openSUSE (both mutable and immutable
 - **Rust Toolchain:** Edition `2024`, MSRV `1.85` pinned via `rust-toolchain.toml` (`rustfmt`, `clippy`) and aligned with Fedora/openSUSE Rust packaging.
 - **Licensing:** Dual-licensed `MIT OR Apache-2.0`.
 - **App ID (Reverse-DNS / Flathub):** `io.github.aka_0x4C3DD.rpmx`.
-- **Engineering Workflow (`GEMINI.md`):** Inspect and apply matching agent skills before each task, follow strict TDD (failing unit + `MOCK_BACKEND` tests first -> minimal implementation -> `fmt`/`clippy`/`test` green), create a feature branch per milestone/task with Conventional Commits after verified checks, and push/open PRs only on explicit request.
+- **Engineering Workflow (`GEMINI.md`):** Inspect and apply matching agent skills (`ponytail` `full` mode on every coding turn, `rust-pro`, `test-driven-development`, `create-branch`, `commit`) before each task; follow strict TDD (failing unit + `MOCK_BACKEND` tests first -> minimal implementation -> `fmt`/`clippy`/`test` green); avoid premature `"for later"` stubs; create a feature branch per milestone/task with Conventional Commits after verified checks; and push/open PRs only on explicit request.
 
 ## 1. Architecture Principles
 
