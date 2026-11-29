@@ -3,6 +3,7 @@
 use std::process::ExitCode as ProcessExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use rpmx_core::distro::{DetectError, DistroInfo, detect_host};
 use rpmx_core::events::{Event, EventEnvelope, ExitCode};
 
 /// Universal software manager CLI for Fedora and openSUSE.
@@ -156,6 +157,93 @@ fn emit_event(format: OutputFormat, event: Event) {
     }
 }
 
+fn run_detect(output: OutputFormat) -> ExitCode {
+    match detect_host() {
+        Ok(info) => {
+            let summary = format_distro_summary(&info);
+            match serde_json::to_value(&info) {
+                Ok(data) => emit_event(
+                    output,
+                    Event::Item {
+                        kind: "distro".to_owned(),
+                        data,
+                    },
+                ),
+                Err(err) => {
+                    emit_event(
+                        output,
+                        Event::Error {
+                            code: "serialization_error".to_owned(),
+                            message: err.to_string(),
+                            hint: None,
+                        },
+                    );
+                    return ExitCode::GeneralError;
+                }
+            }
+            emit_event(
+                output,
+                Event::Done {
+                    ok: true,
+                    exit_code: ExitCode::Ok.code(),
+                    staged: false,
+                    reboot_required: false,
+                    summary: Some(summary),
+                },
+            );
+            ExitCode::Ok
+        }
+        Err(err) => {
+            let (exit_code, code, hint) = match &err {
+                DetectError::UnsupportedDistro { .. } => (
+                    ExitCode::UnsupportedDistro,
+                    "unsupported_distro",
+                    Some(
+                        "rpmx supports Fedora and openSUSE (mutable and atomic/immutable variants)."
+                            .to_owned(),
+                    ),
+                ),
+                DetectError::MissingId | DetectError::Io(_) => {
+                    (ExitCode::GeneralError, "detect_failed", None)
+                }
+            };
+            emit_event(
+                output,
+                Event::Error {
+                    code: code.to_owned(),
+                    message: err.to_string(),
+                    hint,
+                },
+            );
+            emit_event(
+                output,
+                Event::Done {
+                    ok: false,
+                    exit_code: exit_code.code(),
+                    staged: false,
+                    reboot_required: false,
+                    summary: None,
+                },
+            );
+            exit_code
+        }
+    }
+}
+
+fn format_distro_summary(info: &DistroInfo) -> String {
+    let mutability = if info.is_immutable {
+        "immutable"
+    } else {
+        "mutable"
+    };
+    format!(
+        "Detected {} ({mutability}, backend: {}, upgrade: {})",
+        info.pretty_name,
+        info.package_manager.as_str(),
+        info.upgrade_mode.as_str()
+    )
+}
+
 fn main() -> ProcessExitCode {
     let cli = Cli::parse();
     let cmd_name = cli.command.name().to_owned();
@@ -169,28 +257,32 @@ fn main() -> ProcessExitCode {
         },
     );
 
-    // Phase 0 scaffold: subcommand execution arrives in Phase 1.
-    let exit_code = ExitCode::GeneralError.code();
-    emit_event(
-        cli.output,
-        Event::Error {
-            code: "not_implemented".to_owned(),
-            message: format!("Subcommand `{cmd_name}` is not yet implemented (Phase 1)."),
-            hint: Some("See PLAN.md for upcoming Phase 1 milestones.".to_owned()),
-        },
-    );
-    emit_event(
-        cli.output,
-        Event::Done {
-            ok: false,
-            exit_code,
-            staged: false,
-            reboot_required: false,
-            summary: None,
-        },
-    );
+    let exit_code = if matches!(cli.command, Command::Detect) {
+        run_detect(cli.output)
+    } else {
+        let code = ExitCode::GeneralError;
+        emit_event(
+            cli.output,
+            Event::Error {
+                code: "not_implemented".to_owned(),
+                message: format!("Subcommand `{cmd_name}` is not yet implemented (Phase 1)."),
+                hint: Some("See PLAN.md for upcoming Phase 1 milestones.".to_owned()),
+            },
+        );
+        emit_event(
+            cli.output,
+            Event::Done {
+                ok: false,
+                exit_code: code.code(),
+                staged: false,
+                reboot_required: false,
+                summary: None,
+            },
+        );
+        code
+    };
 
-    ProcessExitCode::from(u8::try_from(exit_code).unwrap_or(1))
+    ProcessExitCode::from(u8::try_from(exit_code.code()).unwrap_or(1))
 }
 
 #[cfg(test)]

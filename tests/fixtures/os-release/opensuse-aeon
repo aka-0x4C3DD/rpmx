@@ -1,0 +1,7 @@
+NAME="openSUSE Aeon"
+ID="opensuse-aeon"
+ID_LIKE="opensuse suse"
+VERSION_ID="20261125"
+PRETTY_NAME="openSUSE Aeon"
+VARIANT="Aeon"
+VARIANT_ID=aeon

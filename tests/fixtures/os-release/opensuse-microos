@@ -1,0 +1,5 @@
+NAME="openSUSE MicroOS"
+ID="opensuse-microos"
+ID_LIKE="opensuse suse"
+VERSION_ID="20261120"
+PRETTY_NAME="openSUSE MicroOS"
