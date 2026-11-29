@@ -1,12 +1,16 @@
 //! Split user and system `SQLite` state storage (`/var/lib/rpmx/state.db` and `$XDG_DATA_HOME/rpmx/state.db`).
 
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crate::adapter::{BackendError, CommandRequest, CommandRunner, HistoryRecord, run_checked};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
+
+use crate::adapter::{BackendError, HistoryRecord};
 use crate::events::format_unix_secs_rfc3339;
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS packages (\
@@ -122,32 +126,26 @@ pub fn resolve_state_paths_with(
     StatePaths { user_db, system_db }
 }
 
-/// `SQLite` CLI-backed split state store.
-pub struct StateStore<'r> {
+/// Embedded `SQLite` (`rusqlite`) split state store.
+#[derive(Debug, Clone)]
+pub struct StateStore {
     paths: StatePaths,
-    runner: &'r dyn CommandRunner,
 }
 
-impl<'r> StateStore<'r> {
+impl StateStore {
     /// Creates a [`StateStore`] using paths resolved from the environment.
     #[must_use]
-    pub fn from_env(runner: &'r dyn CommandRunner) -> Self {
+    pub fn from_env() -> Self {
         Self {
             paths: resolve_state_paths(),
-            runner,
         }
     }
 
     /// Creates a [`StateStore`] bound to explicit DB paths (ideal for deterministic tests).
     #[must_use]
-    pub const fn with_paths(
-        user_db: PathBuf,
-        system_db: PathBuf,
-        runner: &'r dyn CommandRunner,
-    ) -> Self {
+    pub const fn with_paths(user_db: PathBuf, system_db: PathBuf) -> Self {
         Self {
             paths: StatePaths { user_db, system_db },
-            runner,
         }
     }
 
@@ -162,69 +160,100 @@ impl<'r> StateStore<'r> {
     /// Records a tarball manifest and all installed files atomically into the scoped `SQLite` DB.
     ///
     /// # Errors
-    /// Returns [`BackendError`] if any field contains invalid bytes or `sqlite3` fails.
+    /// Returns [`BackendError`] if any field contains invalid bytes or `SQLite` fails.
     pub fn record_tarball(
         &self,
         pkg: &InstalledTarball,
         files: &[InstalledFileEntry],
     ) -> Result<(), BackendError> {
-        let mut sql = String::from("BEGIN IMMEDIATE;");
-        sql.push_str(SCHEMA_SQL);
-
-        let scope = sql_quote(pkg.scope.as_str())?;
-        let source = sql_quote(&pkg.source)?;
-        let name = sql_quote(&pkg.name)?;
-        let version = sql_quote(&pkg.version)?;
-        let prefix = sql_quote(&pkg.prefix)?;
-        let sha256 = sql_opt(pkg.sha256.as_deref())?;
-        let uri = sql_opt(pkg.uri.as_deref())?;
-
-        let _ = write!(
-            sql,
-            "DELETE FROM package_files WHERE scope={scope} AND source={source} AND package_name={name};\
-             INSERT OR REPLACE INTO packages (scope, source, name, version, prefix, sha256, uri, installed_at) \
-             VALUES ({scope}, {source}, {name}, {version}, {prefix}, {sha256}, {uri}, {});",
-            pkg.installed_at
-        );
-
-        for file in files {
-            let path_q = sql_quote(&file.path)?;
-            let fsha_q = sql_quote(&file.sha256)?;
-            let _ = write!(
-                sql,
-                "INSERT INTO package_files (scope, source, package_name, path, sha256) \
-                 VALUES ({scope}, {source}, {name}, {path_q}, {fsha_q});"
-            );
+        check_no_nul(&pkg.source)?;
+        check_no_nul(&pkg.name)?;
+        check_no_nul(&pkg.version)?;
+        check_no_nul(&pkg.prefix)?;
+        if let Some(sha) = pkg.sha256.as_deref() {
+            check_no_nul(sha)?;
         }
+        if let Some(uri) = pkg.uri.as_deref() {
+            check_no_nul(uri)?;
+        }
+        for file in files {
+            check_no_nul(&file.path)?;
+            check_no_nul(&file.sha256)?;
+        }
+        let installed_at = to_sqlite_i64(pkg.installed_at)?;
 
-        sql.push_str("COMMIT;");
-        self.exec_write(pkg.scope, &sql)
+        self.with_write_tx(pkg.scope, |tx, db_path| {
+            tx.execute(
+                "DELETE FROM package_files WHERE scope = ?1 AND source = ?2 AND package_name = ?3",
+                params![pkg.scope.as_str(), pkg.source, pkg.name],
+            )
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+
+            tx.execute(
+                "INSERT OR REPLACE INTO packages \
+                 (scope, source, name, version, prefix, sha256, uri, installed_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    pkg.scope.as_str(),
+                    pkg.source,
+                    pkg.name,
+                    pkg.version,
+                    pkg.prefix,
+                    pkg.sha256,
+                    pkg.uri,
+                    installed_at,
+                ],
+            )
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO package_files (scope, source, package_name, path, sha256) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(|e| map_sqlite_err(db_path, &e))?;
+            for file in files {
+                stmt.execute(params![
+                    pkg.scope.as_str(),
+                    pkg.source,
+                    pkg.name,
+                    file.path,
+                    file.sha256,
+                ])
+                .map_err(|e| map_sqlite_err(db_path, &e))?;
+            }
+            Ok(())
+        })
     }
 
     /// Removes a recorded tarball package and its file manifest from the scoped DB.
     ///
     /// # Errors
-    /// Returns [`BackendError`] on invalid input or `sqlite3` failure.
+    /// Returns [`BackendError`] on invalid input or `SQLite` failure.
     pub fn remove_tarball(&self, scope: StateScope, name: &str) -> Result<(), BackendError> {
-        let path = self.db_path(scope);
-        if !path.is_file() {
+        check_no_nul(name)?;
+        if !self.db_path(scope).is_file() {
             return Ok(());
         }
-        let scope_q = sql_quote(scope.as_str())?;
-        let name_q = sql_quote(name)?;
-        let sql = format!(
-            "BEGIN IMMEDIATE;\
-             DELETE FROM package_files WHERE scope={scope_q} AND source='tarball' AND package_name={name_q};\
-             DELETE FROM packages WHERE scope={scope_q} AND source='tarball' AND name={name_q};\
-             COMMIT;"
-        );
-        self.exec_write(scope, &sql)
+        self.with_write_tx(scope, |tx, db_path| {
+            tx.execute(
+                "DELETE FROM package_files WHERE scope = ?1 AND source = 'tarball' AND package_name = ?2",
+                params![scope.as_str(), name],
+            )
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+            tx.execute(
+                "DELETE FROM packages WHERE scope = ?1 AND source = 'tarball' AND name = ?2",
+                params![scope.as_str(), name],
+            )
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+            Ok(())
+        })
     }
 
     /// Records a history event in the scope-appropriate DB.
     ///
     /// # Errors
-    /// Returns [`BackendError`] on invalid input or `sqlite3` failure.
+    /// Returns [`BackendError`] on invalid input or `SQLite` failure.
     pub fn record_history(
         &self,
         scope: StateScope,
@@ -233,17 +262,22 @@ impl<'r> StateStore<'r> {
         command: &str,
         summary: Option<&str>,
     ) -> Result<(), BackendError> {
-        let scope_q = sql_quote(scope.as_str())?;
-        let source_q = sql_quote(source)?;
-        let cmd_q = sql_quote(command)?;
-        let sum_q = sql_opt(summary)?;
-        let sql = format!(
-            "BEGIN IMMEDIATE;{SCHEMA_SQL}\
-             INSERT INTO history (scope, source, ts, command, summary) \
-             VALUES ({scope_q}, {source_q}, {ts}, {cmd_q}, {sum_q});\
-             COMMIT;"
-        );
-        self.exec_write(scope, &sql)
+        check_no_nul(source)?;
+        check_no_nul(command)?;
+        if let Some(sum) = summary {
+            check_no_nul(sum)?;
+        }
+        let ts_i64 = to_sqlite_i64(ts)?;
+
+        self.with_write_tx(scope, |tx, db_path| {
+            tx.execute(
+                "INSERT INTO history (scope, source, ts, command, summary) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![scope.as_str(), source, ts_i64, command, summary],
+            )
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+            Ok(())
+        })
     }
 
     /// Lists recorded tarball packages for one scope, or across both user and system DBs (`None`).
@@ -271,33 +305,37 @@ impl<'r> StateStore<'r> {
         &self,
         scope: StateScope,
     ) -> Result<Vec<InstalledTarball>, BackendError> {
-        let scope_q = sql_quote(scope.as_str())?;
-        let sql = format!(
-            "SELECT hex(CAST(source AS BLOB)), hex(CAST(name AS BLOB)), hex(CAST(version AS BLOB)), \
-             hex(CAST(prefix AS BLOB)), \
-             CASE WHEN sha256 IS NULL THEN '-' ELSE hex(CAST(sha256 AS BLOB)) END, \
-             CASE WHEN uri IS NULL THEN '-' ELSE hex(CAST(uri AS BLOB)) END, \
-             installed_at \
-             FROM packages WHERE scope={scope_q} AND source='tarball' \
-             ORDER BY installed_at DESC, name ASC;"
-        );
-        let stdout = self.exec_readonly(scope, &sql)?;
+        let Some((conn, db_path)) = self.open_readonly(scope)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT source, name, version, prefix, sha256, uri, installed_at \
+             FROM packages WHERE scope = ?1 AND source = 'tarball' \
+             ORDER BY installed_at DESC, name ASC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_missing_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(map_sqlite_err(db_path, &err)),
+        };
+
+        let rows = stmt
+            .query_map(params![scope.as_str()], |row| {
+                Ok(InstalledTarball {
+                    scope,
+                    source: row.get(0)?,
+                    name: row.get(1)?,
+                    version: row.get(2)?,
+                    prefix: row.get(3)?,
+                    sha256: row.get(4)?,
+                    uri: row.get(5)?,
+                    installed_at: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                })
+            })
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+
         let mut out = Vec::new();
-        for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() < 7 {
-                continue;
-            }
-            out.push(InstalledTarball {
-                scope,
-                source: decode_hex_utf8(cols[0])?,
-                name: decode_hex_utf8(cols[1])?,
-                version: decode_hex_utf8(cols[2])?,
-                prefix: decode_hex_utf8(cols[3])?,
-                sha256: decode_nullable_hex(cols[4])?,
-                uri: decode_nullable_hex(cols[5])?,
-                installed_at: cols[6].trim().parse::<u64>().unwrap_or(0),
-            });
+        for row in rows {
+            out.push(row.map_err(|e| map_sqlite_err(db_path, &e))?);
         }
         Ok(out)
     }
@@ -320,24 +358,31 @@ impl<'r> StateStore<'r> {
             return Ok(None);
         };
 
-        let scope_q = sql_quote(scope.as_str())?;
-        let name_q = sql_quote(&pkg.name)?;
-        let sql = format!(
-            "SELECT hex(CAST(path AS BLOB)), hex(CAST(sha256 AS BLOB)) \
-             FROM package_files \
-             WHERE scope={scope_q} AND source='tarball' AND package_name={name_q} \
-             ORDER BY path ASC;"
-        );
-        let stdout = self.exec_readonly(scope, &sql)?;
+        let Some((conn, db_path)) = self.open_readonly(scope)? else {
+            return Ok(None);
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT path, sha256 FROM package_files \
+             WHERE scope = ?1 AND source = 'tarball' AND package_name = ?2 \
+             ORDER BY path ASC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_missing_table(&err) => return Ok(Some((pkg, Vec::new()))),
+            Err(err) => return Err(map_sqlite_err(db_path, &err)),
+        };
+
+        let rows = stmt
+            .query_map(params![scope.as_str(), pkg.name], |row| {
+                Ok(InstalledFileEntry {
+                    path: row.get(0)?,
+                    sha256: row.get(1)?,
+                })
+            })
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+
         let mut files = Vec::new();
-        for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
-            let Some((path_hex, sha_hex)) = line.split_once('\t') else {
-                continue;
-            };
-            files.push(InstalledFileEntry {
-                path: decode_hex_utf8(path_hex)?,
-                sha256: decode_hex_utf8(sha_hex)?,
-            });
+        for row in rows {
+            files.push(row.map_err(|e| map_sqlite_err(db_path, &e))?);
         }
         Ok(Some((pkg, files)))
     }
@@ -386,65 +431,59 @@ impl<'r> StateStore<'r> {
     }
 
     fn read_history_in_scope(&self, scope: StateScope) -> Result<Vec<RawHistoryRow>, BackendError> {
-        let sql = "SELECT id, ts, hex(CAST(source AS BLOB)), hex(CAST(command AS BLOB)), \
-             CASE WHEN summary IS NULL THEN '-' ELSE hex(CAST(summary AS BLOB)) END \
-             FROM history ORDER BY ts DESC, id DESC;";
-        let stdout = self.exec_readonly(scope, sql)?;
+        let Some((conn, db_path)) = self.open_readonly(scope)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT id, ts, source, command, summary FROM history ORDER BY ts DESC, id DESC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_missing_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(map_sqlite_err(db_path, &err)),
+        };
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(RawHistoryRow {
+                    id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                    ts: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                    source: row.get(2)?,
+                    command: row.get(3)?,
+                    summary: row.get(4)?,
+                })
+            })
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+
         let mut out = Vec::new();
-        for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() < 5 {
-                continue;
-            }
-            let id = cols[0].trim().parse::<u64>().unwrap_or(0);
-            let ts = cols[1].trim().parse::<u64>().unwrap_or(0);
-            let source = decode_hex_utf8(cols[2])?;
-            let command = decode_hex_utf8(cols[3])?;
-            let summary = decode_nullable_hex(cols[4])?;
-            out.push(RawHistoryRow {
-                ts,
-                id,
-                source,
-                command,
-                summary,
-            });
+        for row in rows {
+            out.push(row.map_err(|e| map_sqlite_err(db_path, &e))?);
         }
         Ok(out)
     }
 
-    fn exec_readonly(&self, scope: StateScope, sql: &str) -> Result<String, BackendError> {
+    fn open_readonly(
+        &self,
+        scope: StateScope,
+    ) -> Result<Option<(Connection, &Path)>, BackendError> {
         let db = self.db_path(scope);
         if !db.is_file() {
-            return Ok(String::new());
+            return Ok(None);
         }
-        let args = vec![
-            "-readonly".to_owned(),
-            "-batch".to_owned(),
-            "-noheader".to_owned(),
-            "-separator".to_owned(),
-            "\t".to_owned(),
-            db.to_string_lossy().into_owned(),
-            sql.to_owned(),
-        ];
-        match self.runner.run(&CommandRequest {
-            program: "sqlite3".to_owned(),
-            args,
-            elevate: false,
-        }) {
-            Ok(out) if out.exit_code == 0 => Ok(out.stdout),
-            Ok(out) if out.stderr.to_ascii_lowercase().contains("no such table") => {
-                Ok(String::new())
-            }
-            Ok(out) => Err(BackendError::CommandFailed {
-                program: "sqlite3".to_owned(),
-                exit_code: out.exit_code,
-                stderr: out.stderr.trim().to_owned(),
-            }),
-            Err(err) => Err(err),
-        }
+        // Default DELETE journal mode avoids requiring write permission for -shm/-wal in /var/lib/rpmx.
+        let conn = Connection::open_with_flags(
+            db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| map_sqlite_err(db, &e))?;
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .map_err(|e| map_sqlite_err(db, &e))?;
+        Ok(Some((conn, db)))
     }
 
-    fn exec_write(&self, scope: StateScope, sql: &str) -> Result<(), BackendError> {
+    fn with_write_tx<F>(&self, scope: StateScope, f: F) -> Result<(), BackendError>
+    where
+        F: FnOnce(&Transaction<'_>, &Path) -> Result<(), BackendError>,
+    {
         let db = self.db_path(scope);
         if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| {
@@ -454,13 +493,23 @@ impl<'r> StateStore<'r> {
                 ))
             })?;
         }
-        let args = vec![
-            "-batch".to_owned(),
-            "-noheader".to_owned(),
-            db.to_string_lossy().into_owned(),
-            sql.to_owned(),
-        ];
-        run_checked(self.runner, "sqlite3", &args, false).map(|_| ())
+        let mut conn = Connection::open_with_flags(
+            db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| map_sqlite_err(db, &e))?;
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .map_err(|e| map_sqlite_err(db, &e))?;
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| map_sqlite_err(db, &e))?;
+        tx.execute_batch(SCHEMA_SQL)
+            .map_err(|e| map_sqlite_err(db, &e))?;
+        f(&tx, db)?;
+        tx.commit().map_err(|e| map_sqlite_err(db, &e))
     }
 }
 
@@ -472,46 +521,44 @@ struct RawHistoryRow {
     summary: Option<String>,
 }
 
-fn sql_quote(raw: &str) -> Result<String, BackendError> {
+fn check_no_nul(raw: &str) -> Result<(), BackendError> {
     if raw.contains('\0') {
         return Err(BackendError::UnsupportedOp(
             "SQLite state field must not contain NUL bytes".to_owned(),
         ));
     }
-    Ok(format!("'{}'", raw.replace('\'', "''")))
+    Ok(())
 }
 
-fn sql_opt(raw: Option<&str>) -> Result<String, BackendError> {
-    raw.map_or_else(|| Ok("NULL".to_owned()), sql_quote)
+fn to_sqlite_i64(val: u64) -> Result<i64, BackendError> {
+    i64::try_from(val).map_err(|_| {
+        BackendError::UnsupportedOp(
+            "SQLite timestamp exceeds signed 64-bit integer range".to_owned(),
+        )
+    })
 }
 
-fn decode_nullable_hex(raw: &str) -> Result<Option<String>, BackendError> {
-    let trimmed = raw.trim();
-    if trimmed == "-" {
-        Ok(None)
-    } else {
-        Ok(Some(decode_hex_utf8(trimmed)?))
-    }
+fn is_missing_table(err: &rusqlite::Error) -> bool {
+    err.to_string()
+        .to_ascii_lowercase()
+        .contains("no such table")
 }
 
-fn decode_hex_utf8(hex: &str) -> Result<String, BackendError> {
-    let trimmed = hex.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
+fn map_sqlite_err(path: &Path, err: &rusqlite::Error) -> BackendError {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi, msg) => match ffi.code {
+            ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt => BackendError::Io(format!(
+                "corrupt state database {}: {}",
+                path.display(),
+                msg.as_deref().unwrap_or("invalid SQLite file")
+            )),
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => BackendError::Io(format!(
+                "state database {} is busy/locked: {}",
+                path.display(),
+                msg.as_deref().unwrap_or("lock timed out")
+            )),
+            _ => BackendError::Io(format!("SQLite error on {}: {err}", path.display())),
+        },
+        _ => BackendError::Io(format!("SQLite error on {}: {err}", path.display())),
     }
-    if trimmed.len() % 2 != 0 {
-        return Err(BackendError::Io(format!(
-            "invalid odd-length SQLite hex value: `{trimmed}`"
-        )));
-    }
-    let mut bytes = Vec::with_capacity(trimmed.len() / 2);
-    for pair in trimmed.as_bytes().chunks_exact(2) {
-        let s = std::str::from_utf8(pair)
-            .map_err(|_| BackendError::Io("invalid ASCII hex byte from sqlite3".to_owned()))?;
-        let b = u8::from_str_radix(s, 16)
-            .map_err(|e| BackendError::Io(format!("invalid hex byte `{s}`: {e}")))?;
-        bytes.push(b);
-    }
-    String::from_utf8(bytes)
-        .map_err(|e| BackendError::Io(format!("non-UTF-8 state field from sqlite3: {e}")))
 }

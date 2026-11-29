@@ -1,11 +1,10 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 
-use rpmx_core::adapter::{BackendError, CommandOutput, CommandRequest, CommandRunner};
 use rpmx_core::state::{
     InstalledFileEntry, InstalledTarball, StateScope, StateStore, resolve_state_paths_with,
 };
@@ -18,211 +17,6 @@ fn temp_dir(prefix: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
-}
-
-fn to_hex(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() * 2);
-    for b in raw.as_bytes() {
-        let _ = write!(out, "{b:02X}");
-    }
-    out
-}
-
-#[derive(Default)]
-struct RecordingRunner {
-    calls: RefCell<Vec<CommandRequest>>,
-}
-
-impl CommandRunner for RecordingRunner {
-    fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
-        self.calls.borrow_mut().push(req.clone());
-        Ok(CommandOutput {
-            exit_code: 0,
-            stdout: String::new(),
-            stderr: String::new(),
-        })
-    }
-}
-
-#[derive(Default)]
-struct MockSqliteDb {
-    packages: Vec<InstalledTarball>,
-    files: Vec<(StateScope, String, InstalledFileEntry)>,
-    history: Vec<(u64, u64, StateScope, String, String, Option<String>)>,
-}
-
-#[derive(Default)]
-struct MockSqliteRunner {
-    dbs: RefCell<HashMap<PathBuf, MockSqliteDb>>,
-    calls: RefCell<Vec<CommandRequest>>,
-}
-
-impl MockSqliteRunner {
-    fn parse_quoted(token: &str) -> String {
-        let t = token.trim();
-        t.strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .map_or_else(|| t.to_owned(), |inner| inner.replace("''", "'"))
-    }
-
-    fn split_sql_args(args_str: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut cur = String::new();
-        let mut in_str = false;
-        let mut chars = args_str.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\'' {
-                cur.push(c);
-                if in_str && chars.peek() == Some(&'\'') {
-                    cur.push(chars.next().expect("peeked quote"));
-                } else {
-                    in_str = !in_str;
-                }
-            } else if c == ',' && !in_str {
-                out.push(cur.trim().to_owned());
-                cur.clear();
-            } else {
-                cur.push(c);
-            }
-        }
-        if !cur.trim().is_empty() {
-            out.push(cur.trim().to_owned());
-        }
-        out
-    }
-
-    fn handle_write(&self, db_path: &PathBuf, sql: &str) {
-        fs::write(db_path, b"mock-sqlite").expect("touch mock db");
-        let mut guard = self.dbs.borrow_mut();
-        let db = guard.entry(db_path.clone()).or_default();
-
-        for stmt in sql.split(';') {
-            let s = stmt.trim();
-            if let Some(rest) = s.strip_prefix("INSERT OR REPLACE INTO packages ") {
-                if let Some((_, vals_raw)) = rest.split_once("VALUES (") {
-                    let vals = Self::split_sql_args(vals_raw.trim_end_matches(')'));
-                    let scope = if Self::parse_quoted(&vals[0]) == "system" {
-                        StateScope::System
-                    } else {
-                        StateScope::User
-                    };
-                    let pkg = InstalledTarball {
-                        scope,
-                        source: Self::parse_quoted(&vals[1]),
-                        name: Self::parse_quoted(&vals[2]),
-                        version: Self::parse_quoted(&vals[3]),
-                        prefix: Self::parse_quoted(&vals[4]),
-                        sha256: (vals[5].trim() != "NULL").then(|| Self::parse_quoted(&vals[5])),
-                        uri: (vals[6].trim() != "NULL").then(|| Self::parse_quoted(&vals[6])),
-                        installed_at: vals[7].trim().parse().unwrap_or(0),
-                    };
-                    db.packages
-                        .retain(|p| !(p.scope == pkg.scope && p.name == pkg.name));
-                    db.packages.push(pkg);
-                }
-            } else if let Some(rest) = s.strip_prefix("INSERT INTO package_files ") {
-                if let Some((_, vals_raw)) = rest.split_once("VALUES (") {
-                    let vals = Self::split_sql_args(vals_raw.trim_end_matches(')'));
-                    let scope = if Self::parse_quoted(&vals[0]) == "system" {
-                        StateScope::System
-                    } else {
-                        StateScope::User
-                    };
-                    db.files.push((
-                        scope,
-                        Self::parse_quoted(&vals[2]),
-                        InstalledFileEntry {
-                            path: Self::parse_quoted(&vals[3]),
-                            sha256: Self::parse_quoted(&vals[4]),
-                        },
-                    ));
-                }
-            } else if let Some(rest) = s.strip_prefix("INSERT INTO history ") {
-                if let Some((_, vals_raw)) = rest.split_once("VALUES (") {
-                    let vals = Self::split_sql_args(vals_raw.trim_end_matches(')'));
-                    let scope = if Self::parse_quoted(&vals[0]) == "system" {
-                        StateScope::System
-                    } else {
-                        StateScope::User
-                    };
-                    let id = (db.history.len() + 1) as u64;
-                    let ts = vals[2].trim().parse().unwrap_or(0);
-                    db.history.push((
-                        id,
-                        ts,
-                        scope,
-                        Self::parse_quoted(&vals[1]),
-                        Self::parse_quoted(&vals[3]),
-                        (vals[4].trim() != "NULL").then(|| Self::parse_quoted(&vals[4])),
-                    ));
-                }
-            } else if s.starts_with("DELETE FROM package_files ") {
-                db.files.clear();
-            } else if s.starts_with("DELETE FROM packages ") {
-                db.packages.clear();
-            }
-        }
-    }
-
-    fn handle_read(&self, db_path: &PathBuf, sql: &str) -> String {
-        let guard = self.dbs.borrow();
-        let Some(db) = guard.get(db_path) else {
-            return String::new();
-        };
-        let mut out = String::new();
-        if sql.contains("FROM packages ") {
-            for p in &db.packages {
-                let sha = p.sha256.as_deref().map_or_else(|| "-".to_owned(), to_hex);
-                let uri = p.uri.as_deref().map_or_else(|| "-".to_owned(), to_hex);
-                let _ = writeln!(
-                    out,
-                    "{}\t{}\t{}\t{}\t{sha}\t{uri}\t{}",
-                    to_hex(&p.source),
-                    to_hex(&p.name),
-                    to_hex(&p.version),
-                    to_hex(&p.prefix),
-                    p.installed_at
-                );
-            }
-        } else if sql.contains("FROM package_files ") {
-            for (_, _, f) in &db.files {
-                let _ = writeln!(out, "{}\t{}", to_hex(&f.path), to_hex(&f.sha256));
-            }
-        } else if sql.contains("FROM history ") {
-            for (id, ts, _, src, cmd, sum) in &db.history {
-                let sum_hex = sum.as_deref().map_or_else(|| "-".to_owned(), to_hex);
-                let _ = writeln!(
-                    out,
-                    "{id}\t{ts}\t{}\t{}\t{sum_hex}",
-                    to_hex(src),
-                    to_hex(cmd)
-                );
-            }
-        }
-        out
-    }
-}
-
-impl CommandRunner for MockSqliteRunner {
-    fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
-        assert_eq!(req.program, "sqlite3");
-        assert!(!req.elevate);
-        self.calls.borrow_mut().push(req.clone());
-        let is_ro = req.args.iter().any(|a| a == "-readonly");
-        let sql = req.args.last().expect("sql arg");
-        let db_path = PathBuf::from(&req.args[req.args.len() - 2]);
-        let stdout = if is_ro {
-            self.handle_read(&db_path, sql)
-        } else {
-            self.handle_write(&db_path, sql);
-            String::new()
-        };
-        Ok(CommandOutput {
-            exit_code: 0,
-            stdout,
-            stderr: String::new(),
-        })
-    }
 }
 
 #[test]
@@ -249,38 +43,60 @@ fn split_scope_paths_respect_overrides_xdg_and_defaults() {
 }
 
 #[test]
-fn read_only_queries_do_not_create_missing_dbs_or_invoke_sqlite() {
+fn read_only_queries_do_not_create_missing_dbs_and_work_on_readonly_dir() {
     let base = temp_dir("rpmx-state-missing");
     let user_db = base.join("nested-user/state.db");
     let sys_db = base.join("nested-sys/state.db");
 
-    let runner = RecordingRunner::default();
-    let store = StateStore::with_paths(user_db.clone(), sys_db.clone(), &runner);
-
-    let history = store.read_merged_history().expect("empty history");
-    let tarballs = store
-        .list_tarballs(None)
-        .expect("empty tarball list across missing DBs");
-
-    assert!(history.is_empty());
-    assert!(tarballs.is_empty());
-    assert!(runner.calls.borrow().is_empty());
+    let store = StateStore::with_paths(user_db.clone(), sys_db.clone());
+    assert!(
+        store
+            .read_merged_history()
+            .expect("empty history")
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_tarballs(None)
+            .expect("empty tarballs")
+            .is_empty()
+    );
     assert!(!user_db.exists());
     assert!(!sys_db.exists());
     assert!(!base.join("nested-user").exists());
     assert!(!base.join("nested-sys").exists());
 
+    store
+        .record_history(
+            StateScope::System,
+            "tarball",
+            1_700_000_010,
+            "install sys-tool",
+            Some("System read-only check"),
+        )
+        .expect("seed system db");
+
+    #[cfg(unix)]
+    {
+        let sys_dir = sys_db.parent().expect("sys parent");
+        fs::set_permissions(sys_dir, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+        let merged = store
+            .read_merged_history()
+            .expect("read-only open succeeds without directory write perms");
+        fs::set_permissions(sys_dir, fs::Permissions::from_mode(0o755)).expect("restore 0755");
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].command, "install sys-tool");
+    }
+
     let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
-fn sqlite3_contract_persists_manifests_and_merges_split_history_readonly() {
+fn rusqlite_persists_manifests_and_merges_split_history_readonly() {
     let base = temp_dir("rpmx-state-sqlite");
     let user_db = base.join("user/state.db");
     let sys_db = base.join("system/state.db");
-
-    let runner = MockSqliteRunner::default();
-    let store = StateStore::with_paths(user_db.clone(), sys_db.clone(), &runner);
+    let store = StateStore::with_paths(user_db, sys_db);
 
     let user_pkg = InstalledTarball {
         scope: StateScope::User,
@@ -298,7 +114,7 @@ fn sqlite3_contract_persists_manifests_and_merges_split_history_readonly() {
             sha256: "b".repeat(64),
         },
         InstalledFileEntry {
-            path: "/home/alice/.local/share/doc/it's readme.txt".to_owned(),
+            path: "/home/alice/.local/share/doc/it's\nreadme.txt".to_owned(),
             sha256: "c".repeat(64),
         },
     ];
@@ -346,8 +162,8 @@ fn sqlite3_contract_persists_manifests_and_merges_split_history_readonly() {
     assert_eq!(listed_all.len(), 2);
 
     let (found, found_files) = store
-        .find_tarball(StateScope::User, "ripgrep")
-        .expect("find ripgrep")
+        .find_tarball(StateScope::User, "RIPGREP")
+        .expect("find ripgrep case-insensitively")
         .expect("ripgrep present");
     assert_eq!(found, user_pkg);
     assert_eq!(found_files, user_files);
@@ -361,6 +177,13 @@ fn sqlite3_contract_persists_manifests_and_merges_split_history_readonly() {
         merged[1].summary.as_deref(),
         Some("User tarball 'ripgrep'\tinstalled")
     );
+    assert_eq!(
+        store
+            .read_source_history("TARBALL")
+            .expect("source history")
+            .len(),
+        2
+    );
 
     store
         .remove_tarball(StateScope::User, "ripgrep")
@@ -372,11 +195,130 @@ fn sqlite3_contract_persists_manifests_and_merges_split_history_readonly() {
             .is_none()
     );
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn rejects_nul_bytes_and_preserves_quotes_and_unicode() {
+    let base = temp_dir("rpmx-state-encoding");
+    let store = StateStore::with_paths(base.join("u.db"), base.join("s.db"));
+    let pkg = InstalledTarball {
+        scope: StateScope::User,
+        source: "tarball".to_owned(),
+        name: "ripgrep".to_owned(),
+        version: "14.1.1".to_owned(),
+        prefix: "/home/alice/.local".to_owned(),
+        sha256: Some("a".repeat(64)),
+        uri: Some("https://example.org/rg's-pkg-🚀.tar.gz".to_owned()),
+        installed_at: 1_700_000_005,
+    };
+    let files = vec![InstalledFileEntry {
+        path: "/home/alice/.local/share/it's\tline\nbreak.txt".to_owned(),
+        sha256: "b".repeat(64),
+    }];
+    store.record_tarball(&pkg, &files).expect("record utf8");
+    let (found, found_files) = store
+        .find_tarball(StateScope::User, "ripgrep")
+        .expect("query")
+        .expect("present");
+    assert_eq!(found, pkg);
+    assert_eq!(found_files, files);
+
     let bad = InstalledTarball {
         name: "bad\0pkg".to_owned(),
-        ..user_pkg
+        ..pkg
     };
     assert!(store.record_tarball(&bad, &[]).is_err());
+    assert!(
+        store
+            .record_history(StateScope::User, "tarball", 1, "bad\0cmd", None)
+            .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn corrupt_or_empty_state_db_returns_clear_error_without_panic() {
+    let base = temp_dir("rpmx-state-corrupt");
+    let user_db = base.join("user.db");
+    let sys_db = base.join("sys.db");
+    let store = StateStore::with_paths(user_db.clone(), sys_db);
+
+    fs::write(&user_db, b"").expect("write zero-byte db");
+    assert!(
+        store
+            .read_merged_history()
+            .expect("empty file reads empty")
+            .is_empty()
+    );
+
+    fs::write(&user_db, b"NOT A SQLITE FILE AT ALL").expect("write garbage bytes");
+    let read_err = store
+        .read_merged_history()
+        .expect_err("corrupt db must fail clearly on read");
+    assert!(
+        read_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("corrupt")
+            || read_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("database"),
+        "unexpected error: {read_err}"
+    );
+    assert!(
+        store
+            .record_history(StateScope::User, "tarball", 1, "cmd", None)
+            .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn concurrent_writers_and_readers_respect_busy_timeout() {
+    let base = temp_dir("rpmx-state-concurrent");
+    let user_db = base.join("shared/state.db");
+    let sys_db = base.join("shared/sys.db");
+
+    // Seed schema once so writers contend cleanly on INSERT/SELECT.
+    StateStore::with_paths(user_db.clone(), sys_db.clone())
+        .record_history(StateScope::User, "tarball", 1, "seed", None)
+        .expect("seed db");
+
+    let mut handles = Vec::new();
+    for tid in 0..8_u64 {
+        let u = user_db.clone();
+        let s = sys_db.clone();
+        handles.push(thread::spawn(move || {
+            let store = StateStore::with_paths(u, s);
+            for step in 0..10_u64 {
+                let ts = 1_700_000_000 + tid * 100 + step;
+                store
+                    .record_history(
+                        StateScope::User,
+                        "tarball",
+                        ts,
+                        &format!("install pkg-{tid}-{step}"),
+                        None,
+                    )
+                    .expect("concurrent write should succeed via busy_timeout");
+                let _ = store
+                    .read_merged_history()
+                    .expect("concurrent read should succeed via busy_timeout");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker thread panicked");
+    }
+
+    let final_rows = StateStore::with_paths(user_db, sys_db)
+        .read_merged_history()
+        .expect("final read");
+    assert_eq!(final_rows.len(), 81);
 
     let _ = fs::remove_dir_all(&base);
 }

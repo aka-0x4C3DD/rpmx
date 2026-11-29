@@ -662,27 +662,6 @@ RPMX_ASSUME_ROOT=1 exec "$@"
     );
     mock.write_script("tar", r#"exec tar "$@""#);
     mock.write_script("sha256sum", r#"exec sha256sum "$@""#);
-    mock.write_script(
-        "sqlite3",
-        r#"
-is_ro=0
-for arg in "$@"; do
-  [ "$arg" = "-readonly" ] && is_ro=1
-done
-eval "db=\${$(($# - 1))}"
-eval "sql=\${$#}"
-if [ "$is_ro" -eq 0 ]; then
-  : > "$db"
-  exit 0
-fi
-case "$sql" in
-  *"FROM history "*)
-    printf '1\t1700000001\t74617262616C6C\t696E7374616C6C2064656D6F746F6F6C2D312E30\t-\n'
-    ;;
-esac
-exit 0
-"#,
-    );
 }
 
 #[test]

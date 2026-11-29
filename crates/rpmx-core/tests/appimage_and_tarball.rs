@@ -1,11 +1,7 @@
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 use std::cell::RefCell;
-#[cfg(feature = "provider-tarball")]
-use std::collections::HashMap;
 #[cfg(feature = "provider-appimage")]
 use std::collections::VecDeque;
-#[cfg(feature = "provider-tarball")]
-use std::fmt::Write as _;
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 use std::fs;
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
@@ -208,178 +204,6 @@ fn build_tar_gz(src_dir: &Path, archive_path: &Path) -> String {
 }
 
 #[cfg(feature = "provider-tarball")]
-fn to_hex(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() * 2);
-    for b in raw.as_bytes() {
-        let _ = write!(out, "{b:02X}");
-    }
-    out
-}
-
-#[cfg(feature = "provider-tarball")]
-#[derive(Default)]
-struct MockTarDb {
-    pkg: Option<(InstalledTarball, Vec<InstalledFileEntry>)>,
-    history: Vec<(u64, u64, String, String, Option<String>)>,
-}
-
-#[cfg(feature = "provider-tarball")]
-#[derive(Default)]
-struct HybridTarSqliteRunner {
-    system: SystemRunner,
-    dbs: RefCell<HashMap<PathBuf, MockTarDb>>,
-}
-
-#[cfg(feature = "provider-tarball")]
-impl HybridTarSqliteRunner {
-    fn unquote(raw: &str) -> String {
-        raw.trim()
-            .strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .map_or_else(|| raw.trim().to_owned(), |s| s.replace("''", "'"))
-    }
-
-    fn split_args(raw: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut cur = String::new();
-        let mut in_str = false;
-        let mut chars = raw.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\'' {
-                cur.push(c);
-                if in_str && chars.peek() == Some(&'\'') {
-                    cur.push(chars.next().expect("quote"));
-                } else {
-                    in_str = !in_str;
-                }
-            } else if c == ',' && !in_str {
-                out.push(cur.trim().to_owned());
-                cur.clear();
-            } else {
-                cur.push(c);
-            }
-        }
-        if !cur.trim().is_empty() {
-            out.push(cur.trim().to_owned());
-        }
-        out
-    }
-
-    fn exec_sqlite(&self, req: &CommandRequest) -> CommandOutput {
-        let is_ro = req.args.iter().any(|a| a == "-readonly");
-        let sql = req.args.last().expect("sql");
-        let db_path = PathBuf::from(&req.args[req.args.len() - 2]);
-        let mut stdout = String::new();
-        if is_ro {
-            let guard = self.dbs.borrow();
-            if let Some(db) = guard.get(&db_path) {
-                if sql.contains("FROM packages ") {
-                    if let Some((p, _)) = &db.pkg {
-                        let sha = p.sha256.as_deref().map_or_else(|| "-".to_owned(), to_hex);
-                        let uri = p.uri.as_deref().map_or_else(|| "-".to_owned(), to_hex);
-                        let _ = writeln!(
-                            stdout,
-                            "{}\t{}\t{}\t{}\t{sha}\t{uri}\t{}",
-                            to_hex(&p.source),
-                            to_hex(&p.name),
-                            to_hex(&p.version),
-                            to_hex(&p.prefix),
-                            p.installed_at
-                        );
-                    }
-                } else if sql.contains("FROM package_files ") {
-                    if let Some((_, files)) = &db.pkg {
-                        for f in files {
-                            let _ = writeln!(stdout, "{}\t{}", to_hex(&f.path), to_hex(&f.sha256));
-                        }
-                    }
-                } else if sql.contains("FROM history ") {
-                    for (id, ts, src, cmd, sum) in &db.history {
-                        let sum_h = sum.as_deref().map_or_else(|| "-".to_owned(), to_hex);
-                        let _ = writeln!(
-                            stdout,
-                            "{id}\t{ts}\t{}\t{}\t{sum_h}",
-                            to_hex(src),
-                            to_hex(cmd)
-                        );
-                    }
-                }
-            }
-        } else {
-            fs::write(&db_path, b"mock").expect("touch db");
-            let mut guard = self.dbs.borrow_mut();
-            let db = guard.entry(db_path).or_default();
-            for stmt in sql.split(';') {
-                let s = stmt.trim();
-                if let Some(rest) = s.strip_prefix("INSERT OR REPLACE INTO packages ") {
-                    if let Some((_, vr)) = rest.split_once("VALUES (") {
-                        let v = Self::split_args(vr.trim_end_matches(')'));
-                        let scope = if Self::unquote(&v[0]) == "system" {
-                            StateScope::System
-                        } else {
-                            StateScope::User
-                        };
-                        let pkg = InstalledTarball {
-                            scope,
-                            source: Self::unquote(&v[1]),
-                            name: Self::unquote(&v[2]),
-                            version: Self::unquote(&v[3]),
-                            prefix: Self::unquote(&v[4]),
-                            sha256: (v[5] != "NULL").then(|| Self::unquote(&v[5])),
-                            uri: (v[6] != "NULL").then(|| Self::unquote(&v[6])),
-                            installed_at: v[7].parse().unwrap_or(0),
-                        };
-                        db.pkg = Some((pkg, Vec::new()));
-                    }
-                } else if let Some(rest) = s.strip_prefix("INSERT INTO package_files ") {
-                    if let Some((_, vr)) = rest.split_once("VALUES (") {
-                        let v = Self::split_args(vr.trim_end_matches(')'));
-                        if let Some((_, ref mut files)) = db.pkg {
-                            files.push(InstalledFileEntry {
-                                path: Self::unquote(&v[3]),
-                                sha256: Self::unquote(&v[4]),
-                            });
-                        }
-                    }
-                } else if let Some(rest) = s.strip_prefix("INSERT INTO history ") {
-                    if let Some((_, vr)) = rest.split_once("VALUES (") {
-                        let v = Self::split_args(vr.trim_end_matches(')'));
-                        let id = (db.history.len() + 1) as u64;
-                        db.history.push((
-                            id,
-                            v[2].parse().unwrap_or(0),
-                            Self::unquote(&v[1]),
-                            Self::unquote(&v[3]),
-                            (v[4] != "NULL").then(|| Self::unquote(&v[4])),
-                        ));
-                    }
-                } else if s.starts_with("DELETE FROM packages ") {
-                    db.pkg = None;
-                }
-            }
-        }
-        CommandOutput {
-            exit_code: 0,
-            stdout,
-            stderr: String::new(),
-        }
-    }
-}
-
-#[cfg(feature = "provider-tarball")]
-impl CommandRunner for HybridTarSqliteRunner {
-    fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
-        if req.program == "sqlite3" {
-            return Ok(self.exec_sqlite(req));
-        }
-        self.system.run(req)
-    }
-}
-
-#[cfg(feature = "provider-tarball")]
-use rpmx_core::state::{InstalledFileEntry, InstalledTarball};
-
-#[cfg(feature = "provider-tarball")]
 #[test]
 fn tarball_verifies_sha256_installs_fhs_records_sqlite_and_cleans_on_remove() {
     let base = temp_dir("rpmx-tar-fhs");
@@ -407,7 +231,7 @@ fn tarball_verifies_sha256_installs_fhs_records_sqlite_and_cleans_on_remove() {
             system_db: base.join("sys.db"),
         },
     };
-    let runner = HybridTarSqliteRunner::default();
+    let runner = SystemRunner::default();
 
     let bad_provider = TarballProvider::with_paths(
         StateScope::User,
@@ -490,7 +314,7 @@ impl CommandRunner for EvilTarRunner {
 #[test]
 fn tarball_installs_single_binary_and_rejects_source_and_traversal() {
     let base = temp_dir("rpmx-tar-rules");
-    let runner = HybridTarSqliteRunner::default();
+    let runner = SystemRunner::default();
     let paths = TarballPaths {
         prefix: base.join("prefix"),
         state: StatePaths {

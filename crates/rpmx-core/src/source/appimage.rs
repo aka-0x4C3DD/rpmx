@@ -83,11 +83,10 @@ impl<'r> AppImageProvider<'r> {
         }
     }
 
-    fn state_store(&self) -> StateStore<'r> {
+    fn state_store(&self) -> StateStore {
         StateStore::with_paths(
             self.paths.state.user_db.clone(),
             self.paths.state.system_db.clone(),
-            self.runner,
         )
     }
 

@@ -893,7 +893,6 @@ fn dispatch_sources(
 
 fn collect_merged_history(
     ordered: &[&dyn SourceProvider],
-    runner: &dyn CommandRunner,
 ) -> Result<Vec<HistoryRecord>, BackendError> {
     let backend_providers: Vec<&dyn SourceProvider> = ordered
         .iter()
@@ -905,7 +904,7 @@ fn collect_merged_history(
     } else {
         collect_from_providers(&backend_providers, |p| p.history())?
     };
-    records.extend(StateStore::from_env(runner).read_merged_history()?);
+    records.extend(StateStore::from_env().read_merged_history()?);
     Ok(records)
 }
 
@@ -992,7 +991,7 @@ fn dispatch_provider_command(
         Command::History => emit_query_result(
             cli.output,
             "history-entry",
-            collect_merged_history(ordered, runner),
+            collect_merged_history(ordered),
             "history entry/entries",
         ),
         Command::Rollback { tx_id } => run_mutating(

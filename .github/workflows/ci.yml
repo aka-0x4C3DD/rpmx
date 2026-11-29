@@ -59,9 +59,9 @@ jobs:
       matrix:
         include:
           - image: fedora:latest
-            install_cmd: dnf install -y rust cargo
+            install_cmd: dnf install -y rust cargo gcc
           - image: registry.opensuse.org/opensuse/tumbleweed:latest
-            install_cmd: zypper --non-interactive install -y rust cargo
+            install_cmd: zypper --non-interactive install -y rust cargo gcc
     container:
       image: ${{ matrix.image }}
     steps:
