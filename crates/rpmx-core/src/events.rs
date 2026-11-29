@@ -104,6 +104,8 @@ pub enum Event {
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         percent: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cancellable: Option<bool>,
     },
     /// Two-phase confirmation request emitted when `--yes` was omitted.
     ConfirmRequired {
@@ -223,5 +225,29 @@ mod tests {
                 summary: None
             }
         ));
+    }
+
+    #[test]
+    fn progress_cancellable_is_additive_and_backward_compatible() {
+        let old_json = r#"{"event":"v1","ts":"2026-11-29T00:00:00Z","type":"progress","stage":"download","message":"Downloading...","percent":50.0}"#;
+        let parsed: EventEnvelope = serde_json::from_str(old_json).expect("old progress parses");
+        assert!(matches!(
+            parsed.payload,
+            Event::Progress {
+                percent: Some(_),
+                cancellable: None,
+                ..
+            }
+        ));
+
+        let commit_env = EventEnvelope::now(Event::Progress {
+            stage: "dnf5".to_owned(),
+            message: "Running transaction".to_owned(),
+            percent: Some(80.0),
+            cancellable: Some(false),
+        });
+        let serialized = commit_env.to_json_line().expect("serialize");
+        let val: Value = serde_json::from_str(&serialized).expect("json");
+        assert_eq!(val["cancellable"], false);
     }
 }

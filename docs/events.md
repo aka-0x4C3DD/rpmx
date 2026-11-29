@@ -73,11 +73,12 @@ Emitted during multi-step or long-running backend execution.
   "type": "progress",
   "stage": "download",
   "message": "Downloading ripgrep-14.1.1...",
-  "percent": 45.0
+  "percent": 45.0,
+  "cancellable": true
 }
 ```
 
-`percent` is optional (`null` or omitted for indeterminate progress).
+`percent` and `cancellable` are optional (`null` or omitted when indeterminate; `cancellable: false` marks critical transaction-commit phases where cancellation signals are deferred until completion).
 
 ### `confirm-required`
 Emitted during two-phase planning when `--yes` was not supplied and the operation would mutate system or user state. After emitting `confirm-required` and `done`, `rpmx` exits with exit code **`10`**. The caller re-invokes `rpmx` with `--yes` to proceed (triggering a single `pkexec` elevation if `requires_elevation` is `true`).

@@ -1252,3 +1252,180 @@ done
     assert_eq!(item_count, 10_000);
     assert_eq!(done_exit, Some(0));
 }
+
+#[test]
+fn ask_scope_rejects_yes_without_explicit_user_or_system_flag() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    mock.write_script(
+        "flatpak",
+        r#"
+case " $* " in
+  *" search "*) printf 'Example App\torg.example.App\t1.0\tflathub\tExample flatpak\n' ;;
+esac
+exit 0
+"#,
+    );
+    let cfg_path = mock.dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[flatpak]\nscope = \"ask\"\n[tarball]\nscope = \"ask\"\n",
+    )
+    .expect("write ask config");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+
+    // Without --yes, planning still prompts confirm-required cleanly.
+    let plan_fp = run_rpmx(
+        &mock.dir,
+        &[("RPMX_CONFIG", &cfg_s)],
+        &[
+            "--output",
+            "json",
+            "install",
+            "--from",
+            "flatpak",
+            "org.example.App",
+        ],
+    );
+    assert_eq!(plan_fp.status.code(), Some(10));
+
+    // With --yes and neither --user nor --system, ask scope must reject (exit 2).
+    let yes_fp = run_rpmx(
+        &mock.dir,
+        &[("RPMX_CONFIG", &cfg_s)],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "install",
+            "--from",
+            "flatpak",
+            "org.example.App",
+        ],
+    );
+    assert_eq!(yes_fp.status.code(), Some(2));
+    let events = parse_ndjson(&yes_fp.stdout);
+    assert!(
+        events
+            .iter()
+            .any(|v| v["type"] == "error" && v["code"] == "ambiguous_scope"),
+        "expected ambiguous_scope error event: {events:?}"
+    );
+
+    // Explicit --user overrides ask and succeeds.
+    let explicit_user = run_rpmx(
+        &mock.dir,
+        &[("RPMX_CONFIG", &cfg_s)],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "--user",
+            "install",
+            "--from",
+            "flatpak",
+            "org.example.App",
+        ],
+    );
+    assert_eq!(explicit_user.status.code(), Some(0));
+
+    // Tarball with --yes and ask scope (no --user/--system) also rejects with exit 2.
+    let dummy_tar = mock.dir.join("sample-1.0.tar.gz");
+    fs::write(&dummy_tar, b"not-reached").expect("dummy tar placeholder");
+    let dummy_s = dummy_tar.to_string_lossy().into_owned();
+    let yes_tb = run_rpmx(
+        &mock.dir,
+        &[("RPMX_CONFIG", &cfg_s)],
+        &[
+            "--output", "json", "--yes", "install", "--from", "tarball", &dummy_s,
+        ],
+    );
+    assert_eq!(yes_tb.status.code(), Some(2));
+    let tb_events = parse_ndjson(&yes_tb.stdout);
+    assert!(
+        tb_events
+            .iter()
+            .any(|v| v["type"] == "error" && v["code"] == "ambiguous_scope"),
+        "expected tarball ambiguous_scope error: {tb_events:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_stage_progress_marks_cancellable_false_and_defers_sigterm_until_completion() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+case " $* " in
+  *" --assumeno "*) exit 0 ;;
+esac
+echo "[ 30%] Downloading ripgrep"
+echo "Running transaction"
+sleep 0.35
+echo "[100%] Complete!"
+"#,
+    );
+    mock.write_script("pkexec", r#"exec "$@""#);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rpmx"))
+        .env("MOCK_BACKEND", &mock.dir)
+        .env("RPMX_OS_RELEASE", fixture_path("fedora-41-workstation"))
+        .env("RPMX_OSTREE_BOOTED", "0")
+        .env("RPMX_ASSUME_ROOT", "0")
+        .args(["--output", "json", "--yes", "install", "ripgrep"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rpmx");
+
+    let reader = BufReader::new(child.stdout.take().expect("stdout pipe"));
+    let mut seen_download_cancellable = false;
+    let mut seen_commit_non_cancellable = false;
+    let mut sent_sigterm = false;
+    let mut events = Vec::new();
+
+    for line in reader.lines() {
+        let raw = line.expect("read line");
+        let parsed: Value = serde_json::from_str(&raw).expect("valid ndjson");
+        if parsed["type"] == "progress" {
+            let msg = parsed["message"].as_str().unwrap_or("");
+            if msg.contains("Downloading") && parsed["cancellable"] == true {
+                seen_download_cancellable = true;
+            }
+            if msg.contains("Running transaction") && parsed["cancellable"] == false {
+                seen_commit_non_cancellable = true;
+                if !sent_sigterm {
+                    sent_sigterm = true;
+                    let pid = child.id().to_string();
+                    let _ = Command::new("kill").args(["-TERM", &pid]).status();
+                }
+            }
+        }
+        events.push(parsed);
+    }
+
+    let status = child.wait().expect("wait completed commit");
+    assert!(
+        seen_download_cancellable,
+        "expected cancellable=true download: {events:?}"
+    );
+    assert!(
+        seen_commit_non_cancellable,
+        "expected cancellable=false commit: {events:?}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "commit-stage SIGTERM must defer until completion: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|v| v["type"] == "done" && v["ok"] == true && v["exit_code"] == 0),
+        "expected done ok=true after deferred cancel: {events:?}"
+    );
+}

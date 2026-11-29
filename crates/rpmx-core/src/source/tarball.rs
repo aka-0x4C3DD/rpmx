@@ -515,6 +515,12 @@ impl TarballProvider<'_> {
             &inspected.mappings,
         )?;
 
+        self.runner.emit_progress(
+            "tarball-commit",
+            &format!("Installing {name} files and SQLite manifest"),
+            Some(90.0),
+            Some(false),
+        );
         let (copied_paths, manifest_entries) = self.install_mapped_files(&inspected.mappings)?;
         let pkg_row = InstalledTarball {
             scope: self.scope,

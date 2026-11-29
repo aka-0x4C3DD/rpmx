@@ -19,9 +19,7 @@ use rpmx_core::adapter::{
 use rpmx_core::adapter::{CommandRequest, CommandRunner};
 #[cfg(feature = "provider-flatpak")]
 use rpmx_core::config::FlatpakScope;
-#[cfg(feature = "provider-tarball")]
-use rpmx_core::config::ScopeSetting;
-use rpmx_core::config::{RpmxConfig, read_host_zypp_max_concurrent_connections};
+use rpmx_core::config::{RpmxConfig, ScopeSetting, read_host_zypp_max_concurrent_connections};
 use rpmx_core::diagnostics::{
     DEFAULT_REPO_URL, DiagnosticLogger, DiagnosticReport, IssueTemplate, build_github_issue_url,
     collect_diagnostics, export_report,
@@ -310,6 +308,7 @@ fn emit_event(format: OutputFormat, event: Event) -> bool {
                 stage,
                 message,
                 percent,
+                ..
             } => percent.map_or_else(
                 || write_stdout_line(&format!("[{stage}] {message}")),
                 |pct| write_stdout_line(&format!("[{stage} {pct:.0}%] {message}")),
@@ -799,18 +798,21 @@ fn make_log_sink(logger: Arc<DiagnosticLogger>) -> LogSink {
 }
 
 fn make_progress_sink(output: OutputFormat, gate: Arc<AtomicBool>) -> ProgressSink {
-    Arc::new(move |stage: &str, message: &str, percent: Option<f32>| {
-        if gate.load(Ordering::Relaxed) {
-            let _ = emit_event(
-                output,
-                Event::Progress {
-                    stage: stage.to_owned(),
-                    message: message.to_owned(),
-                    percent,
-                },
-            );
-        }
-    })
+    Arc::new(
+        move |stage: &str, message: &str, percent: Option<f32>, cancellable: Option<bool>| {
+            if gate.load(Ordering::Relaxed) {
+                let _ = emit_event(
+                    output,
+                    Event::Progress {
+                        stage: stage.to_owned(),
+                        message: message.to_owned(),
+                        percent,
+                        cancellable,
+                    },
+                );
+            }
+        },
+    )
 }
 
 fn run_mutating(
@@ -858,6 +860,32 @@ fn run_mutating(
             }
             Err(err) => fail_backend(cli.output, &err),
         };
+    }
+
+    if !cli.user && !cli.system {
+        let ask_source = match provider.id() {
+            "flatpak" if ctx.config.flatpak_scope_setting == ScopeSetting::Ask => {
+                Some(("flatpak", "flatpak.scope"))
+            }
+            "tarball" if ctx.config.tarball_scope_setting == ScopeSetting::Ask => {
+                Some(("tarball", "tarball.scope"))
+            }
+            _ => None,
+        };
+        if let Some((src, key)) = ask_source {
+            return emit_failure(
+                cli.output,
+                ExitCode::CliUsage,
+                "ambiguous_scope",
+                &format!(
+                    "`{key}` is set to \"ask\"; pass `--user` or `--system` explicitly when running `{src}` with `--yes`."
+                ),
+                Some(
+                    "Re-run with `--user` or `--system`, or change the config setting with `rpmx config set`."
+                        .to_owned(),
+                ),
+            );
+        }
     }
 
     if provider.id() == "tarball" && provider.requires_elevation_for(op) && !is_effective_root() {

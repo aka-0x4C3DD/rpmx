@@ -772,6 +772,38 @@ fn parse_progress_percent_extracts_standard_package_manager_markers() {
 }
 
 #[test]
+fn parse_progress_cancellable_flags_critical_commit_phases() {
+    assert!(rpmx_core::adapter::parse_progress_cancellable(
+        "dnf5",
+        "[ 42%] Downloading ripgrep"
+    ));
+    assert!(rpmx_core::adapter::parse_progress_cancellable(
+        "dnf5",
+        "[ 75%] Installing ripgrep"
+    ));
+    assert!(!rpmx_core::adapter::parse_progress_cancellable(
+        "dnf5",
+        "Running transaction"
+    ));
+    assert!(!rpmx_core::adapter::parse_progress_cancellable(
+        "dnf5",
+        "  Installing       : ripgrep-14.1.1-1.x86_64   1/1"
+    ));
+    assert!(!rpmx_core::adapter::parse_progress_cancellable(
+        "zypper",
+        "Committing changes..."
+    ));
+    assert!(!rpmx_core::adapter::parse_progress_cancellable(
+        "rpm-ostree",
+        "Staging deployment... done"
+    ));
+    assert!(!rpmx_core::adapter::parse_progress_cancellable(
+        "transactional-update",
+        "Creating new snapshot from default"
+    ));
+}
+
+#[test]
 fn dnf_search_provides_falls_back_to_cache_and_rpm_db_when_offline() {
     let runner = StubRunner::new(vec![
         MockResponse {

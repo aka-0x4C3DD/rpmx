@@ -43,8 +43,8 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
-/// Callback invoked per streamed progress line during mutating executions.
-pub type ProgressSink = Arc<dyn Fn(&str, &str, Option<f32>) + Send + Sync>;
+/// Callback invoked per streamed progress line (`stage`, `message`, `percent`, `cancellable`).
+pub type ProgressSink = Arc<dyn Fn(&str, &str, Option<f32>, Option<bool>) + Send + Sync>;
 
 /// Callback invoked for raw `v1` NDJSON child lines during elevated self-invocation.
 pub type RawLineSink = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -59,6 +59,16 @@ pub trait CommandRunner {
     /// # Errors
     /// Returns [`BackendError`] on spawn failure, cancellation, or elevation denial.
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError>;
+
+    /// Emits a structured progress update directly (used for in-process commit phases).
+    fn emit_progress(
+        &self,
+        _stage: &str,
+        _message: &str,
+        _percent: Option<f32>,
+        _cancellable: Option<bool>,
+    ) {
+    }
 }
 
 /// Default [`CommandRunner`] supporting live streaming, `SIGINT`/`SIGTERM` cancellation,
@@ -159,12 +169,25 @@ impl CommandRunner for SystemRunner {
         }
         Ok(out)
     }
+
+    fn emit_progress(
+        &self,
+        stage: &str,
+        message: &str,
+        percent: Option<f32>,
+        cancellable: Option<bool>,
+    ) {
+        if let Some(ref sink) = self.progress_sink {
+            sink(stage, message, percent, cancellable);
+        }
+    }
 }
 
 fn spawn_stdout_reader(
     pipe: Option<std::process::ChildStdout>,
     stage: String,
     cancel_flag: Option<Arc<AtomicBool>>,
+    in_critical_commit: Arc<AtomicBool>,
     progress_sink: Option<ProgressSink>,
     raw_v1_sink: Option<RawLineSink>,
 ) -> thread::JoinHandle<String> {
@@ -176,9 +199,11 @@ fn spawn_stdout_reader(
         let mut reader = BufReader::new(pipe);
         let mut buf = Vec::new();
         loop {
-            if cancel_flag
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            let locked = in_critical_commit.load(Ordering::SeqCst);
+            if !locked
+                && cancel_flag
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
             {
                 break;
             }
@@ -193,16 +218,31 @@ fn spawn_stdout_reader(
                         && (trimmed.contains("\"event\":\"v1\"")
                             || trimmed.contains("\"event\": \"v1\""))
                     {
+                        if trimmed.contains("\"cancellable\":false")
+                            || trimmed.contains("\"cancellable\": false")
+                        {
+                            in_critical_commit.store(true, Ordering::SeqCst);
+                        }
                         let _ = raw_sink(trimmed);
                         continue;
                     }
+                    if !trimmed.is_empty() && !parse_progress_cancellable(&stage, trimmed) {
+                        in_critical_commit.store(true, Ordering::SeqCst);
+                    }
+                    let is_locked = in_critical_commit.load(Ordering::SeqCst);
                     if let Some(ref sink) = progress_sink
                         && !trimmed.is_empty()
-                        && !cancel_flag
-                            .as_ref()
-                            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        && (is_locked
+                            || !cancel_flag
+                                .as_ref()
+                                .is_some_and(|flag| flag.load(Ordering::Relaxed)))
                     {
-                        sink(&stage, trimmed, parse_progress_percent(trimmed));
+                        sink(
+                            &stage,
+                            trimmed,
+                            parse_progress_percent(trimmed),
+                            Some(!is_locked),
+                        );
                     }
                     acc.push_str(&line_lossy);
                 }
@@ -236,10 +276,12 @@ fn collect_child_output(
     progress_sink: Option<&ProgressSink>,
     raw_v1_sink: Option<&RawLineSink>,
 ) -> Result<CommandOutput, BackendError> {
+    let in_critical_commit = Arc::new(AtomicBool::new(false));
     let out_handle = spawn_stdout_reader(
         child.stdout.take(),
         stage,
         cancel_flag.cloned(),
+        Arc::clone(&in_critical_commit),
         progress_sink.cloned(),
         raw_v1_sink.cloned(),
     );
@@ -250,7 +292,9 @@ fn collect_child_output(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                if !in_critical_commit.load(Ordering::SeqCst)
+                    && cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                {
                     was_cancelled = true;
                     let _ = child.kill();
                     break child.wait().ok();
@@ -264,7 +308,10 @@ fn collect_child_output(
         }
     };
 
-    if was_cancelled || cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+    if was_cancelled
+        || (!in_critical_commit.load(Ordering::SeqCst)
+            && cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)))
+    {
         // Detach pipe readers on signal cancellation so orphaned child processes
         // holding open stdout/stderr descriptors cannot delay shutdown.
         drop((out_handle, err_handle));
@@ -582,6 +629,42 @@ pub fn parse_progress_percent(line: &str) -> Option<f32> {
         }
     }
     None
+}
+
+/// Returns `false` when package manager progress enters an atomic/non-interruptible commit phase.
+#[must_use]
+pub fn parse_progress_cancellable(stage: &str, line: &str) -> bool {
+    let stage_lc = stage.to_ascii_lowercase();
+    let lower = line.to_ascii_lowercase();
+    let trimmed = lower.trim();
+
+    if stage_lc.contains("tarball-commit") {
+        return false;
+    }
+
+    let rpm_db_step = ["installing", "upgrading", "erasing", "cleanup", "verifying"]
+        .iter()
+        .any(|verb| {
+            trimmed.starts_with(verb) && trimmed[verb.len()..].trim_start().starts_with(':')
+        });
+    if rpm_db_step {
+        return false;
+    }
+
+    ![
+        "running transaction",
+        "preparing transaction",
+        "transaction test succeeded",
+        "committing",
+        "staging deployment",
+        "writing ostree",
+        "creating new snapshot",
+        "closing snapshot",
+        "deploying ",
+        "updating ostree",
+    ]
+    .iter()
+    .any(|marker| trimmed.contains(marker))
 }
 
 /// Validates that a non-empty CLI operand does not start with `-` or contain control chars.
