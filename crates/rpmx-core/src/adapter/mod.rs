@@ -9,9 +9,13 @@ pub(crate) mod zypper;
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{BufRead as _, BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -39,23 +43,55 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
+/// Callback invoked per streamed progress line during mutating executions.
+pub type ProgressSink = Arc<dyn Fn(&str, &str, Option<f32>) + Send + Sync>;
+
+/// Callback invoked for raw `v1` NDJSON child lines during elevated self-invocation.
+pub type RawLineSink = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Abstraction over spawning backend CLI tools (real host or `MOCK_BACKEND` / unit stubs).
 pub trait CommandRunner {
     /// Executes the requested command and returns its exit code, stdout, and stderr.
     ///
     /// # Errors
-    /// Returns [`BackendError`] on spawn failure or elevation cancellation/denial.
+    /// Returns [`BackendError`] on spawn failure, cancellation, or elevation denial.
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError>;
 }
 
-/// Default [`CommandRunner`] using `std::process::Command` with `MOCK_BACKEND` and `pkexec`.
-#[derive(Debug, Default, Clone, Copy)]
+/// Default [`CommandRunner`] supporting live streaming, `SIGINT`/`SIGTERM` cancellation,
+/// `MOCK_BACKEND`, and `pkexec`.
+#[derive(Default, Clone)]
 pub struct SystemRunner {
     pub verbose: bool,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub progress_sink: Option<ProgressSink>,
+    pub raw_v1_sink: Option<RawLineSink>,
+}
+
+impl fmt::Debug for SystemRunner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SystemRunner")
+            .field("verbose", &self.verbose)
+            .field("has_cancel_flag", &self.cancel_flag.is_some())
+            .field("has_progress_sink", &self.progress_sink.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SystemRunner {
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
 }
 
 impl CommandRunner for SystemRunner {
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+        if self.is_cancelled() {
+            return Err(BackendError::Cancelled("interrupted by signal".to_owned()));
+        }
+
         let mock_dir = env::var_os("MOCK_BACKEND")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -73,9 +109,11 @@ impl CommandRunner for SystemRunner {
             );
         }
 
-        let output = Command::new(&exec_bin)
+        let child = Command::new(&exec_bin)
             .args(&exec_args)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| {
                 if e.kind() == ErrorKind::NotFound {
                     if via_pkexec {
@@ -92,25 +130,148 @@ impl CommandRunner for SystemRunner {
                 BackendError::Io(format!("failed to run {}: {e}", exec_bin.display()))
             })?;
 
-        let exit_code = output.status.code().unwrap_or(1);
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-        if via_pkexec && matches!(exit_code, 126 | 127) {
-            let msg = if stderr.trim().is_empty() {
-                "polkit authentication dismissed or unavailable".to_owned()
-            } else {
-                stderr.trim().to_owned()
-            };
-            return Err(BackendError::ElevationFailed(msg));
-        }
-
-        Ok(CommandOutput {
-            exit_code,
-            stdout,
-            stderr,
-        })
+        collect_child_output(
+            child,
+            req.program.clone(),
+            via_pkexec,
+            self.cancel_flag.as_ref(),
+            self.progress_sink.as_ref(),
+            self.raw_v1_sink.as_ref(),
+        )
     }
+}
+
+fn spawn_stdout_reader(
+    pipe: Option<std::process::ChildStdout>,
+    stage: String,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    progress_sink: Option<ProgressSink>,
+    raw_v1_sink: Option<RawLineSink>,
+) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut acc = String::new();
+        let Some(pipe) = pipe else {
+            return acc;
+        };
+        let mut reader = BufReader::new(pipe);
+        let mut buf = Vec::new();
+        loop {
+            if cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                break;
+            }
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line_lossy = String::from_utf8_lossy(&buf);
+                    let trimmed = line_lossy.trim();
+                    if let Some(ref raw_sink) = raw_v1_sink {
+                        if trimmed.starts_with('{')
+                            && (trimmed.contains("\"event\":\"v1\"")
+                                || trimmed.contains("\"event\": \"v1\""))
+                        {
+                            let _ = raw_sink(trimmed);
+                            continue;
+                        }
+                    }
+                    if let Some(ref sink) = progress_sink {
+                        if !trimmed.is_empty()
+                            && !cancel_flag
+                                .as_ref()
+                                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        {
+                            sink(&stage, trimmed, parse_progress_percent(trimmed));
+                        }
+                    }
+                    acc.push_str(&line_lossy);
+                }
+            }
+        }
+        acc
+    })
+}
+
+fn spawn_stderr_reader(pipe: Option<std::process::ChildStderr>) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut acc = String::new();
+        let Some(pipe) = pipe else {
+            return acc;
+        };
+        let mut reader = BufReader::new(pipe);
+        let mut buf = Vec::new();
+        while reader.read_until(b'\n', &mut buf).unwrap_or(0) > 0 {
+            acc.push_str(&String::from_utf8_lossy(&buf));
+            buf.clear();
+        }
+        acc
+    })
+}
+
+fn collect_child_output(
+    mut child: std::process::Child,
+    stage: String,
+    via_pkexec: bool,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    progress_sink: Option<&ProgressSink>,
+    raw_v1_sink: Option<&RawLineSink>,
+) -> Result<CommandOutput, BackendError> {
+    let out_handle = spawn_stdout_reader(
+        child.stdout.take(),
+        stage,
+        cancel_flag.cloned(),
+        progress_sink.cloned(),
+        raw_v1_sink.cloned(),
+    );
+    let err_handle = spawn_stderr_reader(child.stderr.take());
+
+    let mut was_cancelled = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    was_cancelled = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+
+    if was_cancelled || cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        // Detach pipe readers on signal cancellation so orphaned child processes
+        // holding open stdout/stderr descriptors cannot delay shutdown.
+        drop((out_handle, err_handle));
+        return Err(BackendError::Cancelled(
+            "operation cancelled by signal".to_owned(),
+        ));
+    }
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    let exit_code = status.and_then(|s| s.code()).unwrap_or(1);
+    if via_pkexec && matches!(exit_code, 126 | 127) {
+        let msg = if stderr.trim().is_empty() {
+            "polkit authentication dismissed or unavailable".to_owned()
+        } else {
+            stderr.trim().to_owned()
+        };
+        return Err(BackendError::ElevationFailed(msg));
+    }
+
+    Ok(CommandOutput {
+        exit_code,
+        stdout,
+        stderr,
+    })
 }
 
 /// Lightweight package item returned by `search` and `list`.
@@ -199,6 +360,7 @@ pub struct ActionOutcome {
 pub enum BackendError {
     NotFound(String),
     ElevationFailed(String),
+    Cancelled(String),
     UnsupportedOp(String),
     CommandFailed {
         program: String,
@@ -215,6 +377,7 @@ impl BackendError {
         match self {
             Self::NotFound(_) => (ExitCode::NotFound, "not_found"),
             Self::ElevationFailed(_) => (ExitCode::ElevationFailed, "elevation_failed"),
+            Self::Cancelled(_) => (ExitCode::Cancelled, "cancelled"),
             Self::UnsupportedOp(_) => (ExitCode::GeneralError, "unsupported_operation"),
             Self::CommandFailed { .. } => (ExitCode::BackendError, "backend_error"),
             Self::Io(_) => (ExitCode::GeneralError, "io_error"),
@@ -227,6 +390,7 @@ impl fmt::Display for BackendError {
         match self {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::ElevationFailed(msg) => write!(f, "elevation failed: {msg}"),
+            Self::Cancelled(msg) => write!(f, "cancelled: {msg}"),
             Self::UnsupportedOp(msg) => write!(f, "unsupported operation: {msg}"),
             Self::CommandFailed {
                 program,
@@ -257,6 +421,17 @@ pub trait DistroAdapter {
     /// # Errors
     /// Returns [`BackendError`] if the backend fails or does not support searching.
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError>;
+
+    /// Searches native packages providing a file path or capability.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if unsupported or execution fails.
+    fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support `--provides` file search for `{target}`",
+            self.backend().as_str()
+        )))
+    }
 
     /// Inspects metadata for a package.
     ///
@@ -301,9 +476,31 @@ pub fn adapter_for<'r>(
     info: &DistroInfo,
     runner: &'r dyn CommandRunner,
 ) -> Box<dyn DistroAdapter + 'r> {
+    adapter_for_config(info, None, runner)
+}
+
+/// Builds the matching [`DistroAdapter`] configured with optional parallel download concurrency.
+#[must_use]
+pub fn adapter_for_config<'r>(
+    info: &DistroInfo,
+    parallel_downloads: Option<u8>,
+    runner: &'r dyn CommandRunner,
+) -> Box<dyn DistroAdapter + 'r> {
     match info.package_manager {
-        PackageManager::Dnf => Box::new(DnfAdapter::new(false, runner)),
-        PackageManager::Dnf5 => Box::new(DnfAdapter::new(true, runner)),
+        PackageManager::Dnf => {
+            let mut adapter = DnfAdapter::new(false, runner);
+            if let Some(n) = parallel_downloads {
+                adapter = adapter.with_parallel_downloads(n);
+            }
+            Box::new(adapter)
+        }
+        PackageManager::Dnf5 => {
+            let mut adapter = DnfAdapter::new(true, runner);
+            if let Some(n) = parallel_downloads {
+                adapter = adapter.with_parallel_downloads(n);
+            }
+            Box::new(adapter)
+        }
         PackageManager::RpmOstree => Box::new(RpmOstreeAdapter::new(runner)),
         PackageManager::Zypper => Box::new(ZypperAdapter::new(info.upgrade_mode, runner)),
         PackageManager::TransactionalUpdate => {
@@ -323,6 +520,37 @@ const ELEVATED_BACKENDS: &[&str] = &[
 ];
 
 const FIXED_SYSTEM_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
+
+/// Extracts a percentage `0.0..=100.0` from standard package manager/downloader progress output.
+#[must_use]
+pub fn parse_progress_percent(line: &str) -> Option<f32> {
+    let bytes = line.as_bytes();
+    for (pct_idx, &b) in bytes.iter().enumerate() {
+        if b != b'%' {
+            continue;
+        }
+        let mut start = pct_idx;
+        while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+            start -= 1;
+        }
+        if start == pct_idx {
+            continue;
+        }
+        if start > 0 && bytes[start - 1] == b'-' {
+            continue;
+        }
+        let num_str = &line[start..pct_idx];
+        if num_str.starts_with('.') || num_str.ends_with('.') {
+            continue;
+        }
+        if let Ok(val) = num_str.parse::<f32>() {
+            if (0.0..=100.0).contains(&val) && val.is_finite() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
 
 /// Validates that a non-empty CLI operand does not start with `-` or contain control chars.
 ///

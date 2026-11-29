@@ -10,7 +10,10 @@ use rpmx_core::APP_ID;
 use rpmx_core::adapter::{
     BackendError, CommandOutput, CommandRequest, CommandRunner, ListFilter, MutatingOp,
 };
-use rpmx_core::config::{FlatpakScope, RpmxConfig};
+use rpmx_core::config::{
+    DownloadAccelerator, FlatpakScope, RpmxConfig, ScopeSetting,
+    parse_zypp_max_concurrent_connections,
+};
 #[cfg(feature = "provider-flatpak")]
 use rpmx_core::source::{FlatpakProvider, SourceProvider};
 
@@ -146,6 +149,108 @@ fn polkit_policy_file_matches_app_id_and_rules() {
     assert!(xml.contains(
         r#"<annotate key="org.freedesktop.policykit.exec.argv1">--elevated-worker</annotate>"#
     ));
+}
+
+#[test]
+fn full_config_schema_round_trips_merges_validates_and_parses_zypp_conf() {
+    let raw = r#"
+[sources]
+priority = ["copr", "native", "flatpak"]
+enabled = ["native", "copr", "flatpak"]
+
+[flatpak]
+scope = "ask"
+
+[tarball]
+scope = "system"
+
+[updates]
+check_interval = 120
+notifications = false
+ask_for_reboot = true
+ignored = ["kernel", "firefox"]
+
+[behavior]
+offline = true
+
+[appimage]
+dir = "/opt/my-appimages"
+desktop_entry = false
+auto_update = false
+
+[downloads]
+parallel = 12
+accelerator = "aria2c"
+icons = false
+
+[security]
+require_sha256 = true
+confirm_third_party_repos = false
+
+[rollback]
+backup_on_overwrite = false
+max_backups = 4
+
+[cache]
+ttl_minutes = 15
+
+[logs]
+retention = 9
+verbose = true
+"#;
+
+    let mut cfg = RpmxConfig::parse(raw).expect("parse full schema");
+    assert_eq!(cfg.flatpak_scope_setting, ScopeSetting::Ask);
+    assert_eq!(cfg.effective_flatpak_scope(), FlatpakScope::User);
+    assert_eq!(cfg.tarball_scope_setting, ScopeSetting::System);
+    assert_eq!(cfg.updates.check_interval, 120);
+    assert!(!cfg.updates.notifications);
+    assert_eq!(cfg.updates.ignored, vec!["kernel", "firefox"]);
+    assert!(cfg.offline);
+    assert_eq!(cfg.appimage.dir.as_deref(), Some("/opt/my-appimages"));
+    assert!(!cfg.appimage.desktop_entry);
+    assert_eq!(cfg.downloads.parallel, 12);
+    assert_eq!(cfg.downloads.accelerator, DownloadAccelerator::Aria2c);
+    assert!(!cfg.downloads.icons);
+    assert!(cfg.security.require_sha256);
+    assert!(!cfg.security.confirm_third_party_repos);
+    assert!(!cfg.rollback.backup_on_overwrite);
+    assert_eq!(cfg.rollback.max_backups, 4);
+    assert_eq!(cfg.cache_ttl_minutes, 15);
+    assert_eq!(cfg.logs.retention, 9);
+    assert!(cfg.logs.verbose);
+
+    assert_eq!(cfg.get("downloads.parallel").expect("get"), "12");
+    cfg.set("downloads.parallel", "8").expect("set parallel");
+    assert_eq!(cfg.downloads.parallel, 8);
+    assert!(
+        cfg.set("downloads.parallel", "25").is_err(),
+        "parallel max is 20"
+    );
+    assert!(
+        cfg.set("downloads.parallel", "0").is_err(),
+        "parallel min is 1"
+    );
+
+    let serialized = cfg.to_toml();
+    let reparsed = RpmxConfig::parse(&serialized).expect("reparse saved config");
+    assert_eq!(reparsed, cfg);
+
+    cfg.reset(Some("downloads.parallel")).expect("reset one");
+    assert_eq!(cfg.downloads.parallel, 5);
+
+    let system_base = "[downloads]\nparallel = 3\n[security]\nrequire_sha256 = true\n";
+    let user_overlay = "[downloads]\nparallel = 9\n";
+    let merged = RpmxConfig::parse_layered(Some(system_base), Some(user_overlay)).expect("merge");
+    assert_eq!(merged.downloads.parallel, 9);
+    assert!(merged.security.require_sha256);
+
+    assert_eq!(
+        parse_zypp_max_concurrent_connections(
+            "# download.max_concurrent_connections = 5\ndownload.max_concurrent_connections = 10\n"
+        ),
+        Some(10)
+    );
 }
 
 #[cfg(feature = "provider-flatpak")]

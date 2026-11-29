@@ -944,3 +944,189 @@ fn pkexec_dismissal_and_missing_backend_map_cleanly_across_all_backend_families(
         );
     }
 }
+
+#[test]
+fn config_cli_lists_gets_sets_resets_exports_and_imports_atomically() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    let cfg_path = mock.dir.join("rpmx-config.toml");
+    let export_path = mock.dir.join("exported.toml");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let export_s = export_path.to_string_lossy().into_owned();
+    let env_vars = [("RPMX_CONFIG", cfg_s.as_str())];
+
+    let set_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "config",
+            "set",
+            "downloads.parallel",
+            "11",
+        ],
+    );
+    assert_eq!(set_out.status.code(), Some(0));
+    assert!(cfg_path.is_file());
+
+    let get_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "config", "get", "downloads.parallel"],
+    );
+    assert_eq!(get_out.status.code(), Some(0));
+    let get_lines = parse_ndjson(&get_out.stdout);
+    assert!(get_lines.iter().any(|v| {
+        v["kind"] == "config-entry"
+            && v["data"]["key"] == "downloads.parallel"
+            && v["data"]["value"] == "11"
+    }));
+
+    let export_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "config", "export", &export_s],
+    );
+    assert_eq!(export_out.status.code(), Some(0));
+    assert!(export_path.is_file());
+
+    let reset_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "config", "reset", "downloads.parallel"],
+    );
+    assert_eq!(reset_out.status.code(), Some(0));
+
+    let get_reset = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "config", "get", "downloads.parallel"],
+    );
+    let reset_lines = parse_ndjson(&get_reset.stdout);
+    assert!(reset_lines.iter().any(|v| {
+        v["kind"] == "config-entry"
+            && v["data"]["key"] == "downloads.parallel"
+            && v["data"]["value"] == "5"
+    }));
+
+    let import_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "config", "import", &export_s],
+    );
+    assert_eq!(import_out.status.code(), Some(0));
+
+    let list_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "config", "list"],
+    );
+    assert_eq!(list_out.status.code(), Some(0));
+    let list_lines = parse_ndjson(&list_out.stdout);
+    assert!(list_lines.iter().any(|v| {
+        v["kind"] == "config-entry"
+            && v["data"]["key"] == "downloads.parallel"
+            && v["data"]["value"] == "11"
+    }));
+}
+
+#[test]
+fn search_provides_and_file_flag_route_through_native_adapter() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+if [ "$1" = "provides" ]; then
+  echo "ripgrep-14.1.1-1.fc45.x86_64 : Line oriented search tool"
+  echo "Repo : fedora"
+fi
+"#,
+    );
+
+    let out_provides = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "search", "--provides", "/usr/bin/rg"],
+    );
+    assert_eq!(out_provides.status.code(), Some(0));
+    let lines = parse_ndjson(&out_provides.stdout);
+    assert!(lines.iter().any(|v| {
+        v["type"] == "item" && v["kind"] == "package" && v["data"]["name"] == "ripgrep"
+    }));
+
+    let out_file = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "search", "--file", "/usr/bin/rg"],
+    );
+    assert_eq!(out_file.status.code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn streaming_progress_and_sigterm_cancellation_return_exit_14() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+case " $* " in
+  *" --assumeno "*) exit 0 ;;
+esac
+echo "[ 25%] Downloading ripgrep"
+echo "[ 75%] Installing ripgrep"
+sleep 15
+"#,
+    );
+    mock.write_script("pkexec", r#"exec "$@""#);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rpmx"))
+        .env("MOCK_BACKEND", &mock.dir)
+        .env("RPMX_OS_RELEASE", fixture_path("fedora-41-workstation"))
+        .env("RPMX_OSTREE_BOOTED", "0")
+        .env("RPMX_ASSUME_ROOT", "0")
+        .args(["--output", "json", "--yes", "install", "ripgrep"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rpmx");
+
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let mut reader = BufReader::new(stdout);
+    let mut seen_progress = false;
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        let trimmed = line.trim().to_owned();
+        if !trimmed.is_empty() {
+            lines.push(trimmed.clone());
+            if trimmed.contains("\"type\":\"progress\"") {
+                seen_progress = true;
+                let pid = child.id().to_string();
+                let _ = Command::new("kill").args(["-TERM", &pid]).status();
+            }
+        }
+        line.clear();
+        if lines.len() > 20 {
+            break;
+        }
+    }
+
+    let status = child.wait().expect("wait cancelled rpmx");
+    assert!(
+        seen_progress,
+        "expected live Event::Progress before signal exit; saw: {lines:?}"
+    );
+    assert_eq!(status.code(), Some(14), "SIGTERM must exit 14");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("\"type\":\"done\"") && l.contains("\"exit_code\":14")),
+        "expected done exit_code 14 in stream: {lines:?}"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+}

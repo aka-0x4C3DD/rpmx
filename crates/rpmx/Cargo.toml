@@ -26,6 +26,7 @@ provider-tarball = ["rpmx-core/provider-tarball"]
 
 [dependencies]
 clap.workspace = true
+ctrlc = { version = "3.5", features = ["termination"] }
 rpmx-core = { path = "../rpmx-core", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true

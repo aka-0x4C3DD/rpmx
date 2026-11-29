@@ -2,7 +2,8 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use rpmx_core::adapter::{
-    BackendError, CommandOutput, CommandRequest, CommandRunner, ListFilter, MutatingOp, adapter_for,
+    BackendError, CommandOutput, CommandRequest, CommandRunner, DistroAdapter, DnfAdapter,
+    ListFilter, MutatingOp, adapter_for,
 };
 use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
 
@@ -658,4 +659,114 @@ fn elevated_binary_resolution_allows_only_fixed_backend_allowlist() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dnf_passes_max_parallel_downloads_when_configured() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &[
+                "--setopt=max_parallel_downloads=10",
+                "install",
+                "-y",
+                "ripgrep",
+            ],
+            expect_elevate: Some(true),
+            output: ok("Complete!\n"),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["--setopt=max_parallel_downloads=10", "upgrade", "-y"],
+            expect_elevate: Some(true),
+            output: ok("Nothing to do.\n"),
+        },
+    ]);
+    let adapter = DnfAdapter::new(true, &runner).with_parallel_downloads(10);
+    let _ = adapter
+        .apply(&MutatingOp::Install {
+            target: "ripgrep".to_owned(),
+        })
+        .expect("install with parallel");
+    let _ = adapter
+        .apply(&MutatingOp::Upgrade)
+        .expect("upgrade with parallel");
+}
+
+#[test]
+fn dnf_search_provides_parses_file_and_capability_hits() {
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "dnf5",
+        expect_args_contain: &["provides", "-q", "/usr/bin/rg"],
+        expect_elevate: Some(false),
+        output: ok("ripgrep-14.1.1-1.fc45.x86_64 : Line oriented search tool\n\
+             Repo         : fedora\n\
+             Matched From :\n\
+             Filename     : /usr/bin/rg\n\n\
+             ripgrep-14.1.1-1.fc45.aarch64 : Line oriented search tool\n\
+             Repo         : fedora\n"),
+    }]);
+
+    let adapter = DnfAdapter::new(true, &runner);
+    let hits = adapter
+        .search_provides("/usr/bin/rg")
+        .expect("dnf5 provides");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "ripgrep");
+    assert_eq!(hits[0].version.as_deref(), Some("14.1.1-1.fc45"));
+    assert_eq!(
+        hits[0].summary.as_deref(),
+        Some("Line oriented search tool")
+    );
+}
+
+#[test]
+fn zypper_search_provides_uses_match_exact_and_tolerates_exit_106() {
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "zypper",
+        expect_args_contain: &[
+            "--non-interactive",
+            "--xmlout",
+            "se",
+            "--provides",
+            "--match-exact",
+            "/usr/bin/bash",
+        ],
+        expect_elevate: Some(false),
+        output: CommandOutput {
+            exit_code: 106,
+            stdout: "<?xml version='1.0'?><stream><search-result><solvable-list>\
+                     <solvable status=\"installed\" name=\"bash\" summary=\"The GNU Bourne-Again Shell\"/>\
+                     </solvable-list></search-result></stream>"
+                .to_owned(),
+            stderr: String::new(),
+        },
+    }]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Zypper, UpgradeMode::Dup, false),
+        &runner,
+    );
+    let hits = adapter
+        .search_provides("/usr/bin/bash")
+        .expect("zypper exit 106 with solvable-list succeeds");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "bash");
+    assert!(hits[0].installed);
+}
+
+#[test]
+fn parse_progress_percent_extracts_standard_package_manager_markers() {
+    assert_eq!(
+        rpmx_core::adapter::parse_progress_percent("[ 42%] Downloading ripgrep"),
+        Some(42.0)
+    );
+    assert_eq!(
+        rpmx_core::adapter::parse_progress_percent("Installing bash (100%)"),
+        Some(100.0)
+    );
+    assert_eq!(
+        rpmx_core::adapter::parse_progress_percent("Retrieving metadata"),
+        None
+    );
 }

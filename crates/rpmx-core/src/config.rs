@@ -1,9 +1,12 @@
-//! Configuration loading and source priority routing (`config.toml`).
+//! Configuration loading, saving, validation, and source priority routing (`config.toml`).
 
 use std::collections::HashSet;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::adapter::is_effective_root;
 
 /// Execution scope for Flatpak operations (`--user` unprivileged vs `--system` elevated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,12 +34,196 @@ impl FlatpakScope {
     }
 }
 
-/// User/system `config.toml` settings controlling source routing and provider defaults.
+/// Preference setting for user vs system vs interactive ask scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScopeSetting {
+    #[default]
+    User,
+    System,
+    Ask,
+}
+
+impl ScopeSetting {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+            Self::Ask => "ask",
+        }
+    }
+
+    #[must_use]
+    pub const fn flatpak_default(self) -> FlatpakScope {
+        match self {
+            Self::System => FlatpakScope::System,
+            Self::User | Self::Ask => FlatpakScope::User,
+        }
+    }
+
+    fn parse(raw: &str, field: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" => Ok(Self::User),
+            "system" => Ok(Self::System),
+            "ask" => Ok(Self::Ask),
+            other => Err(format!(
+                "invalid {field} `{other}` (expected `user`, `system`, or `ask`)"
+            )),
+        }
+    }
+}
+
+/// Optional download backend selection for tarball/archive fetches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadAccelerator {
+    #[default]
+    Auto,
+    Curl,
+    Aria2c,
+}
+
+impl DownloadAccelerator {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Curl => "curl",
+            Self::Aria2c => "aria2c",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "curl" => Ok(Self::Curl),
+            "aria2c" => Ok(Self::Aria2c),
+            other => Err(format!(
+                "invalid download accelerator `{other}` (expected `auto`, `curl`, or `aria2c`)"
+            )),
+        }
+    }
+}
+
+/// Update polling and notification preferences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatesConfig {
+    pub check_interval: u32,
+    pub notifications: bool,
+    pub ask_for_reboot: bool,
+    pub ignored: Vec<String>,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            check_interval: 360,
+            notifications: true,
+            ask_for_reboot: true,
+            ignored: Vec::new(),
+        }
+    }
+}
+
+/// `AppImage` storage and integration defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppImageConfig {
+    pub dir: Option<String>,
+    pub desktop_entry: bool,
+    pub auto_update: bool,
+}
+
+impl Default for AppImageConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            desktop_entry: true,
+            auto_update: true,
+        }
+    }
+}
+
+/// Parallel download and bandwidth settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadsConfig {
+    pub parallel: u8,
+    pub accelerator: DownloadAccelerator,
+    pub icons: bool,
+}
+
+impl Default for DownloadsConfig {
+    fn default() -> Self {
+        Self {
+            parallel: 5,
+            accelerator: DownloadAccelerator::Auto,
+            icons: true,
+        }
+    }
+}
+
+/// Security and trust confirmation defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityConfig {
+    pub require_sha256: bool,
+    pub confirm_third_party_repos: bool,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            require_sha256: false,
+            confirm_third_party_repos: true,
+        }
+    }
+}
+
+/// Rollback backup retention defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackConfig {
+    pub backup_on_overwrite: bool,
+    pub max_backups: u32,
+}
+
+impl Default for RollbackConfig {
+    fn default() -> Self {
+        Self {
+            backup_on_overwrite: true,
+            max_backups: 10,
+        }
+    }
+}
+
+/// Persistent diagnostic logging settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogsConfig {
+    pub retention: u32,
+    pub verbose: bool,
+}
+
+impl Default for LogsConfig {
+    fn default() -> Self {
+        Self {
+            retention: 5,
+            verbose: false,
+        }
+    }
+}
+
+/// User/system `config.toml` settings controlling source routing, downloads, security, and UI defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpmxConfig {
     pub priority: Vec<String>,
     pub enabled: Vec<String>,
     pub flatpak_scope: FlatpakScope,
+    pub flatpak_scope_setting: ScopeSetting,
+    pub tarball_scope_setting: ScopeSetting,
+    pub updates: UpdatesConfig,
+    pub offline: bool,
+    pub appimage: AppImageConfig,
+    pub downloads: DownloadsConfig,
+    pub security: SecurityConfig,
+    pub rollback: RollbackConfig,
+    pub cache_ttl_minutes: u32,
+    pub logs: LogsConfig,
 }
 
 impl Default for RpmxConfig {
@@ -57,13 +244,22 @@ impl Default for RpmxConfig {
                 "tarball".to_owned(),
             ],
             flatpak_scope: FlatpakScope::User,
+            flatpak_scope_setting: ScopeSetting::User,
+            tarball_scope_setting: ScopeSetting::User,
+            updates: UpdatesConfig::default(),
+            offline: false,
+            appimage: AppImageConfig::default(),
+            downloads: DownloadsConfig::default(),
+            security: SecurityConfig::default(),
+            rollback: RollbackConfig::default(),
+            cache_ttl_minutes: 60,
+            logs: LogsConfig::default(),
         }
     }
 }
 
 impl RpmxConfig {
-    /// Loads `config.toml` from `$RPMX_CONFIG`, `$XDG_CONFIG_HOME/rpmx/config.toml`,
-    /// `~/.config/rpmx/config.toml`, or `/etc/rpmx/config.toml`, falling back to defaults.
+    /// Loads `config.toml` from `$RPMX_CONFIG` or merges `/etc/rpmx/config.toml` with the user config.
     ///
     /// # Errors
     /// Returns a human-readable message if an explicit/existing config file is unreadable or malformed.
@@ -75,15 +271,35 @@ impl RpmxConfig {
             return Self::parse(&raw);
         }
 
-        for candidate in default_config_paths() {
-            if candidate.is_file() {
-                let raw = fs::read_to_string(&candidate)
-                    .map_err(|e| format!("failed to read {}: {e}", candidate.display()))?;
-                return Self::parse(&raw);
-            }
-        }
+        let sys_raw = Path::new("/etc/rpmx/config.toml")
+            .is_file()
+            .then(|| fs::read_to_string("/etc/rpmx/config.toml"))
+            .transpose()
+            .map_err(|e| format!("failed to read /etc/rpmx/config.toml: {e}"))?;
 
-        Ok(Self::default())
+        let user_raw = user_config_path()
+            .filter(|p| p.is_file())
+            .map(|p| {
+                fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))
+            })
+            .transpose()?;
+
+        Self::parse_layered(sys_raw.as_deref(), user_raw.as_deref())
+    }
+
+    /// Merges optional `/etc/rpmx/config.toml` system settings with user overlay TOML text.
+    ///
+    /// # Errors
+    /// Returns an error if either TOML layer is invalid.
+    pub fn parse_layered(system_raw: Option<&str>, user_raw: Option<&str>) -> Result<Self, String> {
+        let mut cfg = Self::default();
+        if let Some(sys) = system_raw {
+            cfg.apply_toml_layer(sys)?;
+        }
+        if let Some(user) = user_raw {
+            cfg.apply_toml_layer(user)?;
+        }
+        Ok(cfg)
     }
 
     /// Parses `config.toml` text into an [`RpmxConfig`], supporting comments,
@@ -93,8 +309,12 @@ impl RpmxConfig {
     /// Returns an error if a value or array syntax is malformed or invalid.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let mut cfg = Self::default();
-        let mut section = String::new();
+        cfg.apply_toml_layer(raw)?;
+        Ok(cfg)
+    }
 
+    fn apply_toml_layer(&mut self, raw: &str) -> Result<(), String> {
+        let mut section = String::new();
         for (stmt_idx, stmt) in collect_toml_statements(raw)?.into_iter().enumerate() {
             if let Some(inner) = stmt.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                 section = normalize_section(inner);
@@ -108,26 +328,328 @@ impl RpmxConfig {
             };
             let key = raw_k.trim().to_ascii_lowercase();
             let val = raw_v.trim();
-            match (section.as_str(), key.as_str()) {
-                ("" | "sources", "priority") => cfg.priority = parse_string_array(val)?,
-                ("" | "sources", "enabled") => cfg.enabled = parse_string_array(val)?,
-                ("" | "flatpak" | "sources.flatpak", "scope") | ("", "flatpak_scope") => {
-                    let parsed = parse_string_scalar(val)?;
-                    cfg.flatpak_scope = match parsed.to_ascii_lowercase().as_str() {
-                        "user" => FlatpakScope::User,
-                        "system" => FlatpakScope::System,
-                        other => {
-                            return Err(format!(
-                                "invalid flatpak scope `{other}` (expected `user` or `system`)"
-                            ));
-                        }
-                    };
-                }
-                _ => {}
-            }
+            self.apply_section_key(&section, &key, val, true)?;
         }
+        Ok(())
+    }
 
-        Ok(cfg)
+    /// Resolves effective Flatpak scope (`Ask` falls back to `User` unless overridden via CLI).
+    #[must_use]
+    pub const fn effective_flatpak_scope(&self) -> FlatpakScope {
+        self.flatpak_scope
+    }
+
+    /// Serializes this configuration to canonical multi-section TOML text.
+    #[must_use]
+    pub fn to_toml(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "[sources]");
+        let _ = writeln!(out, "priority = {}", format_toml_array(&self.priority));
+        let _ = writeln!(out, "enabled = {}\n", format_toml_array(&self.enabled));
+
+        let _ = writeln!(
+            out,
+            "[flatpak]\nscope = \"{}\"\n",
+            self.flatpak_scope_setting.as_str()
+        );
+        let _ = writeln!(
+            out,
+            "[tarball]\nscope = \"{}\"\n",
+            self.tarball_scope_setting.as_str()
+        );
+
+        let _ = writeln!(out, "[updates]");
+        let _ = writeln!(out, "check_interval = {}", self.updates.check_interval);
+        let _ = writeln!(out, "notifications = {}", self.updates.notifications);
+        let _ = writeln!(out, "ask_for_reboot = {}", self.updates.ask_for_reboot);
+        let _ = writeln!(
+            out,
+            "ignored = {}\n",
+            format_toml_array(&self.updates.ignored)
+        );
+
+        let _ = writeln!(out, "[behavior]\noffline = {}\n", self.offline);
+
+        let _ = writeln!(out, "[appimage]");
+        let _ = writeln!(
+            out,
+            "dir = \"{}\"",
+            escape_toml_string(self.appimage.dir.as_deref().unwrap_or(""))
+        );
+        let _ = writeln!(out, "desktop_entry = {}", self.appimage.desktop_entry);
+        let _ = writeln!(out, "auto_update = {}\n", self.appimage.auto_update);
+
+        let _ = writeln!(out, "[downloads]");
+        let _ = writeln!(out, "parallel = {}", self.downloads.parallel);
+        let _ = writeln!(
+            out,
+            "accelerator = \"{}\"",
+            self.downloads.accelerator.as_str()
+        );
+        let _ = writeln!(out, "icons = {}\n", self.downloads.icons);
+
+        let _ = writeln!(out, "[security]");
+        let _ = writeln!(out, "require_sha256 = {}", self.security.require_sha256);
+        let _ = writeln!(
+            out,
+            "confirm_third_party_repos = {}\n",
+            self.security.confirm_third_party_repos
+        );
+
+        let _ = writeln!(out, "[rollback]");
+        let _ = writeln!(
+            out,
+            "backup_on_overwrite = {}",
+            self.rollback.backup_on_overwrite
+        );
+        let _ = writeln!(out, "max_backups = {}\n", self.rollback.max_backups);
+
+        let _ = writeln!(out, "[cache]\nttl_minutes = {}\n", self.cache_ttl_minutes);
+
+        let _ = writeln!(out, "[logs]");
+        let _ = writeln!(out, "retention = {}", self.logs.retention);
+        let _ = writeln!(out, "verbose = {}", self.logs.verbose);
+        out
+    }
+
+    /// Saves this configuration atomically to `$RPMX_CONFIG`, `$XDG_CONFIG_HOME/rpmx/config.toml`,
+    /// or `~/.config/rpmx/config.toml`.
+    ///
+    /// # Errors
+    /// Returns an error if running as `pkexec` root targeting user `$HOME`, or on I/O failure.
+    pub fn save(&self) -> Result<PathBuf, String> {
+        let target = writable_config_path()?;
+        self.save_to(&target)?;
+        Ok(target)
+    }
+
+    /// Atomically writes serialized configuration TOML to `path`.
+    ///
+    /// # Errors
+    /// Returns an error on directory creation, write, or atomic rename failure.
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("failed creating config directory {}: {e}", parent.display())
+            })?;
+        }
+        let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+        fs::write(&tmp, self.to_toml())
+            .map_err(|e| format!("failed writing temp config {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("failed saving config {}: {e}", path.display())
+        })
+    }
+
+    /// Lists all supported dotted configuration keys paired with their formatted values.
+    #[must_use]
+    pub fn entries(&self) -> Vec<(String, String)> {
+        [
+            ("sources.priority", self.priority.join(",")),
+            ("sources.enabled", self.enabled.join(",")),
+            (
+                "flatpak.scope",
+                self.flatpak_scope_setting.as_str().to_owned(),
+            ),
+            (
+                "tarball.scope",
+                self.tarball_scope_setting.as_str().to_owned(),
+            ),
+            (
+                "updates.check_interval",
+                self.updates.check_interval.to_string(),
+            ),
+            (
+                "updates.notifications",
+                self.updates.notifications.to_string(),
+            ),
+            (
+                "updates.ask_for_reboot",
+                self.updates.ask_for_reboot.to_string(),
+            ),
+            ("updates.ignored", self.updates.ignored.join(",")),
+            ("offline", self.offline.to_string()),
+            (
+                "appimage.dir",
+                self.appimage.dir.clone().unwrap_or_default(),
+            ),
+            (
+                "appimage.desktop_entry",
+                self.appimage.desktop_entry.to_string(),
+            ),
+            (
+                "appimage.auto_update",
+                self.appimage.auto_update.to_string(),
+            ),
+            ("downloads.parallel", self.downloads.parallel.to_string()),
+            (
+                "downloads.accelerator",
+                self.downloads.accelerator.as_str().to_owned(),
+            ),
+            ("downloads.icons", self.downloads.icons.to_string()),
+            (
+                "security.require_sha256",
+                self.security.require_sha256.to_string(),
+            ),
+            (
+                "security.confirm_third_party_repos",
+                self.security.confirm_third_party_repos.to_string(),
+            ),
+            (
+                "rollback.backup_on_overwrite",
+                self.rollback.backup_on_overwrite.to_string(),
+            ),
+            (
+                "rollback.max_backups",
+                self.rollback.max_backups.to_string(),
+            ),
+            ("cache.ttl_minutes", self.cache_ttl_minutes.to_string()),
+            ("logs.retention", self.logs.retention.to_string()),
+            ("logs.verbose", self.logs.verbose.to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+    }
+
+    /// Reads one configuration value by dotted key.
+    ///
+    /// # Errors
+    /// Returns an error if `key` is unknown.
+    pub fn get(&self, key: &str) -> Result<String, String> {
+        let normalized = normalize_dotted_key(key);
+        self.entries()
+            .into_iter()
+            .find(|(k, _)| k == &normalized)
+            .map(|(_, v)| v)
+            .ok_or_else(|| format!("unknown configuration key `{key}`"))
+    }
+
+    /// Sets one configuration key from a CLI or user string value.
+    ///
+    /// # Errors
+    /// Returns an error if `key` is unknown or `value` is invalid.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let normalized = normalize_dotted_key(key);
+        let (section, leaf) = split_dotted_key(&normalized);
+        if !self.apply_section_key(section, leaf, value, false)? {
+            return Err(format!("unknown configuration key `{key}`"));
+        }
+        Ok(())
+    }
+
+    /// Resets one configuration key (or the entire config when `key` is `None`) to defaults.
+    ///
+    /// # Errors
+    /// Returns an error if `key` is `Some` and unknown.
+    pub fn reset(&mut self, key: Option<&str>) -> Result<(), String> {
+        let defaults = Self::default();
+        let Some(k) = key else {
+            *self = defaults;
+            return Ok(());
+        };
+        let normalized = normalize_dotted_key(k);
+        let default_val = defaults
+            .entries()
+            .into_iter()
+            .find(|(entry_k, _)| entry_k == &normalized)
+            .map(|(_, v)| v)
+            .ok_or_else(|| format!("unknown configuration key `{k}`"))?;
+        self.set(&normalized, &default_val)
+    }
+
+    fn apply_section_key(
+        &mut self,
+        section: &str,
+        key: &str,
+        val: &str,
+        toml_mode: bool,
+    ) -> Result<bool, String> {
+        match (section, key) {
+            ("" | "sources", "priority") => {
+                self.priority = parse_list_value(val, toml_mode)?;
+            }
+            ("" | "sources", "enabled") => {
+                self.enabled = parse_list_value(val, toml_mode)?;
+            }
+            ("" | "flatpak" | "sources.flatpak", "scope") | ("", "flatpak_scope") => {
+                let raw = parse_str_value(val, toml_mode)?;
+                let setting = ScopeSetting::parse(&raw, "flatpak.scope")?;
+                self.flatpak_scope_setting = setting;
+                self.flatpak_scope = setting.flatpak_default();
+            }
+            ("tarball" | "sources.tarball", "scope") => {
+                let raw = parse_str_value(val, toml_mode)?;
+                self.tarball_scope_setting = ScopeSetting::parse(&raw, "tarball.scope")?;
+            }
+            ("updates", "check_interval") => {
+                self.updates.check_interval = parse_u32_value(val, "updates.check_interval")?;
+            }
+            ("updates", "notifications") => {
+                self.updates.notifications = parse_bool_value(val, "updates.notifications")?;
+            }
+            ("updates", "ask_for_reboot") => {
+                self.updates.ask_for_reboot = parse_bool_value(val, "updates.ask_for_reboot")?;
+            }
+            ("updates", "ignored") => {
+                self.updates.ignored = parse_list_value(val, toml_mode)?;
+            }
+            ("" | "behavior", "offline") => {
+                self.offline = parse_bool_value(val, "offline")?;
+            }
+            ("appimage", "dir") => {
+                let raw = parse_str_value(val, toml_mode)?;
+                self.appimage.dir = (!raw.trim().is_empty()).then_some(raw);
+            }
+            ("appimage", "desktop_entry") => {
+                self.appimage.desktop_entry = parse_bool_value(val, "appimage.desktop_entry")?;
+            }
+            ("appimage", "auto_update") => {
+                self.appimage.auto_update = parse_bool_value(val, "appimage.auto_update")?;
+            }
+            ("downloads", "parallel") => {
+                let parsed = parse_u32_value(val, "downloads.parallel")?;
+                if !(1..=20).contains(&parsed) {
+                    return Err(format!(
+                        "invalid downloads.parallel `{parsed}` (expected integer 1..=20)"
+                    ));
+                }
+                self.downloads.parallel = u8::try_from(parsed).unwrap_or(20);
+            }
+            ("downloads", "accelerator") => {
+                let raw = parse_str_value(val, toml_mode)?;
+                self.downloads.accelerator = DownloadAccelerator::parse(&raw)?;
+            }
+            ("downloads", "icons") => {
+                self.downloads.icons = parse_bool_value(val, "downloads.icons")?;
+            }
+            ("security", "require_sha256") => {
+                self.security.require_sha256 = parse_bool_value(val, "security.require_sha256")?;
+            }
+            ("security", "confirm_third_party_repos") => {
+                self.security.confirm_third_party_repos =
+                    parse_bool_value(val, "security.confirm_third_party_repos")?;
+            }
+            ("rollback", "backup_on_overwrite") => {
+                self.rollback.backup_on_overwrite =
+                    parse_bool_value(val, "rollback.backup_on_overwrite")?;
+            }
+            ("rollback", "max_backups") => {
+                self.rollback.max_backups = parse_u32_value(val, "rollback.max_backups")?;
+            }
+            ("cache", "ttl_minutes") => {
+                self.cache_ttl_minutes = parse_u32_value(val, "cache.ttl_minutes")?;
+            }
+            ("logs", "retention") => {
+                self.logs.retention = parse_u32_value(val, "logs.retention")?;
+            }
+            ("logs", "verbose") => {
+                self.logs.verbose = parse_bool_value(val, "logs.verbose")?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// Returns enabled source IDs ordered by `priority`, followed by any extra enabled sources.
@@ -157,15 +679,88 @@ impl RpmxConfig {
     }
 }
 
-fn default_config_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        paths.push(PathBuf::from(xdg).join("rpmx/config.toml"));
-    } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        paths.push(PathBuf::from(home).join(".config/rpmx/config.toml"));
+/// Parses `download.max_concurrent_connections` from libzypp `zypp.conf` text cleanly.
+#[must_use]
+pub fn parse_zypp_max_concurrent_connections(raw: &str) -> Option<u32> {
+    let mut found = None;
+    for line in raw.lines() {
+        let no_comment = strip_comment(line).trim();
+        if let Some((k, v)) = no_comment.split_once('=') {
+            if k.trim()
+                .eq_ignore_ascii_case("download.max_concurrent_connections")
+            {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    found = Some(n);
+                }
+            }
+        }
     }
-    paths.push(PathBuf::from("/etc/rpmx/config.toml"));
-    paths
+    found
+}
+
+/// Reads active system-configured `download.max_concurrent_connections` from openSUSE `zypp.conf` paths.
+#[must_use]
+pub fn read_host_zypp_max_concurrent_connections() -> Option<u32> {
+    let mut candidates = vec![
+        PathBuf::from("/usr/etc/zypp/zypp.conf"),
+        PathBuf::from("/etc/zypp/zypp.conf"),
+    ];
+    for dir in ["/usr/etc/zypp/zypp.conf.d", "/etc/zypp/zypp.conf.d"] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            let mut dropins: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "conf"))
+                .collect();
+            dropins.sort();
+            candidates.extend(dropins);
+        }
+    }
+    let mut active = None;
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(val) = parse_zypp_max_concurrent_connections(&raw) {
+                active = Some(val);
+            }
+        }
+    }
+    active
+}
+
+fn user_config_path() -> Option<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("rpmx/config.toml"));
+    }
+    env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".config/rpmx/config.toml"))
+}
+
+fn writable_config_path() -> Result<PathBuf, String> {
+    if let Some(explicit) = env::var_os("RPMX_CONFIG").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(explicit));
+    }
+    if is_effective_root() && env::var_os("PKEXEC_UID").is_some() {
+        return Err(
+            "refusing to write user config.toml while running elevated via pkexec".to_owned(),
+        );
+    }
+    user_config_path().ok_or_else(|| "cannot resolve user config path ($HOME is unset)".to_owned())
+}
+
+fn normalize_dotted_key(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "behavior.offline" => "offline".to_owned(),
+        "sources.flatpak.scope" | "flatpak_scope" => "flatpak.scope".to_owned(),
+        "sources.tarball.scope" => "tarball.scope".to_owned(),
+        "priority" | "enabled" => format!("sources.{lower}"),
+        _ => lower,
+    }
+}
+
+fn split_dotted_key(normalized: &str) -> (&str, &str) {
+    normalized.rsplit_once('.').unwrap_or(("", normalized))
 }
 
 fn normalize_section(raw: &str) -> String {
@@ -247,10 +842,49 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
+fn parse_str_value(raw: &str, toml_mode: bool) -> Result<String, String> {
+    if toml_mode {
+        parse_string_scalar(raw)
+    } else {
+        let trimmed = raw.trim();
+        parse_string_scalar(trimmed).or_else(|_| Ok(trimmed.to_owned()))
+    }
+}
+
+fn parse_bool_value(raw: &str, field: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(format!("invalid boolean for {field}: `{other}`")),
+    }
+}
+
+fn parse_u32_value(raw: &str, field: &str) -> Result<u32, String> {
+    raw.trim()
+        .parse::<u32>()
+        .map_err(|e| format!("invalid integer for {field}: `{raw}` ({e})"))
+}
+
+fn parse_list_value(raw: &str, toml_mode: bool) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') || toml_mode {
+        return parse_string_array(trimmed);
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let tok = part.trim().to_ascii_lowercase();
+        if !tok.is_empty() && seen.insert(tok.clone()) {
+            out.push(tok);
+        }
+    }
+    Ok(out)
+}
+
 fn parse_string_scalar(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return Ok(inner.to_owned());
+        return Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
     }
     if let Some(inner) = trimmed
         .strip_prefix('\'')
@@ -280,4 +914,16 @@ fn parse_string_array(raw: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(items)
+}
+
+fn escape_toml_string(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn format_toml_array(items: &[String]) -> String {
+    let quoted: Vec<String> = items
+        .iter()
+        .map(|s| format!("\"{}\"", escape_toml_string(s)))
+        .collect();
+    format!("[{}]", quoted.join(", "))
 }

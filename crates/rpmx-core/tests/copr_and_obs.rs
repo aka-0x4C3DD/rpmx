@@ -122,6 +122,12 @@ fn copr_lists_and_searches_api() {
             expect_elevate: Some(false),
             output: ok(COPR_LIST_OUT),
         },
+        MockResponse {
+            expect_program: "curl",
+            expect_args_contain: &["-fsSL"],
+            expect_elevate: Some(false),
+            output: ok(r#"{"items":[{"name":"lazygit"}]}"#),
+        },
     ]);
 
     let provider = CoprProvider::new(true, &runner);
@@ -350,4 +356,87 @@ fn obs_manages_zypper_repo_lifecycle() {
             name: "devel_tools".to_owned(),
         })
         .expect("remove obs repo");
+}
+
+#[cfg(feature = "provider-copr")]
+#[test]
+fn copr_normalizes_browser_urls_and_lists_project_packages_in_info() {
+    let pkg_api_json = r#"{
+      "items": [
+        { "name": "lazygit" },
+        { "name": "lazygit-doc" }
+      ]
+    }"#;
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["copr", "list"],
+            expect_elevate: Some(false),
+            output: ok(COPR_LIST_OUT),
+        },
+        MockResponse {
+            expect_program: "curl",
+            expect_args_contain: &["-fsSL"],
+            expect_elevate: Some(false),
+            output: ok(pkg_api_json),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["-y", "copr", "enable", "atim/lazygit"],
+            expect_elevate: Some(true),
+            output: ok(""),
+        },
+    ]);
+
+    let provider = CoprProvider::new(true, &runner);
+    let details = provider
+        .info("https://copr.fedorainfracloud.org/coprs/atim/lazygit/")
+        .expect("info from URL");
+    assert_eq!(details.name, "atim/lazygit");
+    assert!(
+        details
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("lazygit") && d.contains("lazygit-doc")),
+        "expected package list in description: {:?}",
+        details.description
+    );
+
+    let add_op = MutatingOp::SourceAdd {
+        name: "https://copr.fedorainfracloud.org/coprs/atim/lazygit/".to_owned(),
+        uri: None,
+    };
+    let _ = provider.apply(&add_op).expect("normalized copr add");
+    assert_eq!(
+        rpmx_core::source::normalize_copr_spec(
+            "https://copr.fedorainfracloud.org/coprs/g/hyprex/nightly/"
+        )
+        .expect("group link"),
+        "@hyprex/nightly"
+    );
+}
+
+#[cfg(feature = "provider-obs")]
+#[test]
+fn obs_normalizes_web_and_repo_urls_on_sources_add() {
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "zypper",
+        expect_args_contain: &[
+            "--non-interactive",
+            "ar",
+            "--check",
+            "--refresh",
+            "https://download.opensuse.org/repositories/home:/alice:/tools/openSUSE_Tumbleweed/home:alice:tools.repo",
+        ],
+        expect_elevate: Some(true),
+        output: ok(""),
+    }]);
+
+    let obs = ObsProvider::new("openSUSE_Tumbleweed", &runner);
+    let _ = obs
+        .apply(&MutatingOp::SourceAdd {
+            name: "https://build.opensuse.org/project/show/home:alice:tools".to_owned(),
+            uri: None,
+        })
+        .expect("add OBS project from web URL");
 }

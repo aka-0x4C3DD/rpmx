@@ -40,8 +40,11 @@ impl<'r> ZypperAdapter<'r> {
             args: full,
             elevate,
         })?;
-        // zypper exit 100 = updates available / info; 104 = capability not found.
-        if out.exit_code == 0 || out.exit_code == 100 {
+        // zypper exit 100 = updates available / info; 106 = uncached repo skipped when cached solvables returned.
+        if out.exit_code == 0
+            || out.exit_code == 100
+            || (out.exit_code == 106 && out.stdout.contains("<solvable-list>"))
+        {
             return Ok(out.stdout);
         }
         let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
@@ -151,6 +154,21 @@ impl DistroAdapter for ZypperAdapter<'_> {
                 "se".to_owned(),
                 "-s".to_owned(),
                 query.to_owned(),
+            ],
+            false,
+        )?;
+        Ok(parse_zypper_solvables(&stdout))
+    }
+
+    fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        validate_non_flag(target, "provides target")?;
+        let stdout = self.run_zypper(
+            &[
+                "--xmlout".to_owned(),
+                "se".to_owned(),
+                "--provides".to_owned(),
+                "--match-exact".to_owned(),
+                target.to_owned(),
             ],
             false,
         )?;

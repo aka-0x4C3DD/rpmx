@@ -212,38 +212,86 @@ fn validate_obs_mutating_op(
 ) -> Result<Vec<String>, BackendError> {
     match op {
         MutatingOp::SourceAdd { name, uri } => {
-            validate_obs_token(name, "OBS repository alias/project")?;
-            let target_uri = match uri.as_deref() {
-                Some(raw) => {
-                    validate_obs_token(raw, "OBS repository URI")?;
-                    raw.to_owned()
-                }
-                None => derive_obs_repo_url(name, distro_target)?,
-            };
+            let (norm_name, derived_uri) = normalize_obs_add_target(name, uri.as_deref(), distro_target)?;
             let mut args = vec![
                 "ar".to_owned(),
                 "--check".to_owned(),
                 "--refresh".to_owned(),
-                target_uri.clone(),
+                derived_uri.clone(),
             ];
-            if !target_uri.to_ascii_lowercase().ends_with(".repo") {
-                args.push(name.clone());
+            if !derived_uri.to_ascii_lowercase().ends_with(".repo") {
+                args.push(norm_name);
             }
             Ok(args)
         }
         MutatingOp::SourceDisable { name } => {
-            validate_obs_token(name, "OBS repository alias")?;
-            Ok(vec!["mr".to_owned(), "-d".to_owned(), name.clone()])
+            let norm = normalize_obs_alias(name)?;
+            Ok(vec!["mr".to_owned(), "-d".to_owned(), norm])
         }
         MutatingOp::SourceRemove { name } => {
-            validate_obs_token(name, "OBS repository alias")?;
-            Ok(vec!["rr".to_owned(), name.clone()])
+            let norm = normalize_obs_alias(name)?;
+            Ok(vec!["rr".to_owned(), norm])
         }
         _ => Err(BackendError::UnsupportedOp(
             "OBS manages repositories (`rpmx sources add|disable|remove --from obs`); install RPM packages via `native`"
                 .to_owned(),
         )),
     }
+}
+
+fn normalize_obs_alias(raw: &str) -> Result<String, BackendError> {
+    if let Some(project) = parse_obs_web_project(raw) {
+        return Ok(project);
+    }
+    validate_obs_token(raw, "OBS repository alias")?;
+    Ok(raw.to_owned())
+}
+
+fn normalize_obs_add_target(
+    name: &str,
+    uri: Option<&str>,
+    distro_target: &str,
+) -> Result<(String, String), BackendError> {
+    if let Some(raw_uri) = uri {
+        let alias = normalize_obs_alias(name)?;
+        validate_obs_token(raw_uri, "OBS repository URI")?;
+        return Ok((alias, raw_uri.to_owned()));
+    }
+    if let Some(project) = parse_obs_web_project(name) {
+        let repo_url = derive_obs_repo_url(&project, distro_target)?;
+        return Ok((project, repo_url));
+    }
+    if name.starts_with("https://download.opensuse.org/repositories/") {
+        validate_obs_token(name, "OBS repository URL")?;
+        let alias = name
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("obs-repo")
+            .trim_end_matches(".repo")
+            .to_owned();
+        return Ok((alias, name.to_owned()));
+    }
+    validate_obs_token(name, "OBS repository alias/project")?;
+    let repo_url = derive_obs_repo_url(name, distro_target)?;
+    Ok((name.to_owned(), repo_url))
+}
+
+fn parse_obs_web_project(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://build.opensuse.org/project/show/")
+        .or_else(|| trimmed.strip_prefix("https://software.opensuse.org/download.html?project="))?;
+    let project = rest.split(['/', '&', '#']).next()?.trim();
+    if project.is_empty()
+        || project.starts_with('-')
+        || project.contains(char::is_whitespace)
+        || project.contains('\0')
+        || project.contains("..")
+    {
+        return None;
+    }
+    Some(project.to_owned())
 }
 
 fn validate_obs_token(token: &str, label: &str) -> Result<(), BackendError> {

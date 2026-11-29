@@ -64,13 +64,22 @@ impl SourceProvider for CoprProvider<'_> {
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
-        validate_copr_spec(pkg)?;
+        let spec = normalize_copr_spec(pkg)?;
+
         if let Some(local) = self
             .sources_list()?
             .into_iter()
-            .find(|r| r.id.eq_ignore_ascii_case(pkg) || r.name.eq_ignore_ascii_case(pkg))
+            .find(|r| r.id.eq_ignore_ascii_case(&spec) || r.name.eq_ignore_ascii_case(&spec))
         {
+            let api_packages = self.fetch_project_packages(&spec);
+            let pkg_note = (!api_packages.is_empty())
+                .then(|| format!("Packages: {}", api_packages.join(", ")));
             let hub = local.name.split('/').next().map(str::to_owned);
+            let base_desc = format!("Fedora COPR repository ({})", local.name);
+            let description = Some(match pkg_note {
+                Some(pkgs) => format!("{base_desc} — {pkgs}"),
+                None => base_desc,
+            });
             return Ok(PackageDetails {
                 name: local.id,
                 version: if local.enabled {
@@ -81,28 +90,34 @@ impl SourceProvider for CoprProvider<'_> {
                 source: "copr".to_owned(),
                 installed: local.enabled,
                 summary: local.uri,
-                description: Some(format!("Fedora COPR repository ({})", local.name)),
+                description,
                 arch: None,
                 repo: hub,
                 license: None,
             });
         }
 
-        let hits = self.search(pkg)?;
-        if let Some(hit) = hits.into_iter().find(|h| h.name.eq_ignore_ascii_case(pkg)) {
+        let hits = self.search(&spec)?;
+        if let Some(hit) = hits
+            .into_iter()
+            .find(|h| h.name.eq_ignore_ascii_case(&spec))
+        {
+            let api_packages = self.fetch_project_packages(&spec);
+            let pkg_note = (!api_packages.is_empty())
+                .then(|| format!("Packages: {}", api_packages.join(", ")));
             return Ok(PackageDetails {
                 name: hit.name,
                 version: hit.version.unwrap_or_else(|| "available".to_owned()),
                 source: "copr".to_owned(),
                 installed: hit.installed,
                 summary: hit.summary,
-                description: None,
+                description: pkg_note,
                 arch: None,
                 repo: Some("copr.fedorainfracloud.org".to_owned()),
                 license: None,
             });
         }
-        Err(BackendError::NotFound(pkg.to_owned()))
+        Err(BackendError::NotFound(spec))
     }
 
     fn list(&self, _filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
@@ -158,7 +173,7 @@ impl SourceProvider for CoprProvider<'_> {
             "-y".to_owned(),
             "copr".to_owned(),
             subcmd.to_owned(),
-            name.to_owned(),
+            name.clone(),
         ];
         let _ = run_checked(self.runner, self.dnf_program(), &args, true)?;
         let (_action, _base, changes) = op_action_and_changes(op, "copr");
@@ -177,19 +192,102 @@ impl SourceProvider for CoprProvider<'_> {
     }
 }
 
-fn validate_copr_mutating_op(op: &MutatingOp) -> Result<&str, BackendError> {
+impl CoprProvider<'_> {
+    fn fetch_project_packages(&self, spec: &str) -> Vec<String> {
+        let parts: Vec<&str> = spec.split('/').collect();
+        let (owner, project) = match parts.as_slice() {
+            [o, p] => (*o, *p),
+            [_hub, o, p] => (*o, *p),
+            _ => return Vec::new(),
+        };
+        let base = env::var("RPMX_COPR_API")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_COPR_API.to_owned());
+        let url = format!(
+            "{}/package/list?ownername={}&projectname={}",
+            base.trim_end_matches('/'),
+            encode_query_component(owner),
+            encode_query_component(project)
+        );
+        let Ok(out) = run_checked(self.runner, "curl", &["-fsSL".to_owned(), url], false) else {
+            return Vec::new();
+        };
+        parse_copr_packages_json(&out.stdout)
+    }
+}
+
+fn parse_copr_packages_json(raw: &str) -> Vec<String> {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(items) = parsed.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| item.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+fn validate_copr_mutating_op(op: &MutatingOp) -> Result<String, BackendError> {
     match op {
         MutatingOp::SourceAdd { name, .. }
         | MutatingOp::SourceDisable { name }
-        | MutatingOp::SourceRemove { name } => {
-            validate_copr_spec(name)?;
-            Ok(name.as_str())
-        }
+        | MutatingOp::SourceRemove { name } => normalize_copr_spec(name),
         _ => Err(BackendError::UnsupportedOp(
             "COPR manages repositories (`rpmx sources add|disable|remove --from copr`); manage RPM packages via `native`"
                 .to_owned(),
         )),
     }
+}
+
+/// Normalizes shorthand (`owner/project`, `hub/owner/project`) or browser COPR links
+/// into canonical `dnf copr` spec strings.
+///
+/// # Errors
+/// Returns [`BackendError::UnsupportedOp`] if the input is malformed, uses non-HTTPS URLs, or traverses paths.
+pub fn normalize_copr_spec(spec: &str) -> Result<String, BackendError> {
+    let trimmed = spec.trim();
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let clean = rest.split(['?', '#']).next().unwrap_or(rest);
+        let (hub, tail) = clean.split_once('/').ok_or_else(|| {
+            BackendError::UnsupportedOp(format!("invalid COPR browser URL `{spec}`"))
+        })?;
+        let copr_path = tail.strip_prefix("coprs/").ok_or_else(|| {
+            BackendError::UnsupportedOp(format!(
+                "invalid COPR browser URL `{spec}` (expected `/coprs/<owner>/<project>`)"
+            ))
+        })?;
+        let segs: Vec<&str> = copr_path
+            .trim_end_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (owner, project) = if segs.len() >= 3 && segs[0] == "g" {
+            (format!("@{}", segs[1]), segs[2].to_owned())
+        } else if segs.len() >= 2 && segs[0] != "g" {
+            (segs[0].to_owned(), segs[1].to_owned())
+        } else {
+            return Err(BackendError::UnsupportedOp(format!(
+                "invalid COPR browser URL `{spec}`"
+            )));
+        };
+        let normalized = if hub.eq_ignore_ascii_case("copr.fedorainfracloud.org") {
+            format!("{owner}/{project}")
+        } else {
+            format!("{hub}/{owner}/{project}")
+        };
+        validate_copr_spec(&normalized)?;
+        return Ok(normalized);
+    }
+    if trimmed.starts_with("http://") {
+        return Err(BackendError::UnsupportedOp(format!(
+            "insecure HTTP COPR URL rejected `{spec}` (use HTTPS or `owner/project`)"
+        )));
+    }
+    validate_copr_spec(trimmed)?;
+    Ok(trimmed.to_owned())
 }
 
 fn validate_copr_spec(spec: &str) -> Result<(), BackendError> {

@@ -14,6 +14,8 @@ use crate::adapter::{
     PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
     validate_non_flag, validate_op, validate_query,
 };
+use crate::config::DownloadAccelerator;
+use crate::distro::is_binary_available;
 use crate::events::unix_now_secs;
 use crate::source::SourceProvider;
 use crate::state::{
@@ -72,6 +74,8 @@ pub struct TarballProvider<'r> {
     scope: StateScope,
     paths: TarballPaths,
     expected_sha256: Option<String>,
+    accelerator: DownloadAccelerator,
+    parallel_downloads: u8,
     runner: &'r dyn CommandRunner,
 }
 
@@ -86,6 +90,8 @@ impl<'r> TarballProvider<'r> {
             scope,
             paths: resolve_tarball_paths(scope),
             expected_sha256,
+            accelerator: DownloadAccelerator::Auto,
+            parallel_downloads: 5,
             runner,
         }
     }
@@ -101,8 +107,28 @@ impl<'r> TarballProvider<'r> {
             scope,
             paths,
             expected_sha256,
+            accelerator: DownloadAccelerator::Auto,
+            parallel_downloads: 5,
             runner,
         }
+    }
+
+    /// Configures optional archive download backend (`auto`, `curl`, `aria2c`) and connection count.
+    #[must_use]
+    pub const fn with_accelerator(
+        mut self,
+        accelerator: DownloadAccelerator,
+        parallel_downloads: u8,
+    ) -> Self {
+        self.accelerator = accelerator;
+        self.parallel_downloads = if parallel_downloads == 0 {
+            1
+        } else if parallel_downloads > 16 {
+            16
+        } else {
+            parallel_downloads
+        };
+        self
     }
 
     fn state_store(&self) -> StateStore {
@@ -350,17 +376,42 @@ impl TarballProvider<'_> {
             .filter(|s| !s.is_empty())
             .unwrap_or("archive.tar.gz");
         let dl_path = guard.path.join(filename);
-        let _ = run_checked(
-            self.runner,
-            "curl",
-            &[
-                "-fsSL".to_owned(),
-                "-o".to_owned(),
-                dl_path.to_string_lossy().into_owned(),
-                target.to_owned(),
-            ],
-            false,
-        )?;
+        let use_aria2 = match self.accelerator {
+            DownloadAccelerator::Aria2c => true,
+            DownloadAccelerator::Curl => false,
+            DownloadAccelerator::Auto => is_binary_available("aria2c"),
+        };
+        if use_aria2 {
+            let max_conn = format!(
+                "--max-connection-per-server={}",
+                self.parallel_downloads.clamp(1, 16)
+            );
+            let _ = run_checked(
+                self.runner,
+                "aria2c",
+                &[
+                    max_conn,
+                    "-d".to_owned(),
+                    guard.path.to_string_lossy().into_owned(),
+                    "-o".to_owned(),
+                    filename.to_owned(),
+                    target.to_owned(),
+                ],
+                false,
+            )?;
+        } else {
+            let _ = run_checked(
+                self.runner,
+                "curl",
+                &[
+                    "-fsSL".to_owned(),
+                    "-o".to_owned(),
+                    dl_path.to_string_lossy().into_owned(),
+                    target.to_owned(),
+                ],
+                false,
+            )?;
+        }
         Ok((Some(guard), dl_path))
     }
 

@@ -13,13 +13,31 @@ use crate::distro::PackageManager;
 /// Adapter for Fedora `dnf` (dnf4) and `dnf5`.
 pub struct DnfAdapter<'r> {
     use_dnf5: bool,
+    max_parallel_downloads: Option<u8>,
     runner: &'r dyn CommandRunner,
 }
 
 impl<'r> DnfAdapter<'r> {
     #[must_use]
     pub const fn new(use_dnf5: bool, runner: &'r dyn CommandRunner) -> Self {
-        Self { use_dnf5, runner }
+        Self {
+            use_dnf5,
+            max_parallel_downloads: None,
+            runner,
+        }
+    }
+
+    /// Configures Fedora `--setopt=max_parallel_downloads=<N>` (`1..=20`) for downloads.
+    #[must_use]
+    pub const fn with_parallel_downloads(mut self, n: u8) -> Self {
+        self.max_parallel_downloads = Some(if n == 0 {
+            1
+        } else if n > 20 {
+            20
+        } else {
+            n
+        });
+        self
     }
 
     const fn program(&self) -> &'static str {
@@ -32,6 +50,15 @@ impl<'r> DnfAdapter<'r> {
         dry_run: bool,
     ) -> Result<Vec<String>, BackendError> {
         let confirm_flag = if dry_run { "--assumeno" } else { "-y" };
+        let mut prefix_opts = Vec::new();
+        if let Some(parallel) = self.max_parallel_downloads.filter(|n| *n > 0) {
+            if matches!(
+                op,
+                MutatingOp::Install { .. } | MutatingOp::Update { .. } | MutatingOp::Upgrade
+            ) {
+                prefix_opts.push(format!("--setopt=max_parallel_downloads={parallel}"));
+            }
+        }
         let args = match op {
             MutatingOp::Install { target } => vec!["install", confirm_flag, target.as_str()],
             MutatingOp::Remove { pkg } => vec!["remove", confirm_flag, pkg.as_str()],
@@ -107,7 +134,8 @@ impl<'r> DnfAdapter<'r> {
                 ]);
             }
         };
-        Ok(args.into_iter().map(str::to_owned).collect())
+        prefix_opts.extend(args.into_iter().map(str::to_owned));
+        Ok(prefix_opts)
     }
 }
 
@@ -129,6 +157,13 @@ impl DistroAdapter for DnfAdapter<'_> {
         let args = vec!["search".to_owned(), "-q".to_owned(), query.to_owned()];
         let out = run_checked(self.runner, self.program(), &args, false)?;
         Ok(parse_dnf_search(&out.stdout))
+    }
+
+    fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        validate_non_flag(target, "provides target")?;
+        let args = vec!["provides".to_owned(), "-q".to_owned(), target.to_owned()];
+        let out = run_checked(self.runner, self.program(), &args, false)?;
+        Ok(parse_dnf_provides(&out.stdout))
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
@@ -277,6 +312,49 @@ fn parse_dnf_search(stdout: &str) -> Vec<PackageSummary> {
         }
     }
     results
+}
+
+fn parse_dnf_provides(stdout: &str) -> Vec<PackageSummary> {
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_line in stdout.lines() {
+        if raw_line.starts_with(' ') || raw_line.trim().is_empty() {
+            continue;
+        }
+        let Some((lhs, summary)) = raw_line.split_once(" : ") else {
+            continue;
+        };
+        let key = lhs.trim();
+        if matches!(
+            key.to_ascii_lowercase().as_str(),
+            "repo" | "matched from" | "filename" | "provide" | "other"
+        ) {
+            continue;
+        }
+        let without_arch = strip_rpm_arch(key);
+        let (name, version) = split_rpm_nvra(&without_arch);
+        if seen.insert((name.clone(), version.clone())) {
+            results.push(PackageSummary {
+                name,
+                version,
+                source: "native".to_owned(),
+                installed: false,
+                summary: Some(summary.trim().to_owned()),
+            });
+        }
+    }
+    results
+}
+
+fn split_rpm_nvra(nevra: &str) -> (String, Option<String>) {
+    if let Some((nv, rel)) = nevra.rsplit_once('-') {
+        if let Some((name, ver)) = nv.rsplit_once('-') {
+            if ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return (name.to_owned(), Some(format!("{ver}-{rel}")));
+            }
+        }
+    }
+    (nevra.to_owned(), None)
 }
 
 fn parse_dnf_info(stdout: &str) -> Option<PackageDetails> {

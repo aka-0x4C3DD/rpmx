@@ -89,6 +89,10 @@ impl DistroAdapter for TransactionalUpdateAdapter<'_> {
         self.zypper.search(query)
     }
 
+    fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        self.zypper.search_provides(target)
+    }
+
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         self.zypper.info(pkg)
     }

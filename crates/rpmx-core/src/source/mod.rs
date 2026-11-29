@@ -14,7 +14,7 @@ mod tarball;
 #[cfg(feature = "provider-appimage")]
 pub use appimage::{AppImagePaths, AppImageProvider};
 #[cfg(feature = "provider-copr")]
-pub use copr::CoprProvider;
+pub use copr::{CoprProvider, normalize_copr_spec};
 #[cfg(feature = "provider-flatpak")]
 pub use flatpak::FlatpakProvider;
 #[cfg(feature = "provider-obs")]
@@ -40,6 +40,17 @@ pub trait SourceProvider {
     /// # Errors
     /// Returns [`BackendError`] when the underlying source fails.
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError>;
+
+    /// Searches packages providing a given file path or capability (`--provides`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError::UnsupportedOp`] for providers that do not index file provides.
+    fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        Err(BackendError::UnsupportedOp(format!(
+            "source `{}` does not support `--provides` file search for `{target}`",
+            self.id()
+        )))
+    }
 
     /// Inspects metadata for a package or app identifier.
     ///
@@ -92,6 +103,10 @@ impl SourceProvider for NativeSourceProvider<'_> {
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         self.0.search(query)
+    }
+
+    fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        self.0.search_provides(target)
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {

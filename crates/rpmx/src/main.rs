@@ -2,24 +2,26 @@
 
 #[cfg(feature = "provider-tarball")]
 use std::env;
-#[cfg(feature = "provider-tarball")]
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
-#[cfg(feature = "provider-tarball")]
 use std::path::PathBuf;
 use std::process::ExitCode as ProcessExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, Subcommand, ValueEnum};
-#[cfg(feature = "provider-tarball")]
-use rpmx_core::adapter::CommandRequest;
 use rpmx_core::adapter::{
-    BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp, PackageDetails,
-    SystemRunner, adapter_for, is_effective_root, validate_non_flag,
+    BackendError, HistoryRecord, ListFilter, MutatingOp, PackageDetails, PackageSummary,
+    ProgressSink, SystemRunner, adapter_for_config, is_effective_root, validate_non_flag,
 };
+#[cfg(feature = "provider-tarball")]
+use rpmx_core::adapter::{CommandRequest, CommandRunner};
 #[cfg(feature = "provider-flatpak")]
 use rpmx_core::config::FlatpakScope;
-use rpmx_core::config::RpmxConfig;
+#[cfg(feature = "provider-tarball")]
+use rpmx_core::config::ScopeSetting;
+use rpmx_core::config::{RpmxConfig, read_host_zypp_max_concurrent_connections};
 #[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
 use rpmx_core::distro::DistroFamily;
 #[cfg(feature = "provider-copr")]
@@ -94,8 +96,12 @@ impl Cli {
     }
 
     #[cfg(feature = "provider-tarball")]
-    const fn tarball_scope(&self) -> StateScope {
+    const fn tarball_scope(&self, config: &RpmxConfig) -> StateScope {
         if self.system {
+            StateScope::System
+        } else if self.user {
+            StateScope::User
+        } else if matches!(config.tarball_scope_setting, ScopeSetting::System) {
             StateScope::System
         } else {
             StateScope::User
@@ -132,11 +138,14 @@ enum Command {
     },
     /// Search enabled sources for packages.
     Search {
-        /// Search query.
+        /// Search query (or file path / capability when `--provides` is set).
         query: String,
         /// Limit search to a specific source.
         #[arg(long)]
         from: Option<String>,
+        /// Search package file lists and provided capabilities.
+        #[arg(long, visible_alias = "file")]
+        provides: bool,
     },
     /// Install a package, `.rpm`, `.flatpak`, `.AppImage`, or prebuilt tarball.
     Install {
@@ -171,6 +180,11 @@ enum Command {
     Sources {
         #[command(subcommand)]
         action: SourcesAction,
+    },
+    /// Read, update, reset, export, or import `rpmx` configuration.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
     },
     /// Show merged system and user transaction history.
     History,
@@ -213,6 +227,22 @@ enum SourcesAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// List all configuration keys and current values.
+    List,
+    /// Read one configuration value by dotted key.
+    Get { key: String },
+    /// Set one configuration key and persist `config.toml`.
+    Set { key: String, value: String },
+    /// Reset one key (or the full config) to built-in defaults.
+    Reset { key: Option<String> },
+    /// Export current `config.toml` to a file (or print TOML to stdout).
+    Export { path: Option<PathBuf> },
+    /// Import a TOML profile and validate/save it to the active config path.
+    Import { path: PathBuf },
+}
+
 impl Command {
     const fn name(&self) -> &'static str {
         match self {
@@ -225,6 +255,7 @@ impl Command {
             Self::Update { .. } => "update",
             Self::Upgrade => "upgrade",
             Self::Sources { .. } => "sources",
+            Self::Config { .. } => "config",
             Self::History => "history",
             Self::Rollback { .. } => "rollback",
         }
@@ -237,7 +268,8 @@ struct ProviderEntry<'a> {
 }
 
 fn write_stdout_line(line: &str) -> bool {
-    match writeln!(io::stdout(), "{line}") {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{line}").and_then(|()| out.flush()) {
         Ok(()) => true,
         Err(err) if err.kind() == ErrorKind::BrokenPipe => false,
         Err(err) => {
@@ -257,6 +289,14 @@ fn emit_event(format: OutputFormat, event: Event) -> bool {
         }
         OutputFormat::Text => match event {
             Event::Item { kind, data } => print_text_item(&kind, &data),
+            Event::Progress {
+                stage,
+                message,
+                percent,
+            } => percent.map_or_else(
+                || write_stdout_line(&format!("[{stage}] {message}")),
+                |pct| write_stdout_line(&format!("[{stage} {pct:.0}%] {message}")),
+            ),
             Event::ConfirmRequired { summary, .. } => {
                 write_stdout_line(&format!("Confirmation required: {summary}"))
                     && write_stdout_line("Re-run with --yes to apply.")
@@ -305,8 +345,26 @@ fn print_text_item(kind: &str, data: &serde_json::Value) -> bool {
         "package-info" => {
             serde_json::to_string_pretty(data).map_or(true, |pretty| write_stdout_line(&pretty))
         }
+        "config-entry" => {
+            let key = data["key"].as_str().unwrap_or("");
+            let value = data["value"].as_str().unwrap_or("");
+            write_stdout_line(&format!("{key} = {value}"))
+        }
         _ => true,
     }
+}
+
+#[derive(Serialize)]
+struct ConfigEntry {
+    key: String,
+    value: String,
+    #[serde(skip_serializing_if = "is_false")]
+    read_only: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn emit_items<T: Serialize>(output: OutputFormat, kind: &str, items: &[T]) -> Result<(), ExitCode> {
@@ -451,7 +509,9 @@ fn build_registry<'a>(
 
     #[cfg(feature = "provider-flatpak")]
     {
-        let flatpak_scope = cli.scope_override().unwrap_or(config.flatpak_scope);
+        let flatpak_scope = cli
+            .scope_override()
+            .unwrap_or(config.effective_flatpak_scope());
         entries.push(ProviderEntry {
             provider: Box::new(FlatpakProvider::new(flatpak_scope, runner)),
             auto_usable: is_binary_available("flatpak"),
@@ -485,11 +545,10 @@ fn build_registry<'a>(
 
     #[cfg(feature = "provider-tarball")]
     entries.push(ProviderEntry {
-        provider: Box::new(TarballProvider::from_env(
-            cli.tarball_scope(),
-            sha256.map(str::to_owned),
-            runner,
-        )),
+        provider: Box::new(
+            TarballProvider::from_env(cli.tarball_scope(config), sha256.map(str::to_owned), runner)
+                .with_accelerator(config.downloads.accelerator, config.downloads.parallel),
+        ),
         auto_usable: true,
     });
 
@@ -541,23 +600,7 @@ fn select_providers<'a>(
 }
 
 #[cfg(feature = "provider-tarball")]
-fn elevate_self_single_pkexec(cli: &Cli, op: &MutatingOp, runner: &dyn CommandRunner) -> ExitCode {
-    let mock_or_override = env::var_os("MOCK_BACKEND").is_some_and(|v| !v.is_empty())
-        || env::var_os("RPMX_PKEXEC").is_some_and(|v| !v.is_empty());
-    let exe = if !mock_or_override && Path::new("/usr/bin/rpmx").is_file() {
-        PathBuf::from("/usr/bin/rpmx")
-    } else {
-        match env::current_exe() {
-            Ok(p) => p,
-            Err(e) => {
-                return fail_backend(
-                    cli.output,
-                    &BackendError::Io(format!("failed locating rpmx binary for elevation: {e}")),
-                );
-            }
-        }
-    };
-
+fn build_elevated_worker_args(cli: &Cli, op: &MutatingOp) -> Result<Vec<String>, ExitCode> {
     let mut args = vec![
         "--elevated-worker".to_owned(),
         "--output".to_owned(),
@@ -606,17 +649,51 @@ fn elevate_self_single_pkexec(cli: &Cli, op: &MutatingOp, runner: &dyn CommandRu
             ]);
         }
         _ => {
-            return emit_failure(
+            return Err(emit_failure(
                 cli.output,
                 ExitCode::CliUsage,
                 "invalid_elevation_op",
                 "Only tarball install and remove operations support self-elevation.",
                 None,
-            );
+            ));
         }
     }
+    Ok(args)
+}
 
-    match runner.run(&CommandRequest {
+#[cfg(feature = "provider-tarball")]
+fn elevate_self_single_pkexec(cli: &Cli, op: &MutatingOp, runner: &SystemRunner) -> ExitCode {
+    let mock_or_override = env::var_os("MOCK_BACKEND").is_some_and(|v| !v.is_empty())
+        || env::var_os("RPMX_PKEXEC").is_some_and(|v| !v.is_empty());
+    let exe = if !mock_or_override && Path::new("/usr/bin/rpmx").is_file() {
+        PathBuf::from("/usr/bin/rpmx")
+    } else {
+        match env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                return fail_backend(
+                    cli.output,
+                    &BackendError::Io(format!("failed locating rpmx binary for elevation: {e}")),
+                );
+            }
+        }
+    };
+
+    let args = match build_elevated_worker_args(cli, op) {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
+
+    let streamed_v1 = Arc::new(AtomicBool::new(false));
+    let streamed_ref = Arc::clone(&streamed_v1);
+    let mut child_runner = runner.clone();
+    child_runner.progress_sink = None;
+    child_runner.raw_v1_sink = Some(Arc::new(move |line: &str| {
+        streamed_ref.store(true, Ordering::Relaxed);
+        write_stdout_line(line)
+    }));
+
+    match child_runner.run(&CommandRequest {
         program: exe.to_string_lossy().into_owned(),
         args,
         elevate: true,
@@ -630,7 +707,10 @@ fn elevate_self_single_pkexec(cli: &Cli, op: &MutatingOp, runner: &dyn CommandRu
             if !out.stderr.trim().is_empty() {
                 eprint!("{}", out.stderr);
             }
-            if out.exit_code != 0 && out.stdout.trim().is_empty() {
+            if out.exit_code != 0
+                && !streamed_v1.load(Ordering::Relaxed)
+                && out.stdout.trim().is_empty()
+            {
                 return fail_backend(
                     cli.output,
                     &BackendError::CommandFailed {
@@ -647,11 +727,7 @@ fn elevate_self_single_pkexec(cli: &Cli, op: &MutatingOp, runner: &dyn CommandRu
 }
 
 #[cfg(not(feature = "provider-tarball"))]
-fn elevate_self_single_pkexec(
-    cli: &Cli,
-    _op: &MutatingOp,
-    _runner: &dyn CommandRunner,
-) -> ExitCode {
+fn elevate_self_single_pkexec(cli: &Cli, _op: &MutatingOp, _runner: &SystemRunner) -> ExitCode {
     emit_failure(
         cli.output,
         ExitCode::CliUsage,
@@ -676,13 +752,38 @@ const fn exit_code_from_i32(code: i32) -> ExitCode {
     }
 }
 
+struct DispatchCtx<'a> {
+    cli: &'a Cli,
+    info: &'a DistroInfo,
+    config: &'a RpmxConfig,
+    ordered: &'a [&'a dyn SourceProvider],
+    registry: &'a [ProviderEntry<'a>],
+    runner: &'a SystemRunner,
+    stream_progress: &'a AtomicBool,
+}
+
+fn make_progress_sink(output: OutputFormat, gate: Arc<AtomicBool>) -> ProgressSink {
+    Arc::new(move |stage: &str, message: &str, percent: Option<f32>| {
+        if gate.load(Ordering::Relaxed) {
+            let _ = emit_event(
+                output,
+                Event::Progress {
+                    stage: stage.to_owned(),
+                    message: message.to_owned(),
+                    percent,
+                },
+            );
+        }
+    })
+}
+
 fn run_mutating(
-    cli: &Cli,
+    ctx: &DispatchCtx<'_>,
     provider: &dyn SourceProvider,
     op: &MutatingOp,
     action_label: &str,
-    runner: &dyn CommandRunner,
 ) -> ExitCode {
+    let cli = ctx.cli;
     if cli.dry_run {
         return match provider.plan(op) {
             Ok(outcome) => emit_done(
@@ -724,10 +825,14 @@ fn run_mutating(
     }
 
     if provider.id() == "tarball" && provider.requires_elevation_for(op) && !is_effective_root() {
-        return elevate_self_single_pkexec(cli, op, runner);
+        return elevate_self_single_pkexec(cli, op, ctx.runner);
     }
 
-    match provider.apply(op) {
+    ctx.stream_progress.store(true, Ordering::SeqCst);
+    let result = provider.apply(op);
+    ctx.stream_progress.store(false, Ordering::SeqCst);
+
+    match result {
         Ok(outcome) => emit_done(
             cli.output,
             ExitCode::Ok,
@@ -739,23 +844,20 @@ fn run_mutating(
     }
 }
 
-fn collect_from_providers<T, F>(
-    providers: &[&dyn SourceProvider],
-    mut fetch: F,
-) -> Result<Vec<T>, BackendError>
+fn merge_provider_results<T, I>(provider_count: usize, results: I) -> Result<Vec<T>, BackendError>
 where
-    F: FnMut(&dyn SourceProvider) -> Result<Vec<T>, BackendError>,
+    I: IntoIterator<Item = Result<Vec<T>, BackendError>>,
 {
     let mut all = Vec::new();
     let mut any_ok = false;
     let mut first_err = None;
-    for provider in providers {
-        match fetch(*provider) {
+    for res in results {
+        match res {
             Ok(items) => {
                 any_ok = true;
                 all.extend(items);
             }
-            Err(BackendError::UnsupportedOp(_)) if providers.len() > 1 => {}
+            Err(BackendError::UnsupportedOp(_)) if provider_count > 1 => {}
             Err(err) if first_err.is_none() => first_err = Some(err),
             Err(_) => {}
         }
@@ -767,6 +869,63 @@ where
         Some(err) => Err(err),
         None => Ok(all),
     }
+}
+
+fn collect_from_providers<T, F>(
+    providers: &[&dyn SourceProvider],
+    mut fetch: F,
+) -> Result<Vec<T>, BackendError>
+where
+    F: FnMut(&dyn SourceProvider) -> Result<Vec<T>, BackendError>,
+{
+    let count = providers.len();
+    merge_provider_results(count, providers.iter().map(|p| fetch(*p)))
+}
+
+fn concurrent_search(
+    ctx: &DispatchCtx<'_>,
+    providers: &[&dyn SourceProvider],
+    query: &str,
+) -> Result<Vec<PackageSummary>, BackendError> {
+    let chunk_size = usize::from(ctx.config.downloads.parallel).max(1);
+    if chunk_size <= 1 || providers.len() <= 1 {
+        return collect_from_providers(providers, |p| p.search(query));
+    }
+
+    let (info, config, cli, runner) = (ctx.info, ctx.config, ctx.cli, ctx.runner);
+    let provider_ids: Vec<&'static str> = providers.iter().map(|p| p.id()).collect();
+    let count = provider_ids.len();
+    let mut chunk_results = Vec::with_capacity(count);
+
+    for chunk in provider_ids.chunks(chunk_size) {
+        let batch: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|&id| {
+                    scope.spawn(move || {
+                        let adapter =
+                            adapter_for_config(info, Some(config.downloads.parallel), runner);
+                        let registry =
+                            build_registry(info, adapter.as_ref(), config, cli, None, runner);
+                        registry.iter().find(|e| e.provider.id() == id).map_or_else(
+                            || Err(BackendError::NotFound(id.to_owned())),
+                            |e| e.provider.search(query),
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(BackendError::Io("search worker panicked".into())))
+                })
+                .collect()
+        });
+        chunk_results.extend(batch);
+    }
+
+    merge_provider_results(count, chunk_results)
 }
 
 fn find_first_info(
@@ -883,15 +1042,12 @@ fn emit_query_result<T: Serialize>(
 }
 
 fn run_routed_mutation(
-    cli: &Cli,
-    ordered: &[&dyn SourceProvider],
-    registry: &[ProviderEntry<'_>],
+    ctx: &DispatchCtx<'_>,
     from: Option<&str>,
     op: &MutatingOp,
     action: &str,
-    runner: &dyn CommandRunner,
 ) -> ExitCode {
-    let targets = match select_providers(cli.output, from, ordered, registry) {
+    let targets = match select_providers(ctx.cli.output, from, ctx.ordered, ctx.registry) {
         Ok(t) => t,
         Err(code) => return code,
     };
@@ -902,11 +1058,11 @@ fn run_routed_mutation(
     };
     if let Command::Install {
         sha256: Some(_), ..
-    } = &cli.command
+    } = &ctx.cli.command
     {
         if provider.id() != "tarball" {
             return fail_backend(
-                cli.output,
+                ctx.cli.output,
                 &BackendError::UnsupportedOp(format!(
                     "--sha256 checksum verification applies to tarball installs (resolved `{}`)",
                     provider.id()
@@ -914,21 +1070,15 @@ fn run_routed_mutation(
             );
         }
     }
-    run_mutating(cli, provider, op, action, runner)
+    run_mutating(ctx, provider, op, action)
 }
 
-fn dispatch_sources(
-    cli: &Cli,
-    action: &SourcesAction,
-    ordered: &[&dyn SourceProvider],
-    registry: &[ProviderEntry<'_>],
-    runner: &dyn CommandRunner,
-) -> ExitCode {
+fn dispatch_sources(ctx: &DispatchCtx<'_>, action: &SourcesAction) -> ExitCode {
     match action {
         SourcesAction::List { from } => {
-            match select_providers(cli.output, from.as_deref(), ordered, registry) {
+            match select_providers(ctx.cli.output, from.as_deref(), ctx.ordered, ctx.registry) {
                 Ok(targets) => emit_query_result(
-                    cli.output,
+                    ctx.cli.output,
                     "source",
                     collect_from_providers(&targets, |p| p.sources_list()),
                     "source(s)",
@@ -939,40 +1089,31 @@ fn dispatch_sources(
         SourcesAction::Add { name, uri, from } => {
             let src = from.as_deref().unwrap_or("native");
             run_routed_mutation(
-                cli,
-                ordered,
-                registry,
+                ctx,
                 Some(src),
                 &MutatingOp::SourceAdd {
                     name: name.clone(),
                     uri: uri.clone(),
                 },
                 "sources-add",
-                runner,
             )
         }
         SourcesAction::Disable { name, from } => {
             let src = from.as_deref().unwrap_or("native");
             run_routed_mutation(
-                cli,
-                ordered,
-                registry,
+                ctx,
                 Some(src),
                 &MutatingOp::SourceDisable { name: name.clone() },
                 "sources-disable",
-                runner,
             )
         }
         SourcesAction::Remove { name, from } => {
             let src = from.as_deref().unwrap_or("native");
             run_routed_mutation(
-                cli,
-                ordered,
-                registry,
+                ctx,
                 Some(src),
                 &MutatingOp::SourceRemove { name: name.clone() },
                 "sources-remove",
-                runner,
             )
         }
     }
@@ -995,13 +1136,9 @@ fn collect_merged_history(
     Ok(records)
 }
 
-fn dispatch_provider_command(
-    cli: &Cli,
-    ordered: &[&dyn SourceProvider],
-    registry: &[ProviderEntry<'_>],
-    runner: &dyn CommandRunner,
-) -> ExitCode {
-    let native = registry[0].provider.as_ref();
+fn dispatch_provider_command(ctx: &DispatchCtx<'_>) -> ExitCode {
+    let cli = ctx.cli;
+    let native = ctx.registry[0].provider.as_ref();
     match &cli.command {
         Command::Detect => unreachable!("handled prior to adapter dispatch"),
         Command::List { updates, .. } => {
@@ -1013,15 +1150,16 @@ fn dispatch_provider_command(
             emit_query_result(
                 cli.output,
                 "package",
-                collect_from_providers(ordered, |p| p.list(filter)),
+                collect_from_providers(ctx.ordered, |p| p.list(filter)),
                 "package(s)",
             )
         }
         Command::Info { pkg, from } => {
-            let targets = match select_providers(cli.output, from.as_deref(), ordered, registry) {
-                Ok(t) => t,
-                Err(code) => return code,
-            };
+            let targets =
+                match select_providers(cli.output, from.as_deref(), ctx.ordered, ctx.registry) {
+                    Ok(t) => t,
+                    Err(code) => return code,
+                };
             match find_first_info(&targets, pkg) {
                 Ok(details) => {
                     if let Err(code) = emit_items(cli.output, "package-info", &[details]) {
@@ -1032,63 +1170,59 @@ fn dispatch_provider_command(
                 Err(err) => fail_backend(cli.output, &err),
             }
         }
-        Command::Search { query, from } => {
-            let targets = match select_providers(cli.output, from.as_deref(), ordered, registry) {
-                Ok(t) => t,
-                Err(code) => return code,
+        Command::Search {
+            query,
+            from,
+            provides,
+        } => {
+            let targets =
+                match select_providers(cli.output, from.as_deref(), ctx.ordered, ctx.registry) {
+                    Ok(t) => t,
+                    Err(code) => return code,
+                };
+            let result = if *provides {
+                collect_from_providers(&targets, |p| p.search_provides(query))
+            } else {
+                concurrent_search(ctx, &targets, query)
             };
-            emit_query_result(
-                cli.output,
-                "package",
-                collect_from_providers(&targets, |p| p.search(query)),
-                "result(s)",
-            )
+            emit_query_result(cli.output, "package", result, "result(s)")
         }
         Command::Install { target, from, .. } => run_routed_mutation(
-            cli,
-            ordered,
-            registry,
+            ctx,
             from.as_deref(),
             &MutatingOp::Install {
                 target: target.clone(),
             },
             "install",
-            runner,
         ),
         Command::Remove { pkg, from } => run_routed_mutation(
-            cli,
-            ordered,
-            registry,
+            ctx,
             from.as_deref(),
             &MutatingOp::Remove { pkg: pkg.clone() },
             "remove",
-            runner,
         ),
         Command::Update { pkg, from } => run_routed_mutation(
-            cli,
-            ordered,
-            registry,
+            ctx,
             from.as_deref(),
             &MutatingOp::Update { pkg: pkg.clone() },
             "update",
-            runner,
         ),
-        Command::Upgrade => run_mutating(cli, native, &MutatingOp::Upgrade, "upgrade", runner),
-        Command::Sources { action } => dispatch_sources(cli, action, ordered, registry, runner),
+        Command::Upgrade => run_mutating(ctx, native, &MutatingOp::Upgrade, "upgrade"),
+        Command::Sources { action } => dispatch_sources(ctx, action),
+        Command::Config { .. } => unreachable!("handled prior to host detection"),
         Command::History => emit_query_result(
             cli.output,
             "history-entry",
-            collect_merged_history(ordered),
+            collect_merged_history(ctx.ordered),
             "history entry/entries",
         ),
         Command::Rollback { tx_id } => run_mutating(
-            cli,
+            ctx,
             native,
             &MutatingOp::Rollback {
                 tx_id: tx_id.clone(),
             },
             "rollback",
-            runner,
         ),
     }
 }
@@ -1179,13 +1313,17 @@ fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), E
 }
 
 #[cfg(feature = "provider-tarball")]
-fn run_elevated_worker(cli: &Cli) -> ExitCode {
+fn run_elevated_worker(cli: &Cli, cancel_flag: Arc<AtomicBool>) -> ExitCode {
     let (op, sha256) = match validate_elevated_worker(cli) {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
+    let gate = Arc::new(AtomicBool::new(true));
     let runner = SystemRunner {
         verbose: cli.verbose,
+        cancel_flag: Some(cancel_flag),
+        progress_sink: Some(make_progress_sink(cli.output, gate)),
+        raw_v1_sink: None,
     };
     let provider = TarballProvider::from_env(StateScope::System, sha256, &runner);
     match provider.apply(&op) {
@@ -1201,7 +1339,7 @@ fn run_elevated_worker(cli: &Cli) -> ExitCode {
 }
 
 #[cfg(not(feature = "provider-tarball"))]
-fn run_elevated_worker(cli: &Cli) -> ExitCode {
+fn run_elevated_worker(cli: &Cli, _cancel_flag: Arc<AtomicBool>) -> ExitCode {
     if let Err(code) = validate_elevated_worker(cli) {
         return code;
     }
@@ -1214,11 +1352,258 @@ fn run_elevated_worker(cli: &Cli) -> ExitCode {
     )
 }
 
+fn load_for_config_cmd() -> Result<RpmxConfig, String> {
+    if let Some(explicit) = std::env::var_os("RPMX_CONFIG").filter(|v| !v.is_empty()) {
+        if !Path::new(&explicit).exists() {
+            return Ok(RpmxConfig::default());
+        }
+    }
+    RpmxConfig::load()
+}
+
+fn run_config_command(cli: &Cli, action: &ConfigAction) -> ExitCode {
+    let mut cfg = match load_for_config_cmd() {
+        Ok(c) => c,
+        Err(msg) => {
+            return emit_failure(
+                cli.output,
+                ExitCode::GeneralError,
+                "config_error",
+                &msg,
+                None,
+            );
+        }
+    };
+
+    match action {
+        ConfigAction::List => run_config_list(cli, &cfg),
+        ConfigAction::Get { key } => run_config_get(cli, &cfg, key),
+        ConfigAction::Set { key, value } => run_config_set(cli, &mut cfg, key, value),
+        ConfigAction::Reset { key } => run_config_reset(cli, &mut cfg, key.as_deref()),
+        ConfigAction::Export { path } => run_config_export(cli, &cfg, path.as_deref()),
+        ConfigAction::Import { path } => run_config_import(cli, path),
+    }
+}
+
+fn run_config_list(cli: &Cli, cfg: &RpmxConfig) -> ExitCode {
+    let mut items: Vec<ConfigEntry> = cfg
+        .entries()
+        .into_iter()
+        .map(|(key, value)| ConfigEntry {
+            key,
+            value,
+            read_only: false,
+        })
+        .collect();
+    if let Some(zypp_conn) = read_host_zypp_max_concurrent_connections() {
+        items.push(ConfigEntry {
+            key: "system.zypp.max_concurrent_connections".to_owned(),
+            value: zypp_conn.to_string(),
+            read_only: true,
+        });
+    }
+    if let Err(code) = emit_items(cli.output, "config-entry", &items) {
+        return code;
+    }
+    emit_done(
+        cli.output,
+        ExitCode::Ok,
+        false,
+        false,
+        Some(format!("Listed {} config entries", items.len())),
+    )
+}
+
+fn run_config_get(cli: &Cli, cfg: &RpmxConfig, key: &str) -> ExitCode {
+    let entry = if key
+        .trim()
+        .eq_ignore_ascii_case("system.zypp.max_concurrent_connections")
+    {
+        let Some(n) = read_host_zypp_max_concurrent_connections() else {
+            return emit_failure(
+                cli.output,
+                ExitCode::NotFound,
+                "config_key_not_found",
+                "No openSUSE zypp download.max_concurrent_connections setting found.",
+                None,
+            );
+        };
+        ConfigEntry {
+            key: "system.zypp.max_concurrent_connections".to_owned(),
+            value: n.to_string(),
+            read_only: true,
+        }
+    } else {
+        match cfg.get(key) {
+            Ok(value) => ConfigEntry {
+                key: key.trim().to_ascii_lowercase(),
+                value,
+                read_only: false,
+            },
+            Err(msg) => {
+                return emit_failure(
+                    cli.output,
+                    ExitCode::CliUsage,
+                    "invalid_config_key",
+                    &msg,
+                    None,
+                );
+            }
+        }
+    };
+    if let Err(code) = emit_items(cli.output, "config-entry", std::slice::from_ref(&entry)) {
+        return code;
+    }
+    emit_done(cli.output, ExitCode::Ok, false, false, None)
+}
+
+fn save_or_emit_error(cli: &Cli, cfg: &RpmxConfig) -> Result<(), ExitCode> {
+    cfg.save().map(|_| ()).map_err(|msg| {
+        emit_failure(
+            cli.output,
+            ExitCode::GeneralError,
+            "config_save_failed",
+            &msg,
+            None,
+        )
+    })
+}
+
+fn run_config_set(cli: &Cli, cfg: &mut RpmxConfig, key: &str, value: &str) -> ExitCode {
+    if key
+        .trim()
+        .eq_ignore_ascii_case("system.zypp.max_concurrent_connections")
+    {
+        return emit_failure(
+            cli.output,
+            ExitCode::CliUsage,
+            "read_only_setting",
+            "`system.zypp.max_concurrent_connections` is host-managed in zypp.conf.",
+            None,
+        );
+    }
+    if let Err(msg) = cfg.set(key, value) {
+        return emit_failure(
+            cli.output,
+            ExitCode::CliUsage,
+            "invalid_config_value",
+            &msg,
+            None,
+        );
+    }
+    if let Err(code) = save_or_emit_error(cli, cfg) {
+        return code;
+    }
+    let entry = ConfigEntry {
+        key: key.trim().to_ascii_lowercase(),
+        value: cfg.get(key).unwrap_or_else(|_| value.to_owned()),
+        read_only: false,
+    };
+    if let Err(code) = emit_items(cli.output, "config-entry", std::slice::from_ref(&entry)) {
+        return code;
+    }
+    emit_done(
+        cli.output,
+        ExitCode::Ok,
+        false,
+        false,
+        Some(format!("Updated {}", entry.key)),
+    )
+}
+
+fn run_config_reset(cli: &Cli, cfg: &mut RpmxConfig, key: Option<&str>) -> ExitCode {
+    if let Err(msg) = cfg.reset(key) {
+        return emit_failure(
+            cli.output,
+            ExitCode::CliUsage,
+            "invalid_config_key",
+            &msg,
+            None,
+        );
+    }
+    if let Err(code) = save_or_emit_error(cli, cfg) {
+        return code;
+    }
+    emit_done(
+        cli.output,
+        ExitCode::Ok,
+        false,
+        false,
+        Some("Reset configuration defaults".to_owned()),
+    )
+}
+
+fn run_config_export(cli: &Cli, cfg: &RpmxConfig, path: Option<&Path>) -> ExitCode {
+    let toml_text = cfg.to_toml();
+    if let Some(target) = path {
+        if let Err(err) = fs::write(target, toml_text) {
+            return emit_failure(
+                cli.output,
+                ExitCode::GeneralError,
+                "config_export_failed",
+                &format!("failed writing {}: {err}", target.display()),
+                None,
+            );
+        }
+        return emit_done(
+            cli.output,
+            ExitCode::Ok,
+            false,
+            false,
+            Some(format!("Exported configuration to {}", target.display())),
+        );
+    }
+    let _ = write_stdout_line(&toml_text);
+    emit_done(cli.output, ExitCode::Ok, false, false, None)
+}
+
+fn run_config_import(cli: &Cli, path: &Path) -> ExitCode {
+    let raw = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) => {
+            return emit_failure(
+                cli.output,
+                ExitCode::GeneralError,
+                "config_import_failed",
+                &format!("failed reading {}: {err}", path.display()),
+                None,
+            );
+        }
+    };
+    let imported = match RpmxConfig::parse(&raw) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            return emit_failure(
+                cli.output,
+                ExitCode::CliUsage,
+                "invalid_config_file",
+                &msg,
+                None,
+            );
+        }
+    };
+    if let Err(code) = save_or_emit_error(cli, &imported) {
+        return code;
+    }
+    emit_done(
+        cli.output,
+        ExitCode::Ok,
+        false,
+        false,
+        Some(format!("Imported configuration from {}", path.display())),
+    )
+}
+
 fn main() -> ProcessExitCode {
     let cli = Cli::parse();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let signal_flag = Arc::clone(&cancel_flag);
+    let _ = ctrlc::set_handler(move || {
+        signal_flag.store(true, Ordering::SeqCst);
+    });
 
     if cli.elevated_worker {
-        let exit_code = run_elevated_worker(&cli);
+        let exit_code = run_elevated_worker(&cli, cancel_flag);
         return ProcessExitCode::from(u8::try_from(exit_code.code()).unwrap_or(1));
     }
 
@@ -1231,10 +1616,10 @@ fn main() -> ProcessExitCode {
         },
     );
 
-    let exit_code = if matches!(cli.command, Command::Detect) {
-        run_detect(cli.output)
-    } else {
-        match (RpmxConfig::load(), detect_host()) {
+    let exit_code = match &cli.command {
+        Command::Detect => run_detect(cli.output),
+        Command::Config { action } => run_config_command(&cli, action),
+        _ => match (RpmxConfig::load(), detect_host()) {
             (Err(msg), _) => emit_failure(
                 cli.output,
                 ExitCode::GeneralError,
@@ -1244,10 +1629,17 @@ fn main() -> ProcessExitCode {
             ),
             (_, Err(err)) => fail_detect(cli.output, &err),
             (Ok(config), Ok(info)) => {
+                let stream_progress = Arc::new(AtomicBool::new(false));
                 let runner = SystemRunner {
-                    verbose: cli.verbose,
+                    verbose: cli.verbose || config.logs.verbose,
+                    cancel_flag: Some(cancel_flag),
+                    progress_sink: Some(make_progress_sink(
+                        cli.output,
+                        Arc::clone(&stream_progress),
+                    )),
+                    raw_v1_sink: None,
                 };
-                let adapter = adapter_for(&info, &runner);
+                let adapter = adapter_for_config(&info, Some(config.downloads.parallel), &runner);
                 let sha256 = match &cli.command {
                     Command::Install { sha256, .. } => sha256.as_deref(),
                     _ => None,
@@ -1255,9 +1647,18 @@ fn main() -> ProcessExitCode {
                 let registry =
                     build_registry(&info, adapter.as_ref(), &config, &cli, sha256, &runner);
                 let ordered = ordered_available_providers(&config, &registry);
-                dispatch_provider_command(&cli, &ordered, &registry, &runner)
+                let ctx = DispatchCtx {
+                    cli: &cli,
+                    info: &info,
+                    config: &config,
+                    ordered: &ordered,
+                    registry: &registry,
+                    runner: &runner,
+                    stream_progress: &stream_progress,
+                };
+                dispatch_provider_command(&ctx)
             }
-        }
+        },
     };
 
     ProcessExitCode::from(u8::try_from(exit_code.code()).unwrap_or(1))
