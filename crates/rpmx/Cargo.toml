@@ -12,5 +12,5 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
-rpmx-core = { path = "../rpmx-core" }
+rpmx-core = { path = "../rpmx-core", version = "0.1.0" }
 serde_json.workspace = true
