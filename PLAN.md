@@ -4,9 +4,10 @@ A universal software manager for Fedora and openSUSE (both mutable and immutable
 
 ## 0. Project Baseline & Standards
 
-- **Rust Toolchain:** Edition `2024`, MSRV `1.85` (aligned with Fedora and openSUSE Rust packaging).
+- **Rust Toolchain:** Edition `2024`, MSRV `1.85` pinned via `rust-toolchain.toml` (`rustfmt`, `clippy`) and aligned with Fedora/openSUSE Rust packaging.
 - **Licensing:** Dual-licensed `MIT OR Apache-2.0`.
 - **App ID (Reverse-DNS / Flathub):** `io.github.aka_0x4C3DD.rpmx`.
+- **Engineering Workflow (`GEMINI.md`):** Inspect and apply matching agent skills before each task, follow strict TDD (failing unit + `MOCK_BACKEND` tests first -> minimal implementation -> `fmt`/`clippy`/`test` green), create a feature branch per milestone/task with Conventional Commits after verified checks, and push/open PRs only on explicit request.
 
 ## 1. Architecture Principles
 
@@ -26,6 +27,7 @@ A universal software manager for Fedora and openSUSE (both mutable and immutable
 ```
 rpmx/
 ├── Cargo.toml                  # workspace (edition 2024, MSRV 1.85, MIT OR Apache-2.0)
+├── rust-toolchain.toml         # pinned MSRV 1.85 + rustfmt + clippy
 ├── deny.toml                   # cargo-deny license/advisory/source policy
 ├── rustfmt.toml                # formatting rules
 ├── LICENSE-MIT / LICENSE-APACHE
@@ -150,8 +152,8 @@ Nightly container smoke tests against real `dnf`/`zypper`/`flatpak`; advisory sc
 
 ## 8. Immediate Next Actions
 
-1. Scaffold the Cargo workspace (`Cargo.toml`, `rpmx-core`, `rpmx`, `rpmx-gui`), `deny.toml`, `rustfmt.toml`, and `MIT`/`Apache-2.0` licenses.
-2. Write `docs/events.md` (`v1` NDJSON event schema + exit code table) and implement `rpmx-core::events`.
-3. Stand up `.github/workflows/ci.yml` with lint, MSRV, and test gates.
-4. Implement `rpmx detect` + `/etc/os-release` / atomic-system parser with fixture tests.
+1. ~~Scaffold the Cargo workspace, `deny.toml`, `rustfmt.toml`, and `MIT`/`Apache-2.0` licenses.~~ (Done)
+2. ~~Write `docs/events.md` (`v1` NDJSON event schema + exit code table) and implement `rpmx-core::events`.~~ (Done)
+3. ~~Stand up `.github/workflows/ci.yml` with lint, MSRV, `cargo-deny`, and test gates.~~ (Done)
+4. Implement `rpmx detect` + `/etc/os-release` / atomic-system parser with TDD fixture tests.
 5. Build Phase 1 mutable (`dnf`/`dnf5`, `zypper`) and immutable (`rpm-ostree`, `transactional-update`) adapters with `MOCK_BACKEND`.
