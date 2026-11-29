@@ -1,5 +1,6 @@
 use rpmx_core::distro::{
     DetectError, DistroFamily, PackageManager, SystemProbe, UpgradeMode, detect_from_probe,
+    parse_root_read_only,
 };
 
 fn fixture(name: &str) -> String {
@@ -10,13 +11,20 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(&path).expect("read fixture")
 }
 
+fn probe_with(os_release_content: String) -> SystemProbe {
+    SystemProbe {
+        os_release_content,
+        ostree_booted: false,
+        has_dnf5: false,
+        has_transactional_update: false,
+        root_read_only: false,
+    }
+}
+
 #[test]
 fn detects_fedora_workstation_with_dnf5() {
-    let probe = SystemProbe {
-        os_release_content: fixture("fedora-41-workstation"),
-        ostree_booted: false,
-        has_dnf5: true,
-    };
+    let mut probe = probe_with(fixture("fedora-41-workstation"));
+    probe.has_dnf5 = true;
     let info = detect_from_probe(&probe).expect("fedora detected");
     assert_eq!(info.id, "fedora");
     assert_eq!(info.family, DistroFamily::Fedora);
@@ -30,22 +38,15 @@ fn detects_fedora_workstation_with_dnf5() {
 
 #[test]
 fn falls_back_to_dnf_when_dnf5_absent() {
-    let probe = SystemProbe {
-        os_release_content: fixture("fedora-41-workstation"),
-        ostree_booted: false,
-        has_dnf5: false,
-    };
+    let probe = probe_with(fixture("fedora-41-workstation"));
     let info = detect_from_probe(&probe).expect("fedora detected");
     assert_eq!(info.package_manager, PackageManager::Dnf);
 }
 
 #[test]
 fn detects_fedora_silverblue_as_immutable_rpm_ostree() {
-    let probe = SystemProbe {
-        os_release_content: fixture("fedora-41-silverblue"),
-        ostree_booted: true,
-        has_dnf5: false,
-    };
+    let mut probe = probe_with(fixture("fedora-41-silverblue"));
+    probe.ostree_booted = true;
     let info = detect_from_probe(&probe).expect("silverblue detected");
     assert_eq!(info.family, DistroFamily::Fedora);
     assert_eq!(info.variant.as_deref(), Some("silverblue"));
@@ -57,11 +58,9 @@ fn detects_fedora_silverblue_as_immutable_rpm_ostree() {
 
 #[test]
 fn detects_fedora_ostree_booted_even_without_atomic_variant_id() {
-    let probe = SystemProbe {
-        os_release_content: "ID=fedora\nPRETTY_NAME=\"Fedora Bootc\"\n".to_owned(),
-        ostree_booted: true,
-        has_dnf5: true,
-    };
+    let mut probe = probe_with("ID=fedora\nPRETTY_NAME=\"Fedora Bootc\"\n".to_owned());
+    probe.ostree_booted = true;
+    probe.has_dnf5 = true;
     let info = detect_from_probe(&probe).expect("bootc detected");
     assert!(info.is_immutable);
     assert_eq!(info.package_manager, PackageManager::RpmOstree);
@@ -69,11 +68,7 @@ fn detects_fedora_ostree_booted_even_without_atomic_variant_id() {
 
 #[test]
 fn detects_opensuse_tumbleweed_with_dup() {
-    let probe = SystemProbe {
-        os_release_content: fixture("opensuse-tumbleweed"),
-        ostree_booted: false,
-        has_dnf5: false,
-    };
+    let probe = probe_with(fixture("opensuse-tumbleweed"));
     let info = detect_from_probe(&probe).expect("tumbleweed detected");
     assert_eq!(info.id, "opensuse-tumbleweed");
     assert_eq!(info.family, DistroFamily::OpenSuse);
@@ -84,11 +79,7 @@ fn detects_opensuse_tumbleweed_with_dup() {
 
 #[test]
 fn detects_opensuse_leap_with_up() {
-    let probe = SystemProbe {
-        os_release_content: fixture("opensuse-leap-15.6"),
-        ostree_booted: false,
-        has_dnf5: false,
-    };
+    let probe = probe_with(fixture("opensuse-leap-15.6"));
     let info = detect_from_probe(&probe).expect("leap detected");
     assert_eq!(info.id, "opensuse-leap");
     assert_eq!(info.family, DistroFamily::OpenSuse);
@@ -101,11 +92,7 @@ fn detects_opensuse_leap_with_up() {
 #[test]
 fn detects_opensuse_aeon_and_microos_as_transactional() {
     for name in ["opensuse-aeon", "opensuse-microos"] {
-        let probe = SystemProbe {
-            os_release_content: fixture(name),
-            ostree_booted: false,
-            has_dnf5: false,
-        };
+        let probe = probe_with(fixture(name));
         let info = detect_from_probe(&probe).expect("immutable suse detected");
         assert_eq!(info.family, DistroFamily::OpenSuse);
         assert!(info.is_immutable);
@@ -116,12 +103,48 @@ fn detects_opensuse_aeon_and_microos_as_transactional() {
 }
 
 #[test]
+fn detects_unlabeled_opensuse_with_transactional_update_and_ro_root_as_immutable() {
+    let mut probe = probe_with(fixture("opensuse-tumbleweed"));
+    probe.has_transactional_update = true;
+    probe.root_read_only = true;
+
+    let info = detect_from_probe(&probe).expect("unlabeled atomic suse detected");
+    assert!(info.is_immutable);
+    assert_eq!(info.package_manager, PackageManager::TransactionalUpdate);
+    assert_eq!(info.upgrade_mode, UpgradeMode::Dup);
+}
+
+#[test]
+fn keeps_opensuse_with_transactional_update_and_rw_root_as_mutable_zypper() {
+    let mut probe = probe_with(fixture("opensuse-tumbleweed"));
+    probe.has_transactional_update = true;
+    probe.root_read_only = false;
+
+    let info = detect_from_probe(&probe).expect("rw suse remains mutable");
+    assert!(!info.is_immutable);
+    assert_eq!(info.package_manager, PackageManager::Zypper);
+}
+
+#[test]
+fn parses_proc_mounts_for_read_only_root() {
+    let ro_mounts = "\
+rootfs / rootfs rw 0 0
+/dev/sda2 / btrfs ro,relatime,space_cache=v2 0 0
+/dev/sda1 /boot vfat rw,relatime 0 0
+";
+    assert!(parse_root_read_only(ro_mounts));
+
+    let rw_root_ro_boot = "\
+/dev/sda2 / btrfs rw,relatime 0 0
+/dev/sda1 /boot ext4 ro,relatime 0 0
+";
+    assert!(!parse_root_read_only(rw_root_ro_boot));
+    assert!(!parse_root_read_only(""));
+}
+
+#[test]
 fn rejects_unsupported_distro_cleanly() {
-    let probe = SystemProbe {
-        os_release_content: fixture("arch-linux"),
-        ostree_booted: false,
-        has_dnf5: false,
-    };
+    let probe = probe_with(fixture("arch-linux"));
     let err = detect_from_probe(&probe).expect_err("arch should be unsupported");
     assert_eq!(
         err,
@@ -140,11 +163,7 @@ fn handles_comments_whitespace_and_escaped_quotes_in_os_release() {
 PRETTY_NAME="Fedora \"Custom\" Linux"
 VARIANT_ID='kinoite'
 "#;
-    let probe = SystemProbe {
-        os_release_content: raw.to_owned(),
-        ostree_booted: false,
-        has_dnf5: false,
-    };
+    let probe = probe_with(raw.to_owned());
     let info = detect_from_probe(&probe).expect("parsed");
     assert_eq!(info.pretty_name, "Fedora \"Custom\" Linux");
     assert_eq!(info.variant.as_deref(), Some("kinoite"));
@@ -154,10 +173,6 @@ VARIANT_ID='kinoite'
 
 #[test]
 fn errors_when_os_release_missing_id() {
-    let probe = SystemProbe {
-        os_release_content: "NAME=Something\n".to_owned(),
-        ostree_booted: false,
-        has_dnf5: false,
-    };
+    let probe = probe_with("NAME=Something\n".to_owned());
     assert_eq!(detect_from_probe(&probe), Err(DetectError::MissingId));
 }

@@ -81,10 +81,13 @@ pub struct DistroInfo {
 
 /// Inputs required to detect a host distribution without directly reading `/etc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SystemProbe {
     pub os_release_content: String,
     pub ostree_booted: bool,
     pub has_dnf5: bool,
+    pub has_transactional_update: bool,
+    pub root_read_only: bool,
 }
 
 /// Failure modes for distribution detection.
@@ -142,7 +145,11 @@ const SUSE_ATOMIC_IDS: &[&str] = &[
 /// Returns [`DetectError`] if `os-release` cannot be read, lacks `ID`, or is unsupported.
 pub fn detect_host() -> Result<DistroInfo, DetectError> {
     let os_release_content = read_os_release()?;
-    let ostree_booted = read_ostree_booted();
+    let ostree_booted = read_bool_env("RPMX_OSTREE_BOOTED")
+        .unwrap_or_else(|| Path::new("/run/ostree-booted").exists());
+    let root_read_only = read_bool_env("RPMX_ROOT_RO").unwrap_or_else(|| {
+        fs::read_to_string("/proc/self/mounts").is_ok_and(|m| parse_root_read_only(&m))
+    });
     let mock_dir = env::var_os("MOCK_BACKEND")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -151,6 +158,8 @@ pub fn detect_host() -> Result<DistroInfo, DetectError> {
         os_release_content,
         ostree_booted,
         has_dnf5: has_binary("dnf5", mock_dir.as_deref()),
+        has_transactional_update: has_binary("transactional-update", mock_dir.as_deref()),
+        root_read_only,
     };
     detect_from_probe(&probe)
 }
@@ -190,7 +199,7 @@ pub fn detect_from_probe(probe: &SystemProbe) -> Result<DistroInfo, DetectError>
         ));
     }
 
-    if let Some(info) = detect_opensuse(&id, &pretty_name, variant, version_id) {
+    if let Some(info) = detect_opensuse(&id, &pretty_name, variant, version_id, probe) {
         return Ok(info);
     }
 
@@ -198,6 +207,24 @@ pub fn detect_from_probe(probe: &SystemProbe) -> Result<DistroInfo, DetectError>
         id,
         pretty_name: raw_pretty,
     })
+}
+
+/// Returns `true` when the final non-`rootfs` mount at `/` in `/proc/self/mounts` has option `ro`.
+#[must_use]
+pub fn parse_root_read_only(proc_mounts: &str) -> bool {
+    let mut last_root_ro = None;
+    for line in proc_mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let (_source, Some(mountpoint), Some(fs_type), Some(options)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if mountpoint == "/" && fs_type != "rootfs" {
+            last_root_ro = Some(options.split(',').any(|opt| opt == "ro"));
+        }
+    }
+    last_root_ro.unwrap_or(false)
 }
 
 fn detect_fedora(
@@ -240,38 +267,37 @@ fn detect_opensuse(
     pretty_name: &str,
     variant: Option<String>,
     version_id: Option<String>,
+    probe: &SystemProbe,
 ) -> Option<DistroInfo> {
-    // shortcut: classifies openSUSE atomic variants via ID/VARIANT_ID only, probe transactional-update + ro rootfs if an unlabeled MicroOS image appears
     let is_atomic_id = SUSE_ATOMIC_IDS.contains(&id);
     let is_atomic_variant = variant
         .as_deref()
         .is_some_and(|v| matches!(v, "aeon" | "kalpa" | "microos"));
 
-    if is_atomic_id || is_atomic_variant {
-        return Some(DistroInfo {
-            id: id.to_owned(),
-            family: DistroFamily::OpenSuse,
-            variant,
-            version_id,
-            pretty_name: pretty_name.to_owned(),
-            is_immutable: true,
-            package_manager: PackageManager::TransactionalUpdate,
-            upgrade_mode: UpgradeMode::Dup,
-            supports_rollback: true,
-        });
-    }
-
-    let upgrade_mode = match id {
-        "opensuse-tumbleweed" | "opensuse-slowroll" => UpgradeMode::Dup,
-        "opensuse-leap" => UpgradeMode::Up,
-        "opensuse" => {
-            if pretty_name.to_ascii_lowercase().contains("tumbleweed") {
-                UpgradeMode::Dup
-            } else {
-                UpgradeMode::Up
+    let upgrade_mode = if is_atomic_id {
+        UpgradeMode::Dup
+    } else {
+        match id {
+            "opensuse-tumbleweed" | "opensuse-slowroll" => UpgradeMode::Dup,
+            "opensuse-leap" => UpgradeMode::Up,
+            "opensuse" => {
+                if pretty_name.to_ascii_lowercase().contains("tumbleweed") {
+                    UpgradeMode::Dup
+                } else {
+                    UpgradeMode::Up
+                }
             }
+            _ => return None,
         }
-        _ => return None,
+    };
+
+    let is_immutable = is_atomic_id
+        || is_atomic_variant
+        || (probe.has_transactional_update && probe.root_read_only);
+    let package_manager = if is_immutable {
+        PackageManager::TransactionalUpdate
+    } else {
+        PackageManager::Zypper
     };
 
     Some(DistroInfo {
@@ -280,8 +306,8 @@ fn detect_opensuse(
         variant,
         version_id,
         pretty_name: pretty_name.to_owned(),
-        is_immutable: false,
-        package_manager: PackageManager::Zypper,
+        is_immutable,
+        package_manager,
         upgrade_mode,
         supports_rollback: true,
     })
@@ -351,11 +377,13 @@ fn read_os_release() -> Result<String, DetectError> {
     ))
 }
 
-fn read_ostree_booted() -> bool {
-    if let Ok(val) = env::var("RPMX_OSTREE_BOOTED") {
-        return matches!(val.trim(), "1" | "true" | "TRUE");
+fn read_bool_env(name: &str) -> Option<bool> {
+    let val = env::var(name).ok()?;
+    match val.trim() {
+        "1" | "true" | "TRUE" => Some(true),
+        "0" | "false" | "FALSE" => Some(false),
+        _ => None,
     }
-    Path::new("/run/ostree-booted").exists()
 }
 
 fn has_binary(name: &str, mock_dir: Option<&Path>) -> bool {

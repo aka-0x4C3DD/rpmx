@@ -74,6 +74,40 @@ fn detect_json_uses_mock_backend_dir_for_dnf5_and_os_release() {
 }
 
 #[test]
+fn detect_json_detects_unlabeled_opensuse_transactional_via_mock_backend() {
+    let mock_dir =
+        std::env::temp_dir().join(format!("rpmx-mock-detect-suse-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&mock_dir);
+    fs::create_dir_all(&mock_dir).expect("create mock dir");
+    fs::copy(
+        fixture_path("opensuse-tumbleweed"),
+        mock_dir.join("os-release"),
+    )
+    .expect("copy os-release");
+    fs::write(mock_dir.join("transactional-update"), "#!/bin/sh\nexit 0\n")
+        .expect("write mock transactional-update");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_rpmx"))
+        .args(["--output", "json", "detect"])
+        .env("MOCK_BACKEND", &mock_dir)
+        .env("RPMX_ROOT_RO", "1")
+        .env_remove("RPMX_OS_RELEASE")
+        .output()
+        .expect("run rpmx detect");
+
+    let _ = fs::remove_dir_all(&mock_dir);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid ndjson line"))
+        .collect();
+
+    assert_eq!(lines[1]["data"]["is_immutable"], true);
+    assert_eq!(lines[1]["data"]["package_manager"], "transactional-update");
+}
+
+#[test]
 fn detect_json_returns_exit_11_for_unsupported_distro() {
     let out = Command::new(env!("CARGO_BIN_EXE_rpmx"))
         .args(["--output", "json", "detect"])
