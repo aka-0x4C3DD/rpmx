@@ -104,6 +104,35 @@ scope = "invalid"
 }
 
 #[test]
+fn parses_multiline_arrays_and_nested_toml_tables() {
+    let raw = r#"
+[sources]
+priority = [
+  "flatpak", # prefer sandboxed desktop apps
+  "native",
+]
+enabled = [
+  "native",
+  "flatpak",
+]
+
+[sources.flatpak]
+scope = "system"
+
+[sources.copr]
+repos = ["user/project"]
+
+[ui.appearance]
+theme = "dark"
+"#;
+    let cfg = RpmxConfig::parse(raw).expect("parse nested/multiline config");
+    assert_eq!(cfg.priority, vec!["flatpak", "native"]);
+    assert_eq!(cfg.enabled, vec!["native", "flatpak"]);
+    assert_eq!(cfg.flatpak_scope, FlatpakScope::System);
+    assert_eq!(cfg.ordered_enabled_sources(), vec!["flatpak", "native"]);
+}
+
+#[test]
 fn polkit_policy_file_matches_app_id_and_rules() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../dist/polkit/io.github.aka_0x4C3DD.rpmx.policy");
@@ -249,4 +278,72 @@ fn flatpak_system_provider_requires_elevation_for_mutations() {
     };
     assert!(provider.requires_elevation_for(&op));
     let _ = provider.apply(&op).expect("system uninstall");
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_plan_falls_back_to_remote_ls_and_normalizes_dash_remote_title() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &["--user", "remotes", "--show-disabled"],
+            expect_elevate: Some(false),
+            output: ok("smoke-remote\t-\tfile:///tmp/fp-repo\tno-gpg-verify\n"),
+        },
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &["--user", "search", "org.example.Smoke"],
+            expect_elevate: Some(false),
+            output: ok("No matches found\n"),
+        },
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &["--user", "remote-ls", "--app"],
+            expect_elevate: Some(false),
+            output: ok("org.example.Smoke\tSmoke\norg.other.Unrelated\tOther\n"),
+        },
+    ]);
+
+    let provider = FlatpakProvider::new(FlatpakScope::User, &runner);
+    let remotes = provider.sources_list().expect("remotes");
+    assert_eq!(remotes[0].name, "smoke-remote");
+
+    let plan = provider
+        .plan(&MutatingOp::Install {
+            target: "org.example.Smoke".to_owned(),
+        })
+        .expect("plan via remote-ls fallback");
+    assert_eq!(plan.changes[0].name, "org.example.Smoke");
+    assert_eq!(runner.calls().len(), 3);
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_info_falls_back_to_installed_list_when_info_cmd_fails() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &["--user", "info", "org.example.Smoke"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 134,
+                stdout: String::new(),
+                stderr: "flatpak assertion failure".to_owned(),
+            },
+        },
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &["--user", "list", "--app"],
+            expect_elevate: Some(false),
+            output: ok("org.example.Smoke\tSmoke\n"),
+        },
+    ]);
+
+    let provider = FlatpakProvider::new(FlatpakScope::User, &runner);
+    let details = provider
+        .info("org.example.Smoke")
+        .expect("installed via list fallback");
+    assert!(details.installed);
+    assert_eq!(details.name, "org.example.Smoke");
+    assert_eq!(details.summary.as_deref(), Some("Smoke"));
 }

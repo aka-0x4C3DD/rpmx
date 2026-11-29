@@ -79,28 +79,24 @@ impl RpmxConfig {
         Ok(Self::default())
     }
 
-    /// Parses `config.toml` text into an [`RpmxConfig`].
+    /// Parses `config.toml` text into an [`RpmxConfig`], supporting comments,
+    /// multi-line arrays, and dotted/nested TOML table sections.
     ///
     /// # Errors
-    /// Returns an error if a value or enum option is syntactically or semantically invalid.
-    // shortcut: parses flat [section] + key = string/string-array subset of config.toml; adopt full toml crate if nested tables are added
+    /// Returns an error if a value or array syntax is malformed or invalid.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let mut cfg = Self::default();
         let mut section = String::new();
 
-        for (line_idx, raw_line) in raw.lines().enumerate() {
-            let line = strip_comment(raw_line).trim();
-            if line.is_empty() {
+        for (stmt_idx, stmt) in collect_toml_statements(raw)?.into_iter().enumerate() {
+            if let Some(inner) = stmt.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = normalize_section(inner);
                 continue;
             }
-            if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                section = inner.trim().to_ascii_lowercase();
-                continue;
-            }
-            let Some((raw_k, raw_v)) = line.split_once('=') else {
+            let Some((raw_k, raw_v)) = stmt.split_once('=') else {
                 return Err(format!(
-                    "invalid config line {}: expected key = value",
-                    line_idx + 1
+                    "invalid config statement {}: expected key = value",
+                    stmt_idx + 1
                 ));
             };
             let key = raw_k.trim().to_ascii_lowercase();
@@ -108,7 +104,7 @@ impl RpmxConfig {
             match (section.as_str(), key.as_str()) {
                 ("" | "sources", "priority") => cfg.priority = parse_string_array(val)?,
                 ("" | "sources", "enabled") => cfg.enabled = parse_string_array(val)?,
-                ("" | "flatpak", "scope") | ("", "flatpak_scope") => {
+                ("" | "flatpak" | "sources.flatpak", "scope") | ("", "flatpak_scope") => {
                     let parsed = parse_string_scalar(val)?;
                     cfg.flatpak_scope = match parsed.to_ascii_lowercase().as_str() {
                         "user" => FlatpakScope::User,
@@ -163,6 +159,65 @@ fn default_config_paths() -> Vec<PathBuf> {
     }
     paths.push(PathBuf::from("/etc/rpmx/config.toml"));
     paths
+}
+
+fn normalize_section(raw: &str) -> String {
+    raw.split('.')
+        .map(|seg| seg.trim().trim_matches(|c| c == '"' || c == '\''))
+        .collect::<Vec<_>>()
+        .join(".")
+        .to_ascii_lowercase()
+}
+
+fn collect_toml_statements(raw: &str) -> Result<Vec<String>, String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut bracket_depth: usize = 0;
+
+    for raw_line in raw.lines() {
+        let stripped = strip_comment(raw_line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(stripped);
+        bracket_depth = update_bracket_depth(bracket_depth, stripped)?;
+        if bracket_depth == 0 {
+            statements.push(std::mem::take(&mut current));
+        }
+    }
+
+    if bracket_depth > 0 {
+        return Err("unclosed `[` in config.toml".to_owned());
+    }
+    Ok(statements)
+}
+
+fn update_bracket_depth(mut depth: usize, slice: &str) -> Result<usize, String> {
+    let mut in_quotes = false;
+    let mut quote_char = '"';
+    for ch in slice.chars() {
+        match ch {
+            '"' | '\'' => {
+                if !in_quotes {
+                    in_quotes = true;
+                    quote_char = ch;
+                } else if quote_char == ch {
+                    in_quotes = false;
+                }
+            }
+            '[' if !in_quotes => depth += 1,
+            ']' if !in_quotes => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "unexpected `]` in config.toml".to_owned())?;
+            }
+            _ => {}
+        }
+    }
+    Ok(depth)
 }
 
 fn strip_comment(line: &str) -> &str {

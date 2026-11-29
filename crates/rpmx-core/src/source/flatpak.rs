@@ -46,7 +46,31 @@ impl SourceProvider for FlatpakProvider<'_> {
             query,
         ]);
         let out = run_checked(self.runner, "flatpak", &args, false)?;
-        Ok(parse_flatpak_table(&out.stdout, false))
+        let hits = parse_flatpak_table(&out.stdout, false);
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+        // Fallback for remotes without AppStream search metadata (e.g. minimal/OCI repos).
+        let ls_args = self.scoped_args(&[
+            "remote-ls",
+            "--app",
+            "--columns=application:f,name:f,version:f,description:f",
+        ]);
+        let Ok(ls_out) = run_checked(self.runner, "flatpak", &ls_args, false) else {
+            return Ok(Vec::new());
+        };
+        let needle = query.trim().to_ascii_lowercase();
+        Ok(parse_flatpak_table(&ls_out.stdout, false)
+            .into_iter()
+            .filter(|item| {
+                needle.is_empty()
+                    || item.name.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .summary
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
+            })
+            .collect())
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
@@ -56,23 +80,18 @@ impl SourceProvider for FlatpakProvider<'_> {
                 return Ok(details);
             }
         }
+        if let Ok(installed) = self.list(ListFilter::Installed) {
+            if let Some(hit) = installed.iter().find(|h| h.name.eq_ignore_ascii_case(pkg)) {
+                return Ok(details_from_summary(hit, true));
+            }
+        }
         let hits = self.search(pkg)?;
         if let Some(hit) = hits
             .iter()
             .find(|h| h.name.eq_ignore_ascii_case(pkg))
             .or_else(|| hits.first().filter(|_| hits.len() == 1))
         {
-            return Ok(PackageDetails {
-                name: hit.name.clone(),
-                version: hit.version.clone().unwrap_or_default(),
-                source: "flatpak".to_owned(),
-                installed: false,
-                summary: hit.summary.clone(),
-                description: None,
-                arch: None,
-                repo: None,
-                license: None,
-            });
+            return Ok(details_from_summary(hit, false));
         }
         Err(BackendError::NotFound(pkg.to_owned()))
     }
@@ -255,6 +274,20 @@ fn non_empty_opt(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+fn details_from_summary(hit: &PackageSummary, installed: bool) -> PackageDetails {
+    PackageDetails {
+        name: hit.name.clone(),
+        version: hit.version.clone().unwrap_or_default(),
+        source: "flatpak".to_owned(),
+        installed,
+        summary: hit.summary.clone(),
+        description: None,
+        arch: None,
+        repo: None,
+        license: None,
+    }
+}
+
 fn parse_flatpak_table(stdout: &str, installed: bool) -> Vec<PackageSummary> {
     let mut seen = HashSet::new();
     let mut items = Vec::new();
@@ -346,6 +379,7 @@ fn parse_flatpak_remotes(stdout: &str) -> Vec<RepoSource> {
         let name = cols
             .get(1)
             .and_then(|s| non_empty_opt(s))
+            .filter(|s| s != "-")
             .unwrap_or_else(|| id.to_owned());
         let uri = cols.get(2).and_then(|s| non_empty_opt(s));
         let disabled = cols
