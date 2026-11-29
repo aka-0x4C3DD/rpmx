@@ -78,15 +78,15 @@ impl SourceProvider for FlatpakProvider<'_> {
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         validate_non_flag(pkg, "package identifier")?;
         let args = self.scoped_args(&["info", pkg]);
-        if let Ok(out) = run_checked(self.runner, "flatpak", &args, false) {
-            if let Some(details) = parse_flatpak_info(&out.stdout, pkg) {
-                return Ok(details);
-            }
+        if let Ok(out) = run_checked(self.runner, "flatpak", &args, false)
+            && let Some(details) = parse_flatpak_info(&out.stdout, pkg)
+        {
+            return Ok(details);
         }
-        if let Ok(installed) = self.list(ListFilter::Installed) {
-            if let Some(hit) = installed.iter().find(|h| h.name.eq_ignore_ascii_case(pkg)) {
-                return Ok(details_from_summary(hit, true));
-            }
+        if let Ok(installed) = self.list(ListFilter::Installed)
+            && let Some(hit) = installed.iter().find(|h| h.name.eq_ignore_ascii_case(pkg))
+        {
+            return Ok(details_from_summary(hit, true));
         }
         let hits = self.search(pkg)?;
         if let Some(hit) = hits

@@ -4,7 +4,7 @@ A universal software manager for Fedora and openSUSE (both mutable and immutable
 
 ## 0. Project Baseline & Standards
 
-- **Rust Toolchain:** Edition `2024`, MSRV `1.85` pinned via `rust-toolchain.toml` (`rustfmt`, `clippy`) and aligned with Fedora/openSUSE Rust packaging.
+- **Rust Toolchain:** Edition `2024`, MSRV `1.89` pinned via `rust-toolchain.toml` (`rustfmt`, `clippy`) and aligned with Fedora/openSUSE Rust packaging.
 - **Licensing:** Dual-licensed `MIT OR Apache-2.0`.
 - **App ID (Reverse-DNS / Flathub):** `io.github.aka_0x4C3DD.rpmx`.
 - **Engineering Workflow (`GEMINI.md`):** Inspect and apply matching agent skills (`ponytail` `full` mode on every coding turn, `rust-pro`, `test-driven-development`, `create-branch`, `commit`) before each task; follow strict TDD (failing unit + `MOCK_BACKEND` tests first -> minimal implementation -> `fmt`/`clippy`/`test` green); avoid premature `"for later"` stubs; create a feature branch per milestone/task with Conventional Commits after verified checks; and push/open PRs only on explicit request.
@@ -27,8 +27,8 @@ A universal software manager for Fedora and openSUSE (both mutable and immutable
 
 ```
 rpmx/
-├── Cargo.toml                  # workspace (edition 2024, MSRV 1.85, MIT OR Apache-2.0)
-├── rust-toolchain.toml         # pinned MSRV 1.85 + rustfmt + clippy
+├── Cargo.toml                  # workspace (edition 2024, MSRV 1.89, MIT OR Apache-2.0)
+├── rust-toolchain.toml         # pinned MSRV 1.89 + rustfmt + clippy
 ├── deny.toml                   # cargo-deny license/advisory/source policy
 ├── rustfmt.toml                # formatting rules
 ├── README.md / CONTRIBUTING.md / AGENTS.md
@@ -50,7 +50,7 @@ rpmx/
 ## 3. Phases & Milestones
 
 ### Phase 0 — Scaffolding (Week 1)
-- Cargo workspace with three crates (`rpmx-core`, `rpmx`, `rpmx-gui`); Edition `2024`, MSRV `1.85`; `deny.toml`, `rustfmt.toml`, `clippy` lints; `MIT OR Apache-2.0` licenses; `CODEOWNERS`, issue templates.
+- Cargo workspace with three crates (`rpmx-core`, `rpmx`, `rpmx-gui`); Edition `2024`, MSRV `1.89`; `deny.toml`, `rustfmt.toml`, `clippy` lints; `MIT OR Apache-2.0` licenses; `CODEOWNERS`, issue templates.
 - Define and freeze the **v1 NDJSON event schema & exit code table** in `rpmx-core::events` and document it in `docs/events.md` (`start`, `item`, `progress`, `confirm-required`, `warning`, `error`, `done`).
 - Stand up `.github/workflows/ci.yml` with `rustfmt`, `clippy`, unit tests, and MSRV checks.
 - **Deliverable:** `rpmx --version` and workspace build/test green in CI; `v1` schema documented.
@@ -124,7 +124,7 @@ Each source implements `SourceProvider`, added incrementally behind per-provider
 | Integration (GUI) | pure-Rust Relm4 model/stream tests (`10k`-item floods, progress throttling, cancel/re-trigger races, partial/corrupt stdout, `/.flatpak-info` host fallback) + empty/error/offline/denied/reboot-required/narrow-width states | headless `cargo test` + `gtk4` / `xvfb` smoke in `gui-ci.yml` |
 | Nightly Fuzz, Soak & Live E2E | `cargo-fuzz` targets (`nightly` toolchain), `criterion` / `25k`-pkg & GUI flood soak tests, full live-network `dnf`/`zypper`/`flatpak` E2E | `.github/workflows/nightly.yml` |
 | Release VM/Host Gate | real `rpm-ostree`, `transactional-update`, interactive `pkexec`/Polkit prompt, and `SIGINT` interruption recovery | scripted checklist required before `cli-v*` / `gui-v*` tags |
-| Lint | formatting, clippy `-D warnings`, MSRV (`1.85`), `cargo-deny` | CI gates |
+| Lint | formatting, clippy `-D warnings`, MSRV (`1.89`), `cargo-deny` | CI gates |
 
 ## 5. Key Risks & Mitigations
 
@@ -146,7 +146,7 @@ Each source implements `SourceProvider`, added incrementally behind per-provider
 ## 7. GitHub Actions CI/CD
 
 ### 7.1 `ci.yml` — on PR & push
-Matrix: `ubuntu-latest` runs `rustfmt`, `clippy -D warnings`, `cargo-deny`, MSRV (`1.85`) check, unit + deterministic `proptest` suites, `MOCK_BACKEND` adversarial/scale/concurrency integration tests (`10k`-item streams, concurrent SQLite/log locks, `5k`-file tarbombs); container jobs (`fedora:latest`, `fedora:rawhide`, `opensuse/leap`, `opensuse/tumbleweed`) install `rust` + `cargo` + C compiler (`gcc` for bundled `rusqlite`) and run `cargo test` plus fast (<60s) offline non-mock smoke tests (real `rusqlite`, local `.rpm`/repo queries, `flatpak --user` local OSTree repo, `tarball` lifecycle, headless).
+Matrix: `ubuntu-latest` runs `rustfmt`, `clippy -D warnings`, `cargo-deny`, MSRV (`1.89`) check, unit + deterministic `proptest` suites, `MOCK_BACKEND` adversarial/scale/concurrency integration tests (`10k`-item streams, concurrent SQLite/log locks, `5k`-file tarbombs); container jobs (`fedora:latest`, `fedora:rawhide`, `opensuse/leap`, `opensuse/tumbleweed`) install `rust` + `cargo` + C compiler (`gcc` for bundled `rusqlite`) and run `cargo test` plus fast (<60s) offline non-mock smoke tests (real `rusqlite`, local `.rpm`/repo queries, `flatpak --user` local OSTree repo, `tarball` lifecycle, headless).
 
 ### 7.2 `gui-ci.yml`
 `rpmx-gui` crate: build and test `--features gtk` with `gtk4`/`libadwaita` dev headers and `xvfb`, pure-Rust Relm4 model/flood/cancel-race tests, empty/error/offline/denied/reboot-required/narrow-width layout smoke checks, and Flatpak manifest validation (weekly + GUI path changes).

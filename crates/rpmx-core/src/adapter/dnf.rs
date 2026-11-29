@@ -69,13 +69,13 @@ impl<'r> DnfAdapter<'r> {
     ) -> Result<Vec<String>, BackendError> {
         let confirm_flag = if dry_run { "--assumeno" } else { "-y" };
         let mut prefix_opts = Vec::new();
-        if let Some(parallel) = self.max_parallel_downloads.filter(|n| *n > 0) {
-            if matches!(
+        if let Some(parallel) = self.max_parallel_downloads.filter(|n| *n > 0)
+            && matches!(
                 op,
                 MutatingOp::Install { .. } | MutatingOp::Update { .. } | MutatingOp::Upgrade
-            ) {
-                prefix_opts.push(format!("--setopt=max_parallel_downloads={parallel}"));
-            }
+            )
+        {
+            prefix_opts.push(format!("--setopt=max_parallel_downloads={parallel}"));
         }
         let args = match op {
             MutatingOp::Install { target } => vec!["install", confirm_flag, target.as_str()],
@@ -422,12 +422,11 @@ fn parse_dnf_provides(stdout: &str) -> Vec<PackageSummary> {
 }
 
 fn split_rpm_nvra(nevra: &str) -> (String, Option<String>) {
-    if let Some((nv, rel)) = nevra.rsplit_once('-') {
-        if let Some((name, ver)) = nv.rsplit_once('-') {
-            if ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                return (name.to_owned(), Some(format!("{ver}-{rel}")));
-            }
-        }
+    if let Some((nv, rel)) = nevra.rsplit_once('-')
+        && let Some((name, ver)) = nv.rsplit_once('-')
+        && ver.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return (name.to_owned(), Some(format!("{ver}-{rel}")));
     }
     (nevra.to_owned(), None)
 }
@@ -456,15 +455,15 @@ fn parse_dnf_info(stdout: &str) -> Option<PackageDetails> {
             continue;
         }
         if raw_line.starts_with(' ') {
-            if let Some(ref key) = last_key {
-                if let Some(existing) = fields.get_mut(key) {
-                    let cont = trimmed.strip_prefix(':').map_or(trimmed, str::trim);
-                    if !cont.is_empty() {
-                        if !existing.is_empty() {
-                            existing.push(' ');
-                        }
-                        existing.push_str(cont);
+            if let Some(ref key) = last_key
+                && let Some(existing) = fields.get_mut(key)
+            {
+                let cont = trimmed.strip_prefix(':').map_or(trimmed, str::trim);
+                if !cont.is_empty() {
+                    if !existing.is_empty() {
+                        existing.push(' ');
                     }
+                    existing.push_str(cont);
                 }
             }
             continue;

@@ -582,13 +582,13 @@ struct RawHistoryRow {
 }
 
 fn ensure_safe_db_path(db: &Path) -> Result<(), BackendError> {
-    if let Ok(meta) = fs::symlink_metadata(db) {
-        if meta.file_type().is_symlink() {
-            return Err(BackendError::Io(format!(
-                "refusing to open symlinked SQLite database `{}`",
-                db.display()
-            )));
-        }
+    if let Ok(meta) = fs::symlink_metadata(db)
+        && meta.file_type().is_symlink()
+    {
+        return Err(BackendError::Io(format!(
+            "refusing to open symlinked SQLite database `{}`",
+            db.display()
+        )));
     }
     for suffix in ["-wal", "-shm"] {
         let mut sibling: OsString = db.as_os_str().to_os_string();

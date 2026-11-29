@@ -4,7 +4,7 @@ Repository instructions for AI coding assistants working in `rpmx`. Keep changes
 
 ## Repository Map
 
-- [`Cargo.toml`](Cargo.toml) — Workspace members, `edition = "2024"`, `rust-version = "1.85"`, `unsafe_code = "forbid"`, `clippy::pedantic`.
+- [`Cargo.toml`](Cargo.toml) — Workspace members, `edition = "2024"`, `rust-version = "1.89"`, `unsafe_code = "forbid"`, `clippy::pedantic`.
 - [`deny.toml`](deny.toml) — License allowlist (`MIT`, `Apache-2.0`, `Unicode-3.0`); no wildcard/git/unknown-registry deps.
 - [`crates/rpmx-core/`](crates/rpmx-core/) — Core library: `distro`, `events`, `config`, `state` (`rusqlite` bundled), `diagnostics`, `adapter/`, `source/`.
 - [`crates/rpmx/`](crates/rpmx/) — CLI frontend wrapping `rpmx-core`.
@@ -25,7 +25,7 @@ Repository instructions for AI coding assistants working in `rpmx`. Keep changes
 
 ## Verification Gate (Run Before Every Final Response)
 
-Always verify against the MSRV toolchain (`1.85`) when possible:
+Always verify against the MSRV toolchain (`1.89`) when possible:
 
 ```bash
 cargo fmt --all -- --check

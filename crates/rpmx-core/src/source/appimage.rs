@@ -261,10 +261,10 @@ impl SourceProvider for AppImageProvider<'_> {
                             .to_owned(),
                     ));
                 }
-                if let Some(name) = pkg {
-                    if self.find_installed(name).is_none() {
-                        return Err(BackendError::NotFound(name.clone()));
-                    }
+                if let Some(name) = pkg
+                    && self.find_installed(name).is_none()
+                {
+                    return Err(BackendError::NotFound(name.clone()));
                 }
                 let (_action, base_summary, changes) = op_action_and_changes(op, "appimage");
                 Ok(ActionOutcome {

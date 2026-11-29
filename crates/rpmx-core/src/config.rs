@@ -685,14 +685,12 @@ pub fn parse_zypp_max_concurrent_connections(raw: &str) -> Option<u32> {
     let mut found = None;
     for line in raw.lines() {
         let no_comment = strip_comment(line).trim();
-        if let Some((k, v)) = no_comment.split_once('=') {
-            if k.trim()
+        if let Some((k, v)) = no_comment.split_once('=')
+            && k.trim()
                 .eq_ignore_ascii_case("download.max_concurrent_connections")
-            {
-                if let Ok(n) = v.trim().parse::<u32>() {
-                    found = Some(n);
-                }
-            }
+            && let Ok(n) = v.trim().parse::<u32>()
+        {
+            found = Some(n);
         }
     }
     found
@@ -718,10 +716,10 @@ pub fn read_host_zypp_max_concurrent_connections() -> Option<u32> {
     }
     let mut active = None;
     for path in candidates {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Some(val) = parse_zypp_max_concurrent_connections(&raw) {
-                active = Some(val);
-            }
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Some(val) = parse_zypp_max_concurrent_connections(&raw)
+        {
+            active = Some(val);
         }
     }
     active

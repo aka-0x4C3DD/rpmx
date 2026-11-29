@@ -454,14 +454,14 @@ impl TarballProvider<'_> {
                 cleanup_copied(&copied_paths, &self.paths.prefix);
                 return Err(err);
             }
-            if let Some(parent) = dest.parent() {
-                if let Err(err) = fs::create_dir_all(parent) {
-                    cleanup_copied(&copied_paths, &self.paths.prefix);
-                    return Err(BackendError::Io(format!(
-                        "failed creating {}: {err}",
-                        parent.display()
-                    )));
-                }
+            if let Some(parent) = dest.parent()
+                && let Err(err) = fs::create_dir_all(parent)
+            {
+                cleanup_copied(&copied_paths, &self.paths.prefix);
+                return Err(BackendError::Io(format!(
+                    "failed creating {}: {err}",
+                    parent.display()
+                )));
             }
             if let Err(err) = fs::copy(&mapping.src, &dest) {
                 cleanup_copied(&copied_paths, &self.paths.prefix);
@@ -732,12 +732,12 @@ pub fn validate_tar_listing_text(stdout: &str) -> Result<(), BackendError> {
                     "tarball contains unsupported special file entry `{line}`"
                 )));
             }
-            if kind == 'l' {
-                if let Some((link_path, target)) = payload.split_once(" -> ") {
-                    validate_archive_entry_path(link_path, line)?;
-                    validate_symlink_target(target, line)?;
-                    continue;
-                }
+            if kind == 'l'
+                && let Some((link_path, target)) = payload.split_once(" -> ")
+            {
+                validate_archive_entry_path(link_path, line)?;
+                validate_symlink_target(target, line)?;
+                continue;
             }
             validate_archive_entry_path(payload, line)?;
         } else {

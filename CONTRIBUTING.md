@@ -4,7 +4,7 @@ Thank you for helping build rpmX (`io.github.aka_0x4C3DD.rpmx`)! Both human cont
 
 ## Development Setup
 
-- **Rust toolchain:** Rust `1.85` or newer ([`rust-toolchain.toml`](rust-toolchain.toml) pins MSRV checks; see [`Cargo.toml`](Cargo.toml)).
+- **Rust toolchain:** Rust `1.89` or newer ([`rust-toolchain.toml`](rust-toolchain.toml) pins MSRV checks; see [`Cargo.toml`](Cargo.toml)).
 - **Native build dependencies:** a C compiler (`gcc`) for the bundled `sqlite3` compilation inside `rusqlite`, plus `tar`, `sha256sum`, and `rpm` for integration tests.
 - **License & supply-chain checks:** [`deny.toml`](deny.toml) restricts workspace dependencies to `MIT`, `Apache-2.0`, and `Unicode-3.0`. Install `cargo-deny` (`cargo install cargo-deny`) before adding or upgrading crates.
 

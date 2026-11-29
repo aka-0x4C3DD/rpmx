@@ -350,7 +350,7 @@ fn refuses_to_open_db_when_unexpected_wal_sibling_or_symlink_exists() {
         .record_history(StateScope::User, "tarball", 1_700_000_000, "seed", None)
         .expect("seed delete-mode db");
 
-    // Poison sibling -wal file (mitigates RUSTSEC-2026-0459 / CVE-2026-119375).
+    // Poison sibling -wal file (defense-in-depth against untrusted WAL siblings).
     let wal_path = base.join("state.db-wal");
     fs::write(&wal_path, b"crafted-wal-bytes").expect("write poison wal");
 

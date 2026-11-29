@@ -29,7 +29,25 @@ Run every check below on real host/VM targets before tagging a `cli-v*` or `gui-
 - [ ] Start a long-running operation (`rpmx --yes upgrade` or tarball fetch), send `SIGINT` (`Ctrl+C`) mid-stream -> verify exit code **`14`** (`cancelled`) and zero leftover partial files in `/usr/local` or `~/.local`.
 - [ ] Inspect `~/.local/state/rpmx/logs/rpmx.log` and `rpmx diagnostics --export report.md` -> verify secrets, URL userinfo, `$USER`, and `$HOME` are redacted.
 
-## 5. Sign-Off Record
+## 5. Host-Blocked Items (Cannot Verify on Arch Linux Dev Host)
+
+The following components are implemented in code and covered via `MOCK_BACKEND` / unit / contract tests, but cannot be executed natively on an Arch Linux host or unbooted containers:
+
+- [ ] **Booted `rpm-ostree` deployment lifecycle:** requires a live booted Fedora Silverblue / Kinoite OSTree sysroot (`PID 1` systemd + `/run/ostree-booted`).
+- [ ] **Booted `transactional-update` + `snapper` snapshots:** requires a live Btrfs immutable root subvolume layout on openSUSE Aeon / Kalpa / MicroOS (`transactional-update` halts cleanly on container overlayfs).
+- [ ] **Installed Polkit (`pkexec`) & `/usr/bin/rpmx` privilege boundary:** requires installing `rpmx` to `/usr/bin/rpmx` and `dist/polkit/io.github.aka_0x4C3DD.rpmx.policy` to `/usr/share/polkit-1/actions/` on a target Fedora/openSUSE system with a running Polkit agent.
+- [ ] **Live-network third-party & parallel download paths:** live `dnf5 provides` remote metadata sync, real COPR API v3 (`/api_3/project/search`, `/package/list`) + `dnf copr enable`, live OBS `zypper ar` repos, real `aria2c` / `dnf --setopt=max_parallel_downloads` network transfers, real `AppImageUpdate` binaries, and live Flathub `flatpak` installs.
+- [ ] **Tumbleweed `/usr/bin/ostree` local Flatpak repo check:** verified live on Fedora 45 and openSUSE Leap 15.6 (`flatpak build-finish` + `flatpak build-export`); Tumbleweed's `flatpak` package installs `libostree` without `/usr/bin/ostree` CLI unless added explicitly.
+
+## 6. Deferred Features Yet to Apply (`PLAN.md` Phases 3–5)
+
+Not yet implemented in the current `cli-v0.1.0` milestone:
+
+- [ ] **Phase 3 (`rpmx-gui` & Flatpak bridge):** Relm4 + GTK4/libadwaita GUI behind `--features gtk`, `flatpak-spawn --host rpmx` inside `/.flatpak-info` Flatpak sandbox, missing host-CLI onboarding banner, searchable 3-page `adw::PreferencesDialog`, guided `"Enable Repo -> Install"` modal for COPR/OBS hits, `"Report Issue / Send Feedback"` dialog + exported log folder reveal, backpressure/cancel stress checks, UI-state/narrow-width matrix, and `.github/workflows/gui-ci.yml` (`xvfb`).
+- [ ] **Phase 4 (Rollback & Nightly Hardening):** split-SQLite transaction journaling + explicit backend rollback (`dnf history rollback`, `flatpak update --commit=<prev>`, backup blobs on tarball/AppImage overwrite or removal), `.github/workflows/nightly.yml`, `cargo-fuzz` parser harnesses, and `criterion` `25k`-pkg / GUI soak suites.
+- [ ] **Phase 5 (Packaging & Automated Releases):** split RPM specs (`rpmx` CLI + Polkit, `rpmx-gui`), `cargo vendor` release source tarballs, `.github/workflows/release.yml`, automated COPR/OBS publishing, Flathub Flatpak manifest (`io.github.aka_0x4C3DD.rpmx`), and `cli-v0.2.0` stretch providers (`cargo-binstall`, GitHub Releases binaries).
+
+## 7. Sign-Off Record
 
 - **Release tag:**
 - **Tester / Date:**

@@ -1,6 +1,7 @@
 //! Persistent redacted diagnostic logging, issue URL building, and diagnostic export bundles.
 
 use std::env;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -526,16 +527,14 @@ fn acquire_file_lock(lock_path: &Path) -> Result<LockFileGuard, String> {
         {
             Ok(_) => return Ok(LockFileGuard(lock_path.to_path_buf())),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Ok(meta) = fs::metadata(lock_path) {
-                    if let Ok(modified) = meta.modified() {
-                        if SystemTime::now()
-                            .duration_since(modified)
-                            .is_ok_and(|age| age > Duration::from_secs(STALE_LOCK_SECS))
-                        {
-                            let _ = fs::remove_file(lock_path);
-                            continue;
-                        }
-                    }
+                if let Ok(meta) = fs::metadata(lock_path)
+                    && let Ok(modified) = meta.modified()
+                    && SystemTime::now()
+                        .duration_since(modified)
+                        .is_ok_and(|age| age > Duration::from_secs(STALE_LOCK_SECS))
+                {
+                    let _ = fs::remove_file(lock_path);
+                    continue;
                 }
                 if SystemTime::now()
                     .duration_since(start)
@@ -667,11 +666,12 @@ impl DiagnosticReport {
             self.download_accelerator
         );
         if let Some(n) = self.zypp_max_concurrent_connections {
-            out.push_str(&format!(
-                "- **openSUSE zypp.conf `download.max_concurrent_connections`:** `{n}`\n"
-            ));
+            let _ = writeln!(
+                out,
+                "- **openSUSE zypp.conf `download.max_concurrent_connections`:** `{n}`"
+            );
         }
-        out.push_str(&format!("- **Log directory:** `{}`\n", self.log_dir));
+        let _ = writeln!(out, "- **Log directory:** `{}`", self.log_dir);
         out.push_str("\n## Redacted Config\n\n```toml\n");
         out.push_str(self.redacted_config.trim_end());
         out.push_str("\n```\n\n## Recent Logs (Redacted)\n\n```text\n");

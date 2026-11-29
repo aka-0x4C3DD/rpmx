@@ -1007,29 +1007,27 @@ fn resolve_mutating_provider<'a>(
         let ext = Path::new(no_query).extension();
         if ext.is_some_and(|e| {
             e.eq_ignore_ascii_case("flatpak") || e.eq_ignore_ascii_case("flatpakref")
-        }) {
-            if let Some(fp) = providers.iter().find(|p| p.id() == "flatpak") {
-                return *fp;
-            }
+        }) && let Some(fp) = providers.iter().find(|p| p.id() == "flatpak")
+        {
+            return *fp;
         }
-        if ext.is_some_and(|e| e.eq_ignore_ascii_case("appimage")) {
-            if let Some(ai) = providers.iter().find(|p| p.id() == "appimage") {
-                return *ai;
-            }
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
+            && let Some(ai) = providers.iter().find(|p| p.id() == "appimage")
+        {
+            return *ai;
         }
-        if looks_like_tarball_target(target) {
-            if let Some(tb) = providers.iter().find(|p| p.id() == "tarball") {
-                return *tb;
-            }
+        if looks_like_tarball_target(target)
+            && let Some(tb) = providers.iter().find(|p| p.id() == "tarball")
+        {
+            return *tb;
         }
-        if ext.is_some_and(|e| e.eq_ignore_ascii_case("rpm"))
+        if (ext.is_some_and(|e| e.eq_ignore_ascii_case("rpm"))
             || target.starts_with('/')
             || target.starts_with("./")
-            || target.starts_with("../")
+            || target.starts_with("../"))
+            && let Some(native) = providers.iter().find(|p| p.id() == "native")
         {
-            if let Some(native) = providers.iter().find(|p| p.id() == "native") {
-                return *native;
-            }
+            return *native;
         }
     }
 
@@ -1099,16 +1097,15 @@ fn run_routed_mutation(
     if let Command::Install {
         sha256: Some(_), ..
     } = &ctx.cli.command
+        && provider.id() != "tarball"
     {
-        if provider.id() != "tarball" {
-            return fail_backend(
-                ctx.cli.output,
-                &BackendError::UnsupportedOp(format!(
-                    "--sha256 checksum verification applies to tarball installs (resolved `{}`)",
-                    provider.id()
-                )),
-            );
-        }
+        return fail_backend(
+            ctx.cli.output,
+            &BackendError::UnsupportedOp(format!(
+                "--sha256 checksum verification applies to tarball installs (resolved `{}`)",
+                provider.id()
+            )),
+        );
     }
     run_mutating(ctx, provider, op, action)
 }
@@ -1399,10 +1396,10 @@ fn run_elevated_worker(cli: &Cli, _cancel_flag: Arc<AtomicBool>) -> ExitCode {
 }
 
 fn load_for_config_cmd() -> Result<RpmxConfig, String> {
-    if let Some(explicit) = std::env::var_os("RPMX_CONFIG").filter(|v| !v.is_empty()) {
-        if !Path::new(&explicit).exists() {
-            return Ok(RpmxConfig::default());
-        }
+    if let Some(explicit) = std::env::var_os("RPMX_CONFIG").filter(|v| !v.is_empty())
+        && !Path::new(&explicit).exists()
+    {
+        return Ok(RpmxConfig::default());
     }
     RpmxConfig::load()
 }

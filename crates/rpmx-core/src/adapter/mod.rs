@@ -188,23 +188,21 @@ fn spawn_stdout_reader(
                 Ok(_) => {
                     let line_lossy = String::from_utf8_lossy(&buf);
                     let trimmed = line_lossy.trim();
-                    if let Some(ref raw_sink) = raw_v1_sink {
-                        if trimmed.starts_with('{')
-                            && (trimmed.contains("\"event\":\"v1\"")
-                                || trimmed.contains("\"event\": \"v1\""))
-                        {
-                            let _ = raw_sink(trimmed);
-                            continue;
-                        }
+                    if let Some(ref raw_sink) = raw_v1_sink
+                        && trimmed.starts_with('{')
+                        && (trimmed.contains("\"event\":\"v1\"")
+                            || trimmed.contains("\"event\": \"v1\""))
+                    {
+                        let _ = raw_sink(trimmed);
+                        continue;
                     }
-                    if let Some(ref sink) = progress_sink {
-                        if !trimmed.is_empty()
-                            && !cancel_flag
-                                .as_ref()
-                                .is_some_and(|flag| flag.load(Ordering::Relaxed))
-                        {
-                            sink(&stage, trimmed, parse_progress_percent(trimmed));
-                        }
+                    if let Some(ref sink) = progress_sink
+                        && !trimmed.is_empty()
+                        && !cancel_flag
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
+                        sink(&stage, trimmed, parse_progress_percent(trimmed));
                     }
                     acc.push_str(&line_lossy);
                 }
@@ -576,10 +574,11 @@ pub fn parse_progress_percent(line: &str) -> Option<f32> {
         if num_str.starts_with('.') || num_str.ends_with('.') {
             continue;
         }
-        if let Ok(val) = num_str.parse::<f32>() {
-            if (0.0..=100.0).contains(&val) && val.is_finite() {
-                return Some(val);
-            }
+        if let Ok(val) = num_str.parse::<f32>()
+            && (0.0..=100.0).contains(&val)
+            && val.is_finite()
+        {
+            return Some(val);
         }
     }
     None

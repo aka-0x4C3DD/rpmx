@@ -4,7 +4,7 @@
 
 **rpmX (`io.github.aka_0x4C3DD.rpmx`)** is a native Linux software manager for **Fedora** and **openSUSE** — supporting mutable systems (`dnf`/`dnf5`, `zypper`) and immutable/atomic desktops (`rpm-ostree`, `transactional-update`) alongside multi-source routing (`flatpak`, `copr`, `obs`, `appimage`, `tarball`).
 
-- **Rust workspace (Edition `2024`, MSRV `1.85`, `#![forbid(unsafe_code)]`):**
+- **Rust workspace (Edition `2024`, MSRV `1.89`, `#![forbid(unsafe_code)]`):**
   - [`rpmx-core`](crates/rpmx-core/src/lib.rs) — OS detection, adapter/provider traits, embedded `rusqlite` state store, layered TOML config, redacted logging/diagnostics, and the `v1` NDJSON event schema.
   - [`rpmx`](crates/rpmx/src/main.rs) — Single-binary CLI (`rpmx --output json|text`) with two-phase `confirm-required` -> `--yes` confirmation, single `pkexec` elevation, live progress streaming, and `SIGINT`/`SIGTERM` cancellation (`exit 14`).
   - [`rpmx-gui`](crates/rpmx-gui/src/main.rs) — Phase 3 Relm4 + GTK4/libadwaita frontend spawning the CLI (scaffolding ready behind upcoming `gtk` feature).

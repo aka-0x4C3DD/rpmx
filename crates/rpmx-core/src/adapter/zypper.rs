@@ -336,15 +336,14 @@ fn parse_zypper_info(stdout: &str) -> Option<PackageDetails> {
     for raw_line in stdout.lines() {
         let trimmed = raw_line.trim();
         if raw_line.starts_with(' ') {
-            if let Some(ref key) = last_key {
-                if let Some(existing) = fields.get_mut(key) {
-                    if !trimmed.is_empty() {
-                        if !existing.is_empty() {
-                            existing.push(' ');
-                        }
-                        existing.push_str(trimmed);
-                    }
+            if let Some(ref key) = last_key
+                && let Some(existing) = fields.get_mut(key)
+                && !trimmed.is_empty()
+            {
+                if !existing.is_empty() {
+                    existing.push(' ');
                 }
+                existing.push_str(trimmed);
             }
             continue;
         }
