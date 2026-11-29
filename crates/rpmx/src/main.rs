@@ -5,14 +5,18 @@ use std::process::ExitCode as ProcessExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use rpmx_core::adapter::{
-    BackendError, DistroAdapter, ListFilter, MutatingOp, SystemRunner, adapter_for,
-    is_effective_root,
+    BackendError, ListFilter, MutatingOp, SystemRunner, adapter_for, is_effective_root,
 };
-use rpmx_core::distro::{DetectError, DistroInfo, detect_host};
+use rpmx_core::config::{FlatpakScope, RpmxConfig};
+use rpmx_core::distro::{DetectError, DistroInfo, detect_host, is_binary_available};
 use rpmx_core::events::{Event, EventEnvelope, ExitCode};
+#[cfg(feature = "provider-flatpak")]
+use rpmx_core::source::FlatpakProvider;
+use rpmx_core::source::{NativeSourceProvider, SourceProvider};
 use serde::Serialize;
 
 /// Universal software manager CLI for Fedora and openSUSE.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
 #[command(name = "rpmx", version, about)]
 struct Cli {
@@ -32,8 +36,28 @@ struct Cli {
     #[arg(short = 'v', long, global = true)]
     verbose: bool,
 
+    /// Use user-scoped installations when supported (default for Flatpak).
+    #[arg(long, global = true, conflicts_with = "system")]
+    user: bool,
+
+    /// Use system-scoped installations when supported (triggers privilege elevation).
+    #[arg(long, global = true)]
+    system: bool,
+
     #[command(subcommand)]
     command: Command,
+}
+
+impl Cli {
+    const fn scope_override(&self) -> Option<FlatpakScope> {
+        if self.system {
+            Some(FlatpakScope::System)
+        } else if self.user {
+            Some(FlatpakScope::User)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -114,11 +138,26 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum SourcesAction {
     /// List configured repositories/sources.
-    List,
+    List {
+        /// Limit listing to a specific source (`native`, `flatpak`).
+        #[arg(long)]
+        from: Option<String>,
+    },
     /// Add or enable a repository/source.
-    Add { name: String, uri: Option<String> },
+    Add {
+        name: String,
+        uri: Option<String>,
+        /// Target source provider (`native`, `flatpak`).
+        #[arg(long)]
+        from: Option<String>,
+    },
     /// Disable or remove a repository/source.
-    Remove { name: String },
+    Remove {
+        name: String,
+        /// Target source provider (`native`, `flatpak`).
+        #[arg(long)]
+        from: Option<String>,
+    },
 }
 
 impl Command {
@@ -135,17 +174,6 @@ impl Command {
             Self::Sources { .. } => "sources",
             Self::History => "history",
             Self::Rollback { .. } => "rollback",
-        }
-    }
-
-    fn source_override(&self) -> Option<&str> {
-        match self {
-            Self::Info { from, .. }
-            | Self::Search { from, .. }
-            | Self::Install { from, .. }
-            | Self::Remove { from, .. }
-            | Self::Update { from, .. } => from.as_deref(),
-            _ => None,
         }
     }
 }
@@ -350,13 +378,13 @@ fn format_distro_summary(info: &DistroInfo) -> String {
 
 fn run_mutating(
     output: OutputFormat,
-    adapter: &dyn DistroAdapter,
+    provider: &dyn SourceProvider,
     op: &MutatingOp,
     action_label: &str,
     cli: &Cli,
 ) -> ExitCode {
     if cli.dry_run {
-        return match adapter.plan(op) {
+        return match provider.plan(op) {
             Ok(outcome) => emit_done(
                 output,
                 ExitCode::Ok,
@@ -369,14 +397,15 @@ fn run_mutating(
     }
 
     if !cli.yes {
-        return match adapter.plan(op) {
+        return match provider.plan(op) {
             Ok(outcome) => {
                 emit_event(
                     output,
                     Event::ConfirmRequired {
                         action: action_label.to_owned(),
-                        source: "native".to_owned(),
-                        requires_elevation: !is_effective_root(),
+                        source: provider.id().to_owned(),
+                        requires_elevation: provider.requires_elevation_for(op)
+                            && !is_effective_root(),
                         reboot_required: outcome.reboot_required,
                         summary: outcome.summary.clone(),
                         changes: outcome.changes,
@@ -394,7 +423,7 @@ fn run_mutating(
         };
     }
 
-    match adapter.apply(op) {
+    match provider.apply(op) {
         Ok(outcome) => emit_done(
             output,
             ExitCode::Ok,
@@ -404,6 +433,127 @@ fn run_mutating(
         ),
         Err(err) => fail_backend(output, &err),
     }
+}
+
+fn collect_from_providers<T, F>(
+    providers: &[&dyn SourceProvider],
+    mut fetch: F,
+) -> Result<Vec<T>, BackendError>
+where
+    F: FnMut(&dyn SourceProvider) -> Result<Vec<T>, BackendError>,
+{
+    let mut all = Vec::new();
+    let mut any_ok = false;
+    let mut first_err = None;
+    for provider in providers {
+        match fetch(*provider) {
+            Ok(items) => {
+                any_ok = true;
+                all.extend(items);
+            }
+            Err(BackendError::UnsupportedOp(_)) if providers.len() > 1 => {}
+            Err(err) if first_err.is_none() => first_err = Some(err),
+            Err(_) => {}
+        }
+    }
+    if any_ok {
+        return Ok(all);
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(all),
+    }
+}
+
+fn find_first_info(
+    providers: &[&dyn SourceProvider],
+    pkg: &str,
+) -> Result<rpmx_core::adapter::PackageDetails, BackendError> {
+    let mut last_err = None;
+    for provider in providers {
+        match provider.info(pkg) {
+            Ok(details) => return Ok(details),
+            Err(err @ (BackendError::NotFound(_) | BackendError::UnsupportedOp(_))) => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| BackendError::NotFound(pkg.to_owned())))
+}
+
+fn resolve_mutating_provider<'a>(
+    providers: &[&'a dyn SourceProvider],
+    op: &MutatingOp,
+) -> &'a dyn SourceProvider {
+    if let MutatingOp::Install { target } = op {
+        let ext = std::path::Path::new(target).extension();
+        if ext.is_some_and(|e| {
+            e.eq_ignore_ascii_case("flatpak") || e.eq_ignore_ascii_case("flatpakref")
+        }) {
+            if let Some(fp) = providers.iter().find(|p| p.id() == "flatpak") {
+                return *fp;
+            }
+        }
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("rpm"))
+            || target.starts_with('/')
+            || target.starts_with("./")
+            || target.starts_with("../")
+        {
+            if let Some(native) = providers.iter().find(|p| p.id() == "native") {
+                return *native;
+            }
+        }
+    }
+
+    if providers.len() <= 1 {
+        return providers[0];
+    }
+
+    match op {
+        MutatingOp::Install { .. } => {
+            for provider in providers {
+                if provider.plan(op).is_ok() {
+                    return *provider;
+                }
+            }
+        }
+        MutatingOp::Remove { pkg } | MutatingOp::Update { pkg: Some(pkg) } => {
+            for provider in providers {
+                if provider.info(pkg).is_ok_and(|d| d.installed) {
+                    return *provider;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    providers[0]
+}
+
+fn ordered_available_providers<'a>(
+    config: &RpmxConfig,
+    native: &'a dyn SourceProvider,
+    flatpak: Option<&'a dyn SourceProvider>,
+) -> Vec<&'a dyn SourceProvider> {
+    let mut out: Vec<&'a dyn SourceProvider> = Vec::new();
+    for id in config.ordered_enabled_sources() {
+        match id {
+            "native" => out.push(native),
+            "flatpak" => {
+                if let Some(fp) = flatpak {
+                    if is_binary_available("flatpak") {
+                        out.push(fp);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        out.push(native);
+    }
+    out
 }
 
 fn emit_query_result<T: Serialize>(
@@ -429,7 +579,113 @@ fn emit_query_result<T: Serialize>(
     }
 }
 
-fn dispatch_adapter_command(cli: &Cli, adapter: &dyn DistroAdapter) -> ExitCode {
+fn select_providers<'a>(
+    output: OutputFormat,
+    from: Option<&str>,
+    ordered: &[&'a dyn SourceProvider],
+    native: &'a dyn SourceProvider,
+    flatpak: Option<&'a dyn SourceProvider>,
+) -> Result<Vec<&'a dyn SourceProvider>, ExitCode> {
+    let Some(src) = from else {
+        return Ok(ordered.to_vec());
+    };
+    if src.eq_ignore_ascii_case("native") {
+        return Ok(vec![native]);
+    }
+    if src.eq_ignore_ascii_case("flatpak") {
+        if let Some(fp) = flatpak {
+            return Ok(vec![fp]);
+        }
+    }
+    Err(emit_failure(
+        output,
+        ExitCode::NotFound,
+        "unknown_source",
+        &format!("Source `{src}` is not available."),
+        Some(
+            "Available sources in this build: `native`, `flatpak` (COPR/OBS/AppImage arrive later in Phase 2)."
+                .to_owned(),
+        ),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_routed_mutation(
+    cli: &Cli,
+    ordered: &[&dyn SourceProvider],
+    native: &dyn SourceProvider,
+    flatpak: Option<&dyn SourceProvider>,
+    from: Option<&str>,
+    op: &MutatingOp,
+    action: &str,
+) -> ExitCode {
+    let targets = match select_providers(cli.output, from, ordered, native, flatpak) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
+    let provider = if from.is_some() {
+        targets[0]
+    } else {
+        resolve_mutating_provider(&targets, op)
+    };
+    run_mutating(cli.output, provider, op, action, cli)
+}
+
+fn dispatch_sources(
+    cli: &Cli,
+    action: &SourcesAction,
+    ordered: &[&dyn SourceProvider],
+    native: &dyn SourceProvider,
+    flatpak: Option<&dyn SourceProvider>,
+) -> ExitCode {
+    match action {
+        SourcesAction::List { from } => {
+            match select_providers(cli.output, from.as_deref(), ordered, native, flatpak) {
+                Ok(targets) => emit_query_result(
+                    cli.output,
+                    "source",
+                    collect_from_providers(&targets, |p| p.sources_list()),
+                    "source(s)",
+                ),
+                Err(code) => code,
+            }
+        }
+        SourcesAction::Add { name, uri, from } => {
+            let src = from.as_deref().unwrap_or("native");
+            run_routed_mutation(
+                cli,
+                ordered,
+                native,
+                flatpak,
+                Some(src),
+                &MutatingOp::SourceAdd {
+                    name: name.clone(),
+                    uri: uri.clone(),
+                },
+                "sources-add",
+            )
+        }
+        SourcesAction::Remove { name, from } => {
+            let src = from.as_deref().unwrap_or("native");
+            run_routed_mutation(
+                cli,
+                ordered,
+                native,
+                flatpak,
+                Some(src),
+                &MutatingOp::SourceRemove { name: name.clone() },
+                "sources-remove",
+            )
+        }
+    }
+}
+
+fn dispatch_provider_command(
+    cli: &Cli,
+    ordered: &[&dyn SourceProvider],
+    native: &dyn SourceProvider,
+    flatpak: Option<&dyn SourceProvider>,
+) -> ExitCode {
     match &cli.command {
         Command::Detect => unreachable!("handled prior to adapter dispatch"),
         Command::List { updates, .. } => {
@@ -438,75 +694,82 @@ fn dispatch_adapter_command(cli: &Cli, adapter: &dyn DistroAdapter) -> ExitCode 
             } else {
                 ListFilter::Installed
             };
-            emit_query_result(cli.output, "package", adapter.list(filter), "package(s)")
+            emit_query_result(
+                cli.output,
+                "package",
+                collect_from_providers(ordered, |p| p.list(filter)),
+                "package(s)",
+            )
         }
-        Command::Info { pkg, .. } => match adapter.info(pkg) {
-            Ok(details) => {
-                if let Err(code) = emit_items(cli.output, "package-info", &[details]) {
-                    return code;
+        Command::Info { pkg, from } => {
+            let targets =
+                match select_providers(cli.output, from.as_deref(), ordered, native, flatpak) {
+                    Ok(t) => t,
+                    Err(code) => return code,
+                };
+            match find_first_info(&targets, pkg) {
+                Ok(details) => {
+                    if let Err(code) = emit_items(cli.output, "package-info", &[details]) {
+                        return code;
+                    }
+                    emit_done(cli.output, ExitCode::Ok, false, false, None)
                 }
-                emit_done(cli.output, ExitCode::Ok, false, false, None)
+                Err(err) => fail_backend(cli.output, &err),
             }
-            Err(err) => fail_backend(cli.output, &err),
-        },
-        Command::Search { query, .. } => {
-            emit_query_result(cli.output, "package", adapter.search(query), "result(s)")
         }
-        Command::Install { target, .. } => run_mutating(
-            cli.output,
-            adapter,
+        Command::Search { query, from } => {
+            let targets =
+                match select_providers(cli.output, from.as_deref(), ordered, native, flatpak) {
+                    Ok(t) => t,
+                    Err(code) => return code,
+                };
+            emit_query_result(
+                cli.output,
+                "package",
+                collect_from_providers(&targets, |p| p.search(query)),
+                "result(s)",
+            )
+        }
+        Command::Install { target, from } => run_routed_mutation(
+            cli,
+            ordered,
+            native,
+            flatpak,
+            from.as_deref(),
             &MutatingOp::Install {
                 target: target.clone(),
             },
             "install",
-            cli,
         ),
-        Command::Remove { pkg, .. } => run_mutating(
-            cli.output,
-            adapter,
+        Command::Remove { pkg, from } => run_routed_mutation(
+            cli,
+            ordered,
+            native,
+            flatpak,
+            from.as_deref(),
             &MutatingOp::Remove { pkg: pkg.clone() },
             "remove",
-            cli,
         ),
-        Command::Update { pkg, .. } => run_mutating(
-            cli.output,
-            adapter,
+        Command::Update { pkg, from } => run_routed_mutation(
+            cli,
+            ordered,
+            native,
+            flatpak,
+            from.as_deref(),
             &MutatingOp::Update { pkg: pkg.clone() },
             "update",
-            cli,
         ),
-        Command::Upgrade => run_mutating(cli.output, adapter, &MutatingOp::Upgrade, "upgrade", cli),
-        Command::Sources { action } => match action {
-            SourcesAction::List => {
-                emit_query_result(cli.output, "source", adapter.sources_list(), "source(s)")
-            }
-            SourcesAction::Add { name, uri } => run_mutating(
-                cli.output,
-                adapter,
-                &MutatingOp::SourceAdd {
-                    name: name.clone(),
-                    uri: uri.clone(),
-                },
-                "sources-add",
-                cli,
-            ),
-            SourcesAction::Remove { name } => run_mutating(
-                cli.output,
-                adapter,
-                &MutatingOp::SourceRemove { name: name.clone() },
-                "sources-remove",
-                cli,
-            ),
-        },
+        Command::Upgrade => run_mutating(cli.output, native, &MutatingOp::Upgrade, "upgrade", cli),
+        Command::Sources { action } => dispatch_sources(cli, action, ordered, native, flatpak),
         Command::History => emit_query_result(
             cli.output,
             "history-entry",
-            adapter.history(),
+            collect_from_providers(ordered, |p| p.history()),
             "history entry/entries",
         ),
         Command::Rollback { tx_id } => run_mutating(
             cli.output,
-            adapter,
+            native,
             &MutatingOp::Rollback {
                 tx_id: tx_id.clone(),
             },
@@ -530,31 +793,36 @@ fn main() -> ProcessExitCode {
 
     let exit_code = if matches!(cli.command, Command::Detect) {
         run_detect(cli.output)
-    } else if cli
-        .command
-        .source_override()
-        .is_some_and(|source| !source.eq_ignore_ascii_case("native"))
-    {
-        let source = cli.command.source_override().unwrap_or("");
-        emit_failure(
-            cli.output,
-            ExitCode::NotFound,
-            "unknown_source",
-            &format!("Source `{source}` is not available yet."),
-            Some(
-                "Phase 1 supports `--from native`; COPR/OBS/Flatpak arrive in Phase 2.".to_owned(),
-            ),
-        )
     } else {
-        match detect_host() {
-            Ok(info) => {
+        match (RpmxConfig::load(), detect_host()) {
+            (Err(msg), _) => emit_failure(
+                cli.output,
+                ExitCode::GeneralError,
+                "config_error",
+                &msg,
+                None,
+            ),
+            (_, Err(err)) => fail_detect(cli.output, &err),
+            (Ok(config), Ok(info)) => {
                 let runner = SystemRunner {
                     verbose: cli.verbose,
                 };
                 let adapter = adapter_for(&info, &runner);
-                dispatch_adapter_command(&cli, adapter.as_ref())
+                let native = NativeSourceProvider(adapter.as_ref());
+                let flatpak_scope = cli.scope_override().unwrap_or(config.flatpak_scope);
+                #[cfg(feature = "provider-flatpak")]
+                let flatpak_impl = FlatpakProvider::new(flatpak_scope, &runner);
+                #[cfg(feature = "provider-flatpak")]
+                let flatpak: Option<&dyn SourceProvider> = Some(&flatpak_impl);
+                #[cfg(not(feature = "provider-flatpak"))]
+                let flatpak: Option<&dyn SourceProvider> = {
+                    let _ = flatpak_scope;
+                    None
+                };
+
+                let ordered = ordered_available_providers(&config, &native, flatpak);
+                dispatch_provider_command(&cli, &ordered, &native, flatpak)
             }
-            Err(err) => fail_detect(cli.output, &err),
         }
     };
 

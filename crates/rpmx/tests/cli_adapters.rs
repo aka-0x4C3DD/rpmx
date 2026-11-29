@@ -240,12 +240,139 @@ fn rejects_phase_2_source_override_with_clear_error() {
     let out = run_rpmx(
         &mock.dir,
         &[("RPMX_OSTREE_BOOTED", "0")],
-        &["--output", "json", "search", "obs", "--from", "flatpak"],
+        &["--output", "json", "search", "obs", "--from", "copr"],
     );
     assert_eq!(out.status.code(), Some(15));
     let lines = parse_ndjson(&out.stdout);
     assert_eq!(lines[1]["type"], "error");
     assert_eq!(lines[1]["code"], "unknown_source");
+}
+
+#[cfg(feature = "provider-flatpak")]
+fn setup_multi_source_mock() -> (MockEnv, String) {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+if [ "$1" = "search" ]; then
+  echo "ripgrep.x86_64 : Native grep tool"
+fi
+exit 0
+"#,
+    );
+    mock.write_script(
+        "flatpak",
+        r#"
+echo "$@" >> "$(dirname "$0")/flatpak.log"
+case "$2" in
+  search)
+    echo "org.example.App	Example	1.0	Flatpak example app"
+    ;;
+  install)
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+    );
+    mock.write_script(
+        "pkexec",
+        r#"
+echo "$@" >> "$(dirname "$0")/pkexec.log"
+exec "$@"
+"#,
+    );
+
+    let cfg_path = mock.dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[sources]
+priority = ["flatpak", "native"]
+enabled = ["native", "flatpak"]
+
+[flatpak]
+scope = "user"
+"#,
+    )
+    .expect("write config");
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    (mock, cfg_str)
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn routes_search_and_user_flatpak_via_config_priority() {
+    let (mock, cfg_str) = setup_multi_source_mock();
+
+    let search_out = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", &cfg_str)],
+        &["--output", "json", "search", "example"],
+    );
+    assert_eq!(search_out.status.code(), Some(0));
+    let lines = parse_ndjson(&search_out.stdout);
+    assert_eq!(lines[1]["data"]["source"], "flatpak");
+    assert_eq!(lines[2]["data"]["source"], "native");
+
+    let plan_out = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", &cfg_str)],
+        &["--output", "json", "install", "org.example.App"],
+    );
+    assert_eq!(plan_out.status.code(), Some(10));
+    let p_lines = parse_ndjson(&plan_out.stdout);
+    assert_eq!(p_lines[1]["source"], "flatpak");
+    assert_eq!(p_lines[1]["requires_elevation"], false);
+
+    let apply_out = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", &cfg_str)],
+        &["--output", "json", "--yes", "install", "org.example.App"],
+    );
+    assert_eq!(apply_out.status.code(), Some(0));
+    assert!(!mock.dir.join("pkexec.log").exists());
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn system_flatpak_install_elevates_with_pkexec() {
+    let (mock, cfg_str) = setup_multi_source_mock();
+
+    let sys_plan = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", &cfg_str)],
+        &[
+            "--output",
+            "json",
+            "--system",
+            "install",
+            "--from",
+            "flatpak",
+            "org.example.App",
+        ],
+    );
+    assert_eq!(sys_plan.status.code(), Some(10));
+    let sp_lines = parse_ndjson(&sys_plan.stdout);
+    assert_eq!(sp_lines[1]["requires_elevation"], true);
+
+    let sys_apply = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", &cfg_str)],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "--system",
+            "install",
+            "--from",
+            "flatpak",
+            "org.example.App",
+        ],
+    );
+    assert_eq!(sys_apply.status.code(), Some(0));
+    let pk_log = fs::read_to_string(mock.dir.join("pkexec.log")).expect("pkexec used for --system");
+    assert!(pk_log.contains("--system install --noninteractive -y org.example.App"));
 }
 
 #[test]

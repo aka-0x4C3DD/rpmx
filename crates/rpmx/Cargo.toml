@@ -10,6 +10,10 @@ description = "Universal package management CLI for Fedora and openSUSE"
 [lints]
 workspace = true
 
+[features]
+default = ["provider-flatpak"]
+provider-flatpak = ["rpmx-core/provider-flatpak"]
+
 [dependencies]
 clap.workspace = true
 rpmx-core = { path = "../rpmx-core", version = "0.1.0" }

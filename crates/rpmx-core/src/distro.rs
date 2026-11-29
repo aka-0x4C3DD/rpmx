@@ -386,6 +386,15 @@ fn read_bool_env(name: &str) -> Option<bool> {
     }
 }
 
+/// Returns `true` if `name` is executable in `MOCK_BACKEND` (when set) or `PATH`/sbin.
+#[must_use]
+pub fn is_binary_available(name: &str) -> bool {
+    let mock_dir = env::var_os("MOCK_BACKEND")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    has_binary(name, mock_dir.as_deref())
+}
+
 fn has_binary(name: &str, mock_dir: Option<&Path>) -> bool {
     if let Some(dir) = mock_dir {
         return is_executable(&dir.join(name));
