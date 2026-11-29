@@ -15,5 +15,6 @@
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/rpmx</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--elevated-worker</annotate>
   </action>
 </policyconfig>

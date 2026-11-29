@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
     ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
-    looks_like_not_found, op_action_and_changes, run_checked, strip_rpm_arch, validate_op,
+    looks_like_not_found, op_action_and_changes, run_checked, strip_rpm_arch, validate_non_flag,
+    validate_op, validate_query,
 };
 use crate::distro::PackageManager;
 
@@ -124,12 +125,14 @@ impl DistroAdapter for DnfAdapter<'_> {
     }
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        validate_query(query)?;
         let args = vec!["search".to_owned(), "-q".to_owned(), query.to_owned()];
         let out = run_checked(self.runner, self.program(), &args, false)?;
         Ok(parse_dnf_search(&out.stdout))
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+        validate_non_flag(pkg, "package name")?;
         let args = vec!["info".to_owned(), "-q".to_owned(), pkg.to_owned()];
         let out = self.runner.run(&CommandRequest {
             program: self.program().to_owned(),

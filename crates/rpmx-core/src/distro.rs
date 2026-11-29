@@ -409,7 +409,7 @@ fn has_binary(name: &str, mock_dir: Option<&Path>) -> bool {
         .any(|dir| is_executable(&Path::new(dir).join(name)))
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

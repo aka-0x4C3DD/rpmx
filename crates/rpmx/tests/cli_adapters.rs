@@ -716,7 +716,13 @@ fn tarball_system_uses_single_pkexec_and_history_merges_readonly() {
             &tar_path.to_string_lossy(),
         ],
     );
-    assert_eq!(tar_apply.status.code(), Some(0));
+    assert_eq!(
+        tar_apply.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&tar_apply.stdout),
+        String::from_utf8_lossy(&tar_apply.stderr)
+    );
     assert!(sys_prefix.join("bin/demotool").is_file());
     let apply_lines = parse_ndjson(&tar_apply.stdout);
     assert_eq!(
@@ -744,4 +750,197 @@ fn tarball_system_uses_single_pkexec_and_history_merges_readonly() {
                 .as_str()
                 .is_some_and(|c| c.contains("demotool"))
     }));
+}
+
+#[test]
+fn elevated_worker_rejects_untrusted_commands_flags_and_user_scope() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+
+    for bad_args in [
+        vec![
+            "--output",
+            "json",
+            "--elevated-worker",
+            "--system",
+            "--yes",
+            "upgrade",
+        ],
+        vec![
+            "--output",
+            "json",
+            "--elevated-worker",
+            "--system",
+            "--yes",
+            "install",
+            "--from",
+            "native",
+            "ripgrep",
+        ],
+        vec![
+            "--output",
+            "json",
+            "--elevated-worker",
+            "--yes",
+            "--user",
+            "remove",
+            "--from",
+            "tarball",
+            "foo",
+        ],
+        vec![
+            "--output",
+            "json",
+            "--elevated-worker",
+            "--system",
+            "remove",
+            "--from",
+            "tarball",
+            "foo",
+        ],
+        vec![
+            "--output",
+            "json",
+            "--elevated-worker",
+            "--system",
+            "--yes",
+            "remove",
+            "--from",
+            "tarball",
+            "-rf",
+        ],
+    ] {
+        let out = run_rpmx(&mock.dir, &[], &bad_args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected usage error exit 2 for {bad_args:?}, got {:?}",
+            out.status.code()
+        );
+    }
+}
+
+#[test]
+fn tarball_elevation_always_forwards_from_tarball_without_relying_on_user_config() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    write_mock_tarball_tools(&mock);
+    let sys_prefix = mock.dir.join("sys-local");
+    let sys_db = mock.dir.join("sys-state.db");
+    let (tar_path, sha_hex) = build_mock_tarball(&mock.dir);
+    let broken_cfg = mock.dir.join("invalid-user-config.toml");
+    fs::write(&broken_cfg, "broken = [unclosed").expect("write invalid cfg");
+
+    // Corrupt RPMX_CONFIG inside pkexec worker proves worker ignores user config/HOME.
+    mock.write_script(
+        "pkexec",
+        &format!(
+            "echo \"$@\" >> \"$(dirname \"$0\")/pkexec.log\"\nunset HOME\nRPMX_CONFIG='{}' RPMX_ASSUME_ROOT=1 exec \"$@\"\n",
+            broken_cfg.display()
+        ),
+    );
+
+    let sys_prefix_s = sys_prefix.to_string_lossy().into_owned();
+    let sys_db_s = sys_db.to_string_lossy().into_owned();
+    let tar_apply = run_rpmx(
+        &mock.dir,
+        &[
+            ("RPMX_OSTREE_BOOTED", "0"),
+            ("RPMX_SYSTEM_PREFIX", sys_prefix_s.as_str()),
+            ("RPMX_SYSTEM_STATE_DB", sys_db_s.as_str()),
+        ],
+        &[
+            "--output",
+            "json",
+            "--system",
+            "--yes",
+            "install",
+            "--sha256",
+            &sha_hex,
+            &tar_path.to_string_lossy(),
+        ],
+    );
+    assert_eq!(
+        tar_apply.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&tar_apply.stdout),
+        String::from_utf8_lossy(&tar_apply.stderr)
+    );
+    let pk_log = fs::read_to_string(mock.dir.join("pkexec.log")).expect("pkexec log");
+    assert!(pk_log.contains("--elevated-worker"));
+    assert!(pk_log.contains("--from tarball"));
+    assert!(pk_log.contains("--system"));
+
+    // Verify missing native backend binary under MOCK_BACKEND maps cleanly to exit code 15.
+    let missing = MockEnv::new("fedora-41-workstation");
+    let missing_out = run_rpmx(
+        &missing.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "search", "--from", "native", "ripgrep"],
+    );
+    assert_eq!(missing_out.status.code(), Some(15));
+}
+
+#[test]
+fn pkexec_dismissal_and_missing_backend_map_cleanly_across_all_backend_families() {
+    for (fixture, extra_env, args, backend_bin) in [
+        (
+            "fedora-41-workstation",
+            vec![("RPMX_OSTREE_BOOTED", "0")],
+            vec!["--output", "json", "--yes", "install", "ripgrep"],
+            "dnf5",
+        ),
+        (
+            "opensuse-tumbleweed",
+            vec![],
+            vec!["--output", "json", "--yes", "install", "ripgrep"],
+            "zypper",
+        ),
+        (
+            "fedora-41-silverblue",
+            vec![("RPMX_OSTREE_BOOTED", "1")],
+            vec!["--output", "json", "--yes", "upgrade"],
+            "rpm-ostree",
+        ),
+        (
+            "opensuse-aeon",
+            vec![],
+            vec!["--output", "json", "--yes", "upgrade"],
+            "transactional-update",
+        ),
+        (
+            "fedora-41-workstation",
+            vec![("RPMX_OSTREE_BOOTED", "0")],
+            vec![
+                "--output", "json", "--system", "--yes", "update", "--from", "flatpak",
+            ],
+            "flatpak",
+        ),
+    ] {
+        // Missing backend binary -> ExitCode::NotFound (15)
+        let missing = MockEnv::new(fixture);
+        if backend_bin != "dnf5" {
+            missing.write_script("dnf5", "exit 0");
+        }
+        let miss_out = run_rpmx(&missing.dir, &extra_env, &args);
+        assert_eq!(
+            miss_out.status.code(),
+            Some(15),
+            "expected missing {backend_bin} exit 15 on {fixture}"
+        );
+
+        // Dismissed pkexec prompt -> ExitCode::ElevationFailed (12)
+        let denied = MockEnv::new(fixture);
+        if backend_bin != "dnf5" {
+            denied.write_script("dnf5", "exit 0");
+        }
+        denied.write_script(backend_bin, "exit 0");
+        denied.write_script("pkexec", "echo 'Dismissed' >&2\nexit 126");
+        let deny_out = run_rpmx(&denied.dir, &extra_env, &args);
+        assert_eq!(
+            deny_out.status.code(),
+            Some(12),
+            "expected pkexec dismissal exit 12 for {backend_bin} on {fixture}"
+        );
+    }
 }

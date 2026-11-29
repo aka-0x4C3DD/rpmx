@@ -143,6 +143,9 @@ fn polkit_policy_file_matches_app_id_and_rules() {
     assert!(xml.contains(
         r#"<annotate key="org.freedesktop.policykit.exec.path">/usr/bin/rpmx</annotate>"#
     ));
+    assert!(xml.contains(
+        r#"<annotate key="org.freedesktop.policykit.exec.argv1">--elevated-worker</annotate>"#
+    ));
 }
 
 #[cfg(feature = "provider-flatpak")]

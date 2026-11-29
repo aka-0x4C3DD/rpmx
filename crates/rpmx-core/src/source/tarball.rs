@@ -5,13 +5,14 @@ use std::env;
 use std::fs;
 use std::io::Read as _;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
     PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
+    validate_non_flag, validate_op, validate_query,
 };
 use crate::events::unix_now_secs;
 use crate::source::SourceProvider;
@@ -147,12 +148,12 @@ impl<'r> TarballProvider<'r> {
             self.runner,
             "tar",
             &[
-                "-tf".to_owned(),
+                "-tvf".to_owned(),
                 archive_path.to_string_lossy().into_owned(),
             ],
             false,
         )?;
-        validate_tar_listing(&list_out.stdout)?;
+        validate_tar_listing_text(&list_out.stdout)?;
 
         let stage_guard = TempDirGuard::new("rpmx-tar-stage")?;
         let _ = run_checked(
@@ -182,6 +183,7 @@ impl SourceProvider for TarballProvider<'_> {
     }
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        validate_query(query)?;
         let needle = query.trim().to_ascii_lowercase();
         let all = self.list(ListFilter::Installed)?;
         Ok(all
@@ -198,6 +200,7 @@ impl SourceProvider for TarballProvider<'_> {
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+        validate_non_flag(pkg, "tarball package name")?;
         let Some((row, files)) = self.state_store().find_tarball(self.scope, pkg)? else {
             return Err(BackendError::NotFound(pkg.to_owned()));
         };
@@ -253,6 +256,7 @@ impl SourceProvider for TarballProvider<'_> {
     }
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        validate_op(op)?;
         match op {
             MutatingOp::Install { target } => {
                 if let Some(ref hex) = self.expected_sha256 {
@@ -310,6 +314,7 @@ impl SourceProvider for TarballProvider<'_> {
     }
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        validate_op(op)?;
         match op {
             MutatingOp::Install { target } => self.apply_install(target, op),
             MutatingOp::Remove { pkg } => self.apply_remove(pkg, op),
@@ -367,9 +372,13 @@ impl TarballProvider<'_> {
         let mut manifest_entries = Vec::with_capacity(mappings.len());
         for mapping in mappings {
             let dest = self.paths.prefix.join(&mapping.rel_dest);
+            if let Err(err) = ensure_safe_destination_ancestors(&self.paths.prefix, &dest) {
+                cleanup_copied(&copied_paths, &self.paths.prefix);
+                return Err(err);
+            }
             if let Some(parent) = dest.parent() {
                 if let Err(err) = fs::create_dir_all(parent) {
-                    cleanup_copied(&copied_paths);
+                    cleanup_copied(&copied_paths, &self.paths.prefix);
                     return Err(BackendError::Io(format!(
                         "failed creating {}: {err}",
                         parent.display()
@@ -377,7 +386,7 @@ impl TarballProvider<'_> {
                 }
             }
             if let Err(err) = fs::copy(&mapping.src, &dest) {
-                cleanup_copied(&copied_paths);
+                cleanup_copied(&copied_paths, &self.paths.prefix);
                 return Err(BackendError::Io(format!(
                     "failed copying {} to {}: {err}",
                     mapping.src.display(),
@@ -394,7 +403,7 @@ impl TarballProvider<'_> {
             let file_sha = match self.compute_sha256(&dest) {
                 Ok(digest) => digest,
                 Err(err) => {
-                    cleanup_copied(&copied_paths);
+                    cleanup_copied(&copied_paths, &self.paths.prefix);
                     return Err(err);
                 }
             };
@@ -436,7 +445,7 @@ impl TarballProvider<'_> {
             installed_at: unix_now_secs(),
         };
         if let Err(err) = store.record_tarball(&pkg_row, &manifest_entries) {
-            cleanup_copied(&copied_paths);
+            cleanup_copied(&copied_paths, &self.paths.prefix);
             return Err(err);
         }
         let _ = store.record_history(
@@ -485,6 +494,7 @@ impl TarballProvider<'_> {
         for entry in &sorted_files {
             let p = Path::new(&entry.path);
             if p.starts_with(prefix) && (p.is_file() || fs::symlink_metadata(p).is_ok()) {
+                ensure_safe_destination_ancestors(prefix, p)?;
                 fs::remove_file(p).map_err(|e| {
                     BackendError::Io(format!("failed removing {}: {e}", p.display()))
                 })?;
@@ -616,7 +626,12 @@ fn extract_version_hint(stem: &str) -> Option<String> {
     None
 }
 
-fn validate_tar_listing(stdout: &str) -> Result<(), BackendError> {
+/// Validates a `tar -tf` or `tar -tvf` archive listing before extracting anything.
+///
+/// # Errors
+/// Returns [`BackendError::UnsupportedOp`] if any archive entry is a traversal path,
+/// hardlink, special file, or unsafe symlink.
+pub fn validate_tar_listing_text(stdout: &str) -> Result<(), BackendError> {
     let mut non_empty = false;
     for raw_line in stdout.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -624,26 +639,116 @@ fn validate_tar_listing(stdout: &str) -> Result<(), BackendError> {
             continue;
         }
         non_empty = true;
-        if line.starts_with('/') || line.contains('\\') || line.contains('\0') {
-            return Err(BackendError::UnsupportedOp(format!(
-                "tarball contains unsafe path entry `{line}`"
-            )));
-        }
-        for comp in Path::new(line).components() {
-            if matches!(
-                comp,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            ) {
+        if let Some((kind, payload)) = parse_tar_verbose_entry(line) {
+            if kind == 'h' {
                 return Err(BackendError::UnsupportedOp(format!(
-                    "tarball contains path-traversal entry `{line}`"
+                    "tarball contains disallowed hardlink entry `{line}`"
                 )));
             }
+            if matches!(kind, 'b' | 'c' | 'p' | 's' | 'D' | 'S') {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "tarball contains unsupported special file entry `{line}`"
+                )));
+            }
+            if kind == 'l' {
+                if let Some((link_path, target)) = payload.split_once(" -> ") {
+                    validate_archive_entry_path(link_path, line)?;
+                    validate_symlink_target(target, line)?;
+                    continue;
+                }
+            }
+            validate_archive_entry_path(payload, line)?;
+        } else {
+            validate_archive_entry_path(line, line)?;
         }
     }
     if !non_empty {
         return Err(BackendError::UnsupportedOp(
             "tarball archive is empty".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+fn parse_tar_verbose_entry(line: &str) -> Option<(char, &str)> {
+    let first_space = line.find(char::is_whitespace)?;
+    let mode = &line[..first_space];
+    let bytes = mode.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    let kind = char::from(bytes[0]);
+    if !matches!(
+        kind,
+        '-' | 'd' | 'l' | 'h' | 'b' | 'c' | 'p' | 's' | 'D' | 'S'
+    ) || !bytes[1..10]
+        .iter()
+        .all(|b| matches!(*b, b'r' | b'w' | b'x' | b's' | b't' | b'S' | b'T' | b'-'))
+    {
+        return None;
+    }
+    let mut idx = 0usize;
+    let mut col = 0usize;
+    let raw = line.as_bytes();
+    while idx < raw.len() {
+        while idx < raw.len() && raw[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let start = idx;
+        while idx < raw.len() && !raw[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if start == idx {
+            break;
+        }
+        let tok = &line[start..idx];
+        let is_time = tok.len() == 5
+            && tok.as_bytes()[2] == b':'
+            && tok.as_bytes()[0].is_ascii_digit()
+            && tok.as_bytes()[4].is_ascii_digit();
+        if (col >= 4 && is_time) || col >= 5 {
+            let rest = line[idx..].trim_start();
+            return Some((kind, rest));
+        }
+        col += 1;
+    }
+    None
+}
+
+fn validate_archive_entry_path(entry: &str, raw_line: &str) -> Result<(), BackendError> {
+    if entry.is_empty() || entry.starts_with('/') || entry.contains('\\') || entry.contains('\0') {
+        return Err(BackendError::UnsupportedOp(format!(
+            "tarball contains unsafe path entry `{raw_line}`"
+        )));
+    }
+    for comp in Path::new(entry).components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(BackendError::UnsupportedOp(format!(
+                "tarball contains path-traversal entry `{raw_line}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_symlink_target(target: &str, raw_line: &str) -> Result<(), BackendError> {
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.contains('\\')
+        || target.contains('\0')
+        || Path::new(target).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(BackendError::UnsupportedOp(format!(
+            "tarball contains unsafe symlink target `{raw_line}`"
+        )));
     }
     Ok(())
 }
@@ -704,6 +809,14 @@ fn verify_no_escaping_symlinks(dir: &Path, stage_root: &Path) -> Result<(), Back
             }
         } else if meta.is_dir() {
             verify_no_escaping_symlinks(&path, stage_root)?;
+        } else {
+            #[cfg(unix)]
+            if meta.nlink() > 1 {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "tarball contains disallowed hardlink file `{}`",
+                    path.display()
+                )));
+            }
         }
     }
     Ok(())
@@ -851,13 +964,14 @@ fn check_destination_conflicts(
     let mut seen_rel = HashSet::new();
     for m in mappings {
         let dest = prefix.join(&m.rel_dest);
+        ensure_safe_destination_ancestors(prefix, &dest)?;
         let dest_str = dest.to_string_lossy().into_owned();
         if !seen_rel.insert(dest_str.clone()) {
             return Err(BackendError::Io(format!(
                 "duplicate destination path `{dest_str}` inside archive"
             )));
         }
-        if dest.exists() && !owned.contains(&dest_str) {
+        if (dest.exists() || fs::symlink_metadata(&dest).is_ok()) && !owned.contains(&dest_str) {
             return Err(BackendError::Io(format!(
                 "refusing to overwrite existing unowned file `{dest_str}`"
             )));
@@ -866,9 +980,56 @@ fn check_destination_conflicts(
     Ok(())
 }
 
-fn cleanup_copied(paths: &[PathBuf]) {
-    for p in paths {
+fn ensure_safe_destination_ancestors(prefix: &Path, dest: &Path) -> Result<(), BackendError> {
+    let rel = dest.strip_prefix(prefix).map_err(|_| {
+        BackendError::UnsupportedOp(format!(
+            "destination `{}` escapes target prefix `{}`",
+            dest.display(),
+            prefix.display()
+        ))
+    })?;
+    let canon_prefix = if prefix.exists() {
+        Some(fs::canonicalize(prefix).map_err(|e| {
+            BackendError::Io(format!(
+                "failed canonicalizing prefix {}: {e}",
+                prefix.display()
+            ))
+        })?)
+    } else {
+        None
+    };
+
+    let mut cur = prefix.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "refusing destination path with symlink component `{}`",
+                    cur.display()
+                )));
+            }
+            if let Some(ref base) = canon_prefix {
+                let canon_cur = fs::canonicalize(&cur).map_err(|e| {
+                    BackendError::Io(format!("failed canonicalizing {}: {e}", cur.display()))
+                })?;
+                if !canon_cur.starts_with(base) {
+                    return Err(BackendError::UnsupportedOp(format!(
+                        "destination path `{}` escapes prefix `{}`",
+                        canon_cur.display(),
+                        base.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_copied(paths: &[PathBuf], prefix: &Path) {
+    for p in paths.iter().rev() {
         let _ = fs::remove_file(p);
+        prune_empty_parents(p.parent(), prefix);
     }
 }
 

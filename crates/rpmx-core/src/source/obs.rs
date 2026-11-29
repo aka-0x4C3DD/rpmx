@@ -8,7 +8,7 @@ use crate::adapter::zypper::{
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, HistoryRecord, ListFilter,
     MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty, looks_like_not_found,
-    op_action_and_changes, run_checked,
+    op_action_and_changes, run_checked, validate_non_flag, validate_query,
 };
 use crate::distro::{DistroInfo, UpgradeMode};
 use crate::source::{SourceProvider, encode_query_component};
@@ -83,6 +83,7 @@ impl SourceProvider for ObsProvider<'_> {
     }
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        validate_query(query)?;
         let mut results = Vec::new();
         for repo in self.sources_list()?.into_iter().filter(|r| r.enabled) {
             let args = vec![
@@ -122,6 +123,7 @@ impl SourceProvider for ObsProvider<'_> {
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+        validate_non_flag(pkg, "OBS repository")?;
         if let Some(repo) = self
             .sources_list()?
             .into_iter()

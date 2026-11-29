@@ -9,12 +9,13 @@ pub(crate) mod zypper;
 use std::env;
 use std::fmt;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::distro::{DistroInfo, PackageManager, UpgradeMode};
+use crate::distro::{DistroInfo, PackageManager, UpgradeMode, is_executable};
 use crate::events::{ExitCode, PlannedChange};
 
 pub use dnf::DnfAdapter;
@@ -58,8 +59,9 @@ impl CommandRunner for SystemRunner {
         let mock_dir = env::var_os("MOCK_BACKEND")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let needs_pkexec = req.elevate && !is_effective_root();
 
-        let target_program = resolve_program(&req.program, mock_dir.as_deref())?;
+        let target_program = resolve_program(&req.program, needs_pkexec, mock_dir.as_deref())?;
         let (exec_bin, exec_args, via_pkexec) =
             build_invocation(&target_program, &req.args, req.elevate, mock_dir.as_deref());
 
@@ -74,7 +76,21 @@ impl CommandRunner for SystemRunner {
         let output = Command::new(&exec_bin)
             .args(&exec_args)
             .output()
-            .map_err(|e| BackendError::Io(format!("failed to run {}: {e}", exec_bin.display())))?;
+            .map_err(|e| {
+                if e.kind() == ErrorKind::NotFound {
+                    if via_pkexec {
+                        return BackendError::ElevationFailed(format!(
+                            "pkexec executable not found: {}",
+                            exec_bin.display()
+                        ));
+                    }
+                    return BackendError::NotFound(format!(
+                        "backend executable not found: {}",
+                        exec_bin.display()
+                    ));
+                }
+                BackendError::Io(format!("failed to run {}: {e}", exec_bin.display()))
+            })?;
 
         let exit_code = output.status.code().unwrap_or(1);
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -296,18 +312,119 @@ pub fn adapter_for<'r>(
     }
 }
 
+/// Allowlisted package/source binaries permitted to elevate via `pkexec`.
+const ELEVATED_BACKENDS: &[&str] = &[
+    "dnf",
+    "dnf5",
+    "zypper",
+    "rpm-ostree",
+    "transactional-update",
+    "flatpak",
+];
+
+const FIXED_SYSTEM_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
+
+/// Validates that a non-empty CLI operand does not start with `-` or contain control chars.
+///
+/// # Errors
+/// Returns [`BackendError::UnsupportedOp`] on empty input, control bytes, or leading `-` flags.
+pub fn validate_non_flag(raw: &str, field: &str) -> Result<(), BackendError> {
+    if raw.trim().is_empty() {
+        return Err(BackendError::UnsupportedOp(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    if raw.trim_start().starts_with('-') {
+        return Err(BackendError::UnsupportedOp(format!(
+            "invalid {field} `{raw}`: leading `-` is rejected to prevent flag injection"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a search query string (allows empty query; rejects control chars and leading `-`).
+///
+/// # Errors
+/// Returns [`BackendError::UnsupportedOp`] on control bytes or leading `-`.
+pub fn validate_query(query: &str) -> Result<(), BackendError> {
+    if query.is_empty() {
+        return Ok(());
+    }
+    if query.chars().any(char::is_control) {
+        return Err(BackendError::UnsupportedOp(
+            "search query must not contain control characters".to_owned(),
+        ));
+    }
+    if query.trim_start().starts_with('-') {
+        return Err(BackendError::UnsupportedOp(format!(
+            "invalid search query `{query}`: leading `-` is rejected"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolves an allowlisted elevated backend executable exclusively inside `fixed_dirs`.
+///
+/// # Errors
+/// Returns [`BackendError::UnsupportedOp`] for non-allowlisted names or paths, and
+/// [`BackendError::NotFound`] if the executable is absent from `fixed_dirs`.
+pub fn resolve_elevated_backend_in(
+    program: &str,
+    fixed_dirs: &[&Path],
+) -> Result<PathBuf, BackendError> {
+    if Path::new(program).components().count() != 1 || !ELEVATED_BACKENDS.contains(&program) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "program `{program}` is not allowlisted for privilege elevation"
+        )));
+    }
+    for dir in fixed_dirs {
+        let candidate = dir.join(program);
+        if is_executable(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(BackendError::NotFound(format!(
+        "elevated backend binary `{program}` not found in fixed system directories"
+    )))
+}
+
 pub(crate) fn validate_op(op: &MutatingOp) -> Result<(), BackendError> {
-    if let MutatingOp::Install { target } = op {
-        let looks_like_path = Path::new(target)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("rpm"))
-            || target.starts_with('/')
-            || target.starts_with("./")
-            || target.starts_with("../");
-        if looks_like_path && !Path::new(target).is_file() {
-            return Err(BackendError::NotFound(format!(
-                "local package file not found: {target}"
-            )));
+    match op {
+        MutatingOp::Install { target } => {
+            validate_non_flag(target, "install target")?;
+            let looks_like_path = Path::new(target)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rpm"))
+                || target.starts_with('/')
+                || target.starts_with("./")
+                || target.starts_with("../");
+            if looks_like_path && !Path::new(target).is_file() {
+                return Err(BackendError::NotFound(format!(
+                    "local package file not found: {target}"
+                )));
+            }
+        }
+        MutatingOp::Remove { pkg } => validate_non_flag(pkg, "package name")?,
+        MutatingOp::Update { pkg: Some(pkg) } => validate_non_flag(pkg, "package name")?,
+        MutatingOp::Update { pkg: None }
+        | MutatingOp::Upgrade
+        | MutatingOp::Rollback { tx_id: None } => {}
+        MutatingOp::SourceAdd { name, uri } => {
+            validate_non_flag(name, "source name")?;
+            if let Some(u) = uri.as_deref() {
+                validate_non_flag(u, "source URI")?;
+            }
+        }
+        MutatingOp::SourceDisable { name } | MutatingOp::SourceRemove { name } => {
+            validate_non_flag(name, "source name")?;
+        }
+        MutatingOp::Rollback { tx_id: Some(id) } => {
+            validate_non_flag(id, "transaction ID")?;
         }
     }
     Ok(())
@@ -478,11 +595,15 @@ pub(crate) fn upgrade_summary(mode: UpgradeMode, imm: bool) -> &'static str {
     }
 }
 
-fn resolve_program(program: &str, mock_dir: Option<&Path>) -> Result<PathBuf, BackendError> {
-    if Path::new(program).is_absolute() {
-        return Ok(PathBuf::from(program));
-    }
+fn resolve_program(
+    program: &str,
+    needs_pkexec: bool,
+    mock_dir: Option<&Path>,
+) -> Result<PathBuf, BackendError> {
     if let Some(dir) = mock_dir {
+        if Path::new(program).is_absolute() {
+            return Ok(PathBuf::from(program));
+        }
         let candidate = dir.join(program);
         if candidate.is_file() {
             return Ok(candidate);
@@ -491,6 +612,24 @@ fn resolve_program(program: &str, mock_dir: Option<&Path>) -> Result<PathBuf, Ba
             "mock backend binary not found: {}",
             candidate.display()
         )));
+    }
+    if needs_pkexec {
+        let req_path = Path::new(program);
+        if req_path.is_absolute() {
+            let is_installed_self = req_path == Path::new("/usr/bin/rpmx");
+            let is_current_self = env::current_exe().ok().is_some_and(|exe| exe == req_path);
+            if is_installed_self || is_current_self {
+                return Ok(req_path.to_path_buf());
+            }
+            return Err(BackendError::UnsupportedOp(format!(
+                "refusing privilege elevation for untrusted path `{program}`"
+            )));
+        }
+        let dirs: Vec<&Path> = FIXED_SYSTEM_DIRS.iter().map(Path::new).collect();
+        return resolve_elevated_backend_in(program, &dirs);
+    }
+    if Path::new(program).is_absolute() {
+        return Ok(PathBuf::from(program));
     }
     Ok(PathBuf::from(program))
 }
@@ -526,7 +665,7 @@ fn build_invocation(
     let mut full = Vec::with_capacity(1 + args.len());
     full.push(target_program.to_string_lossy().into_owned());
     full.extend(args.iter().cloned());
-    (PathBuf::from("pkexec"), full, true)
+    (PathBuf::from("/usr/bin/pkexec"), full, true)
 }
 
 /// Returns `true` if the process is running with effective UID `0` (or `RPMX_ASSUME_ROOT=1`).

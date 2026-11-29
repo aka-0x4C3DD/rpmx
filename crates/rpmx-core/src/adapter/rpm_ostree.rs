@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
     ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
-    op_action_and_changes, run_checked, validate_op,
+    op_action_and_changes, run_checked, validate_non_flag, validate_op, validate_query,
 };
 use crate::distro::PackageManager;
 
@@ -101,7 +101,8 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
         true
     }
 
-    fn search(&self, _query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+    fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        validate_query(query)?;
         Err(BackendError::UnsupportedOp(
             "remote native search is not supported by rpm-ostree; use `rpmx list --installed` or Flatpak/Phase 2 providers"
                 .to_owned(),
@@ -109,6 +110,7 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+        validate_non_flag(pkg, "package name")?;
         let installed = self.list(ListFilter::Installed)?;
         if let Some(found) = installed.into_iter().find(|p| p.name == pkg) {
             return Ok(PackageDetails {

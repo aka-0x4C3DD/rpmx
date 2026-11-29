@@ -301,7 +301,7 @@ struct EvilTarRunner;
 impl CommandRunner for EvilTarRunner {
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
         assert_eq!(req.program, "tar");
-        assert!(req.args.iter().any(|a| a == "-tf"));
+        assert!(req.args.iter().any(|a| a == "-tvf"));
         Ok(CommandOutput {
             exit_code: 0,
             stdout: "pkg/../../etc/cron.d/pwn\n".to_owned(),
@@ -378,6 +378,66 @@ fn tarball_installs_single_binary_and_rejects_source_and_traversal() {
             .is_err(),
         "traversal entries in archive must be rejected"
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_rejects_hardlinks_special_files_and_symlink_parent_escapes() {
+    let base = temp_dir("rpmx-tar-sec");
+    let runner = SystemRunner::default();
+
+    // Verbose listing hardlinks and special device nodes must be rejected
+    assert!(
+        rpmx_core::source::validate_tar_listing_text(
+            "hrwxr-xr-x root/root 0 2026-01-01 00:00 bin/evil link to ../../etc/passwd\n"
+        )
+        .is_err()
+    );
+    assert!(
+        rpmx_core::source::validate_tar_listing_text(
+            "crw-rw-rw- root/root 1,3 2026-01-01 00:00 dev/null\n"
+        )
+        .is_err()
+    );
+
+    // Pre-existing destination symlink parent outside prefix must be rejected
+    #[cfg(unix)]
+    {
+        let outside = base.join("outside-target");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let escape_prefix = base.join("escape-prefix");
+        fs::create_dir_all(&escape_prefix).expect("mkdir escape prefix");
+        std::os::unix::fs::symlink(&outside, escape_prefix.join("bin")).expect("symlink bin");
+
+        let escape_stage = base.join("escape-stage/esc-1.0/bin");
+        fs::create_dir_all(&escape_stage).expect("mkdir esc");
+        let esc_bin = escape_stage.join("esc");
+        fs::write(&esc_bin, "#!/bin/sh\necho esc\n").expect("write esc");
+        fs::set_permissions(&esc_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let esc_tar = base.join("esc-1.0.tar.gz");
+        let _ = build_tar_gz(&base.join("escape-stage"), &esc_tar);
+
+        let escape_paths = TarballPaths {
+            prefix: escape_prefix,
+            state: StatePaths {
+                user_db: base.join("user.db"),
+                system_db: base.join("sys.db"),
+            },
+        };
+        let esc_provider =
+            TarballProvider::with_paths(StateScope::User, escape_paths, None, &runner);
+        assert!(
+            esc_provider
+                .apply(&MutatingOp::Install {
+                    target: esc_tar.to_string_lossy().into_owned(),
+                })
+                .is_err(),
+            "destination symlink parent escaping prefix must be rejected"
+        );
+        assert!(!outside.join("esc").exists());
+    }
 
     let _ = fs::remove_dir_all(&base);
 }

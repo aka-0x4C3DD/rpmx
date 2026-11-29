@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
     PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
+    validate_non_flag, validate_op, validate_query,
 };
 use crate::config::FlatpakScope;
 use crate::source::SourceProvider;
@@ -40,6 +41,7 @@ impl SourceProvider for FlatpakProvider<'_> {
     }
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        validate_query(query)?;
         let args = self.scoped_args(&[
             "search",
             "--columns=application:f,name:f,version:f,description:f",
@@ -74,6 +76,7 @@ impl SourceProvider for FlatpakProvider<'_> {
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+        validate_non_flag(pkg, "package identifier")?;
         let args = self.scoped_args(&["info", pkg]);
         if let Ok(out) = run_checked(self.runner, "flatpak", &args, false) {
             if let Some(details) = parse_flatpak_info(&out.stdout, pkg) {
@@ -141,6 +144,7 @@ impl SourceProvider for FlatpakProvider<'_> {
     }
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        validate_op(op)?;
         match op {
             MutatingOp::Install { target } => {
                 let is_bundle = looks_like_flatpak_file(target);
@@ -187,6 +191,7 @@ impl SourceProvider for FlatpakProvider<'_> {
     }
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        validate_op(op)?;
         let elevate = self.requires_elevation_for(op);
         let mut args = vec![self.scope.flag().to_owned()];
         match op {

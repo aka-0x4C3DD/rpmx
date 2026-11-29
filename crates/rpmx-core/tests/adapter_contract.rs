@@ -562,3 +562,100 @@ fn transactional_update_upgrade_omits_unsupported_y_flag() {
         );
     }
 }
+
+#[test]
+fn contract_all_backends_reject_leading_dash_option_injection_and_control_chars() {
+    let runner = StubRunner::new(vec![]);
+    let adapters = [
+        adapter_for(
+            &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+            &runner,
+        ),
+        adapter_for(
+            &distro(PackageManager::Dnf, UpgradeMode::Upgrade, false),
+            &runner,
+        ),
+        adapter_for(
+            &distro(PackageManager::Zypper, UpgradeMode::Dup, false),
+            &runner,
+        ),
+        adapter_for(
+            &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+            &runner,
+        ),
+        adapter_for(
+            &distro(PackageManager::TransactionalUpdate, UpgradeMode::Dup, true),
+            &runner,
+        ),
+    ];
+
+    for adapter in &adapters {
+        for bad_op in [
+            MutatingOp::Install {
+                target: "--assumeyes".to_owned(),
+            },
+            MutatingOp::Remove {
+                pkg: "-rf".to_owned(),
+            },
+            MutatingOp::Update {
+                pkg: Some("pkg\n--evil".to_owned()),
+            },
+        ] {
+            assert!(
+                adapter.plan(&bad_op).is_err(),
+                "plan must reject {bad_op:?}"
+            );
+            assert!(
+                adapter.apply(&bad_op).is_err(),
+                "apply must reject {bad_op:?}"
+            );
+        }
+        assert!(adapter.search("--allowerasing").is_err());
+        assert!(adapter.info("-evil").is_err());
+    }
+    assert!(runner.calls().is_empty(), "must fail before spawning");
+}
+
+#[test]
+fn elevated_binary_resolution_allows_only_fixed_backend_allowlist() {
+    let id = std::process::id();
+    let dir = std::env::temp_dir().join(format!("rpmx-elev-resolve-{id}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    let evil_bin = dir.join("bash");
+    let dnf5_bin = dir.join("dnf5");
+    std::fs::write(&evil_bin, "#!/bin/sh\n").expect("write evil");
+    std::fs::write(&dnf5_bin, "#!/bin/sh\n").expect("write dnf5");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&evil_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod evil");
+        std::fs::set_permissions(&dnf5_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod dnf5");
+    }
+
+    let search_dirs = [dir.as_path()];
+    assert_eq!(
+        rpmx_core::adapter::resolve_elevated_backend_in("dnf5", &search_dirs).expect("dnf5"),
+        dnf5_bin
+    );
+    assert!(
+        matches!(
+            rpmx_core::adapter::resolve_elevated_backend_in("zypper", &search_dirs),
+            Err(BackendError::NotFound(_))
+        ),
+        "missing backend must map to NotFound (exit 15)"
+    );
+    assert!(
+        rpmx_core::adapter::resolve_elevated_backend_in("bash", &search_dirs).is_err(),
+        "arbitrary programs must not be allowlisted for elevation"
+    );
+    assert!(
+        rpmx_core::adapter::resolve_elevated_backend_in("/tmp/evil", &search_dirs).is_err(),
+        "arbitrary absolute paths must not be allowlisted for backend elevation"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

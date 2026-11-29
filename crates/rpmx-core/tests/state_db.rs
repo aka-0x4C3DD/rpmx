@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use rpmx_core::state::{
-    InstalledFileEntry, InstalledTarball, StateScope, StateStore, resolve_state_paths_with,
+    InstalledFileEntry, InstalledTarball, StateScope, StateStore, lookup_passwd_home,
+    resolve_state_paths_with,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -321,4 +322,20 @@ fn concurrent_writers_and_readers_respect_busy_timeout() {
     assert_eq!(final_rows.len(), 81);
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn parses_pkexec_uid_home_from_passwd_and_blocks_root_home() {
+    let passwd = "\
+root:x:0:0:root:/root:/bin/bash\n\
+bin:x:1:1:bin:/bin:/sbin/nologin\n\
+alice:x:1000:1000:Alice:/home/alice:/bin/zsh\n\
+broken:x:1001:1001::relative/home:/bin/sh\n";
+    assert_eq!(
+        lookup_passwd_home(passwd, 1000),
+        Some(PathBuf::from("/home/alice"))
+    );
+    assert_eq!(lookup_passwd_home(passwd, 0), None);
+    assert_eq!(lookup_passwd_home(passwd, 1001), None);
+    assert_eq!(lookup_passwd_home(passwd, 9999), None);
 }

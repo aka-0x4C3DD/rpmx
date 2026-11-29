@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
     ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
-    looks_like_not_found, op_action_and_changes, run_checked, upgrade_summary, validate_op,
+    looks_like_not_found, op_action_and_changes, run_checked, upgrade_summary, validate_non_flag,
+    validate_op, validate_query,
 };
 use crate::distro::{PackageManager, UpgradeMode};
 
@@ -143,6 +144,7 @@ impl DistroAdapter for ZypperAdapter<'_> {
     }
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        validate_query(query)?;
         let stdout = self.run_zypper(
             &[
                 "--xmlout".to_owned(),
@@ -156,6 +158,7 @@ impl DistroAdapter for ZypperAdapter<'_> {
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+        validate_non_flag(pkg, "package name")?;
         let stdout = self.run_zypper(&["info".to_owned(), pkg.to_owned()], false)?;
         parse_zypper_info(&stdout).ok_or_else(|| BackendError::NotFound(pkg.to_owned()))
     }

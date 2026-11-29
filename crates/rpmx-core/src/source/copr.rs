@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
-    PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
+    PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked, validate_query,
 };
 use crate::source::{SourceProvider, encode_query_component};
 
@@ -40,6 +40,7 @@ impl SourceProvider for CoprProvider<'_> {
     }
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        validate_query(query)?;
         let enabled_ids: HashSet<String> = self
             .sources_list()
             .unwrap_or_default()

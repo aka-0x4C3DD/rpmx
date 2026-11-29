@@ -20,7 +20,7 @@ pub use flatpak::FlatpakProvider;
 #[cfg(feature = "provider-obs")]
 pub use obs::{ObsProvider, obs_distro_target};
 #[cfg(feature = "provider-tarball")]
-pub use tarball::{TarballPaths, TarballProvider};
+pub use tarball::{TarballPaths, TarballProvider, validate_tar_listing_text};
 
 use crate::adapter::{
     ActionOutcome, BackendError, DistroAdapter, HistoryRecord, ListFilter, MutatingOp,

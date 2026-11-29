@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 
-use crate::adapter::{BackendError, HistoryRecord};
+use crate::adapter::{BackendError, HistoryRecord, is_effective_root};
 use crate::events::format_unix_secs_rfc3339;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,18 +86,61 @@ pub struct InstalledFileEntry {
     pub sha256: String,
 }
 
+/// Resolves the invoking unprivileged user's home directory from `/etc/passwd` when `PKEXEC_UID` is set.
+#[must_use]
+pub fn resolve_pkexec_user_home() -> Option<PathBuf> {
+    let uid = env::var("PKEXEC_UID").ok()?.trim().parse::<u32>().ok()?;
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    lookup_passwd_home(&passwd, uid)
+}
+
+/// Parses an `/etc/passwd`-formatted string to find a non-root user's absolute home directory.
+#[must_use]
+pub fn lookup_passwd_home(passwd_content: &str, uid: u32) -> Option<PathBuf> {
+    if uid == 0 {
+        return None;
+    }
+    for line in passwd_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let _user = fields.next()?;
+        let _pw = fields.next()?;
+        let parsed_uid = fields.next()?.trim().parse::<u32>().ok()?;
+        let _gid = fields.next()?;
+        let _gecos = fields.next()?;
+        let home = fields.next()?.trim();
+        if parsed_uid == uid && home.starts_with('/') {
+            return Some(PathBuf::from(home));
+        }
+    }
+    None
+}
+
 /// Resolves user and system state DB paths from process environment variables.
 #[must_use]
 pub fn resolve_state_paths() -> StatePaths {
     let user_override = env::var("RPMX_USER_STATE_DB").ok();
     let system_override = env::var("RPMX_SYSTEM_STATE_DB").ok();
     let xdg_data_home = env::var("XDG_DATA_HOME").ok();
+    let pkexec_home = resolve_pkexec_user_home();
     let home = env::var("HOME").ok();
+    let effective_home = if is_effective_root() {
+        pkexec_home
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .map(str::to_owned)
+            .or(home)
+    } else {
+        home
+    };
     resolve_state_paths_with(
         user_override.as_deref(),
         system_override.as_deref(),
         xdg_data_home.as_deref(),
-        home.as_deref(),
+        effective_home.as_deref(),
     )
 }
 
@@ -484,6 +527,17 @@ impl StateStore {
     where
         F: FnOnce(&Transaction<'_>, &Path) -> Result<(), BackendError>,
     {
+        if scope == StateScope::User
+            && is_effective_root()
+            && env::var_os("PKEXEC_UID").is_some()
+            && env::var_os("RPMX_USER_STATE_DB")
+                .filter(|v| !v.is_empty())
+                .is_none()
+        {
+            return Err(BackendError::UnsupportedOp(
+                "refusing to write user state database as root under pkexec".to_owned(),
+            ));
+        }
         let db = self.db_path(scope);
         if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| {

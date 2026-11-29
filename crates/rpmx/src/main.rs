@@ -1,14 +1,21 @@
 //! `rpmx` CLI entry point.
 
+#[cfg(feature = "provider-tarball")]
 use std::env;
+#[cfg(feature = "provider-tarball")]
+use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
+#[cfg(feature = "provider-tarball")]
+use std::path::PathBuf;
 use std::process::ExitCode as ProcessExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+#[cfg(feature = "provider-tarball")]
+use rpmx_core::adapter::CommandRequest;
 use rpmx_core::adapter::{
-    BackendError, CommandRequest, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
-    PackageDetails, SystemRunner, adapter_for, is_effective_root,
+    BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp, PackageDetails,
+    SystemRunner, adapter_for, is_effective_root, validate_non_flag,
 };
 #[cfg(feature = "provider-flatpak")]
 use rpmx_core::config::FlatpakScope;
@@ -533,18 +540,82 @@ fn select_providers<'a>(
     ))
 }
 
-fn elevate_self_single_pkexec(cli: &Cli, runner: &dyn CommandRunner) -> ExitCode {
-    let exe = match env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            return fail_backend(
-                cli.output,
-                &BackendError::Io(format!("failed locating rpmx binary for elevation: {e}")),
-            );
+#[cfg(feature = "provider-tarball")]
+fn elevate_self_single_pkexec(cli: &Cli, op: &MutatingOp, runner: &dyn CommandRunner) -> ExitCode {
+    let mock_or_override = env::var_os("MOCK_BACKEND").is_some_and(|v| !v.is_empty())
+        || env::var_os("RPMX_PKEXEC").is_some_and(|v| !v.is_empty());
+    let exe = if !mock_or_override && Path::new("/usr/bin/rpmx").is_file() {
+        PathBuf::from("/usr/bin/rpmx")
+    } else {
+        match env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                return fail_backend(
+                    cli.output,
+                    &BackendError::Io(format!("failed locating rpmx binary for elevation: {e}")),
+                );
+            }
         }
     };
-    let mut args = vec!["--elevated-worker".to_owned()];
-    args.extend(env::args().skip(1).filter(|arg| arg != "--elevated-worker"));
+
+    let mut args = vec![
+        "--elevated-worker".to_owned(),
+        "--output".to_owned(),
+        match cli.output {
+            OutputFormat::Json => "json",
+            OutputFormat::Text => "text",
+        }
+        .to_owned(),
+        "--system".to_owned(),
+        "--yes".to_owned(),
+    ];
+    if cli.verbose {
+        args.push("--verbose".to_owned());
+    }
+    match op {
+        MutatingOp::Install { target } => {
+            args.extend([
+                "install".to_owned(),
+                "--from".to_owned(),
+                "tarball".to_owned(),
+            ]);
+            if let Command::Install {
+                sha256: Some(hex), ..
+            } = &cli.command
+            {
+                args.push("--sha256".to_owned());
+                args.push(hex.clone());
+            }
+            let forwarded_target =
+                if target.starts_with("http://") || target.starts_with("https://") {
+                    target.clone()
+                } else {
+                    fs::canonicalize(target).map_or_else(
+                        |_| target.clone(),
+                        |canon| canon.to_string_lossy().into_owned(),
+                    )
+                };
+            args.push(forwarded_target);
+        }
+        MutatingOp::Remove { pkg } => {
+            args.extend([
+                "remove".to_owned(),
+                "--from".to_owned(),
+                "tarball".to_owned(),
+                pkg.clone(),
+            ]);
+        }
+        _ => {
+            return emit_failure(
+                cli.output,
+                ExitCode::CliUsage,
+                "invalid_elevation_op",
+                "Only tarball install and remove operations support self-elevation.",
+                None,
+            );
+        }
+    }
+
     match runner.run(&CommandRequest {
         program: exe.to_string_lossy().into_owned(),
         args,
@@ -575,6 +646,22 @@ fn elevate_self_single_pkexec(cli: &Cli, runner: &dyn CommandRunner) -> ExitCode
     }
 }
 
+#[cfg(not(feature = "provider-tarball"))]
+fn elevate_self_single_pkexec(
+    cli: &Cli,
+    _op: &MutatingOp,
+    _runner: &dyn CommandRunner,
+) -> ExitCode {
+    emit_failure(
+        cli.output,
+        ExitCode::CliUsage,
+        "tarball_disabled",
+        "Tarball provider is disabled in this build.",
+        None,
+    )
+}
+
+#[cfg(feature = "provider-tarball")]
 const fn exit_code_from_i32(code: i32) -> ExitCode {
     match code {
         0 => ExitCode::Ok,
@@ -637,7 +724,7 @@ fn run_mutating(
     }
 
     if provider.id() == "tarball" && provider.requires_elevation_for(op) && !is_effective_root() {
-        return elevate_self_single_pkexec(cli, runner);
+        return elevate_self_single_pkexec(cli, op, runner);
     }
 
     match provider.apply(op) {
@@ -1006,19 +1093,143 @@ fn dispatch_provider_command(
     }
 }
 
+fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), ExitCode> {
+    if !cli.yes || cli.dry_run || cli.user || !cli.system {
+        return Err(emit_failure(
+            cli.output,
+            ExitCode::CliUsage,
+            "invalid_elevated_worker",
+            "`--elevated-worker` requires `--system --yes` and forbids `--user` or `--dry-run`.",
+            None,
+        ));
+    }
+    let (op, from, sha256) = match &cli.command {
+        Command::Install {
+            target,
+            from,
+            sha256,
+        } => {
+            if let Err(err) = validate_non_flag(target, "install target") {
+                return Err(emit_failure(
+                    cli.output,
+                    ExitCode::CliUsage,
+                    "invalid_elevated_worker",
+                    &err.to_string(),
+                    None,
+                ));
+            }
+            if let Some(hex) = sha256.as_deref() {
+                let trimmed = hex.trim();
+                if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(emit_failure(
+                        cli.output,
+                        ExitCode::CliUsage,
+                        "invalid_elevated_worker",
+                        "Invalid `--sha256` checksum supplied to `--elevated-worker`.",
+                        None,
+                    ));
+                }
+            }
+            (
+                MutatingOp::Install {
+                    target: target.clone(),
+                },
+                from.as_deref(),
+                sha256.clone(),
+            )
+        }
+        Command::Remove { pkg, from } => {
+            if let Err(err) = validate_non_flag(pkg, "package name") {
+                return Err(emit_failure(
+                    cli.output,
+                    ExitCode::CliUsage,
+                    "invalid_elevated_worker",
+                    &err.to_string(),
+                    None,
+                ));
+            }
+            (
+                MutatingOp::Remove { pkg: pkg.clone() },
+                from.as_deref(),
+                None,
+            )
+        }
+        _ => {
+            return Err(emit_failure(
+                cli.output,
+                ExitCode::CliUsage,
+                "invalid_elevated_worker",
+                "`--elevated-worker` permits only `install` and `remove` operations.",
+                None,
+            ));
+        }
+    };
+
+    if !from.is_some_and(|s| s.eq_ignore_ascii_case("tarball")) {
+        return Err(emit_failure(
+            cli.output,
+            ExitCode::CliUsage,
+            "invalid_elevated_worker",
+            "`--elevated-worker` strictly requires `--from tarball`.",
+            None,
+        ));
+    }
+
+    Ok((op, sha256))
+}
+
+#[cfg(feature = "provider-tarball")]
+fn run_elevated_worker(cli: &Cli) -> ExitCode {
+    let (op, sha256) = match validate_elevated_worker(cli) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    let runner = SystemRunner {
+        verbose: cli.verbose,
+    };
+    let provider = TarballProvider::from_env(StateScope::System, sha256, &runner);
+    match provider.apply(&op) {
+        Ok(outcome) => emit_done(
+            cli.output,
+            ExitCode::Ok,
+            outcome.staged,
+            outcome.reboot_required,
+            Some(outcome.summary),
+        ),
+        Err(err) => fail_backend(cli.output, &err),
+    }
+}
+
+#[cfg(not(feature = "provider-tarball"))]
+fn run_elevated_worker(cli: &Cli) -> ExitCode {
+    if let Err(code) = validate_elevated_worker(cli) {
+        return code;
+    }
+    emit_failure(
+        cli.output,
+        ExitCode::CliUsage,
+        "tarball_disabled",
+        "Tarball provider is disabled in this build.",
+        None,
+    )
+}
+
 fn main() -> ProcessExitCode {
     let cli = Cli::parse();
 
-    if !cli.elevated_worker {
-        emit_event(
-            cli.output,
-            Event::Start {
-                command: cli.command.name().to_owned(),
-                dry_run: cli.dry_run,
-                elevated: is_effective_root(),
-            },
-        );
+    if cli.elevated_worker {
+        let exit_code = run_elevated_worker(&cli);
+        return ProcessExitCode::from(u8::try_from(exit_code.code()).unwrap_or(1));
     }
+
+    emit_event(
+        cli.output,
+        Event::Start {
+            command: cli.command.name().to_owned(),
+            dry_run: cli.dry_run,
+            elevated: is_effective_root(),
+        },
+    );
 
     let exit_code = if matches!(cli.command, Command::Detect) {
         run_detect(cli.output)
