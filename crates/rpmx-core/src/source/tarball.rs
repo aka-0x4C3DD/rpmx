@@ -155,6 +155,34 @@ impl<'r> TarballProvider<'r> {
         Ok(digest.to_ascii_lowercase())
     }
 
+    fn compute_sha256_batch(&self, file_paths: &[PathBuf]) -> Result<Vec<String>, BackendError> {
+        let mut digests = Vec::with_capacity(file_paths.len());
+        for chunk in file_paths.chunks(256) {
+            let mut args = Vec::with_capacity(chunk.len() + 1);
+            args.push("--".to_owned());
+            for path in chunk {
+                args.push(path.to_string_lossy().into_owned());
+            }
+            let out = run_checked(self.runner, "sha256sum", &args, false)?;
+            let before = digests.len();
+            for line in out.stdout.lines() {
+                if let Some(hex) = line.split_whitespace().next() {
+                    let clean = hex.trim_start_matches('\\');
+                    validate_sha256_hex(clean)?;
+                    digests.push(clean.to_ascii_lowercase());
+                }
+            }
+            if digests.len() - before != chunk.len() {
+                return Err(BackendError::Io(format!(
+                    "unexpected sha256sum output line count (expected {}, got {})",
+                    chunk.len(),
+                    digests.len() - before
+                )));
+            }
+        }
+        Ok(digests)
+    }
+
     fn verify_and_inspect_archive(
         &self,
         archive_path: &Path,
@@ -420,7 +448,6 @@ impl TarballProvider<'_> {
         mappings: &[FileMapping],
     ) -> Result<(Vec<PathBuf>, Vec<InstalledFileEntry>), BackendError> {
         let mut copied_paths = Vec::with_capacity(mappings.len());
-        let mut manifest_entries = Vec::with_capacity(mappings.len());
         for mapping in mappings {
             let dest = self.paths.prefix.join(&mapping.rel_dest);
             if let Err(err) = ensure_safe_destination_ancestors(&self.paths.prefix, &dest) {
@@ -450,19 +477,23 @@ impl TarballProvider<'_> {
             if mapping.executable {
                 let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
             }
+        }
 
-            let file_sha = match self.compute_sha256(&dest) {
-                Ok(digest) => digest,
-                Err(err) => {
-                    cleanup_copied(&copied_paths, &self.paths.prefix);
-                    return Err(err);
-                }
-            };
-            manifest_entries.push(InstalledFileEntry {
+        let digests = match self.compute_sha256_batch(&copied_paths) {
+            Ok(d) => d,
+            Err(err) => {
+                cleanup_copied(&copied_paths, &self.paths.prefix);
+                return Err(err);
+            }
+        };
+        let manifest_entries = copied_paths
+            .iter()
+            .zip(digests)
+            .map(|(dest, file_sha)| InstalledFileEntry {
                 path: dest.to_string_lossy().into_owned(),
                 sha256: file_sha,
-            });
-        }
+            })
+            .collect();
         Ok((copied_paths, manifest_entries))
     }
 

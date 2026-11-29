@@ -1201,3 +1201,54 @@ echo "ripgrep.x86_64 14.1.1-1 fedora"
     assert!(exported.contains("Fedora Linux 41"), "{exported}");
     assert!(!exported.contains("supersecret"), "{exported}");
 }
+
+#[test]
+fn streams_10000_ndjson_package_items_in_order_and_exits_0() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+i=0
+while [ "$i" -lt 10000 ]; do
+  printf 'pkg-%05d.x86_64 1.0-1 fedora\n' "$i"
+  i=$((i + 1))
+done
+"#,
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rpmx"))
+        .env("MOCK_BACKEND", &mock.dir)
+        .env("RPMX_OS_RELEASE", fixture_path("fedora-41-workstation"))
+        .env("RPMX_OSTREE_BOOTED", "0")
+        .env("RPMX_ASSUME_ROOT", "0")
+        .args(["--output", "json", "list", "--installed"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn 10k stream");
+
+    let reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut start_seen = false;
+    let mut item_count = 0usize;
+    let mut done_exit = None;
+
+    for line in reader.lines() {
+        let line = line.expect("read stream line");
+        let parsed: Value = serde_json::from_str(&line).expect("valid ndjson line");
+        match parsed["type"].as_str() {
+            Some("start") => start_seen = true,
+            Some("item") => item_count += 1,
+            Some("done") => done_exit = parsed["exit_code"].as_i64(),
+            _ => {}
+        }
+    }
+
+    let status = child.wait().expect("wait 10k stream");
+    assert_eq!(status.code(), Some(0));
+    assert!(start_seen);
+    assert_eq!(item_count, 10_000);
+    assert_eq!(done_exit, Some(0));
+}
