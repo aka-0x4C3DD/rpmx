@@ -1,5 +1,6 @@
 //! `rpmx` CLI entry point.
 
+use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode as ProcessExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -149,62 +150,76 @@ impl Command {
     }
 }
 
-fn emit_event(format: OutputFormat, event: Event) {
+fn write_stdout_line(line: &str) -> bool {
+    match writeln!(io::stdout(), "{line}") {
+        Ok(()) => true,
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => false,
+        Err(err) => {
+            eprintln!("error: failed writing stdout: {err}");
+            false
+        }
+    }
+}
+
+fn emit_event(format: OutputFormat, event: Event) -> bool {
     match format {
         OutputFormat::Json => {
             if let Ok(line) = EventEnvelope::now(event).to_json_line() {
-                println!("{line}");
+                return write_stdout_line(&line);
             }
+            true
         }
         OutputFormat::Text => match event {
             Event::Item { kind, data } => print_text_item(&kind, &data),
             Event::ConfirmRequired { summary, .. } => {
-                println!("Confirmation required: {summary}");
-                println!("Re-run with --yes to apply.");
+                write_stdout_line(&format!("Confirmation required: {summary}"))
+                    && write_stdout_line("Re-run with --yes to apply.")
             }
-            Event::Warning { message, .. } => eprintln!("warning: {message}"),
+            Event::Warning { message, .. } => {
+                eprintln!("warning: {message}");
+                true
+            }
             Event::Error { message, hint, .. } => {
                 eprintln!("error: {message}");
                 if let Some(h) = hint {
                     eprintln!("hint: {h}");
                 }
+                true
             }
             Event::Done {
                 summary: Some(text),
                 ..
-            } => println!("{text}"),
-            _ => {}
+            } => write_stdout_line(&text),
+            _ => true,
         },
     }
 }
 
-fn print_text_item(kind: &str, data: &serde_json::Value) {
+fn print_text_item(kind: &str, data: &serde_json::Value) -> bool {
     match kind {
         "package" => {
             let name = data["name"].as_str().unwrap_or("");
             let version = data["version"].as_str().unwrap_or("");
             let summary = data["summary"].as_str().unwrap_or("");
-            println!("{name}  {version}  {summary}");
+            write_stdout_line(&format!("{name}  {version}  {summary}"))
         }
         "source" => {
             let id = data["id"].as_str().unwrap_or("");
             let enabled = data["enabled"].as_bool().unwrap_or(false);
             let state = if enabled { "enabled" } else { "disabled" };
             let name = data["name"].as_str().unwrap_or("");
-            println!("{id} [{state}]  {name}");
+            write_stdout_line(&format!("{id} [{state}]  {name}"))
         }
         "history-entry" => {
             let id = data["id"].as_str().unwrap_or("");
             let cmd = data["command"].as_str().unwrap_or("");
             let ts = data["timestamp"].as_str().unwrap_or("");
-            println!("{id}  {ts}  {cmd}");
+            write_stdout_line(&format!("{id}  {ts}  {cmd}"))
         }
         "package-info" => {
-            if let Ok(pretty) = serde_json::to_string_pretty(data) {
-                println!("{pretty}");
-            }
+            serde_json::to_string_pretty(data).map_or(true, |pretty| write_stdout_line(&pretty))
         }
-        _ => {}
+        _ => true,
     }
 }
 
@@ -219,13 +234,15 @@ fn emit_items<T: Serialize>(output: OutputFormat, kind: &str, items: &[T]) -> Re
                 None,
             ));
         };
-        emit_event(
+        if !emit_event(
             output,
             Event::Item {
                 kind: kind.to_owned(),
                 data,
             },
-        );
+        ) {
+            return Err(ExitCode::Ok);
+        }
     }
     Ok(())
 }

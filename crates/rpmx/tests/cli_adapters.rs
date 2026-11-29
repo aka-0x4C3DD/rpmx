@@ -58,7 +58,7 @@ fn run_rpmx(mock: &Path, extra_env: &[(&str, &str)], args: &[&str]) -> std::proc
         .env_remove("RPMX_OS_RELEASE")
         .env_remove("RPMX_OSTREE_BOOTED")
         .env_remove("RPMX_ROOT_RO")
-        .env_remove("RPMX_ASSUME_ROOT")
+        .env("RPMX_ASSUME_ROOT", "0")
         .env_remove("RPMX_PKEXEC");
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -246,4 +246,81 @@ fn rejects_phase_2_source_override_with_clear_error() {
     let lines = parse_ndjson(&out.stdout);
     assert_eq!(lines[1]["type"], "error");
     assert_eq!(lines[1]["code"], "unknown_source");
+}
+
+#[test]
+fn zypper_history_falls_back_to_zypp_history_when_snapper_missing() {
+    let mock = MockEnv::new("opensuse-tumbleweed");
+    mock.write_script("zypper", "exit 0");
+    let hist_file = mock.dir.join("zypp-history");
+    fs::write(
+        &hist_file,
+        "\
+# comment
+2026-11-29 04:41:35|command|root@host|'zypper' '--non-interactive' 'in' '-y' 'tree'|
+2026-11-29 04:41:35|install|tree|2.3.2-1.3|x86_64|root@host|repo-oss|sha256|
+",
+    )
+    .expect("write zypp history");
+
+    let hist_str = hist_file.to_string_lossy().into_owned();
+    let out = run_rpmx(
+        &mock.dir,
+        &[("RPMX_ZYPP_HISTORY", &hist_str)],
+        &["--output", "json", "history"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let lines = parse_ndjson(&out.stdout);
+    assert_eq!(lines[1]["type"], "item");
+    assert_eq!(lines[1]["kind"], "history-entry");
+    assert_eq!(lines[1]["data"]["timestamp"], "2026-11-29 04:41:35");
+    assert!(
+        lines[1]["data"]["command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("zypper")
+    );
+    assert_eq!(lines[2]["type"], "item");
+    assert_eq!(lines[2]["data"]["command"], "install tree");
+}
+
+#[test]
+fn broken_pipe_exits_cleanly_without_panic() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+i=1
+while [ "$i" -le 500 ]; do
+  echo "pkg$i.x86_64 1.0-1 fedora"
+  i=$((i + 1))
+done
+"#,
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rpmx"))
+        .args(["--output", "json", "list", "--installed"])
+        .env("MOCK_BACKEND", &mock.dir)
+        .env("RPMX_OSTREE_BOOTED", "0")
+        .env_remove("RPMX_OS_RELEASE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rpmx");
+
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    let _ = reader.read_line(&mut first_line).expect("read first line");
+    drop(reader);
+
+    let output = child.wait_with_output().expect("wait child");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("panicked"),
+        "unexpected broken-pipe panic: {stderr}"
+    );
 }

@@ -1,6 +1,9 @@
 //! openSUSE mutable package adapter (`zypper`).
 
 use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
 
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
@@ -173,13 +176,7 @@ impl DistroAdapter for ZypperAdapter<'_> {
     }
 
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
-        let out = run_checked(
-            self.runner,
-            "snapper",
-            &["--csvout".to_owned(), "list".to_owned()],
-            false,
-        )?;
-        Ok(parse_snapper_csv(&out.stdout))
+        Ok(suse_history(self.runner))
     }
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
@@ -295,19 +292,35 @@ fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
 }
 
 fn parse_zypper_info(stdout: &str) -> Option<PackageDetails> {
-    let mut fields = BTreeMap::new();
-    for line in stdout.lines() {
-        if let Some((raw_k, raw_v)) = line.split_once(':') {
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut last_key: Option<String> = None;
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if raw_line.starts_with(' ') {
+            if let Some(ref key) = last_key {
+                if let Some(existing) = fields.get_mut(key) {
+                    if !trimmed.is_empty() {
+                        if !existing.is_empty() {
+                            existing.push(' ');
+                        }
+                        existing.push_str(trimmed);
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((raw_k, raw_v)) = raw_line.split_once(':') {
             let key = raw_k.trim().to_ascii_lowercase();
             if !key.is_empty() {
-                fields.insert(key, raw_v.trim().to_owned());
+                fields.insert(key.clone(), raw_v.trim().to_owned());
+                last_key = Some(key);
             }
         }
     }
     let name = fields.get("name")?.clone();
     let installed = fields
         .get("installed")
-        .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("yes"));
     Some(PackageDetails {
         name,
         version: fields.get("version").cloned().unwrap_or_default(),
@@ -319,6 +332,62 @@ fn parse_zypper_info(stdout: &str) -> Option<PackageDetails> {
         repo: fields.get("repository").cloned(),
         license: fields.get("license").cloned(),
     })
+}
+
+pub(crate) fn suse_history(runner: &dyn CommandRunner) -> Vec<HistoryRecord> {
+    if let Ok(out) = run_checked(
+        runner,
+        "snapper",
+        &["--csvout".to_owned(), "list".to_owned()],
+        false,
+    ) {
+        let records = parse_snapper_csv(&out.stdout);
+        if !records.is_empty() {
+            return records;
+        }
+    }
+
+    let path = env::var_os("RPMX_ZYPP_HISTORY")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from("/var/log/zypp/history"), PathBuf::from);
+    fs::read_to_string(path).map_or_else(|_| Vec::new(), |raw| parse_zypp_history(&raw))
+}
+
+fn parse_zypp_history(content: &str) -> Vec<HistoryRecord> {
+    let mut records = Vec::new();
+    for (idx, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('|').collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let timestamp = cols[0].trim().to_owned();
+        let kind = cols[1].trim();
+        let id = (idx + 1).to_string();
+        match kind {
+            "command" => records.push(HistoryRecord {
+                id,
+                timestamp: Some(timestamp),
+                command: cols[3].trim().to_owned(),
+                summary: None,
+            }),
+            "install" | "remove" | "radd" | "rremove" => {
+                let pkg = cols[2].trim();
+                let ver = cols.get(3).map(|s| s.trim()).filter(|s| !s.is_empty());
+                records.push(HistoryRecord {
+                    id,
+                    timestamp: Some(timestamp),
+                    command: format!("{kind} {pkg}"),
+                    summary: ver.map(str::to_owned),
+                });
+            }
+            _ => {}
+        }
+    }
+    records
 }
 
 pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {

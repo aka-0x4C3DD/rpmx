@@ -370,3 +370,97 @@ fn contract_all_adapters_reject_missing_local_rpm_before_running_backend() {
         assert!(runner.calls().is_empty());
     }
 }
+
+#[test]
+fn dnf5_info_parses_installed_header_release_and_multiline_description() {
+    let raw = "\
+Installed packages
+Name            : bash
+Epoch           : 0
+Version         : 5.3.15
+Release         : 2.fc45
+Architecture    : x86_64
+From repository : fedora
+Summary         : The GNU Bourne Again shell
+License         : GPL-3.0-or-later
+Description     : The GNU Bourne Again shell (Bash) is a shell
+                : interpreter compatible with sh.
+Available packages
+Name            : bash
+Version         : 5.3.16
+From repository : updates
+";
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "dnf5",
+        expect_args_contain: &["info", "bash"],
+        expect_elevate: Some(false),
+        output: ok(raw),
+    }]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+        &runner,
+    );
+    let details = adapter.info("bash").expect("info");
+    assert!(details.installed);
+    assert_eq!(details.version, "5.3.15-2.fc45");
+    assert_eq!(details.repo.as_deref(), Some("fedora"));
+    assert_eq!(
+        details.description.as_deref(),
+        Some("The GNU Bourne Again shell (Bash) is a shell interpreter compatible with sh.")
+    );
+}
+
+#[test]
+fn dnf5_history_parses_space_delimited_timestamp_rows() {
+    let raw = "\
+ID Command line                            Date and time       Action(s) Altered
+ 2 dnf5 --config /kiwi_dnf5.config -y --di 2026-11-28 06:47:58 E               1
+ 1 dnf5 --config /builddir/result/image/bu 2026-11-28 06:47:49 I             149
+";
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "dnf5",
+        expect_args_contain: &["history", "list"],
+        expect_elevate: Some(false),
+        output: ok(raw),
+    }]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+        &runner,
+    );
+    let records = adapter.history().expect("history");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].id, "2");
+    assert_eq!(
+        records[0].command,
+        "dnf5 --config /kiwi_dnf5.config -y --di"
+    );
+    assert_eq!(records[0].timestamp.as_deref(), Some("2026-11-28 06:47:58"));
+    assert_eq!(records[0].summary.as_deref(), Some("E 1"));
+}
+
+#[test]
+fn dnf5_search_deduplicates_multiarch_hits() {
+    let raw = "\
+Matched fields: name
+NearTree-devel.i686\tDevelopment tools
+NearTree-devel.x86_64\tDevelopment tools
+tree.x86_64\tFile system tree viewer
+";
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "dnf5",
+        expect_args_contain: &["search", "tree"],
+        expect_elevate: Some(false),
+        output: ok(raw),
+    }]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+        &runner,
+    );
+    let hits = adapter.search("tree").expect("search");
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].name, "NearTree-devel");
+    assert_eq!(hits[1].name, "tree");
+}

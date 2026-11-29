@@ -1,6 +1,6 @@
 //! openSUSE immutable/transactional package adapter (`transactional-update`).
 
-use crate::adapter::zypper::{ZypperAdapter, parse_snapper_csv};
+use crate::adapter::zypper::{ZypperAdapter, suse_history};
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRunner, DistroAdapter, HistoryRecord, ListFilter,
     MutatingOp, PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
@@ -101,13 +101,7 @@ impl DistroAdapter for TransactionalUpdateAdapter<'_> {
     }
 
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
-        let out = run_checked(
-            self.runner,
-            "snapper",
-            &["--csvout".to_owned(), "list".to_owned()],
-            false,
-        )?;
-        Ok(parse_snapper_csv(&out.stdout))
+        Ok(suse_history(self.runner))
     }
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {

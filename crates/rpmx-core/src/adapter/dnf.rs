@@ -1,6 +1,6 @@
 //! Fedora mutable package adapter (`dnf` and `dnf5`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
@@ -231,6 +231,7 @@ impl DistroAdapter for DnfAdapter<'_> {
 }
 
 fn parse_dnf_search(stdout: &str) -> Vec<PackageSummary> {
+    let mut seen = HashSet::new();
     let mut results = Vec::new();
     for raw in stdout.lines() {
         let line = raw.trim();
@@ -244,13 +245,15 @@ fn parse_dnf_search(stdout: &str) -> Vec<PackageSummary> {
         let parsed = line.split_once(" : ").or_else(|| line.split_once('\t'));
         if let Some((pkg_token, summary)) = parsed {
             let name = strip_rpm_arch(pkg_token.trim());
-            results.push(PackageSummary {
-                name,
-                version: None,
-                source: "native".to_owned(),
-                installed: false,
-                summary: Some(summary.trim().to_owned()),
-            });
+            if seen.insert(name.clone()) {
+                results.push(PackageSummary {
+                    name,
+                    version: None,
+                    source: "native".to_owned(),
+                    installed: false,
+                    summary: Some(summary.trim().to_owned()),
+                });
+            }
         }
     }
     results
@@ -259,21 +262,30 @@ fn parse_dnf_search(stdout: &str) -> Vec<PackageSummary> {
 fn parse_dnf_info(stdout: &str) -> Option<PackageDetails> {
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut last_key: Option<String> = None;
+    let mut section_installed: Option<bool> = None;
 
-    for line in stdout.lines() {
-        if let Some((raw_k, raw_v)) = line.split_once(':') {
-            let key = raw_k.trim().to_ascii_lowercase();
-            if !key.is_empty() && !key.contains(' ') {
-                let val = raw_v.trim().to_owned();
-                fields.insert(key.clone(), val);
-                last_key = Some(key);
-                continue;
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.eq_ignore_ascii_case("installed packages") {
+            if fields.contains_key("name") {
+                break;
             }
+            section_installed = Some(true);
+            last_key = None;
+            continue;
         }
-        if line.starts_with(' ') {
+        if trimmed.eq_ignore_ascii_case("available packages") {
+            if fields.contains_key("name") {
+                break;
+            }
+            section_installed = Some(false);
+            last_key = None;
+            continue;
+        }
+        if raw_line.starts_with(' ') {
             if let Some(ref key) = last_key {
                 if let Some(existing) = fields.get_mut(key) {
-                    let cont = line.trim();
+                    let cont = trimmed.strip_prefix(':').map_or(trimmed, str::trim);
                     if !cont.is_empty() {
                         if !existing.is_empty() {
                             existing.push(' ');
@@ -282,15 +294,34 @@ fn parse_dnf_info(stdout: &str) -> Option<PackageDetails> {
                     }
                 }
             }
+            continue;
+        }
+        if let Some((raw_k, raw_v)) = raw_line.split_once(':') {
+            let key = raw_k.trim().to_ascii_lowercase();
+            if key == "name" && fields.contains_key("name") {
+                break;
+            }
+            if !key.is_empty() {
+                fields.insert(key.clone(), raw_v.trim().to_owned());
+                last_key = Some(key);
+            }
         }
     }
 
     let name = fields.get("name")?.clone();
-    let version = fields.get("version").cloned().unwrap_or_default();
-    let repo = fields.get("repository").cloned();
-    let installed = repo
-        .as_deref()
-        .is_some_and(|r| r.eq_ignore_ascii_case("@System") || r.starts_with('@'));
+    let base_ver = fields.get("version").cloned().unwrap_or_default();
+    let version = match fields.get("release") {
+        Some(rel) if !rel.is_empty() => format!("{base_ver}-{rel}"),
+        _ => base_ver,
+    };
+    let repo = fields
+        .get("repository")
+        .or_else(|| fields.get("from repository"))
+        .cloned();
+    let installed = section_installed.unwrap_or_else(|| {
+        repo.as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("@System") || r.starts_with('@'))
+    });
 
     Some(PackageDetails {
         name,
@@ -385,19 +416,59 @@ fn parse_dnf_history(stdout: &str) -> Vec<HistoryRecord> {
             }
             continue;
         }
-        let mut cols = line.split_whitespace();
-        let (Some(id), Some(cmd)) = (cols.next(), cols.next()) else {
-            continue;
-        };
-        if id.chars().all(|c| c.is_ascii_digit()) {
-            let rest: Vec<&str> = cols.collect();
-            entries.push(HistoryRecord {
-                id: id.to_owned(),
-                command: cmd.to_owned(),
-                timestamp: rest.first().map(|s| (*s).to_owned()),
-                summary: None,
-            });
+        if let Some(record) = parse_dnf5_history_row(line) {
+            entries.push(record);
         }
     }
     entries
+}
+
+fn parse_dnf5_history_row(line: &str) -> Option<HistoryRecord> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 2 || !tokens[0].chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let id = tokens[0].to_owned();
+    let ts_pos = (1..tokens.len().saturating_sub(1))
+        .find(|&idx| is_iso_date(tokens[idx]) && is_hms_time(tokens[idx + 1]));
+
+    if let Some(pos) = ts_pos {
+        let command = tokens[1..pos].join(" ");
+        let timestamp = format!("{} {}", tokens[pos], tokens[pos + 1]);
+        let tail = &tokens[pos + 2..];
+        let summary = (!tail.is_empty()).then(|| tail.join(" "));
+        return Some(HistoryRecord {
+            id,
+            timestamp: Some(timestamp),
+            command,
+            summary,
+        });
+    }
+
+    Some(HistoryRecord {
+        id,
+        timestamp: tokens.get(2).map(|s| (*s).to_owned()),
+        command: tokens[1].to_owned(),
+        summary: None,
+    })
+}
+
+fn is_iso_date(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_hms_time(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 8
+        && bytes[2] == b':'
+        && bytes[5] == b':'
+        && bytes[..2].iter().all(u8::is_ascii_digit)
+        && bytes[3..5].iter().all(u8::is_ascii_digit)
+        && bytes[6..8].iter().all(u8::is_ascii_digit)
 }
