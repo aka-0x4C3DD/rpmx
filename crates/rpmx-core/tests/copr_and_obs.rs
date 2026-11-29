@@ -1,0 +1,353 @@
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+use std::cell::RefCell;
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+use std::collections::VecDeque;
+
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+use rpmx_core::adapter::{BackendError, CommandOutput, CommandRequest, CommandRunner, MutatingOp};
+#[cfg(feature = "provider-copr")]
+use rpmx_core::source::CoprProvider;
+#[cfg(feature = "provider-obs")]
+use rpmx_core::source::ObsProvider;
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+use rpmx_core::source::SourceProvider;
+
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+struct MockResponse {
+    expect_program: &'static str,
+    expect_args_contain: &'static [&'static str],
+    expect_elevate: Option<bool>,
+    output: CommandOutput,
+}
+
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+struct StubRunner {
+    responses: RefCell<VecDeque<MockResponse>>,
+    recorded: RefCell<Vec<CommandRequest>>,
+}
+
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+impl StubRunner {
+    fn new(responses: Vec<MockResponse>) -> Self {
+        Self {
+            responses: RefCell::new(VecDeque::from(responses)),
+            recorded: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<CommandRequest> {
+        self.recorded.borrow().clone()
+    }
+}
+
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+impl CommandRunner for StubRunner {
+    fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+        self.recorded.borrow_mut().push(req.clone());
+        let expected = self
+            .responses
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected command call");
+        assert_eq!(req.program, expected.expect_program);
+        for arg in expected.expect_args_contain {
+            assert!(
+                req.args.iter().any(|a| a == arg),
+                "expected arg `{arg}` in {:?} for {}",
+                req.args,
+                req.program
+            );
+        }
+        if let Some(elevate) = expected.expect_elevate {
+            assert_eq!(req.elevate, elevate);
+        }
+        Ok(expected.output)
+    }
+}
+
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+fn ok(stdout: &str) -> CommandOutput {
+    CommandOutput {
+        exit_code: 0,
+        stdout: stdout.to_owned(),
+        stderr: String::new(),
+    }
+}
+
+#[cfg(feature = "provider-copr")]
+const COPR_LIST_OUT: &str = "\
+copr.fedorainfracloud.org/atim/lazygit
+copr.fedorainfracloud.org/solopasha/hyprland (disabled)
+";
+
+#[cfg(feature = "provider-copr")]
+#[test]
+fn copr_lists_and_searches_api() {
+    let api_json = r#"{
+      "items": [
+        {
+          "full_name": "atim/lazygit",
+          "description": "Simple terminal UI for git commands"
+        },
+        {
+          "name": "lazygit-fork",
+          "ownername": "other",
+          "description": null
+        }
+      ]
+    }"#;
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["copr", "list"],
+            expect_elevate: Some(false),
+            output: ok(COPR_LIST_OUT),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["copr", "list"],
+            expect_elevate: Some(false),
+            output: ok(COPR_LIST_OUT),
+        },
+        MockResponse {
+            expect_program: "curl",
+            expect_args_contain: &["-fsSL"],
+            expect_elevate: Some(false),
+            output: ok(api_json),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["copr", "list"],
+            expect_elevate: Some(false),
+            output: ok(COPR_LIST_OUT),
+        },
+    ]);
+
+    let provider = CoprProvider::new(true, &runner);
+    assert_eq!(provider.id(), "copr");
+
+    let sources = provider.sources_list().expect("list copr sources");
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].id, "atim/lazygit");
+    assert!(sources[0].enabled);
+    assert_eq!(
+        sources[0].uri.as_deref(),
+        Some("https://copr.fedorainfracloud.org/coprs/atim/lazygit/")
+    );
+    assert_eq!(sources[1].id, "solopasha/hyprland");
+    assert!(!sources[1].enabled);
+
+    let hits = provider.search("lazygit").expect("copr search");
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].name, "atim/lazygit");
+    assert!(hits[0].installed);
+    assert_eq!(hits[0].source, "copr");
+    assert_eq!(hits[1].name, "other/lazygit-fork");
+    assert!(!hits[1].installed);
+
+    let info = provider.info("atim/lazygit").expect("local copr info");
+    assert!(info.installed);
+    assert_eq!(info.source, "copr");
+    assert_eq!(info.repo.as_deref(), Some("copr.fedorainfracloud.org"));
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .any(|c| c.program == "curl" && c.args.iter().any(|a| a.contains("query=lazygit")))
+    );
+}
+
+#[cfg(feature = "provider-copr")]
+#[test]
+fn copr_plans_and_applies_enable_disable_remove() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["copr", "list"],
+            expect_elevate: Some(false),
+            output: ok(COPR_LIST_OUT),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["-y", "copr", "enable", "atim/lazygit"],
+            expect_elevate: Some(true),
+            output: ok(""),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["-y", "copr", "disable", "atim/lazygit"],
+            expect_elevate: Some(true),
+            output: ok(""),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["-y", "copr", "remove", "atim/lazygit"],
+            expect_elevate: Some(true),
+            output: ok(""),
+        },
+    ]);
+
+    let provider = CoprProvider::new(true, &runner);
+    let add_op = MutatingOp::SourceAdd {
+        name: "atim/lazygit".to_owned(),
+        uri: None,
+    };
+    let plan = provider.plan(&add_op).expect("plan copr add");
+    assert!(!plan.staged);
+    let _ = provider.apply(&add_op).expect("apply copr add");
+
+    let disable_op = MutatingOp::SourceDisable {
+        name: "atim/lazygit".to_owned(),
+    };
+    let _ = provider.apply(&disable_op).expect("apply copr disable");
+
+    let remove_op = MutatingOp::SourceRemove {
+        name: "atim/lazygit".to_owned(),
+    };
+    let _ = provider.apply(&remove_op).expect("apply copr remove");
+
+    assert!(
+        provider
+            .plan(&MutatingOp::SourceAdd {
+                name: "-invalid".to_owned(),
+                uri: None,
+            })
+            .is_err()
+    );
+}
+
+#[cfg(feature = "provider-obs")]
+const OBS_REPOS_XML: &str = r#"<?xml version='1.0'?>
+<stream>
+<repo-list>
+<repo alias="repo-oss" name="openSUSE-Tumbleweed-Oss" enabled="1">
+<url>http://download.opensuse.org/tumbleweed/repo/oss/</url>
+</repo>
+<repo alias="devel_tools" name="devel:tools (openSUSE_Tumbleweed)" enabled="1">
+<url>https://download.opensuse.org/repositories/devel:/tools/openSUSE_Tumbleweed/</url>
+</repo>
+</repo-list>
+</stream>"#;
+
+#[cfg(feature = "provider-obs")]
+#[test]
+fn obs_lists_and_searches_obs_repos() {
+    let search_xml = r#"<?xml version='1.0'?>
+<stream>
+<search-result>
+<solvable-list>
+<solvable status="not-installed" name="fzf" edition="0.57.0-1.1" summary="Command-line fuzzy finder"/>
+</solvable-list>
+</search-result>
+</stream>"#;
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "lr"],
+            expect_elevate: Some(false),
+            output: ok(OBS_REPOS_XML),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "lr"],
+            expect_elevate: Some(false),
+            output: ok(OBS_REPOS_XML),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &[
+                "--non-interactive",
+                "--xmlout",
+                "se",
+                "-s",
+                "-r",
+                "devel_tools",
+                "fzf",
+            ],
+            expect_elevate: Some(false),
+            output: ok(search_xml),
+        },
+    ]);
+
+    let provider = ObsProvider::new("openSUSE_Tumbleweed", &runner);
+    assert_eq!(provider.id(), "obs");
+
+    let sources = provider.sources_list().expect("obs sources list");
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].id, "devel_tools");
+
+    let hits = provider.search("fzf").expect("obs search");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "fzf");
+    assert_eq!(hits[0].source, "obs");
+}
+
+#[cfg(feature = "provider-obs")]
+#[test]
+fn obs_manages_zypper_repo_lifecycle() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &[
+                "--non-interactive",
+                "ar",
+                "--check",
+                "--refresh",
+                "https://download.opensuse.org/repositories/devel:/tools/openSUSE_Tumbleweed/devel:tools.repo",
+            ],
+            expect_elevate: Some(true),
+            output: ok(""),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &[
+                "--non-interactive",
+                "ar",
+                "--check",
+                "--refresh",
+                "https://download.opensuse.org/repositories/home:/bob/15.6/",
+                "home:bob",
+            ],
+            expect_elevate: Some(true),
+            output: ok(""),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "mr", "-d", "devel_tools"],
+            expect_elevate: Some(true),
+            output: ok(""),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "rr", "devel_tools"],
+            expect_elevate: Some(true),
+            output: ok(""),
+        },
+    ]);
+
+    let provider = ObsProvider::new("openSUSE_Tumbleweed", &runner);
+    let _ = provider
+        .apply(&MutatingOp::SourceAdd {
+            name: "devel:tools".to_owned(),
+            uri: None,
+        })
+        .expect("add obs project shorthand");
+    let _ = provider
+        .apply(&MutatingOp::SourceAdd {
+            name: "home:bob".to_owned(),
+            uri: Some("https://download.opensuse.org/repositories/home:/bob/15.6/".to_owned()),
+        })
+        .expect("add obs explicit url");
+    let _ = provider
+        .apply(&MutatingOp::SourceDisable {
+            name: "devel_tools".to_owned(),
+        })
+        .expect("disable obs repo");
+    let _ = provider
+        .apply(&MutatingOp::SourceRemove {
+            name: "devel_tools".to_owned(),
+        })
+        .expect("remove obs repo");
+}

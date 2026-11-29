@@ -134,14 +134,21 @@ pub enum Event {
     },
 }
 
-fn utc_rfc3339_now() -> String {
-    let secs = SystemTime::now()
+/// Returns the current Unix epoch timestamp in seconds.
+#[must_use]
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    format_unix_secs_rfc3339(secs)
+        .map_or(0, |d| d.as_secs())
 }
 
-fn format_unix_secs_rfc3339(secs: u64) -> String {
+fn utc_rfc3339_now() -> String {
+    format_unix_secs_rfc3339(unix_now_secs())
+}
+
+/// Formats Unix epoch seconds as UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+#[must_use]
+pub fn format_unix_secs_rfc3339(secs: u64) -> String {
     let days = secs / 86_400;
     let rem = secs % 86_400;
     let hour = rem / 3_600;

@@ -158,4 +158,5 @@ Nightly container smoke tests against real `dnf`/`zypper`/`flatpak`; advisory sc
 4. ~~Implement `rpmx detect` + `/etc/os-release` / atomic-system parser with TDD fixture tests.~~ (Done)
 5. ~~Build Phase 1 mutable (`dnf`/`dnf5`, `zypper`) and immutable (`rpm-ostree`, `transactional-update`) adapters with `MOCK_BACKEND` and live Fedora/Tumbleweed/Leap container verification.~~ (Done)
 6. ~~Add polkit policy (`dist/polkit/`) + configurable source priority config (`config.toml`) and begin Phase 2 `SourceProvider` expansion (`FlatpakProvider` `--user`/`--system`).~~ (Done)
-7. Implement Phase 2 `COPR` (Fedora), `OBS` (openSUSE), `AppImage`, and verified `Tarball` `SourceProvider` backends + split SQLite state DB and tag `cli-v0.1.0`.
+7. ~~Implement Phase 2 `COPR` (Fedora), `OBS` (openSUSE), `AppImage`, and verified `Tarball` `SourceProvider` backends + split SQLite state DB and tag `cli-v0.1.0`.~~ (Done)
+8. Build Phase 3 Relm4 + GTK4/libadwaita GUI (`crates/rpmx-gui`, `io.github.aka_0x4C3DD.rpmx`) spawning `rpmx --output json`, plus `.github/workflows/gui-ci.yml`.

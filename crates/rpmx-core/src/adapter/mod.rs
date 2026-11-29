@@ -4,7 +4,7 @@
 mod dnf;
 mod rpm_ostree;
 mod transactional_update;
-mod zypper;
+pub(crate) mod zypper;
 
 use std::env;
 use std::fmt;
@@ -164,6 +164,7 @@ pub enum MutatingOp {
     Update { pkg: Option<String> },
     Upgrade,
     SourceAdd { name: String, uri: Option<String> },
+    SourceDisable { name: String },
     SourceRemove { name: String },
     Rollback { tx_id: Option<String> },
 }
@@ -430,6 +431,16 @@ pub(crate) fn op_action_and_changes(
                 source: source.to_owned(),
             }],
         ),
+        MutatingOp::SourceDisable { name } => (
+            "sources-disable".to_owned(),
+            format!("Disable source {name}"),
+            vec![PlannedChange {
+                action: "source-disable".to_owned(),
+                name: name.clone(),
+                version: None,
+                source: source.to_owned(),
+            }],
+        ),
         MutatingOp::SourceRemove { name } => (
             "sources-remove".to_owned(),
             format!("Remove source {name}"),
@@ -468,6 +479,9 @@ pub(crate) fn upgrade_summary(mode: UpgradeMode, imm: bool) -> &'static str {
 }
 
 fn resolve_program(program: &str, mock_dir: Option<&Path>) -> Result<PathBuf, BackendError> {
+    if Path::new(program).is_absolute() {
+        return Ok(PathBuf::from(program));
+    }
     if let Some(dir) = mock_dir {
         let candidate = dir.join(program);
         if candidate.is_file() {

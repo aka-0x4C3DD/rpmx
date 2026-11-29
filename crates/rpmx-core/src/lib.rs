@@ -5,6 +5,7 @@ pub mod config;
 pub mod distro;
 pub mod events;
 pub mod source;
+pub mod state;
 
 /// Reverse-DNS application identifier used by desktop, polkit, and Flatpak metadata.
 pub const APP_ID: &str = "io.github.aka_0x4C3DD.rpmx";

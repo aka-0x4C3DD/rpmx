@@ -64,7 +64,9 @@ impl<'r> TransactionalUpdateAdapter<'r> {
                     args.push(id.clone());
                 }
             }
-            MutatingOp::SourceAdd { .. } | MutatingOp::SourceRemove { .. } => {
+            MutatingOp::SourceAdd { .. }
+            | MutatingOp::SourceDisable { .. }
+            | MutatingOp::SourceRemove { .. } => {
                 return Err(BackendError::UnsupportedOp(
                     "repository edits on transactional systems should be run via zypper".to_owned(),
                 ));

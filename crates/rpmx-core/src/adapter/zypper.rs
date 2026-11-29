@@ -111,6 +111,12 @@ impl<'r> ZypperAdapter<'r> {
                 }
                 args.extend(["ar".to_owned(), target_uri.to_owned(), name.clone()]);
             }
+            MutatingOp::SourceDisable { name } => {
+                if dry_run {
+                    return Ok(vec!["--non-interactive".to_owned(), "lr".to_owned()]);
+                }
+                args.extend(["mr".to_owned(), "-d".to_owned(), name.clone()]);
+            }
             MutatingOp::SourceRemove { name } => {
                 if dry_run {
                     return Ok(vec!["--non-interactive".to_owned(), "lr".to_owned()]);
@@ -211,7 +217,7 @@ impl DistroAdapter for ZypperAdapter<'_> {
     }
 }
 
-fn parse_zypper_solvables(xml: &str) -> Vec<PackageSummary> {
+pub(crate) fn parse_zypper_solvables(xml: &str) -> Vec<PackageSummary> {
     extract_xml_tags(xml, "solvable")
         .into_iter()
         .filter_map(|tag| {
@@ -247,7 +253,7 @@ fn parse_zypper_updates(xml: &str) -> Vec<PackageSummary> {
     from_updates
 }
 
-fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
+pub(crate) fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
     let mut repos = Vec::new();
     let mut cursor = xml;
     while let Some(start) = cursor.find("<repo ") {
@@ -438,7 +444,7 @@ pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
     records
 }
 
-fn extract_xml_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {
+pub(crate) fn extract_xml_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {
     let prefix = format!("<{tag_name} ");
     let mut tags = Vec::new();
     let mut rest = xml;
@@ -453,7 +459,7 @@ fn extract_xml_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {
     tags
 }
 
-fn xml_attr(tag: &str, name: &str) -> Option<String> {
+pub(crate) fn xml_attr(tag: &str, name: &str) -> Option<String> {
     for quote in ['"', '\''] {
         let needle = format!("{name}={quote}");
         if let Some(start) = tag.find(&needle) {

@@ -164,6 +164,7 @@ impl SourceProvider for FlatpakProvider<'_> {
             MutatingOp::Update { .. }
             | MutatingOp::Upgrade
             | MutatingOp::SourceAdd { uri: Some(_), .. }
+            | MutatingOp::SourceDisable { .. }
             | MutatingOp::SourceRemove { .. } => {}
             MutatingOp::SourceAdd { uri: None, .. } => {
                 return Err(BackendError::UnsupportedOp(
@@ -238,6 +239,13 @@ impl SourceProvider for FlatpakProvider<'_> {
                     "--if-not-exists".to_owned(),
                     name.clone(),
                     target_uri.to_owned(),
+                ]);
+            }
+            MutatingOp::SourceDisable { name } => {
+                args.extend([
+                    "remote-modify".to_owned(),
+                    "--disable".to_owned(),
+                    name.clone(),
                 ]);
             }
             MutatingOp::SourceRemove { name } => {

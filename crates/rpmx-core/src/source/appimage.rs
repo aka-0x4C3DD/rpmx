@@ -1,0 +1,547 @@
+//! User-scoped `AppImage` [`SourceProvider`] with desktop entry generation and `AppImageUpdate`.
+
+use std::env;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::adapter::{
+    ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
+    PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
+};
+use crate::distro::is_binary_available;
+use crate::events::unix_now_secs;
+use crate::source::SourceProvider;
+use crate::state::{StatePaths, StateScope, StateStore, resolve_state_paths};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Resolved managed directories for user `AppImage` storage and desktop entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppImagePaths {
+    pub appimages_dir: PathBuf,
+    pub applications_dir: PathBuf,
+    pub state: StatePaths,
+}
+
+/// Resolves user-scoped `AppImage` paths from environment variables and XDG defaults.
+#[must_use]
+pub fn resolve_appimage_paths() -> AppImagePaths {
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/share"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+
+    let appimages_dir = env::var_os("RPMX_APPIMAGE_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| data_home.join("rpmx/appimages"), PathBuf::from);
+    let applications_dir = env::var_os("RPMX_APPLICATIONS_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| data_home.join("applications"), PathBuf::from);
+
+    AppImagePaths {
+        appimages_dir,
+        applications_dir,
+        state: resolve_state_paths(),
+    }
+}
+
+/// User-scoped `AppImage` provider (`~/.local/share/rpmx/appimages`).
+pub struct AppImageProvider<'r> {
+    paths: AppImagePaths,
+    has_updater: bool,
+    runner: &'r dyn CommandRunner,
+}
+
+impl<'r> AppImageProvider<'r> {
+    #[must_use]
+    pub fn from_env(runner: &'r dyn CommandRunner) -> Self {
+        Self {
+            paths: resolve_appimage_paths(),
+            has_updater: is_binary_available("AppImageUpdate"),
+            runner,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_paths(
+        paths: AppImagePaths,
+        has_updater: bool,
+        runner: &'r dyn CommandRunner,
+    ) -> Self {
+        Self {
+            paths,
+            has_updater,
+            runner,
+        }
+    }
+
+    fn state_store(&self) -> StateStore<'r> {
+        StateStore::with_paths(
+            self.paths.state.user_db.clone(),
+            self.paths.state.system_db.clone(),
+            self.runner,
+        )
+    }
+
+    fn find_installed(&self, pkg: &str) -> Option<(String, PathBuf)> {
+        let needle = normalize_pkg_lookup(pkg);
+        let Ok(entries) = fs::read_dir(&self.paths.appimages_dir) else {
+            return None;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !has_appimage_ext(file_name) {
+                continue;
+            }
+            let id = strip_appimage_ext(file_name);
+            if id.eq_ignore_ascii_case(&needle) || file_name.eq_ignore_ascii_case(pkg) {
+                return Some((id.to_owned(), path));
+            }
+        }
+        None
+    }
+
+    fn record_history_best_effort(&self, command: &str, summary: Option<&str>) {
+        let _ = self.state_store().record_history(
+            StateScope::User,
+            "appimage",
+            unix_now_secs(),
+            command,
+            summary,
+        );
+    }
+}
+
+impl SourceProvider for AppImageProvider<'_> {
+    fn id(&self) -> &'static str {
+        "appimage"
+    }
+
+    fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
+        false
+    }
+
+    fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        let needle = query.trim().to_ascii_lowercase();
+        let all = self.list(ListFilter::Installed)?;
+        Ok(all
+            .into_iter()
+            .filter(|item| {
+                needle.is_empty()
+                    || item.name.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .summary
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
+            })
+            .collect())
+    }
+
+    fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+        let Some((id, bin_path)) = self.find_installed(pkg) else {
+            return Err(BackendError::NotFound(pkg.to_owned()));
+        };
+        let desktop_path = self.desktop_path(&id);
+        let summary = read_desktop_field(&desktop_path, "X-Rpmx-Origin")
+            .unwrap_or_else(|| format!("Installed at {}", bin_path.display()));
+        Ok(PackageDetails {
+            name: id,
+            version: "installed".to_owned(),
+            source: "appimage".to_owned(),
+            installed: true,
+            summary: Some(summary),
+            description: Some(format!("Managed AppImage binary: {}", bin_path.display())),
+            arch: None,
+            repo: Some(self.paths.appimages_dir.to_string_lossy().into_owned()),
+            license: None,
+        })
+    }
+
+    fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
+        if filter == ListFilter::Updates {
+            return Ok(Vec::new());
+        }
+        let Ok(entries) = fs::read_dir(&self.paths.appimages_dir) else {
+            return Ok(Vec::new());
+        };
+        let mut items = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !has_appimage_ext(file_name) {
+                continue;
+            }
+            let id = strip_appimage_ext(file_name).to_owned();
+            let desktop_path = self.desktop_path(&id);
+            let summary = read_desktop_field(&desktop_path, "X-Rpmx-Origin")
+                .or_else(|| Some(path.to_string_lossy().into_owned()));
+            items.push(PackageSummary {
+                name: id,
+                version: None,
+                source: "appimage".to_owned(),
+                installed: true,
+                summary,
+            });
+        }
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(items)
+    }
+
+    fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
+        Ok(vec![RepoSource {
+            id: "appimage-user".to_owned(),
+            name: "User AppImage directory".to_owned(),
+            enabled: true,
+            uri: Some(self.paths.appimages_dir.to_string_lossy().into_owned()),
+        }])
+    }
+
+    fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
+        self.state_store().read_source_history("appimage")
+    }
+
+    fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        match op {
+            MutatingOp::Install { target } => {
+                let id = derive_app_id(target)?;
+                if !is_http_url(target) {
+                    let src = Path::new(target);
+                    if !src.is_file() {
+                        return Err(BackendError::NotFound(format!(
+                            "AppImage file not found: {target}"
+                        )));
+                    }
+                    validate_appimage_payload(src)?;
+                }
+                let (_action, _, mut changes) = op_action_and_changes(op, "appimage");
+                if let Some(first) = changes.first_mut() {
+                    id.clone_into(&mut first.name);
+                }
+                Ok(ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: format!("Install AppImage {id} to user directory"),
+                    changes,
+                })
+            }
+            MutatingOp::Remove { pkg } => {
+                let (id, _) = self
+                    .find_installed(pkg)
+                    .ok_or_else(|| BackendError::NotFound(pkg.clone()))?;
+                let (_action, _, changes) = op_action_and_changes(op, "appimage");
+                Ok(ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: format!("Remove AppImage {id}"),
+                    changes,
+                })
+            }
+            MutatingOp::Update { pkg } => {
+                if !self.has_updater {
+                    return Err(BackendError::UnsupportedOp(
+                        "AppImageUpdate not found in PATH; download an updated .AppImage manually"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(name) = pkg {
+                    if self.find_installed(name).is_none() {
+                        return Err(BackendError::NotFound(name.clone()));
+                    }
+                }
+                let (_action, base_summary, changes) = op_action_and_changes(op, "appimage");
+                Ok(ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: format!("{base_summary} (via AppImageUpdate)"),
+                    changes,
+                })
+            }
+            _ => Err(BackendError::UnsupportedOp(
+                "AppImage provider supports install, remove, and update".to_owned(),
+            )),
+        }
+    }
+
+    fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        match op {
+            MutatingOp::Install { target } => self.apply_install(target, op),
+            MutatingOp::Remove { pkg } => self.apply_remove(pkg, op),
+            MutatingOp::Update { pkg } => self.apply_update(pkg.as_deref(), op),
+            _ => Err(BackendError::UnsupportedOp(
+                "AppImage provider supports install, remove, and update".to_owned(),
+            )),
+        }
+    }
+}
+
+impl AppImageProvider<'_> {
+    fn desktop_path(&self, id: &str) -> PathBuf {
+        self.paths
+            .applications_dir
+            .join(format!("rpmx-appimage-{id}.desktop"))
+    }
+
+    fn apply_install(&self, target: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        let id = derive_app_id(target)?;
+        fs::create_dir_all(&self.paths.appimages_dir).map_err(|e| {
+            BackendError::Io(format!(
+                "failed creating {}: {e}",
+                self.paths.appimages_dir.display()
+            ))
+        })?;
+        fs::create_dir_all(&self.paths.applications_dir).map_err(|e| {
+            BackendError::Io(format!(
+                "failed creating {}: {e}",
+                self.paths.applications_dir.display()
+            ))
+        })?;
+
+        let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
+        let downloaded_tmp = if is_http_url(target) {
+            let tmp = env::temp_dir().join(format!(
+                "rpmx-dl-{}-{}.AppImage",
+                std::process::id(),
+                TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = run_checked(
+                self.runner,
+                "curl",
+                &[
+                    "-fsSL".to_owned(),
+                    "-o".to_owned(),
+                    tmp.to_string_lossy().into_owned(),
+                    target.to_owned(),
+                ],
+                false,
+            )?;
+            Some(tmp)
+        } else {
+            None
+        };
+
+        let source_file = downloaded_tmp
+            .as_deref()
+            .unwrap_or_else(|| Path::new(target));
+        let copy_res = validate_appimage_payload(source_file).and_then(|()| {
+            fs::copy(source_file, &dest_bin).map_err(|e| {
+                BackendError::Io(format!(
+                    "failed installing AppImage to {}: {e}",
+                    dest_bin.display()
+                ))
+            })
+        });
+        if let Some(tmp) = downloaded_tmp {
+            let _ = fs::remove_file(tmp);
+        }
+        copy_res?;
+
+        #[cfg(unix)]
+        fs::set_permissions(&dest_bin, fs::Permissions::from_mode(0o755)).map_err(|e| {
+            BackendError::Io(format!(
+                "failed setting executable bit on {}: {e}",
+                dest_bin.display()
+            ))
+        })?;
+
+        let desktop = render_desktop_entry(&id, &dest_bin, target);
+        fs::write(self.desktop_path(&id), desktop)
+            .map_err(|e| BackendError::Io(format!("failed writing .desktop entry: {e}")))?;
+
+        self.record_history_best_effort(&format!("install {id}"), Some(target));
+        let (_action, _, changes) = op_action_and_changes(op, "appimage");
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!("Installed AppImage {id} ({})", dest_bin.display()),
+            changes,
+        })
+    }
+
+    fn apply_remove(&self, pkg: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        let (id, bin_path) = self
+            .find_installed(pkg)
+            .ok_or_else(|| BackendError::NotFound(pkg.to_owned()))?;
+        fs::remove_file(&bin_path).map_err(|e| {
+            BackendError::Io(format!("failed removing {}: {e}", bin_path.display()))
+        })?;
+        let desktop = self.desktop_path(&id);
+        if desktop.is_file() {
+            let _ = fs::remove_file(desktop);
+        }
+        self.record_history_best_effort(&format!("remove {id}"), None);
+        let (_action, _, changes) = op_action_and_changes(op, "appimage");
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!("Removed AppImage {id}"),
+            changes,
+        })
+    }
+
+    fn apply_update(
+        &self,
+        pkg: Option<&str>,
+        op: &MutatingOp,
+    ) -> Result<ActionOutcome, BackendError> {
+        if !self.has_updater {
+            return Err(BackendError::UnsupportedOp(
+                "AppImageUpdate not found in PATH; download an updated .AppImage manually"
+                    .to_owned(),
+            ));
+        }
+        let targets: Vec<(String, PathBuf)> = if let Some(name) = pkg {
+            let found = self
+                .find_installed(name)
+                .ok_or_else(|| BackendError::NotFound(name.to_owned()))?;
+            vec![found]
+        } else {
+            self.list(ListFilter::Installed)?
+                .into_iter()
+                .filter_map(|p| self.find_installed(&p.name))
+                .collect()
+        };
+        if targets.is_empty() {
+            return Err(BackendError::NotFound("no AppImages installed".to_owned()));
+        }
+        for (id, path) in &targets {
+            let _ = run_checked(
+                self.runner,
+                "AppImageUpdate",
+                &[path.to_string_lossy().into_owned()],
+                false,
+            )?;
+            self.record_history_best_effort(&format!("update {id}"), None);
+        }
+        let (_action, _, changes) = op_action_and_changes(op, "appimage");
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!("Updated {} AppImage(s) via AppImageUpdate", targets.len()),
+            changes,
+        })
+    }
+}
+
+fn is_http_url(target: &str) -> bool {
+    target.starts_with("https://") || target.starts_with("http://")
+}
+
+fn has_appimage_ext(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
+}
+
+fn strip_appimage_ext(name: &str) -> &str {
+    if name.len() > 9 && name[name.len() - 9..].eq_ignore_ascii_case(".appimage") {
+        &name[..name.len() - 9]
+    } else {
+        name
+    }
+}
+
+fn normalize_pkg_lookup(pkg: &str) -> String {
+    strip_appimage_ext(pkg.trim()).to_owned()
+}
+
+fn derive_app_id(target: &str) -> Result<String, BackendError> {
+    let raw_last = target
+        .split('?')
+        .next()
+        .unwrap_or(target)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let stem = strip_appimage_ext(raw_last);
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.starts_with('-') {
+        return Err(BackendError::UnsupportedOp(format!(
+            "cannot derive valid AppImage identifier from `{target}`"
+        )));
+    }
+    Ok(cleaned)
+}
+
+fn validate_appimage_payload(path: &Path) -> Result<(), BackendError> {
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path)
+        .map_err(|e| BackendError::Io(format!("failed opening {}: {e}", path.display())))?;
+    let mut head = [0_u8; 256];
+    let n = file
+        .read(&mut head)
+        .map_err(|e| BackendError::Io(format!("failed reading {}: {e}", path.display())))?;
+    if n == 0 {
+        return Err(BackendError::UnsupportedOp(format!(
+            "AppImage file `{}` is empty",
+            path.display()
+        )));
+    }
+    let lower = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+    let trimmed = lower.trim_start();
+    if trimmed.starts_with("<!doctype") || trimmed.starts_with("<html") {
+        return Err(BackendError::UnsupportedOp(format!(
+            "target `{}` appears to be HTML rather than an AppImage binary",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_desktop_val(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
+}
+
+fn render_desktop_entry(id: &str, bin_path: &Path, origin: &str) -> String {
+    let safe_id = sanitize_desktop_val(id);
+    let safe_exec = sanitize_desktop_val(&bin_path.to_string_lossy());
+    let safe_origin = sanitize_desktop_val(origin);
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name={safe_id}\n\
+         Exec={safe_exec} %U\n\
+         Terminal=false\n\
+         Categories=Utility;\n\
+         X-Rpmx-Source=appimage\n\
+         X-Rpmx-Origin={safe_origin}\n"
+    )
+}
+
+fn read_desktop_field(path: &Path, key: &str) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let prefix = format!("{key}=");
+    raw.lines()
+        .find_map(|line| line.strip_prefix(&prefix).map(|v| v.trim().to_owned()))
+}

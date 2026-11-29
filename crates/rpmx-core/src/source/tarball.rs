@@ -1,0 +1,894 @@
+//! Verified prebuilt tarball [`SourceProvider`] with SHA256 checks, FHS validation, and `SQLite` manifests.
+
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::adapter::{
+    ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
+    PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
+};
+use crate::events::unix_now_secs;
+use crate::source::SourceProvider;
+use crate::state::{
+    InstalledFileEntry, InstalledTarball, StatePaths, StateScope, StateStore, resolve_state_paths,
+};
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const FHS_DIRS: &[&str] = &["bin", "lib", "lib64", "share", "include", "etc"];
+const SOURCE_BUILD_MARKERS: &[&str] = &[
+    "Makefile",
+    "GNUmakefile",
+    "makefile",
+    "CMakeLists.txt",
+    "meson.build",
+    "configure",
+    "Cargo.toml",
+    "setup.py",
+    "pyproject.toml",
+    "go.mod",
+];
+
+/// Resolved installation prefix and split `SQLite` state DB paths for tarball installs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TarballPaths {
+    pub prefix: PathBuf,
+    pub state: StatePaths,
+}
+
+/// Resolves target installation prefix (`/usr/local` or `~/.local`) and DB paths by scope.
+#[must_use]
+pub fn resolve_tarball_paths(scope: StateScope) -> TarballPaths {
+    let prefix = match scope {
+        StateScope::System => env::var_os("RPMX_SYSTEM_PREFIX")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| PathBuf::from("/usr/local"), PathBuf::from),
+        StateScope::User => env::var_os("RPMX_USER_PREFIX")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/tmp/rpmx-local")),
+    };
+
+    TarballPaths {
+        prefix,
+        state: resolve_state_paths(),
+    }
+}
+
+/// Verified prebuilt-binary / FHS tarball provider backed by split `SQLite` manifests.
+pub struct TarballProvider<'r> {
+    scope: StateScope,
+    paths: TarballPaths,
+    expected_sha256: Option<String>,
+    runner: &'r dyn CommandRunner,
+}
+
+impl<'r> TarballProvider<'r> {
+    #[must_use]
+    pub fn from_env(
+        scope: StateScope,
+        expected_sha256: Option<String>,
+        runner: &'r dyn CommandRunner,
+    ) -> Self {
+        Self {
+            scope,
+            paths: resolve_tarball_paths(scope),
+            expected_sha256,
+            runner,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_paths(
+        scope: StateScope,
+        paths: TarballPaths,
+        expected_sha256: Option<String>,
+        runner: &'r dyn CommandRunner,
+    ) -> Self {
+        Self {
+            scope,
+            paths,
+            expected_sha256,
+            runner,
+        }
+    }
+
+    fn state_store(&self) -> StateStore<'r> {
+        StateStore::with_paths(
+            self.paths.state.user_db.clone(),
+            self.paths.state.system_db.clone(),
+            self.runner,
+        )
+    }
+
+    fn compute_sha256(&self, file_path: &Path) -> Result<String, BackendError> {
+        let out = run_checked(
+            self.runner,
+            "sha256sum",
+            &[file_path.to_string_lossy().into_owned()],
+            false,
+        )?;
+        let digest = out
+            .stdout
+            .split_whitespace()
+            .next()
+            .map(str::trim)
+            .ok_or_else(|| BackendError::Io("unexpected empty sha256sum output".to_owned()))?;
+        validate_sha256_hex(digest)?;
+        Ok(digest.to_ascii_lowercase())
+    }
+
+    fn verify_and_inspect_archive(
+        &self,
+        archive_path: &Path,
+    ) -> Result<InspectedStage, BackendError> {
+        if let Some(ref expected) = self.expected_sha256 {
+            validate_sha256_hex(expected)?;
+            let actual = self.compute_sha256(archive_path)?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "SHA256 mismatch for {}: expected {expected}, got {actual}",
+                    archive_path.display()
+                )));
+            }
+        }
+
+        let list_out = run_checked(
+            self.runner,
+            "tar",
+            &[
+                "-tf".to_owned(),
+                archive_path.to_string_lossy().into_owned(),
+            ],
+            false,
+        )?;
+        validate_tar_listing(&list_out.stdout)?;
+
+        let stage_guard = TempDirGuard::new("rpmx-tar-stage")?;
+        let _ = run_checked(
+            self.runner,
+            "tar",
+            &[
+                "--no-same-owner".to_owned(),
+                "-xf".to_owned(),
+                archive_path.to_string_lossy().into_owned(),
+                "-C".to_owned(),
+                stage_guard.path.to_string_lossy().into_owned(),
+            ],
+            false,
+        )?;
+
+        inspect_extracted_stage(stage_guard)
+    }
+}
+
+impl SourceProvider for TarballProvider<'_> {
+    fn id(&self) -> &'static str {
+        "tarball"
+    }
+
+    fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
+        self.scope == StateScope::System
+    }
+
+    fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        let needle = query.trim().to_ascii_lowercase();
+        let all = self.list(ListFilter::Installed)?;
+        Ok(all
+            .into_iter()
+            .filter(|item| {
+                needle.is_empty()
+                    || item.name.to_ascii_lowercase().contains(&needle)
+                    || item
+                        .summary
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
+            })
+            .collect())
+    }
+
+    fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+        let Some((row, files)) = self.state_store().find_tarball(self.scope, pkg)? else {
+            return Err(BackendError::NotFound(pkg.to_owned()));
+        };
+        Ok(PackageDetails {
+            name: row.name,
+            version: row.version,
+            source: "tarball".to_owned(),
+            installed: true,
+            summary: Some(format!(
+                "Installed under {} ({} file(s))",
+                row.prefix,
+                files.len()
+            )),
+            description: Some(format!(
+                "Prebuilt tarball manifest ({} scope): {} file(s) tracked in SQLite state DB",
+                row.scope.as_str(),
+                files.len()
+            )),
+            arch: None,
+            repo: Some(row.prefix),
+            license: row.sha256.map(|h| format!("sha256:{h}")),
+        })
+    }
+
+    fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
+        if filter == ListFilter::Updates {
+            return Ok(Vec::new());
+        }
+        let rows = self.state_store().list_tarballs(Some(self.scope))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| PackageSummary {
+                name: row.name,
+                version: Some(row.version),
+                source: "tarball".to_owned(),
+                installed: true,
+                summary: Some(format!("{} ({})", row.prefix, row.scope.as_str())),
+            })
+            .collect())
+    }
+
+    fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
+        Ok(vec![RepoSource {
+            id: format!("tarball-{}", self.scope.as_str()),
+            name: format!("Verified prebuilt tarballs ({})", self.scope.as_str()),
+            enabled: true,
+            uri: Some(self.paths.prefix.to_string_lossy().into_owned()),
+        }])
+    }
+
+    fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
+        self.state_store().read_source_history("tarball")
+    }
+
+    fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        match op {
+            MutatingOp::Install { target } => {
+                if let Some(ref hex) = self.expected_sha256 {
+                    validate_sha256_hex(hex)?;
+                }
+                let (name, _ver) = derive_tarball_name_version(target)?;
+                if !is_http_url(target) {
+                    let path = Path::new(target);
+                    if !path.is_file() {
+                        return Err(BackendError::NotFound(format!(
+                            "tarball file not found: {target}"
+                        )));
+                    }
+                    let inspected = self.verify_and_inspect_archive(path)?;
+                    check_destination_conflicts(
+                        &self.state_store(),
+                        self.scope,
+                        &name,
+                        &self.paths.prefix,
+                        &inspected.mappings,
+                    )?;
+                }
+                let (_action, _, mut changes) = op_action_and_changes(op, "tarball");
+                if let Some(first) = changes.first_mut() {
+                    first.name.clone_from(&name);
+                }
+                Ok(ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: format!(
+                        "Install tarball {name} to {} ({})",
+                        self.paths.prefix.display(),
+                        self.scope.as_str()
+                    ),
+                    changes,
+                })
+            }
+            MutatingOp::Remove { pkg } => {
+                let Some((row, _)) = self.state_store().find_tarball(self.scope, pkg)? else {
+                    return Err(BackendError::NotFound(pkg.clone()));
+                };
+                let (_action, _, changes) = op_action_and_changes(op, "tarball");
+                Ok(ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: format!("Remove tarball {} from {}", row.name, row.prefix),
+                    changes,
+                })
+            }
+            _ => Err(BackendError::UnsupportedOp(
+                "tarball provider supports install and remove of prebuilt binary/FHS archives"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        match op {
+            MutatingOp::Install { target } => self.apply_install(target, op),
+            MutatingOp::Remove { pkg } => self.apply_remove(pkg, op),
+            _ => Err(BackendError::UnsupportedOp(
+                "tarball provider supports install and remove of prebuilt binary/FHS archives"
+                    .to_owned(),
+            )),
+        }
+    }
+}
+
+impl TarballProvider<'_> {
+    fn fetch_target_archive(
+        &self,
+        target: &str,
+    ) -> Result<(Option<TempDirGuard>, PathBuf), BackendError> {
+        if !is_http_url(target) {
+            let local = Path::new(target);
+            if !local.is_file() {
+                return Err(BackendError::NotFound(format!(
+                    "tarball file not found: {target}"
+                )));
+            }
+            return Ok((None, local.to_path_buf()));
+        }
+        let guard = TempDirGuard::new("rpmx-tar-dl")?;
+        let filename = target
+            .split('?')
+            .next()
+            .unwrap_or(target)
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("archive.tar.gz");
+        let dl_path = guard.path.join(filename);
+        let _ = run_checked(
+            self.runner,
+            "curl",
+            &[
+                "-fsSL".to_owned(),
+                "-o".to_owned(),
+                dl_path.to_string_lossy().into_owned(),
+                target.to_owned(),
+            ],
+            false,
+        )?;
+        Ok((Some(guard), dl_path))
+    }
+
+    fn install_mapped_files(
+        &self,
+        mappings: &[FileMapping],
+    ) -> Result<(Vec<PathBuf>, Vec<InstalledFileEntry>), BackendError> {
+        let mut copied_paths = Vec::with_capacity(mappings.len());
+        let mut manifest_entries = Vec::with_capacity(mappings.len());
+        for mapping in mappings {
+            let dest = self.paths.prefix.join(&mapping.rel_dest);
+            if let Some(parent) = dest.parent() {
+                if let Err(err) = fs::create_dir_all(parent) {
+                    cleanup_copied(&copied_paths);
+                    return Err(BackendError::Io(format!(
+                        "failed creating {}: {err}",
+                        parent.display()
+                    )));
+                }
+            }
+            if let Err(err) = fs::copy(&mapping.src, &dest) {
+                cleanup_copied(&copied_paths);
+                return Err(BackendError::Io(format!(
+                    "failed copying {} to {}: {err}",
+                    mapping.src.display(),
+                    dest.display()
+                )));
+            }
+            copied_paths.push(dest.clone());
+
+            #[cfg(unix)]
+            if mapping.executable {
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+            }
+
+            let file_sha = match self.compute_sha256(&dest) {
+                Ok(digest) => digest,
+                Err(err) => {
+                    cleanup_copied(&copied_paths);
+                    return Err(err);
+                }
+            };
+            manifest_entries.push(InstalledFileEntry {
+                path: dest.to_string_lossy().into_owned(),
+                sha256: file_sha,
+            });
+        }
+        Ok((copied_paths, manifest_entries))
+    }
+
+    fn apply_install(&self, target: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        if let Some(ref hex) = self.expected_sha256 {
+            validate_sha256_hex(hex)?;
+        }
+        let (name, version) = derive_tarball_name_version(target)?;
+        let (_dl_guard, archive_path) = self.fetch_target_archive(target)?;
+        let archive_sha = self.compute_sha256(&archive_path)?;
+        let inspected = self.verify_and_inspect_archive(&archive_path)?;
+
+        let store = self.state_store();
+        check_destination_conflicts(
+            &store,
+            self.scope,
+            &name,
+            &self.paths.prefix,
+            &inspected.mappings,
+        )?;
+
+        let (copied_paths, manifest_entries) = self.install_mapped_files(&inspected.mappings)?;
+        let pkg_row = InstalledTarball {
+            scope: self.scope,
+            source: "tarball".to_owned(),
+            name: name.clone(),
+            version,
+            prefix: self.paths.prefix.to_string_lossy().into_owned(),
+            sha256: Some(archive_sha),
+            uri: Some(target.to_owned()),
+            installed_at: unix_now_secs(),
+        };
+        if let Err(err) = store.record_tarball(&pkg_row, &manifest_entries) {
+            cleanup_copied(&copied_paths);
+            return Err(err);
+        }
+        let _ = store.record_history(
+            self.scope,
+            "tarball",
+            pkg_row.installed_at,
+            &format!("install {name}"),
+            Some(&format!(
+                "{} file(s) -> {}",
+                manifest_entries.len(),
+                self.paths.prefix.display()
+            )),
+        );
+
+        let (_action, _, mut changes) = op_action_and_changes(op, "tarball");
+        if let Some(first) = changes.first_mut() {
+            first.name.clone_from(&name);
+        }
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!(
+                "Installed tarball {name} ({} file(s)) to {}",
+                manifest_entries.len(),
+                self.paths.prefix.display()
+            ),
+            changes,
+        })
+    }
+
+    fn apply_remove(&self, pkg: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        let store = self.state_store();
+        let Some((row, files)) = store.find_tarball(self.scope, pkg)? else {
+            return Err(BackendError::NotFound(pkg.to_owned()));
+        };
+
+        let prefix = Path::new(&row.prefix);
+        let mut sorted_files = files;
+        sorted_files.sort_by(|a, b| {
+            b.path
+                .len()
+                .cmp(&a.path.len())
+                .then_with(|| b.path.cmp(&a.path))
+        });
+
+        for entry in &sorted_files {
+            let p = Path::new(&entry.path);
+            if p.starts_with(prefix) && (p.is_file() || fs::symlink_metadata(p).is_ok()) {
+                fs::remove_file(p).map_err(|e| {
+                    BackendError::Io(format!("failed removing {}: {e}", p.display()))
+                })?;
+                prune_empty_parents(p.parent(), prefix);
+            }
+        }
+
+        store.remove_tarball(self.scope, &row.name)?;
+        let _ = store.record_history(
+            self.scope,
+            "tarball",
+            unix_now_secs(),
+            &format!("remove {}", row.name),
+            Some(&format!("Removed {} file(s)", sorted_files.len())),
+        );
+
+        let (_action, _, changes) = op_action_and_changes(op, "tarball");
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!(
+                "Removed tarball {} ({} file(s))",
+                row.name,
+                sorted_files.len()
+            ),
+            changes,
+        })
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, BackendError> {
+        let id = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).map_err(|e| {
+            BackendError::Io(format!(
+                "failed creating temporary directory {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct FileMapping {
+    src: PathBuf,
+    rel_dest: PathBuf,
+    executable: bool,
+}
+
+struct InspectedStage {
+    _guard: TempDirGuard,
+    mappings: Vec<FileMapping>,
+}
+
+fn validate_sha256_hex(hex: &str) -> Result<(), BackendError> {
+    let trimmed = hex.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+    Err(BackendError::UnsupportedOp(format!(
+        "invalid SHA256 checksum `{hex}` (expected 64 hex characters)"
+    )))
+}
+
+fn is_http_url(target: &str) -> bool {
+    target.starts_with("https://") || target.starts_with("http://")
+}
+
+fn derive_tarball_name_version(target: &str) -> Result<(String, String), BackendError> {
+    let raw_last = target
+        .split('?')
+        .next()
+        .unwrap_or(target)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let stem = strip_tar_extension(raw_last);
+    if stem.is_empty() || stem == "." || stem == ".." || stem.starts_with('-') {
+        return Err(BackendError::UnsupportedOp(format!(
+            "cannot derive package name from tarball `{target}`"
+        )));
+    }
+    let clean: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let version = extract_version_hint(&clean).unwrap_or_else(|| "prebuilt".to_owned());
+    Ok((clean, version))
+}
+
+fn strip_tar_extension(file: &str) -> &str {
+    const EXTS: &[&str] = &[
+        ".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tgz", ".txz", ".tzst", ".tbz2", ".tar",
+    ];
+    let lower = file.to_ascii_lowercase();
+    for ext in EXTS {
+        if lower.ends_with(ext) {
+            return &file[..file.len() - ext.len()];
+        }
+    }
+    file
+}
+
+fn extract_version_hint(stem: &str) -> Option<String> {
+    for part in stem.split('-') {
+        let trimmed = part.trim_start_matches('v');
+        if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) && trimmed.contains('.') {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn validate_tar_listing(stdout: &str) -> Result<(), BackendError> {
+    let mut non_empty = false;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        non_empty = true;
+        if line.starts_with('/') || line.contains('\\') || line.contains('\0') {
+            return Err(BackendError::UnsupportedOp(format!(
+                "tarball contains unsafe path entry `{line}`"
+            )));
+        }
+        for comp in Path::new(line).components() {
+            if matches!(
+                comp,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            ) {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "tarball contains path-traversal entry `{line}`"
+                )));
+            }
+        }
+    }
+    if !non_empty {
+        return Err(BackendError::UnsupportedOp(
+            "tarball archive is empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_extracted_stage(guard: TempDirGuard) -> Result<InspectedStage, BackendError> {
+    verify_no_escaping_symlinks(&guard.path, &guard.path)?;
+
+    let root = unwrap_single_root(&guard.path)?;
+    reject_source_tree(&root)?;
+
+    let mut mappings = Vec::new();
+    for fhs in FHS_DIRS {
+        let sub = root.join(fhs);
+        if sub.is_dir() {
+            collect_regular_files(&sub, &root, &mut mappings, *fhs == "bin")?;
+        }
+    }
+
+    if mappings.is_empty() {
+        collect_single_executable_mapping(&root, &mut mappings)?;
+    }
+
+    if mappings.is_empty() {
+        return Err(BackendError::UnsupportedOp(
+            "tarball must contain an FHS layout (`bin/`, `lib/`, `share/`) or a prebuilt executable binary"
+                .to_owned(),
+        ));
+    }
+
+    Ok(InspectedStage {
+        _guard: guard,
+        mappings,
+    })
+}
+
+fn verify_no_escaping_symlinks(dir: &Path, stage_root: &Path) -> Result<(), BackendError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| BackendError::Io(format!("failed reading {}: {e}", dir.display())))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| BackendError::Io(format!("failed stat {}: {e}", path.display())))?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path).map_err(|e| {
+                BackendError::Io(format!("failed reading symlink {}: {e}", path.display()))
+            })?;
+            if target.is_absolute()
+                || !dir.join(&target).starts_with(stage_root)
+                || target
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "tarball contains unsafe symlink `{}` -> `{}`",
+                    path.display(),
+                    target.display()
+                )));
+            }
+        } else if meta.is_dir() {
+            verify_no_escaping_symlinks(&path, stage_root)?;
+        }
+    }
+    Ok(())
+}
+
+fn unwrap_single_root(stage: &Path) -> Result<PathBuf, BackendError> {
+    let mut current = stage.to_path_buf();
+    for _ in 0..2 {
+        let entries: Vec<_> = fs::read_dir(&current)
+            .map_err(|e| BackendError::Io(format!("failed reading {}: {e}", current.display())))?
+            .filter_map(Result::ok)
+            .collect();
+        if entries.len() == 1 && entries[0].path().is_dir() {
+            current = entries[0].path();
+        } else {
+            break;
+        }
+    }
+    Ok(current)
+}
+
+fn reject_source_tree(root: &Path) -> Result<(), BackendError> {
+    let has_bin = root.join("bin").is_dir();
+    if has_bin {
+        return Ok(());
+    }
+    for marker in SOURCE_BUILD_MARKERS {
+        if root.join(marker).exists() {
+            return Err(BackendError::UnsupportedOp(format!(
+                "tarball appears to require source compilation (found `{marker}` without `bin/`)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn collect_regular_files(
+    dir: &Path,
+    rel_base: &Path,
+    out: &mut Vec<FileMapping>,
+    force_exec: bool,
+) -> Result<(), BackendError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| BackendError::Io(format!("failed reading {}: {e}", dir.display())))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| BackendError::Io(format!("failed stat {}: {e}", path.display())))?;
+        if meta.is_dir() {
+            collect_regular_files(&path, rel_base, out, force_exec)?;
+        } else if meta.is_file() {
+            let rel_dest = path
+                .strip_prefix(rel_base)
+                .map(Path::to_path_buf)
+                .map_err(|e| BackendError::Io(format!("failed computing relative path: {e}")))?;
+            let executable = force_exec || is_executable_file(&path);
+            out.push(FileMapping {
+                src: path,
+                rel_dest,
+                executable,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn collect_single_executable_mapping(
+    root: &Path,
+    out: &mut Vec<FileMapping>,
+) -> Result<(), BackendError> {
+    let entries = fs::read_dir(root)
+        .map_err(|e| BackendError::Io(format!("failed reading {}: {e}", root.display())))?;
+    let mut executables = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| BackendError::Io(format!("failed stat {}: {e}", path.display())))?;
+        if meta.is_file() && is_prebuilt_binary(&path) {
+            executables.push(path);
+        }
+    }
+    if executables.len() == 1 {
+        let bin = executables.remove(0);
+        if let Some(name) = bin.file_name() {
+            out.push(FileMapping {
+                src: bin.clone(),
+                rel_dest: Path::new("bin").join(name),
+                executable: true,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        fs::metadata(path).is_ok_and(|m| (m.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn is_prebuilt_binary(path: &Path) -> bool {
+    let name_lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        name_lower.as_str(),
+        "readme" | "readme.md" | "readme.txt" | "license" | "license.md" | "copying" | "changelog"
+    ) {
+        return false;
+    }
+    if is_executable_file(path) {
+        return true;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0_u8; 4];
+    if file.read(&mut magic).unwrap_or(0) < 2 {
+        return false;
+    }
+    magic.starts_with(b"\x7fELF") || magic.starts_with(b"#!")
+}
+
+fn check_destination_conflicts(
+    store: &StateStore<'_>,
+    scope: StateScope,
+    pkg_name: &str,
+    prefix: &Path,
+    mappings: &[FileMapping],
+) -> Result<(), BackendError> {
+    let owned: HashSet<String> = store
+        .find_tarball(scope, pkg_name)?
+        .map_or_else(HashSet::new, |(_, files)| {
+            files.into_iter().map(|f| f.path).collect()
+        });
+
+    let mut seen_rel = HashSet::new();
+    for m in mappings {
+        let dest = prefix.join(&m.rel_dest);
+        let dest_str = dest.to_string_lossy().into_owned();
+        if !seen_rel.insert(dest_str.clone()) {
+            return Err(BackendError::Io(format!(
+                "duplicate destination path `{dest_str}` inside archive"
+            )));
+        }
+        if dest.exists() && !owned.contains(&dest_str) {
+            return Err(BackendError::Io(format!(
+                "refusing to overwrite existing unowned file `{dest_str}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_copied(paths: &[PathBuf]) {
+    for p in paths {
+        let _ = fs::remove_file(p);
+    }
+}
+
+fn prune_empty_parents(mut current: Option<&Path>, prefix: &Path) {
+    while let Some(dir) = current {
+        if dir == prefix {
+            break;
+        }
+        let is_top_fhs = dir.parent().is_some_and(|p| p == prefix)
+            && dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| FHS_DIRS.contains(&n));
+        if is_top_fhs {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}

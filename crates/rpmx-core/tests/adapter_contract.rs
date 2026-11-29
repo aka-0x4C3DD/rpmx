@@ -188,6 +188,32 @@ fn dnf4_uses_dnf_binary_and_maps_missing_package_to_not_found() {
 }
 
 #[test]
+fn dnf5_info_silent_exit_1_with_quiet_flag_maps_to_not_found() {
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "dnf5",
+        expect_args_contain: &["info", "-q", "SmokeTool"],
+        expect_elevate: Some(false),
+        output: CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+    }]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+        &runner,
+    );
+    let err = adapter
+        .info("SmokeTool")
+        .expect_err("should map to NotFound");
+    assert!(
+        matches!(err, BackendError::NotFound(_)),
+        "expected NotFound for silent dnf5 info -q exit 1, got {err:?}"
+    );
+}
+
+#[test]
 fn zypper_uses_dup_on_tumbleweed_up_on_leap_and_parses_xmlout() {
     let xml_search = r#"<?xml version='1.0'?>
 <stream>

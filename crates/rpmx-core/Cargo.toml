@@ -11,8 +11,18 @@ description = "Core distro detection, adapter traits, and v1 NDJSON event contra
 workspace = true
 
 [features]
-default = ["provider-flatpak"]
+default = [
+    "provider-flatpak",
+    "provider-copr",
+    "provider-obs",
+    "provider-appimage",
+    "provider-tarball",
+]
 provider-flatpak = []
+provider-copr = []
+provider-obs = []
+provider-appimage = []
+provider-tarball = []
 
 [dependencies]
 serde.workspace = true

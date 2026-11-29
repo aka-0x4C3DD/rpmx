@@ -47,8 +47,15 @@ impl Default for RpmxConfig {
                 "flatpak".to_owned(),
                 "copr".to_owned(),
                 "obs".to_owned(),
+                "appimage".to_owned(),
+                "tarball".to_owned(),
             ],
-            enabled: vec!["native".to_owned(), "flatpak".to_owned()],
+            enabled: vec![
+                "native".to_owned(),
+                "flatpak".to_owned(),
+                "appimage".to_owned(),
+                "tarball".to_owned(),
+            ],
             flatpak_scope: FlatpakScope::User,
         }
     }

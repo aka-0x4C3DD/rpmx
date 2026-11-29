@@ -1,18 +1,40 @@
 //! `rpmx` CLI entry point.
 
+use std::env;
 use std::io::{self, ErrorKind, Write};
+use std::path::Path;
 use std::process::ExitCode as ProcessExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use rpmx_core::adapter::{
-    BackendError, ListFilter, MutatingOp, SystemRunner, adapter_for, is_effective_root,
+    BackendError, CommandRequest, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
+    PackageDetails, SystemRunner, adapter_for, is_effective_root,
 };
-use rpmx_core::config::{FlatpakScope, RpmxConfig};
-use rpmx_core::distro::{DetectError, DistroInfo, detect_host, is_binary_available};
+#[cfg(feature = "provider-flatpak")]
+use rpmx_core::config::FlatpakScope;
+use rpmx_core::config::RpmxConfig;
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+use rpmx_core::distro::DistroFamily;
+#[cfg(feature = "provider-copr")]
+use rpmx_core::distro::PackageManager;
+#[cfg(feature = "provider-flatpak")]
+use rpmx_core::distro::is_binary_available;
+use rpmx_core::distro::{DetectError, DistroInfo, detect_host};
 use rpmx_core::events::{Event, EventEnvelope, ExitCode};
+#[cfg(feature = "provider-appimage")]
+use rpmx_core::source::AppImageProvider;
+#[cfg(feature = "provider-copr")]
+use rpmx_core::source::CoprProvider;
 #[cfg(feature = "provider-flatpak")]
 use rpmx_core::source::FlatpakProvider;
+#[cfg(feature = "provider-tarball")]
+use rpmx_core::source::TarballProvider;
 use rpmx_core::source::{NativeSourceProvider, SourceProvider};
+#[cfg(feature = "provider-obs")]
+use rpmx_core::source::{ObsProvider, obs_distro_target};
+#[cfg(feature = "provider-tarball")]
+use rpmx_core::state::StateScope;
+use rpmx_core::state::StateStore;
 use serde::Serialize;
 
 /// Universal software manager CLI for Fedora and openSUSE.
@@ -36,7 +58,7 @@ struct Cli {
     #[arg(short = 'v', long, global = true)]
     verbose: bool,
 
-    /// Use user-scoped installations when supported (default for Flatpak).
+    /// Use user-scoped installations when supported (default for Flatpak/tarballs).
     #[arg(long, global = true, conflicts_with = "system")]
     user: bool,
 
@@ -44,11 +66,16 @@ struct Cli {
     #[arg(long, global = true)]
     system: bool,
 
+    /// Internal flag used when re-invoked via `pkexec` so the `start` event is not duplicated.
+    #[arg(long, hide = true)]
+    elevated_worker: bool,
+
     #[command(subcommand)]
     command: Command,
 }
 
 impl Cli {
+    #[cfg(feature = "provider-flatpak")]
     const fn scope_override(&self) -> Option<FlatpakScope> {
         if self.system {
             Some(FlatpakScope::System)
@@ -56,6 +83,15 @@ impl Cli {
             Some(FlatpakScope::User)
         } else {
             None
+        }
+    }
+
+    #[cfg(feature = "provider-tarball")]
+    const fn tarball_scope(&self) -> StateScope {
+        if self.system {
+            StateScope::System
+        } else {
+            StateScope::User
         }
     }
 }
@@ -83,7 +119,7 @@ enum Command {
     Info {
         /// Package name or identifier.
         pkg: String,
-        /// Override source routing (`native` in Phase 1).
+        /// Override source routing (`native`, `flatpak`, `copr`, `obs`, `appimage`, `tarball`).
         #[arg(long)]
         from: Option<String>,
     },
@@ -91,23 +127,26 @@ enum Command {
     Search {
         /// Search query.
         query: String,
-        /// Limit search to a specific source (`native` in Phase 1).
+        /// Limit search to a specific source.
         #[arg(long)]
         from: Option<String>,
     },
-    /// Install a package or local `.rpm` file.
+    /// Install a package, `.rpm`, `.flatpak`, `.AppImage`, or prebuilt tarball.
     Install {
-        /// Package name or path to local `.rpm` file.
+        /// Package name, local file path, or supported URL.
         target: String,
-        /// Override source routing (`native` in Phase 1).
+        /// Override source routing.
         #[arg(long)]
         from: Option<String>,
+        /// Optional expected SHA256 hex checksum (verified on tarball installs).
+        #[arg(long)]
+        sha256: Option<String>,
     },
     /// Remove an installed package.
     Remove {
         /// Package name.
         pkg: String,
-        /// Limit removal to a specific source (`native` in Phase 1).
+        /// Limit removal to a specific source.
         #[arg(long)]
         from: Option<String>,
     },
@@ -115,7 +154,7 @@ enum Command {
     Update {
         /// Optional package name.
         pkg: Option<String>,
-        /// Limit update to a specific source (`native` in Phase 1).
+        /// Limit update to a specific source.
         #[arg(long)]
         from: Option<String>,
     },
@@ -126,7 +165,7 @@ enum Command {
         #[command(subcommand)]
         action: SourcesAction,
     },
-    /// Show backend transaction or deployment history.
+    /// Show merged system and user transaction history.
     History,
     /// Roll back a previous transaction or deployment where supported.
     Rollback {
@@ -139,7 +178,7 @@ enum Command {
 enum SourcesAction {
     /// List configured repositories/sources.
     List {
-        /// Limit listing to a specific source (`native`, `flatpak`).
+        /// Limit listing to a specific source.
         #[arg(long)]
         from: Option<String>,
     },
@@ -147,14 +186,21 @@ enum SourcesAction {
     Add {
         name: String,
         uri: Option<String>,
-        /// Target source provider (`native`, `flatpak`).
+        /// Target source provider (`native`, `flatpak`, `copr`, `obs`).
         #[arg(long)]
         from: Option<String>,
     },
-    /// Disable or remove a repository/source.
+    /// Disable a repository/source without removing its configuration.
+    Disable {
+        name: String,
+        /// Target source provider (`native`, `flatpak`, `copr`, `obs`).
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Remove a repository/source.
     Remove {
         name: String,
-        /// Target source provider (`native`, `flatpak`).
+        /// Target source provider (`native`, `flatpak`, `copr`, `obs`).
         #[arg(long)]
         from: Option<String>,
     },
@@ -176,6 +222,11 @@ impl Command {
             Self::Rollback { .. } => "rollback",
         }
     }
+}
+
+struct ProviderEntry<'a> {
+    provider: Box<dyn SourceProvider + 'a>,
+    auto_usable: bool,
 }
 
 fn write_stdout_line(line: &str) -> bool {
@@ -376,23 +427,185 @@ fn format_distro_summary(info: &DistroInfo) -> String {
     )
 }
 
-fn run_mutating(
+fn build_registry<'a>(
+    info: &'a DistroInfo,
+    native_adapter: &'a dyn rpmx_core::adapter::DistroAdapter,
+    config: &RpmxConfig,
+    cli: &Cli,
+    sha256: Option<&str>,
+    runner: &'a SystemRunner,
+) -> Vec<ProviderEntry<'a>> {
+    #[allow(unused_mut)]
+    let mut entries = vec![ProviderEntry {
+        provider: Box::new(NativeSourceProvider(native_adapter)),
+        auto_usable: true,
+    }];
+    let _ = (info, config, cli, sha256, runner);
+
+    #[cfg(feature = "provider-flatpak")]
+    {
+        let flatpak_scope = cli.scope_override().unwrap_or(config.flatpak_scope);
+        entries.push(ProviderEntry {
+            provider: Box::new(FlatpakProvider::new(flatpak_scope, runner)),
+            auto_usable: is_binary_available("flatpak"),
+        });
+    }
+    #[cfg(not(feature = "provider-flatpak"))]
+    let _ = config;
+
+    #[cfg(feature = "provider-copr")]
+    if info.family == DistroFamily::Fedora {
+        let use_dnf5 = info.package_manager == PackageManager::Dnf5;
+        entries.push(ProviderEntry {
+            provider: Box::new(CoprProvider::new(use_dnf5, runner)),
+            auto_usable: true,
+        });
+    }
+
+    #[cfg(feature = "provider-obs")]
+    if info.family == DistroFamily::OpenSuse {
+        entries.push(ProviderEntry {
+            provider: Box::new(ObsProvider::new(obs_distro_target(info), runner)),
+            auto_usable: true,
+        });
+    }
+
+    #[cfg(feature = "provider-appimage")]
+    entries.push(ProviderEntry {
+        provider: Box::new(AppImageProvider::from_env(runner)),
+        auto_usable: true,
+    });
+
+    #[cfg(feature = "provider-tarball")]
+    entries.push(ProviderEntry {
+        provider: Box::new(TarballProvider::from_env(
+            cli.tarball_scope(),
+            sha256.map(str::to_owned),
+            runner,
+        )),
+        auto_usable: true,
+    });
+
+    entries
+}
+
+fn ordered_available_providers<'a>(
+    config: &RpmxConfig,
+    registry: &'a [ProviderEntry<'a>],
+) -> Vec<&'a dyn SourceProvider> {
+    let mut out = Vec::new();
+    for id in config.ordered_enabled_sources() {
+        if let Some(entry) = registry
+            .iter()
+            .find(|e| e.auto_usable && e.provider.id().eq_ignore_ascii_case(id))
+        {
+            out.push(entry.provider.as_ref());
+        }
+    }
+    if out.is_empty() {
+        out.push(registry[0].provider.as_ref());
+    }
+    out
+}
+
+fn select_providers<'a>(
     output: OutputFormat,
+    from: Option<&str>,
+    ordered: &[&'a dyn SourceProvider],
+    registry: &'a [ProviderEntry<'a>],
+) -> Result<Vec<&'a dyn SourceProvider>, ExitCode> {
+    let Some(src) = from else {
+        return Ok(ordered.to_vec());
+    };
+    if let Some(entry) = registry
+        .iter()
+        .find(|e| e.provider.id().eq_ignore_ascii_case(src))
+    {
+        return Ok(vec![entry.provider.as_ref()]);
+    }
+    let available: Vec<&str> = registry.iter().map(|e| e.provider.id()).collect();
+    Err(emit_failure(
+        output,
+        ExitCode::NotFound,
+        "unknown_source",
+        &format!("Source `{src}` is not available on this host."),
+        Some(format!("Available sources: {}", available.join(", "))),
+    ))
+}
+
+fn elevate_self_single_pkexec(cli: &Cli, runner: &dyn CommandRunner) -> ExitCode {
+    let exe = match env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            return fail_backend(
+                cli.output,
+                &BackendError::Io(format!("failed locating rpmx binary for elevation: {e}")),
+            );
+        }
+    };
+    let mut args = vec!["--elevated-worker".to_owned()];
+    args.extend(env::args().skip(1).filter(|arg| arg != "--elevated-worker"));
+    match runner.run(&CommandRequest {
+        program: exe.to_string_lossy().into_owned(),
+        args,
+        elevate: true,
+    }) {
+        Ok(out) => {
+            for line in out.stdout.lines() {
+                if !write_stdout_line(line) {
+                    return ExitCode::Ok;
+                }
+            }
+            if !out.stderr.trim().is_empty() {
+                eprint!("{}", out.stderr);
+            }
+            if out.exit_code != 0 && out.stdout.trim().is_empty() {
+                return fail_backend(
+                    cli.output,
+                    &BackendError::CommandFailed {
+                        program: "rpmx".to_owned(),
+                        exit_code: out.exit_code,
+                        stderr: out.stderr.trim().to_owned(),
+                    },
+                );
+            }
+            exit_code_from_i32(out.exit_code)
+        }
+        Err(err) => fail_backend(cli.output, &err),
+    }
+}
+
+const fn exit_code_from_i32(code: i32) -> ExitCode {
+    match code {
+        0 => ExitCode::Ok,
+        2 => ExitCode::CliUsage,
+        10 => ExitCode::ConfirmRequired,
+        11 => ExitCode::UnsupportedDistro,
+        12 => ExitCode::ElevationFailed,
+        13 => ExitCode::BackendError,
+        14 => ExitCode::Cancelled,
+        15 => ExitCode::NotFound,
+        _ => ExitCode::GeneralError,
+    }
+}
+
+fn run_mutating(
+    cli: &Cli,
     provider: &dyn SourceProvider,
     op: &MutatingOp,
     action_label: &str,
-    cli: &Cli,
+    runner: &dyn CommandRunner,
 ) -> ExitCode {
     if cli.dry_run {
         return match provider.plan(op) {
             Ok(outcome) => emit_done(
-                output,
+                cli.output,
                 ExitCode::Ok,
                 outcome.staged,
                 outcome.reboot_required,
                 Some(format!("[dry-run] {}", outcome.summary)),
             ),
-            Err(err) => fail_backend(output, &err),
+            Err(err) => fail_backend(cli.output, &err),
         };
     }
 
@@ -400,7 +613,7 @@ fn run_mutating(
         return match provider.plan(op) {
             Ok(outcome) => {
                 emit_event(
-                    output,
+                    cli.output,
                     Event::ConfirmRequired {
                         action: action_label.to_owned(),
                         source: provider.id().to_owned(),
@@ -412,26 +625,30 @@ fn run_mutating(
                     },
                 );
                 emit_done(
-                    output,
+                    cli.output,
                     ExitCode::ConfirmRequired,
                     false,
                     outcome.reboot_required,
                     None,
                 )
             }
-            Err(err) => fail_backend(output, &err),
+            Err(err) => fail_backend(cli.output, &err),
         };
+    }
+
+    if provider.id() == "tarball" && provider.requires_elevation_for(op) && !is_effective_root() {
+        return elevate_self_single_pkexec(cli, runner);
     }
 
     match provider.apply(op) {
         Ok(outcome) => emit_done(
-            output,
+            cli.output,
             ExitCode::Ok,
             outcome.staged,
             outcome.reboot_required,
             Some(outcome.summary),
         ),
-        Err(err) => fail_backend(output, &err),
+        Err(err) => fail_backend(cli.output, &err),
     }
 }
 
@@ -468,7 +685,7 @@ where
 fn find_first_info(
     providers: &[&dyn SourceProvider],
     pkg: &str,
-) -> Result<rpmx_core::adapter::PackageDetails, BackendError> {
+) -> Result<PackageDetails, BackendError> {
     let mut last_err = None;
     for provider in providers {
         match provider.info(pkg) {
@@ -482,17 +699,41 @@ fn find_first_info(
     Err(last_err.unwrap_or_else(|| BackendError::NotFound(pkg.to_owned())))
 }
 
+fn looks_like_tarball_target(target: &str) -> bool {
+    let clean = target
+        .split('?')
+        .next()
+        .unwrap_or(target)
+        .to_ascii_lowercase();
+    [
+        ".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tgz", ".txz", ".tzst", ".tbz2", ".tar",
+    ]
+    .iter()
+    .any(|ext| clean.ends_with(ext))
+}
+
 fn resolve_mutating_provider<'a>(
     providers: &[&'a dyn SourceProvider],
     op: &MutatingOp,
 ) -> &'a dyn SourceProvider {
     if let MutatingOp::Install { target } = op {
-        let ext = std::path::Path::new(target).extension();
+        let no_query = target.split('?').next().unwrap_or(target);
+        let ext = Path::new(no_query).extension();
         if ext.is_some_and(|e| {
             e.eq_ignore_ascii_case("flatpak") || e.eq_ignore_ascii_case("flatpakref")
         }) {
             if let Some(fp) = providers.iter().find(|p| p.id() == "flatpak") {
                 return *fp;
+            }
+        }
+        if ext.is_some_and(|e| e.eq_ignore_ascii_case("appimage")) {
+            if let Some(ai) = providers.iter().find(|p| p.id() == "appimage") {
+                return *ai;
+            }
+        }
+        if looks_like_tarball_target(target) {
+            if let Some(tb) = providers.iter().find(|p| p.id() == "tarball") {
+                return *tb;
             }
         }
         if ext.is_some_and(|e| e.eq_ignore_ascii_case("rpm"))
@@ -531,31 +772,6 @@ fn resolve_mutating_provider<'a>(
     providers[0]
 }
 
-fn ordered_available_providers<'a>(
-    config: &RpmxConfig,
-    native: &'a dyn SourceProvider,
-    flatpak: Option<&'a dyn SourceProvider>,
-) -> Vec<&'a dyn SourceProvider> {
-    let mut out: Vec<&'a dyn SourceProvider> = Vec::new();
-    for id in config.ordered_enabled_sources() {
-        match id {
-            "native" => out.push(native),
-            "flatpak" => {
-                if let Some(fp) = flatpak {
-                    if is_binary_available("flatpak") {
-                        out.push(fp);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if out.is_empty() {
-        out.push(native);
-    }
-    out
-}
-
 fn emit_query_result<T: Serialize>(
     output: OutputFormat,
     kind: &str,
@@ -579,47 +795,16 @@ fn emit_query_result<T: Serialize>(
     }
 }
 
-fn select_providers<'a>(
-    output: OutputFormat,
-    from: Option<&str>,
-    ordered: &[&'a dyn SourceProvider],
-    native: &'a dyn SourceProvider,
-    flatpak: Option<&'a dyn SourceProvider>,
-) -> Result<Vec<&'a dyn SourceProvider>, ExitCode> {
-    let Some(src) = from else {
-        return Ok(ordered.to_vec());
-    };
-    if src.eq_ignore_ascii_case("native") {
-        return Ok(vec![native]);
-    }
-    if src.eq_ignore_ascii_case("flatpak") {
-        if let Some(fp) = flatpak {
-            return Ok(vec![fp]);
-        }
-    }
-    Err(emit_failure(
-        output,
-        ExitCode::NotFound,
-        "unknown_source",
-        &format!("Source `{src}` is not available."),
-        Some(
-            "Available sources in this build: `native`, `flatpak` (COPR/OBS/AppImage arrive later in Phase 2)."
-                .to_owned(),
-        ),
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
 fn run_routed_mutation(
     cli: &Cli,
     ordered: &[&dyn SourceProvider],
-    native: &dyn SourceProvider,
-    flatpak: Option<&dyn SourceProvider>,
+    registry: &[ProviderEntry<'_>],
     from: Option<&str>,
     op: &MutatingOp,
     action: &str,
+    runner: &dyn CommandRunner,
 ) -> ExitCode {
-    let targets = match select_providers(cli.output, from, ordered, native, flatpak) {
+    let targets = match select_providers(cli.output, from, ordered, registry) {
         Ok(t) => t,
         Err(code) => return code,
     };
@@ -628,19 +813,33 @@ fn run_routed_mutation(
     } else {
         resolve_mutating_provider(&targets, op)
     };
-    run_mutating(cli.output, provider, op, action, cli)
+    if let Command::Install {
+        sha256: Some(_), ..
+    } = &cli.command
+    {
+        if provider.id() != "tarball" {
+            return fail_backend(
+                cli.output,
+                &BackendError::UnsupportedOp(format!(
+                    "--sha256 checksum verification applies to tarball installs (resolved `{}`)",
+                    provider.id()
+                )),
+            );
+        }
+    }
+    run_mutating(cli, provider, op, action, runner)
 }
 
 fn dispatch_sources(
     cli: &Cli,
     action: &SourcesAction,
     ordered: &[&dyn SourceProvider],
-    native: &dyn SourceProvider,
-    flatpak: Option<&dyn SourceProvider>,
+    registry: &[ProviderEntry<'_>],
+    runner: &dyn CommandRunner,
 ) -> ExitCode {
     match action {
         SourcesAction::List { from } => {
-            match select_providers(cli.output, from.as_deref(), ordered, native, flatpak) {
+            match select_providers(cli.output, from.as_deref(), ordered, registry) {
                 Ok(targets) => emit_query_result(
                     cli.output,
                     "source",
@@ -655,14 +854,26 @@ fn dispatch_sources(
             run_routed_mutation(
                 cli,
                 ordered,
-                native,
-                flatpak,
+                registry,
                 Some(src),
                 &MutatingOp::SourceAdd {
                     name: name.clone(),
                     uri: uri.clone(),
                 },
                 "sources-add",
+                runner,
+            )
+        }
+        SourcesAction::Disable { name, from } => {
+            let src = from.as_deref().unwrap_or("native");
+            run_routed_mutation(
+                cli,
+                ordered,
+                registry,
+                Some(src),
+                &MutatingOp::SourceDisable { name: name.clone() },
+                "sources-disable",
+                runner,
             )
         }
         SourcesAction::Remove { name, from } => {
@@ -670,22 +881,41 @@ fn dispatch_sources(
             run_routed_mutation(
                 cli,
                 ordered,
-                native,
-                flatpak,
+                registry,
                 Some(src),
                 &MutatingOp::SourceRemove { name: name.clone() },
                 "sources-remove",
+                runner,
             )
         }
     }
 }
 
+fn collect_merged_history(
+    ordered: &[&dyn SourceProvider],
+    runner: &dyn CommandRunner,
+) -> Result<Vec<HistoryRecord>, BackendError> {
+    let backend_providers: Vec<&dyn SourceProvider> = ordered
+        .iter()
+        .copied()
+        .filter(|p| !matches!(p.id(), "appimage" | "tarball"))
+        .collect();
+    let mut records = if backend_providers.is_empty() {
+        Vec::new()
+    } else {
+        collect_from_providers(&backend_providers, |p| p.history())?
+    };
+    records.extend(StateStore::from_env(runner).read_merged_history()?);
+    Ok(records)
+}
+
 fn dispatch_provider_command(
     cli: &Cli,
     ordered: &[&dyn SourceProvider],
-    native: &dyn SourceProvider,
-    flatpak: Option<&dyn SourceProvider>,
+    registry: &[ProviderEntry<'_>],
+    runner: &dyn CommandRunner,
 ) -> ExitCode {
+    let native = registry[0].provider.as_ref();
     match &cli.command {
         Command::Detect => unreachable!("handled prior to adapter dispatch"),
         Command::List { updates, .. } => {
@@ -702,11 +932,10 @@ fn dispatch_provider_command(
             )
         }
         Command::Info { pkg, from } => {
-            let targets =
-                match select_providers(cli.output, from.as_deref(), ordered, native, flatpak) {
-                    Ok(t) => t,
-                    Err(code) => return code,
-                };
+            let targets = match select_providers(cli.output, from.as_deref(), ordered, registry) {
+                Ok(t) => t,
+                Err(code) => return code,
+            };
             match find_first_info(&targets, pkg) {
                 Ok(details) => {
                     if let Err(code) = emit_items(cli.output, "package-info", &[details]) {
@@ -718,11 +947,10 @@ fn dispatch_provider_command(
             }
         }
         Command::Search { query, from } => {
-            let targets =
-                match select_providers(cli.output, from.as_deref(), ordered, native, flatpak) {
-                    Ok(t) => t,
-                    Err(code) => return code,
-                };
+            let targets = match select_providers(cli.output, from.as_deref(), ordered, registry) {
+                Ok(t) => t,
+                Err(code) => return code,
+            };
             emit_query_result(
                 cli.output,
                 "package",
@@ -730,51 +958,51 @@ fn dispatch_provider_command(
                 "result(s)",
             )
         }
-        Command::Install { target, from } => run_routed_mutation(
+        Command::Install { target, from, .. } => run_routed_mutation(
             cli,
             ordered,
-            native,
-            flatpak,
+            registry,
             from.as_deref(),
             &MutatingOp::Install {
                 target: target.clone(),
             },
             "install",
+            runner,
         ),
         Command::Remove { pkg, from } => run_routed_mutation(
             cli,
             ordered,
-            native,
-            flatpak,
+            registry,
             from.as_deref(),
             &MutatingOp::Remove { pkg: pkg.clone() },
             "remove",
+            runner,
         ),
         Command::Update { pkg, from } => run_routed_mutation(
             cli,
             ordered,
-            native,
-            flatpak,
+            registry,
             from.as_deref(),
             &MutatingOp::Update { pkg: pkg.clone() },
             "update",
+            runner,
         ),
-        Command::Upgrade => run_mutating(cli.output, native, &MutatingOp::Upgrade, "upgrade", cli),
-        Command::Sources { action } => dispatch_sources(cli, action, ordered, native, flatpak),
+        Command::Upgrade => run_mutating(cli, native, &MutatingOp::Upgrade, "upgrade", runner),
+        Command::Sources { action } => dispatch_sources(cli, action, ordered, registry, runner),
         Command::History => emit_query_result(
             cli.output,
             "history-entry",
-            collect_from_providers(ordered, |p| p.history()),
+            collect_merged_history(ordered, runner),
             "history entry/entries",
         ),
         Command::Rollback { tx_id } => run_mutating(
-            cli.output,
+            cli,
             native,
             &MutatingOp::Rollback {
                 tx_id: tx_id.clone(),
             },
             "rollback",
-            cli,
+            runner,
         ),
     }
 }
@@ -782,14 +1010,16 @@ fn dispatch_provider_command(
 fn main() -> ProcessExitCode {
     let cli = Cli::parse();
 
-    emit_event(
-        cli.output,
-        Event::Start {
-            command: cli.command.name().to_owned(),
-            dry_run: cli.dry_run,
-            elevated: is_effective_root(),
-        },
-    );
+    if !cli.elevated_worker {
+        emit_event(
+            cli.output,
+            Event::Start {
+                command: cli.command.name().to_owned(),
+                dry_run: cli.dry_run,
+                elevated: is_effective_root(),
+            },
+        );
+    }
 
     let exit_code = if matches!(cli.command, Command::Detect) {
         run_detect(cli.output)
@@ -808,20 +1038,14 @@ fn main() -> ProcessExitCode {
                     verbose: cli.verbose,
                 };
                 let adapter = adapter_for(&info, &runner);
-                let native = NativeSourceProvider(adapter.as_ref());
-                let flatpak_scope = cli.scope_override().unwrap_or(config.flatpak_scope);
-                #[cfg(feature = "provider-flatpak")]
-                let flatpak_impl = FlatpakProvider::new(flatpak_scope, &runner);
-                #[cfg(feature = "provider-flatpak")]
-                let flatpak: Option<&dyn SourceProvider> = Some(&flatpak_impl);
-                #[cfg(not(feature = "provider-flatpak"))]
-                let flatpak: Option<&dyn SourceProvider> = {
-                    let _ = flatpak_scope;
-                    None
+                let sha256 = match &cli.command {
+                    Command::Install { sha256, .. } => sha256.as_deref(),
+                    _ => None,
                 };
-
-                let ordered = ordered_available_providers(&config, &native, flatpak);
-                dispatch_provider_command(&cli, &ordered, &native, flatpak)
+                let registry =
+                    build_registry(&info, adapter.as_ref(), &config, &cli, sha256, &runner);
+                let ordered = ordered_available_providers(&config, &registry);
+                dispatch_provider_command(&cli, &ordered, &registry, &runner)
             }
         }
     };

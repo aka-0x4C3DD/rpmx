@@ -11,8 +11,18 @@ description = "Universal package management CLI for Fedora and openSUSE"
 workspace = true
 
 [features]
-default = ["provider-flatpak"]
+default = [
+    "provider-flatpak",
+    "provider-copr",
+    "provider-obs",
+    "provider-appimage",
+    "provider-tarball",
+]
 provider-flatpak = ["rpmx-core/provider-flatpak"]
+provider-copr = ["rpmx-core/provider-copr"]
+provider-obs = ["rpmx-core/provider-obs"]
+provider-appimage = ["rpmx-core/provider-appimage"]
+provider-tarball = ["rpmx-core/provider-tarball"]
 
 [dependencies]
 clap.workspace = true

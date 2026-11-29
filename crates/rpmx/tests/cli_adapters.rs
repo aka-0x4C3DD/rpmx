@@ -234,18 +234,32 @@ fn immutable_backends_report_staged_and_reboot_required() {
 }
 
 #[test]
-fn rejects_phase_2_source_override_with_clear_error() {
+fn rejects_unknown_source_override_with_clear_error() {
     let mock = MockEnv::new("fedora-41-workstation");
     mock.write_script("dnf5", "exit 0");
     let out = run_rpmx(
         &mock.dir,
         &[("RPMX_OSTREE_BOOTED", "0")],
-        &["--output", "json", "search", "obs", "--from", "copr"],
+        &[
+            "--output",
+            "json",
+            "search",
+            "ripgrep",
+            "--from",
+            "nonexistent",
+        ],
     );
     assert_eq!(out.status.code(), Some(15));
     let lines = parse_ndjson(&out.stdout);
     assert_eq!(lines[1]["type"], "error");
     assert_eq!(lines[1]["code"], "unknown_source");
+
+    let cross = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "sources", "list", "--from", "obs"],
+    );
+    assert_eq!(cross.status.code(), Some(15));
 }
 
 #[cfg(feature = "provider-flatpak")]
@@ -450,4 +464,305 @@ done
         !stderr.contains("panicked"),
         "unexpected broken-pipe panic: {stderr}"
     );
+}
+
+#[test]
+fn copr_and_obs_sources_and_disable_route_via_cli() {
+    let fedora = MockEnv::new("fedora-41-workstation");
+    fedora.write_script(
+        "dnf5",
+        r#"
+if [ "$1" = "copr" ] && [ "$2" = "list" ]; then
+  echo "copr.fedorainfracloud.org/atim/lazygit"
+fi
+echo "$@" >> "$(dirname "$0")/dnf5.log"
+exit 0
+"#,
+    );
+    fedora.write_script(
+        "curl",
+        r#"echo '{"items":[{"full_name":"atim/lazygit","description":"Git TUI"}]}'"#,
+    );
+    fedora.write_script(
+        "pkexec",
+        r#"echo "$@" >> "$(dirname "$0")/pkexec.log"; exec "$@""#,
+    );
+
+    let copr_search = run_rpmx(
+        &fedora.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "search", "lazygit", "--from", "copr"],
+    );
+    assert_eq!(copr_search.status.code(), Some(0));
+    let s_lines = parse_ndjson(&copr_search.stdout);
+    assert_eq!(s_lines[1]["data"]["source"], "copr");
+    assert_eq!(s_lines[1]["data"]["name"], "atim/lazygit");
+
+    let copr_disable = run_rpmx(
+        &fedora.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "sources",
+            "disable",
+            "atim/lazygit",
+            "--from",
+            "copr",
+        ],
+    );
+    assert_eq!(copr_disable.status.code(), Some(0));
+    let pk_log = fs::read_to_string(fedora.dir.join("pkexec.log")).expect("pkexec log");
+    assert!(pk_log.contains("copr disable atim/lazygit"));
+
+    let suse = MockEnv::new("opensuse-tumbleweed");
+    suse.write_script(
+        "zypper",
+        r#"
+echo "$@" >> "$(dirname "$0")/zypper.log"
+if [ "$2" = "--xmlout" ] && [ "$3" = "lr" ]; then
+  echo '<?xml version="1.0"?><stream><repo-list><repo alias="devel_tools" name="devel:tools" enabled="1"><url>https://download.opensuse.org/repositories/devel:/tools/openSUSE_Tumbleweed/</url></repo></repo-list></stream>'
+fi
+exit 0
+"#,
+    );
+    suse.write_script(
+        "pkexec",
+        r#"echo "$@" >> "$(dirname "$0")/pkexec.log"; exec "$@""#,
+    );
+    let obs_add = run_rpmx(
+        &suse.dir,
+        &[],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "sources",
+            "add",
+            "devel:tools",
+            "--from",
+            "obs",
+        ],
+    );
+    assert_eq!(obs_add.status.code(), Some(0));
+    let suse_log = fs::read_to_string(suse.dir.join("zypper.log")).expect("zypper log");
+    assert!(suse_log.contains("devel:tools.repo"));
+}
+
+#[test]
+fn appimage_auto_routes_via_cli_without_elevation() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+if [ "$1" = "info" ]; then
+  exit 1
+fi
+exit 0
+"#,
+    );
+    mock.write_script(
+        "pkexec",
+        r#"echo "$@" >> "$(dirname "$0")/pkexec.log"; exec "$@""#,
+    );
+
+    let app_dir = mock.dir.join("appimages");
+    let desk_dir = mock.dir.join("applications");
+    let user_db = mock.dir.join("user-state.db");
+    let sys_db = mock.dir.join("sys-state.db");
+    let app_src = mock.dir.join("DemoApp.AppImage");
+    fs::write(&app_src, "#!/bin/sh\necho demo\n").expect("write appimage");
+
+    let app_dir_s = app_dir.to_string_lossy().into_owned();
+    let desk_dir_s = desk_dir.to_string_lossy().into_owned();
+    let user_db_s = user_db.to_string_lossy().into_owned();
+    let sys_db_s = sys_db.to_string_lossy().into_owned();
+    let env_vars = [
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("RPMX_APPIMAGE_DIR", app_dir_s.as_str()),
+        ("RPMX_APPLICATIONS_DIR", desk_dir_s.as_str()),
+        ("RPMX_USER_STATE_DB", user_db_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db_s.as_str()),
+    ];
+
+    let app_install = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "install",
+            &app_src.to_string_lossy(),
+        ],
+    );
+    assert_eq!(app_install.status.code(), Some(0));
+    assert!(app_dir.join("DemoApp.AppImage").is_file());
+    assert!(!mock.dir.join("pkexec.log").exists());
+
+    let app_info = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "info", "DemoApp"],
+    );
+    assert_eq!(app_info.status.code(), Some(0));
+    let i_lines = parse_ndjson(&app_info.stdout);
+    assert_eq!(i_lines[1]["kind"], "package-info");
+    assert_eq!(i_lines[1]["data"]["source"], "appimage");
+
+    let app_rm = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "--yes", "remove", "DemoApp"],
+    );
+    assert_eq!(app_rm.status.code(), Some(0));
+    assert!(!app_dir.join("DemoApp.AppImage").exists());
+}
+
+fn build_mock_tarball(base: &Path) -> (PathBuf, String) {
+    let stage_root = base.join("tar-stage");
+    fs::create_dir_all(stage_root.join("demo/bin")).expect("mkdir tar bin");
+    let tool = stage_root.join("demo/bin/demotool");
+    fs::write(&tool, "#!/bin/sh\necho tool\n").expect("write tool");
+    #[cfg(unix)]
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    let tar_path = base.join("demotool-1.0.tar.gz");
+    assert!(
+        Command::new("tar")
+            .args(["-czf"])
+            .arg(&tar_path)
+            .args(["-C"])
+            .arg(&stage_root)
+            .arg(".")
+            .status()
+            .expect("tar")
+            .success()
+    );
+    let sha_out = Command::new("sha256sum")
+        .arg(&tar_path)
+        .output()
+        .expect("sha256sum");
+    let sha_hex = String::from_utf8_lossy(&sha_out.stdout)
+        .split_whitespace()
+        .next()
+        .expect("digest")
+        .to_owned();
+    (tar_path, sha_hex)
+}
+
+fn write_mock_tarball_tools(mock: &MockEnv) {
+    mock.write_script("dnf5", "exit 0");
+    mock.write_script(
+        "pkexec",
+        r#"
+echo "$@" >> "$(dirname "$0")/pkexec.log"
+RPMX_ASSUME_ROOT=1 exec "$@"
+"#,
+    );
+    mock.write_script("tar", r#"exec tar "$@""#);
+    mock.write_script("sha256sum", r#"exec sha256sum "$@""#);
+    mock.write_script(
+        "sqlite3",
+        r#"
+is_ro=0
+for arg in "$@"; do
+  [ "$arg" = "-readonly" ] && is_ro=1
+done
+eval "db=\${$(($# - 1))}"
+eval "sql=\${$#}"
+if [ "$is_ro" -eq 0 ]; then
+  : > "$db"
+  exit 0
+fi
+case "$sql" in
+  *"FROM history "*)
+    printf '1\t1700000001\t74617262616C6C\t696E7374616C6C2064656D6F746F6F6C2D312E30\t-\n'
+    ;;
+esac
+exit 0
+"#,
+    );
+}
+
+#[test]
+fn tarball_system_uses_single_pkexec_and_history_merges_readonly() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    write_mock_tarball_tools(&mock);
+
+    let sys_prefix = mock.dir.join("sys-local");
+    let user_db = mock.dir.join("user-state.db");
+    let sys_db = mock.dir.join("sys-state.db");
+    let (tar_path, sha_hex) = build_mock_tarball(&mock.dir);
+
+    let sys_prefix_s = sys_prefix.to_string_lossy().into_owned();
+    let user_db_s = user_db.to_string_lossy().into_owned();
+    let sys_db_s = sys_db.to_string_lossy().into_owned();
+    let env_vars = [
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("RPMX_SYSTEM_PREFIX", sys_prefix_s.as_str()),
+        ("RPMX_USER_STATE_DB", user_db_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db_s.as_str()),
+    ];
+
+    let tar_plan = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "--system",
+            "install",
+            "--sha256",
+            &sha_hex,
+            &tar_path.to_string_lossy(),
+        ],
+    );
+    assert_eq!(tar_plan.status.code(), Some(10));
+    let tp_lines = parse_ndjson(&tar_plan.stdout);
+    assert_eq!(tp_lines[1]["source"], "tarball");
+    assert_eq!(tp_lines[1]["requires_elevation"], true);
+
+    let tar_apply = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "--system",
+            "--yes",
+            "install",
+            "--sha256",
+            &sha_hex,
+            &tar_path.to_string_lossy(),
+        ],
+    );
+    assert_eq!(tar_apply.status.code(), Some(0));
+    assert!(sys_prefix.join("bin/demotool").is_file());
+    let apply_lines = parse_ndjson(&tar_apply.stdout);
+    assert_eq!(
+        apply_lines.iter().filter(|v| v["type"] == "start").count(),
+        1
+    );
+
+    let pk_lines: Vec<String> = fs::read_to_string(mock.dir.join("pkexec.log"))
+        .expect("pkexec used once")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pk_lines.len(), 1);
+
+    let hist = run_rpmx(&mock.dir, &env_vars, &["--output", "json", "history"]);
+    assert_eq!(hist.status.code(), Some(0));
+    assert!(
+        !user_db.exists(),
+        "read-only history must not create user DB"
+    );
+    let h_lines = parse_ndjson(&hist.stdout);
+    assert!(h_lines.iter().any(|v| {
+        v["kind"] == "history-entry"
+            && v["data"]["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("demotool"))
+    }));
 }

@@ -75,7 +75,7 @@ impl<'r> DnfAdapter<'r> {
                     target_uri.to_owned(),
                 ]);
             }
-            MutatingOp::SourceRemove { name } => {
+            MutatingOp::SourceRemove { name } | MutatingOp::SourceDisable { name } => {
                 if dry_run {
                     return Ok(vec![
                         "repolist".to_owned(),
@@ -131,7 +131,24 @@ impl DistroAdapter for DnfAdapter<'_> {
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         let args = vec!["info".to_owned(), "-q".to_owned(), pkg.to_owned()];
-        let out = run_checked(self.runner, self.program(), &args, false)?;
+        let out = self.runner.run(&CommandRequest {
+            program: self.program().to_owned(),
+            args,
+            elevate: false,
+        })?;
+        if out.exit_code != 0 {
+            let detail = first_non_empty(&out.stderr, &out.stdout);
+            let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+            // `dnf5 info -q` exits 1 with empty output when no package matches.
+            if (out.exit_code == 1 && detail.is_empty()) || looks_like_not_found(&combined) {
+                return Err(BackendError::NotFound(pkg.to_owned()));
+            }
+            return Err(BackendError::CommandFailed {
+                program: self.program().to_owned(),
+                exit_code: out.exit_code,
+                stderr: detail,
+            });
+        }
         parse_dnf_info(&out.stdout).ok_or_else(|| BackendError::NotFound(pkg.to_owned()))
     }
 

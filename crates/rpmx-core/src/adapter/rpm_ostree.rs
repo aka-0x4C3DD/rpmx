@@ -58,7 +58,9 @@ impl<'r> RpmOstreeAdapter<'r> {
                 v
             }
             MutatingOp::Rollback { .. } => vec!["rollback".to_owned()],
-            MutatingOp::SourceAdd { .. } | MutatingOp::SourceRemove { .. } => {
+            MutatingOp::SourceAdd { .. }
+            | MutatingOp::SourceDisable { .. }
+            | MutatingOp::SourceRemove { .. } => {
                 return Err(BackendError::UnsupportedOp(
                     "repository management is not handled directly by rpm-ostree".to_owned(),
                 ));
