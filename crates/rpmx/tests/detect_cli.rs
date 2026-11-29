@@ -1,4 +1,7 @@
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
@@ -8,6 +11,16 @@ fn fixture_path(name: &str) -> String {
         "{}/../../tests/fixtures/os-release/{name}",
         env!("CARGO_MANIFEST_DIR")
     )
+}
+
+fn write_mock_file(dir: &Path, name: &str, executable: bool) {
+    let path = dir.join(name);
+    fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write mock file");
+    #[cfg(unix)]
+    {
+        let mode = if executable { 0o755 } else { 0o644 };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("set permissions");
+    }
 }
 
 #[test]
@@ -52,7 +65,7 @@ fn detect_json_uses_mock_backend_dir_for_dnf5_and_os_release() {
         mock_dir.join("os-release"),
     )
     .expect("copy os-release");
-    fs::write(mock_dir.join("dnf5"), "#!/bin/sh\nexit 0\n").expect("write mock dnf5");
+    write_mock_file(&mock_dir, "dnf5", true);
 
     let out = Command::new(env!("CARGO_BIN_EXE_rpmx"))
         .args(["--output", "json", "detect"])
@@ -74,6 +87,37 @@ fn detect_json_uses_mock_backend_dir_for_dnf5_and_os_release() {
 }
 
 #[test]
+fn detect_json_ignores_non_executable_dnf5_in_mock_backend() {
+    let mock_dir = std::env::temp_dir().join(format!("rpmx-mock-nonexec-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&mock_dir);
+    fs::create_dir_all(&mock_dir).expect("create mock dir");
+    fs::copy(
+        fixture_path("fedora-41-workstation"),
+        mock_dir.join("os-release"),
+    )
+    .expect("copy os-release");
+    write_mock_file(&mock_dir, "dnf5", false);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_rpmx"))
+        .args(["--output", "json", "detect"])
+        .env("MOCK_BACKEND", &mock_dir)
+        .env("RPMX_OSTREE_BOOTED", "0")
+        .env_remove("RPMX_OS_RELEASE")
+        .output()
+        .expect("run rpmx detect");
+
+    let _ = fs::remove_dir_all(&mock_dir);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid ndjson line"))
+        .collect();
+
+    assert_eq!(lines[1]["data"]["package_manager"], "dnf");
+}
+
+#[test]
 fn detect_json_detects_unlabeled_opensuse_transactional_via_mock_backend() {
     let mock_dir =
         std::env::temp_dir().join(format!("rpmx-mock-detect-suse-{}", std::process::id()));
@@ -84,8 +128,7 @@ fn detect_json_detects_unlabeled_opensuse_transactional_via_mock_backend() {
         mock_dir.join("os-release"),
     )
     .expect("copy os-release");
-    fs::write(mock_dir.join("transactional-update"), "#!/bin/sh\nexit 0\n")
-        .expect("write mock transactional-update");
+    write_mock_file(&mock_dir, "transactional-update", true);
 
     let out = Command::new(env!("CARGO_BIN_EXE_rpmx"))
         .args(["--output", "json", "detect"])

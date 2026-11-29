@@ -387,18 +387,28 @@ fn read_bool_env(name: &str) -> Option<bool> {
 }
 
 fn has_binary(name: &str, mock_dir: Option<&Path>) -> bool {
-    // shortcut: checks file existence rather than +x bit, check PermissionsExt if non-executable shadows appear
     if let Some(dir) = mock_dir {
-        return dir.join(name).is_file();
+        return is_executable(&dir.join(name));
     }
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            if dir.join(name).is_file() {
-                return true;
-            }
-        }
+    if env::var_os("PATH").is_some_and(|path_var| {
+        env::split_paths(&path_var).any(|dir| is_executable(&dir.join(name)))
+    }) {
+        return true;
     }
     ["/usr/sbin", "/sbin"]
         .iter()
-        .any(|dir| Path::new(dir).join(name).is_file())
+        .any(|dir| is_executable(&Path::new(dir).join(name)))
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
