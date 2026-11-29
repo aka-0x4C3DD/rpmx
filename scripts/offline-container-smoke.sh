@@ -30,13 +30,13 @@ EOF
 chmod 755 "$STAGE/bin/rpmx-smoke-bin"
 ARCHIVE="$TMP_ROOT/rpmx-smoke-1.0.tar.gz"
 tar -czf "$ARCHIVE" -C "$STAGE" bin
-SHA256="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+SHA256="$(sha256sum "$ARCHIVE" | cut -d' ' -f1)"
 
 "$BIN" --output json --yes --user install --from tarball --sha256 "$SHA256" "$ARCHIVE" > "$TMP_ROOT/install.ndjson"
 grep -q '"ok":true' "$TMP_ROOT/install.ndjson"
 [ "$("$RPMX_USER_PREFIX/bin/rpmx-smoke-bin")" = "smoke-ok" ]
 
-"$BIN" --output json list --from tarball > "$TMP_ROOT/list.ndjson"
+"$BIN" --output json list --installed > "$TMP_ROOT/list.ndjson"
 grep -q 'rpmx-smoke-1.0' "$TMP_ROOT/list.ndjson"
 
 "$BIN" --output json history > "$TMP_ROOT/history.ndjson"
