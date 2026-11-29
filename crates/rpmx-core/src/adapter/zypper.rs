@@ -16,6 +16,7 @@ use crate::distro::{PackageManager, UpgradeMode};
 /// Adapter for openSUSE Leap/Tumbleweed `zypper`.
 pub struct ZypperAdapter<'r> {
     upgrade_mode: UpgradeMode,
+    offline: bool,
     runner: &'r dyn CommandRunner,
 }
 
@@ -24,8 +25,16 @@ impl<'r> ZypperAdapter<'r> {
     pub const fn new(upgrade_mode: UpgradeMode, runner: &'r dyn CommandRunner) -> Self {
         Self {
             upgrade_mode,
+            offline: false,
             runner,
         }
+    }
+
+    /// Enables `--no-refresh` for unprivileged queries when running offline.
+    #[must_use]
+    pub const fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
     }
 
     pub(crate) fn run_zypper(
@@ -34,6 +43,9 @@ impl<'r> ZypperAdapter<'r> {
         elevate: bool,
     ) -> Result<String, BackendError> {
         let mut full = vec!["--non-interactive".to_owned()];
+        if self.offline && !elevate && !args.iter().any(|a| a == "--no-refresh") {
+            full.push("--no-refresh".to_owned());
+        }
         full.extend(args.iter().cloned());
         let out = self.runner.run(&CommandRequest {
             program: "zypper".to_owned(),

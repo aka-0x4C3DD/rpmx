@@ -25,6 +25,13 @@ impl<'r> TransactionalUpdateAdapter<'r> {
         }
     }
 
+    /// Enables `--no-refresh` propagation for delegated read-only `zypper` queries.
+    #[must_use]
+    pub const fn with_offline(mut self, offline: bool) -> Self {
+        self.zypper = self.zypper.with_offline(offline);
+        self
+    }
+
     fn build_apply_args(&self, op: &MutatingOp) -> Result<Vec<String>, BackendError> {
         let mut args = vec!["--non-interactive".to_owned()];
         match op {

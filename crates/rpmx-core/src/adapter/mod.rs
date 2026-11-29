@@ -506,26 +506,39 @@ pub fn adapter_for_config<'r>(
     parallel_downloads: Option<u8>,
     runner: &'r dyn CommandRunner,
 ) -> Box<dyn DistroAdapter + 'r> {
+    adapter_for_settings(info, parallel_downloads, false, runner)
+}
+
+/// Builds the matching [`DistroAdapter`] configured with parallel concurrency and offline mode.
+#[must_use]
+pub fn adapter_for_settings<'r>(
+    info: &DistroInfo,
+    parallel_downloads: Option<u8>,
+    offline: bool,
+    runner: &'r dyn CommandRunner,
+) -> Box<dyn DistroAdapter + 'r> {
     match info.package_manager {
         PackageManager::Dnf => {
-            let mut adapter = DnfAdapter::new(false, runner);
+            let mut adapter = DnfAdapter::new(false, runner).with_offline(offline);
             if let Some(n) = parallel_downloads {
                 adapter = adapter.with_parallel_downloads(n);
             }
             Box::new(adapter)
         }
         PackageManager::Dnf5 => {
-            let mut adapter = DnfAdapter::new(true, runner);
+            let mut adapter = DnfAdapter::new(true, runner).with_offline(offline);
             if let Some(n) = parallel_downloads {
                 adapter = adapter.with_parallel_downloads(n);
             }
             Box::new(adapter)
         }
         PackageManager::RpmOstree => Box::new(RpmOstreeAdapter::new(runner)),
-        PackageManager::Zypper => Box::new(ZypperAdapter::new(info.upgrade_mode, runner)),
-        PackageManager::TransactionalUpdate => {
-            Box::new(TransactionalUpdateAdapter::new(info.upgrade_mode, runner))
+        PackageManager::Zypper => {
+            Box::new(ZypperAdapter::new(info.upgrade_mode, runner).with_offline(offline))
         }
+        PackageManager::TransactionalUpdate => Box::new(
+            TransactionalUpdateAdapter::new(info.upgrade_mode, runner).with_offline(offline),
+        ),
     }
 }
 

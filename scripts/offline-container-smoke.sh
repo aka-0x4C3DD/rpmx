@@ -53,7 +53,9 @@ grep -q '## Redacted Config' "$TMP_ROOT/diag.md"
 
 echo "==> 4. Local RPM / native offline query"
 if command -v rpm >/dev/null 2>&1; then
-    "$BIN" --output json search --provides /usr/bin/sh > "$TMP_ROOT/provides.ndjson" || true
+    "$BIN" --output json search --provides --from native /usr/bin/sh > "$TMP_ROOT/provides.ndjson"
+    grep -q '"ok":true' "$TMP_ROOT/provides.ndjson"
+    grep -q '"type":"item"' "$TMP_ROOT/provides.ndjson"
 fi
 
 if command -v rpmbuild >/dev/null 2>&1; then
@@ -98,6 +100,7 @@ name=io.example.Smoke
 runtime=org.freedesktop.Platform/x86_64/24.08
 command=smoke
 EOF
+    flatpak build-finish "$APP_BUILD" --command=smoke >/dev/null
     flatpak build-export "$OSTREE_REPO" "$APP_BUILD" >/dev/null
     flatpak --user remote-add --no-gpg-verify smoke-local "file://$OSTREE_REPO"
     "$BIN" --output json sources list --from flatpak > "$TMP_ROOT/fp-sources.ndjson"

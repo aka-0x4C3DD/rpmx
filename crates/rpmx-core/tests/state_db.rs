@@ -339,3 +339,41 @@ broken:x:1001:1001::relative/home:/bin/sh\n";
     assert_eq!(lookup_passwd_home(passwd, 1001), None);
     assert_eq!(lookup_passwd_home(passwd, 9999), None);
 }
+
+#[test]
+fn refuses_to_open_db_when_unexpected_wal_sibling_or_symlink_exists() {
+    let base = temp_dir("rpmx-state-wal-guard");
+    let user_db = base.join("state.db");
+    let sys_db = base.join("sys.db");
+    let store = StateStore::with_paths(user_db.clone(), sys_db.clone());
+    store
+        .record_history(StateScope::User, "tarball", 1_700_000_000, "seed", None)
+        .expect("seed delete-mode db");
+
+    // Poison sibling -wal file (mitigates RUSTSEC-2026-0459 / CVE-2026-119375).
+    let wal_path = base.join("state.db-wal");
+    fs::write(&wal_path, b"crafted-wal-bytes").expect("write poison wal");
+
+    let read_err = store
+        .list_tarballs(Some(StateScope::User))
+        .expect_err("read must refuse unexpected -wal sibling");
+    assert!(matches!(read_err, rpmx_core::adapter::BackendError::Io(_)));
+
+    let write_err = store
+        .record_history(StateScope::User, "tarball", 2, "later", None)
+        .expect_err("write must refuse unexpected -wal sibling");
+    assert!(matches!(write_err, rpmx_core::adapter::BackendError::Io(_)));
+
+    #[cfg(unix)]
+    {
+        let link_db = base.join("link.db");
+        std::os::unix::fs::symlink(&sys_db, &link_db).expect("symlink db");
+        let link_store = StateStore::with_paths(link_db, sys_db);
+        let sym_err = link_store
+            .list_tarballs(Some(StateScope::User))
+            .expect_err("symlink sqlite db must be rejected");
+        assert!(matches!(sym_err, rpmx_core::adapter::BackendError::Io(_)));
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

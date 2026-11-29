@@ -770,3 +770,92 @@ fn parse_progress_percent_extracts_standard_package_manager_markers() {
         None
     );
 }
+
+#[test]
+fn dnf_search_provides_falls_back_to_cache_and_rpm_db_when_offline() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["provides", "-q", "/usr/bin/bash"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Failed to download metadata (metalink): Could not resolve host: mirrors.fedoraproject.org".to_owned(),
+            },
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["-C", "provides", "-q", "/usr/bin/bash"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Cache-only enabled but no cache for repository \"fedora\"".to_owned(),
+            },
+        },
+        MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-q", "--whatprovides", "--", "/usr/bin/bash"],
+            expect_elevate: Some(false),
+            output: ok("bash\t5.3.15-2.fc45\tThe GNU Bourne Again shell\n"),
+        },
+    ]);
+
+    let adapter = DnfAdapter::new(true, &runner);
+    let hits = adapter
+        .search_provides("/usr/bin/bash")
+        .expect("offline provides falls back cleanly to local rpm DB");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "bash");
+    assert_eq!(hits[0].version.as_deref(), Some("5.3.15-2.fc45"));
+    assert!(hits[0].installed);
+}
+
+#[test]
+fn adapters_propagate_offline_mode_to_dnf_and_zypper_queries() {
+    let dnf_runner = StubRunner::new(vec![MockResponse {
+        expect_program: "dnf5",
+        expect_args_contain: &["-C", "search", "-q", "ripgrep"],
+        expect_elevate: Some(false),
+        output: ok("ripgrep.x86_64 : Search tool\n"),
+    }]);
+    let dnf = rpmx_core::adapter::adapter_for_settings(
+        &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+        Some(5),
+        true,
+        &dnf_runner,
+    );
+    assert_eq!(dnf.search("ripgrep").expect("offline dnf search").len(), 1);
+
+    let zyp_runner = StubRunner::new(vec![MockResponse {
+        expect_program: "zypper",
+        expect_args_contain: &[
+            "--non-interactive",
+            "--no-refresh",
+            "--xmlout",
+            "se",
+            "-s",
+            "ripgrep",
+        ],
+        expect_elevate: Some(false),
+        output: ok(
+            "<?xml version='1.0'?><stream><search-result><solvable-list>\
+             <solvable status=\"installed\" name=\"ripgrep\" summary=\"Search tool\"/>\
+             </solvable-list></search-result></stream>",
+        ),
+    }]);
+    let zypper = rpmx_core::adapter::adapter_for_settings(
+        &distro(PackageManager::Zypper, UpgradeMode::Dup, false),
+        None,
+        true,
+        &zyp_runner,
+    );
+    assert_eq!(
+        zypper
+            .search("ripgrep")
+            .expect("offline zypper search")
+            .len(),
+        1
+    );
+}

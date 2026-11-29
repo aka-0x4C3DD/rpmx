@@ -1,6 +1,7 @@
 //! Split user and system `SQLite` state storage (`/var/lib/rpmx/state.db` and `$XDG_DATA_HOME/rpmx/state.db`).
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -509,6 +510,10 @@ impl StateStore {
         scope: StateScope,
     ) -> Result<Option<(Connection, &Path)>, BackendError> {
         let db = self.db_path(scope);
+        if fs::symlink_metadata(db).is_err() {
+            return Ok(None);
+        }
+        ensure_safe_db_path(db)?;
         if !db.is_file() {
             return Ok(None);
         }
@@ -547,6 +552,7 @@ impl StateStore {
                 ))
             })?;
         }
+        ensure_safe_db_path(db)?;
         let mut conn = Connection::open_with_flags(
             db,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -573,6 +579,28 @@ struct RawHistoryRow {
     source: String,
     command: String,
     summary: Option<String>,
+}
+
+fn ensure_safe_db_path(db: &Path) -> Result<(), BackendError> {
+    if let Ok(meta) = fs::symlink_metadata(db) {
+        if meta.file_type().is_symlink() {
+            return Err(BackendError::Io(format!(
+                "refusing to open symlinked SQLite database `{}`",
+                db.display()
+            )));
+        }
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut sibling: OsString = db.as_os_str().to_os_string();
+        sibling.push(suffix);
+        if fs::symlink_metadata(Path::new(&sibling)).is_ok() {
+            return Err(BackendError::Io(format!(
+                "refusing to open SQLite database `{}` with unexpected `{suffix}` sibling file",
+                db.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn check_no_nul(raw: &str) -> Result<(), BackendError> {

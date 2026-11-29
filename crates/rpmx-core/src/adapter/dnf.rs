@@ -14,6 +14,7 @@ use crate::distro::PackageManager;
 pub struct DnfAdapter<'r> {
     use_dnf5: bool,
     max_parallel_downloads: Option<u8>,
+    offline: bool,
     runner: &'r dyn CommandRunner,
 }
 
@@ -23,6 +24,7 @@ impl<'r> DnfAdapter<'r> {
         Self {
             use_dnf5,
             max_parallel_downloads: None,
+            offline: false,
             runner,
         }
     }
@@ -38,6 +40,22 @@ impl<'r> DnfAdapter<'r> {
             n
         });
         self
+    }
+
+    /// Enables offline cache-only (`-C`) query behavior and local RPM DB fallback.
+    #[must_use]
+    pub const fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    fn query_args(&self, base: &[&str]) -> Vec<String> {
+        let mut args = Vec::with_capacity(base.len() + usize::from(self.offline));
+        if self.offline {
+            args.push("-C".to_owned());
+        }
+        args.extend(base.iter().map(|s| (*s).to_owned()));
+        args
     }
 
     const fn program(&self) -> &'static str {
@@ -154,21 +172,78 @@ impl DistroAdapter for DnfAdapter<'_> {
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         validate_query(query)?;
-        let args = vec!["search".to_owned(), "-q".to_owned(), query.to_owned()];
+        let args = self.query_args(&["search", "-q", query]);
         let out = run_checked(self.runner, self.program(), &args, false)?;
         Ok(parse_dnf_search(&out.stdout))
     }
 
     fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
         validate_non_flag(target, "provides target")?;
-        let args = vec!["provides".to_owned(), "-q".to_owned(), target.to_owned()];
-        let out = run_checked(self.runner, self.program(), &args, false)?;
-        Ok(parse_dnf_provides(&out.stdout))
+        let args = self.query_args(&["provides", "-q", target]);
+        let out = self.runner.run(&CommandRequest {
+            program: self.program().to_owned(),
+            args,
+            elevate: false,
+        })?;
+        if out.exit_code == 0 {
+            return Ok(parse_dnf_provides(&out.stdout));
+        }
+
+        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+        if self.offline || looks_like_metadata_offline_error(&combined) {
+            if !self.offline {
+                let cached = self.runner.run(&CommandRequest {
+                    program: self.program().to_owned(),
+                    args: vec![
+                        "-C".to_owned(),
+                        "provides".to_owned(),
+                        "-q".to_owned(),
+                        target.to_owned(),
+                    ],
+                    elevate: false,
+                })?;
+                if cached.exit_code == 0 {
+                    return Ok(parse_dnf_provides(&cached.stdout));
+                }
+            }
+            if let Ok(rpm_out) = self.runner.run(&CommandRequest {
+                program: "rpm".to_owned(),
+                args: vec![
+                    "-q".to_owned(),
+                    "--whatprovides".to_owned(),
+                    "--qf".to_owned(),
+                    "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SUMMARY}\n".to_owned(),
+                    "--".to_owned(),
+                    target.to_owned(),
+                ],
+                elevate: false,
+            }) {
+                if rpm_out.exit_code == 0 {
+                    return Ok(parse_rpm_whatprovides(&rpm_out.stdout));
+                }
+                let rpm_combined =
+                    format!("{}\n{}", rpm_out.stderr, rpm_out.stdout).to_ascii_lowercase();
+                if rpm_combined.contains("not owned by any package")
+                    || rpm_combined.contains("no package provides")
+                {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+
+        if looks_like_not_found(&combined) {
+            return Ok(Vec::new());
+        }
+        Err(BackendError::CommandFailed {
+            program: self.program().to_owned(),
+            exit_code: out.exit_code,
+            stderr: first_non_empty(&out.stderr, &out.stdout),
+        })
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         validate_non_flag(pkg, "package name")?;
-        let args = vec!["info".to_owned(), "-q".to_owned(), pkg.to_owned()];
+        let args = self.query_args(&["info", "-q", pkg]);
         let out = self.runner.run(&CommandRequest {
             program: self.program().to_owned(),
             args,
@@ -193,12 +268,12 @@ impl DistroAdapter for DnfAdapter<'_> {
     fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
         match filter {
             ListFilter::Installed => {
-                let args = vec!["list".to_owned(), "--installed".to_owned(), "-q".to_owned()];
+                let args = self.query_args(&["list", "--installed", "-q"]);
                 let out = run_checked(self.runner, self.program(), &args, false)?;
                 Ok(parse_dnf_package_table(&out.stdout, true))
             }
             ListFilter::Updates => {
-                let args = vec!["check-update".to_owned(), "-q".to_owned()];
+                let args = self.query_args(&["check-update", "-q"]);
                 let out = self.runner.run(&CommandRequest {
                     program: self.program().to_owned(),
                     args,
@@ -221,7 +296,7 @@ impl DistroAdapter for DnfAdapter<'_> {
     }
 
     fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
-        let args = vec!["repolist".to_owned(), "--all".to_owned(), "-q".to_owned()];
+        let args = self.query_args(&["repolist", "--all", "-q"]);
         let out = run_checked(self.runner, self.program(), &args, false)?;
         Ok(parse_dnf_repolist(&out.stdout))
     }
@@ -569,4 +644,47 @@ fn is_hms_time(token: &str) -> bool {
         && bytes[..2].iter().all(u8::is_ascii_digit)
         && bytes[3..5].iter().all(u8::is_ascii_digit)
         && bytes[6..8].iter().all(u8::is_ascii_digit)
+}
+
+fn looks_like_metadata_offline_error(lower_combined: &str) -> bool {
+    lower_combined.contains("failed to download metadata")
+        || lower_combined.contains("cache-only enabled")
+        || lower_combined.contains("cannot prepare internal mirrorlist")
+        || lower_combined.contains("could not resolve host")
+        || lower_combined.contains("download failed: curl error")
+}
+
+fn parse_rpm_whatprovides(stdout: &str) -> Vec<PackageSummary> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cols = trimmed.splitn(3, '\t');
+        let Some(name) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let version = cols
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let summary = cols
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if seen.insert(name.to_owned()) {
+            out.push(PackageSummary {
+                name: name.to_owned(),
+                version,
+                source: "native".to_owned(),
+                installed: true,
+                summary,
+            });
+        }
+    }
+    out
 }

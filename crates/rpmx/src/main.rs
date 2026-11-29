@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clap::{Parser, Subcommand, ValueEnum};
 use rpmx_core::adapter::{
     BackendError, HistoryRecord, ListFilter, LogSink, MutatingOp, PackageDetails, PackageSummary,
-    ProgressSink, SystemRunner, adapter_for_config, is_effective_root, validate_non_flag,
+    ProgressSink, SystemRunner, adapter_for_settings, is_effective_root, validate_non_flag,
 };
 #[cfg(feature = "provider-tarball")]
 use rpmx_core::adapter::{CommandRequest, CommandRunner};
@@ -939,8 +939,12 @@ fn concurrent_search(
                 .iter()
                 .map(|&id| {
                     scope.spawn(move || {
-                        let adapter =
-                            adapter_for_config(info, Some(config.downloads.parallel), runner);
+                        let adapter = adapter_for_settings(
+                            info,
+                            Some(config.downloads.parallel),
+                            config.offline,
+                            runner,
+                        );
                         let registry =
                             build_registry(info, adapter.as_ref(), config, cli, None, runner);
                         registry.iter().find(|e| e.provider.id() == id).map_or_else(
@@ -1759,7 +1763,12 @@ fn main() -> ProcessExitCode {
                     raw_v1_sink: None,
                     log_sink: Some(make_log_sink(Arc::clone(&logger))),
                 };
-                let adapter = adapter_for_config(&info, Some(config.downloads.parallel), &runner);
+                let adapter = adapter_for_settings(
+                    &info,
+                    Some(config.downloads.parallel),
+                    config.offline,
+                    &runner,
+                );
                 let sha256 = match &cli.command {
                     Command::Install { sha256, .. } => sha256.as_deref(),
                     _ => None,
