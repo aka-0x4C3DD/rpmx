@@ -1130,3 +1130,74 @@ sleep 15
     );
     std::thread::sleep(Duration::from_millis(50));
 }
+
+#[test]
+fn diagnostics_writes_redacted_log_exports_bundle_and_emits_issue_url() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let log_dir = mock.dir.join("state-logs");
+    let export_path = mock.dir.join("diag-report.md");
+    let home_dir = mock.dir.join("user-home");
+    fs::create_dir_all(&home_dir).expect("create fake home");
+
+    mock.write_script(
+        "dnf5",
+        r#"
+echo "curl https://bob:supersecret@example.invalid/repo" >&2
+echo "ripgrep.x86_64 14.1.1-1 fedora"
+"#,
+    );
+
+    let log_dir_s = log_dir.to_string_lossy().into_owned();
+    let export_s = export_path.to_string_lossy().into_owned();
+    let home_s = home_dir.to_string_lossy().into_owned();
+
+    let search_out = run_rpmx(
+        &mock.dir,
+        &[
+            ("RPMX_OSTREE_BOOTED", "0"),
+            ("RPMX_LOG_DIR", &log_dir_s),
+            ("HOME", &home_s),
+            ("USER", "bob"),
+        ],
+        &["-v", "--output", "json", "search", "ripgrep"],
+    );
+    assert_eq!(search_out.status.code(), Some(0));
+    let search_stderr = String::from_utf8_lossy(&search_out.stderr);
+    assert!(search_stderr.contains("[rpmx] exec:"), "{search_stderr}");
+
+    let log_text = fs::read_to_string(log_dir.join("rpmx.log")).expect("rpmx.log written");
+    assert!(!log_text.contains("supersecret"), "{log_text}");
+    assert!(!log_text.contains(&home_s), "{log_text}");
+
+    let diag_out = run_rpmx(
+        &mock.dir,
+        &[
+            ("RPMX_OSTREE_BOOTED", "0"),
+            ("RPMX_LOG_DIR", &log_dir_s),
+            ("HOME", &home_s),
+            ("USER", "bob"),
+        ],
+        &[
+            "--output",
+            "json",
+            "diagnostics",
+            "--template",
+            "bug",
+            "--export",
+            &export_s,
+        ],
+    );
+    assert_eq!(diag_out.status.code(), Some(0));
+    let lines = parse_ndjson(&diag_out.stdout);
+    let diag_item = lines
+        .iter()
+        .find(|v| v["type"] == "item" && v["kind"] == "diagnostics")
+        .expect("diagnostics item emitted");
+    let issue_url = diag_item["data"]["issue_url"].as_str().unwrap_or("");
+    assert!(issue_url.contains("template=bug_report.yml"), "{issue_url}");
+    assert!(issue_url.len() <= 4096, "url too long: {}", issue_url.len());
+
+    let exported = fs::read_to_string(&export_path).expect("exported diagnostics file");
+    assert!(exported.contains("Fedora Linux 41"), "{exported}");
+    assert!(!exported.contains("supersecret"), "{exported}");
+}

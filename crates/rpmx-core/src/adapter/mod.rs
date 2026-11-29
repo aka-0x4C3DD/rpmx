@@ -49,6 +49,9 @@ pub type ProgressSink = Arc<dyn Fn(&str, &str, Option<f32>) + Send + Sync>;
 /// Callback invoked for raw `v1` NDJSON child lines during elevated self-invocation.
 pub type RawLineSink = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Callback invoked for diagnostic log lines (`level`, `message`).
+pub type LogSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// Abstraction over spawning backend CLI tools (real host or `MOCK_BACKEND` / unit stubs).
 pub trait CommandRunner {
     /// Executes the requested command and returns its exit code, stdout, and stderr.
@@ -66,6 +69,7 @@ pub struct SystemRunner {
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub progress_sink: Option<ProgressSink>,
     pub raw_v1_sink: Option<RawLineSink>,
+    pub log_sink: Option<LogSink>,
 }
 
 impl fmt::Debug for SystemRunner {
@@ -101,12 +105,12 @@ impl CommandRunner for SystemRunner {
         let (exec_bin, exec_args, via_pkexec) =
             build_invocation(&target_program, &req.args, req.elevate, mock_dir.as_deref());
 
+        let exec_summary = format!("exec: {} {}", exec_bin.display(), exec_args.join(" "));
         if self.verbose {
-            eprintln!(
-                "[rpmx] exec: {} {}",
-                exec_bin.display(),
-                exec_args.join(" ")
-            );
+            eprintln!("[rpmx] {exec_summary}");
+        }
+        if let Some(ref sink) = self.log_sink {
+            sink("DEBUG", &exec_summary);
         }
 
         let child = Command::new(&exec_bin)
@@ -130,14 +134,30 @@ impl CommandRunner for SystemRunner {
                 BackendError::Io(format!("failed to run {}: {e}", exec_bin.display()))
             })?;
 
-        collect_child_output(
+        let out = collect_child_output(
             child,
             req.program.clone(),
             via_pkexec,
             self.cancel_flag.as_ref(),
             self.progress_sink.as_ref(),
             self.raw_v1_sink.as_ref(),
-        )
+        )?;
+        if let Some(ref sink) = self.log_sink {
+            if !out.stderr.trim().is_empty() {
+                let level = if out.exit_code == 0 { "DEBUG" } else { "WARN" };
+                sink(
+                    level,
+                    &format!("{} stderr: {}", req.program, out.stderr.trim()),
+                );
+            }
+            if out.exit_code != 0 {
+                sink(
+                    "WARN",
+                    &format!("{} exited with status {}", req.program, out.exit_code),
+                );
+            }
+        }
+        Ok(out)
     }
 }
 

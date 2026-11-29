@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use rpmx_core::adapter::{
-    BackendError, HistoryRecord, ListFilter, MutatingOp, PackageDetails, PackageSummary,
+    BackendError, HistoryRecord, ListFilter, LogSink, MutatingOp, PackageDetails, PackageSummary,
     ProgressSink, SystemRunner, adapter_for_config, is_effective_root, validate_non_flag,
 };
 #[cfg(feature = "provider-tarball")]
@@ -22,6 +22,10 @@ use rpmx_core::config::FlatpakScope;
 #[cfg(feature = "provider-tarball")]
 use rpmx_core::config::ScopeSetting;
 use rpmx_core::config::{RpmxConfig, read_host_zypp_max_concurrent_connections};
+use rpmx_core::diagnostics::{
+    DEFAULT_REPO_URL, DiagnosticLogger, DiagnosticReport, IssueTemplate, build_github_issue_url,
+    collect_diagnostics, export_report,
+};
 #[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
 use rpmx_core::distro::DistroFamily;
 #[cfg(feature = "provider-copr")]
@@ -186,6 +190,18 @@ enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Inspect, redact, and export diagnostic logs and GitHub issue links.
+    Diagnostics {
+        /// Write a redacted Markdown diagnostic bundle to PATH.
+        #[arg(long)]
+        export: Option<PathBuf>,
+        /// GitHub issue template (`bug`, `feature`, `feedback`).
+        #[arg(long, default_value = "bug")]
+        template: String,
+        /// Maximum number of recent redacted log lines to include.
+        #[arg(long, default_value_t = 80)]
+        tail: usize,
+    },
     /// Show merged system and user transaction history.
     History,
     /// Roll back a previous transaction or deployment where supported.
@@ -256,6 +272,7 @@ impl Command {
             Self::Upgrade => "upgrade",
             Self::Sources { .. } => "sources",
             Self::Config { .. } => "config",
+            Self::Diagnostics { .. } => "diagnostics",
             Self::History => "history",
             Self::Rollback { .. } => "rollback",
         }
@@ -349,6 +366,19 @@ fn print_text_item(kind: &str, data: &serde_json::Value) -> bool {
             let key = data["key"].as_str().unwrap_or("");
             let value = data["value"].as_str().unwrap_or("");
             write_stdout_line(&format!("{key} = {value}"))
+        }
+        "diagnostics" => {
+            let distro = data["report"]["distro"].as_str().unwrap_or("");
+            let pm = data["report"]["package_manager"].as_str().unwrap_or("");
+            let log_dir = data["report"]["log_dir"].as_str().unwrap_or("");
+            let issue_url = data["issue_url"].as_str().unwrap_or("");
+            let mut ok = write_stdout_line(&format!("Distro: {distro} ({pm})"))
+                && write_stdout_line(&format!("Log dir: {log_dir}"))
+                && write_stdout_line(&format!("Issue URL: {issue_url}"));
+            if let Some(exported) = data["exported_path"].as_str() {
+                ok = ok && write_stdout_line(&format!("Exported: {exported}"));
+            }
+            ok
         }
         _ => true,
     }
@@ -760,6 +790,12 @@ struct DispatchCtx<'a> {
     registry: &'a [ProviderEntry<'a>],
     runner: &'a SystemRunner,
     stream_progress: &'a AtomicBool,
+}
+
+fn make_log_sink(logger: Arc<DiagnosticLogger>) -> LogSink {
+    Arc::new(move |level: &str, msg: &str| {
+        let _ = logger.append(level, msg);
+    })
 }
 
 fn make_progress_sink(output: OutputFormat, gate: Arc<AtomicBool>) -> ProgressSink {
@@ -1209,7 +1245,9 @@ fn dispatch_provider_command(ctx: &DispatchCtx<'_>) -> ExitCode {
         ),
         Command::Upgrade => run_mutating(ctx, native, &MutatingOp::Upgrade, "upgrade"),
         Command::Sources { action } => dispatch_sources(ctx, action),
-        Command::Config { .. } => unreachable!("handled prior to host detection"),
+        Command::Config { .. } | Command::Diagnostics { .. } => {
+            unreachable!("handled prior to host detection")
+        }
         Command::History => emit_query_result(
             cli.output,
             "history-entry",
@@ -1318,12 +1356,16 @@ fn run_elevated_worker(cli: &Cli, cancel_flag: Arc<AtomicBool>) -> ExitCode {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
+    let logger = Arc::new(DiagnosticLogger::from_env(
+        RpmxConfig::default().logs.retention,
+    ));
     let gate = Arc::new(AtomicBool::new(true));
     let runner = SystemRunner {
         verbose: cli.verbose,
         cancel_flag: Some(cancel_flag),
         progress_sink: Some(make_progress_sink(cli.output, gate)),
         raw_v1_sink: None,
+        log_sink: Some(make_log_sink(logger)),
     };
     let provider = TarballProvider::from_env(StateScope::System, sha256, &runner);
     match provider.apply(&op) {
@@ -1594,6 +1636,69 @@ fn run_config_import(cli: &Cli, path: &Path) -> ExitCode {
     )
 }
 
+#[derive(Serialize)]
+struct DiagnosticsBundle<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exported_path: Option<String>,
+    issue_url: String,
+    report: &'a DiagnosticReport,
+}
+
+fn run_diagnostics_command(
+    cli: &Cli,
+    export: Option<&Path>,
+    template: &str,
+    tail: usize,
+) -> ExitCode {
+    let tmpl = match IssueTemplate::parse(template) {
+        Ok(t) => t,
+        Err(msg) => {
+            return emit_failure(
+                cli.output,
+                ExitCode::CliUsage,
+                "invalid_template",
+                &msg,
+                None,
+            );
+        }
+    };
+    let cfg = load_for_config_cmd().unwrap_or_default();
+    let logger = DiagnosticLogger::from_env(cfg.logs.retention);
+    let report = collect_diagnostics(&cfg, &logger, tail);
+
+    let exported_path = if let Some(path) = export {
+        if let Err(msg) = export_report(path, &report) {
+            return emit_failure(
+                cli.output,
+                ExitCode::GeneralError,
+                "diagnostics_export_failed",
+                &msg,
+                None,
+            );
+        }
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    let issue_url = build_github_issue_url(DEFAULT_REPO_URL, tmpl, &report);
+    let bundle = DiagnosticsBundle {
+        exported_path,
+        issue_url,
+        report: &report,
+    };
+    if let Err(code) = emit_items(cli.output, "diagnostics", &[bundle]) {
+        return code;
+    }
+    emit_done(
+        cli.output,
+        ExitCode::Ok,
+        false,
+        false,
+        Some("Collected redacted diagnostics.".to_owned()),
+    )
+}
+
 fn main() -> ProcessExitCode {
     let cli = Cli::parse();
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1619,6 +1724,11 @@ fn main() -> ProcessExitCode {
     let exit_code = match &cli.command {
         Command::Detect => run_detect(cli.output),
         Command::Config { action } => run_config_command(&cli, action),
+        Command::Diagnostics {
+            export,
+            template,
+            tail,
+        } => run_diagnostics_command(&cli, export.as_deref(), template, *tail),
         _ => match (RpmxConfig::load(), detect_host()) {
             (Err(msg), _) => emit_failure(
                 cli.output,
@@ -1629,6 +1739,15 @@ fn main() -> ProcessExitCode {
             ),
             (_, Err(err)) => fail_detect(cli.output, &err),
             (Ok(config), Ok(info)) => {
+                let logger = Arc::new(DiagnosticLogger::from_env(config.logs.retention));
+                let _ = logger.append(
+                    "INFO",
+                    &format!(
+                        "start command={} dry_run={}",
+                        cli.command.name(),
+                        cli.dry_run
+                    ),
+                );
                 let stream_progress = Arc::new(AtomicBool::new(false));
                 let runner = SystemRunner {
                     verbose: cli.verbose || config.logs.verbose,
@@ -1638,6 +1757,7 @@ fn main() -> ProcessExitCode {
                         Arc::clone(&stream_progress),
                     )),
                     raw_v1_sink: None,
+                    log_sink: Some(make_log_sink(Arc::clone(&logger))),
                 };
                 let adapter = adapter_for_config(&info, Some(config.downloads.parallel), &runner);
                 let sha256 = match &cli.command {
@@ -1656,7 +1776,21 @@ fn main() -> ProcessExitCode {
                     runner: &runner,
                     stream_progress: &stream_progress,
                 };
-                dispatch_provider_command(&ctx)
+                let code = dispatch_provider_command(&ctx);
+                let done_level = if code == ExitCode::Ok || code == ExitCode::ConfirmRequired {
+                    "INFO"
+                } else {
+                    "WARN"
+                };
+                let _ = logger.append(
+                    done_level,
+                    &format!(
+                        "done command={} exit_code={}",
+                        cli.command.name(),
+                        code.code()
+                    ),
+                );
+                code
             }
         },
     };

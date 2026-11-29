@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod config;
+pub mod diagnostics;
 pub mod distro;
 pub mod events;
 pub mod source;
