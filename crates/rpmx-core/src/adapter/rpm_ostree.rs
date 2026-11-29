@@ -29,15 +29,33 @@ impl<'r> RpmOstreeAdapter<'r> {
 
     fn build_mutating_args(op: &MutatingOp, dry_run: bool) -> Result<Vec<String>, BackendError> {
         let mut args = match op {
-            MutatingOp::Install { target } => vec!["install".to_owned(), target.clone()],
-            MutatingOp::Remove { pkg } => vec!["uninstall".to_owned(), pkg.clone()],
+            MutatingOp::Install { target } => {
+                let mut v = vec!["install".to_owned()];
+                if !dry_run {
+                    v.push("-y".to_owned());
+                }
+                v.push(target.clone());
+                v
+            }
+            MutatingOp::Remove { pkg } => {
+                let mut v = vec!["uninstall".to_owned()];
+                if !dry_run {
+                    v.push("-y".to_owned());
+                }
+                v.push(pkg.clone());
+                v
+            }
             MutatingOp::Update { pkg: Some(pkg) } => {
                 return Err(BackendError::UnsupportedOp(format!(
                     "rpm-ostree upgrades the whole deployment rather than single package `{pkg}`; run `rpmx upgrade`"
                 )));
             }
             MutatingOp::Update { pkg: None } | MutatingOp::Upgrade => {
-                vec!["upgrade".to_owned()]
+                let mut v = vec!["upgrade".to_owned()];
+                if dry_run {
+                    v.push("--preview".to_owned());
+                }
+                v
             }
             MutatingOp::Rollback { .. } => vec!["rollback".to_owned()],
             MutatingOp::SourceAdd { .. } | MutatingOp::SourceRemove { .. } => {
@@ -46,10 +64,29 @@ impl<'r> RpmOstreeAdapter<'r> {
                 ));
             }
         };
-        if dry_run && !matches!(op, MutatingOp::Rollback { .. }) {
+        if dry_run && matches!(op, MutatingOp::Install { .. } | MutatingOp::Remove { .. }) {
             args.push("--dry-run".to_owned());
         }
         Ok(args)
+    }
+
+    fn run_allow_unchanged(
+        &self,
+        args: Vec<String>,
+    ) -> Result<crate::adapter::CommandOutput, BackendError> {
+        let out = self.runner.run(&CommandRequest {
+            program: "rpm-ostree".to_owned(),
+            args,
+            elevate: false,
+        })?;
+        if out.exit_code == 0 || out.exit_code == 77 {
+            return Ok(out);
+        }
+        Err(BackendError::CommandFailed {
+            program: "rpm-ostree".to_owned(),
+            exit_code: out.exit_code,
+            stderr: first_non_empty(&out.stderr, &out.stdout),
+        })
     }
 }
 
@@ -120,21 +157,10 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
                 Ok(pkgs)
             }
             ListFilter::Updates => {
-                let args = vec!["upgrade".to_owned(), "--check".to_owned()];
-                let out = self.runner.run(&CommandRequest {
-                    program: "rpm-ostree".to_owned(),
-                    args,
-                    elevate: false,
-                })?;
+                let out =
+                    self.run_allow_unchanged(vec!["upgrade".to_owned(), "--check".to_owned()])?;
                 if out.exit_code == 77 {
                     return Ok(Vec::new());
-                }
-                if out.exit_code != 0 {
-                    return Err(BackendError::CommandFailed {
-                        program: "rpm-ostree".to_owned(),
-                        exit_code: out.exit_code,
-                        stderr: first_non_empty(&out.stderr, &out.stdout),
-                    });
                 }
                 let mut items = Vec::new();
                 for line in out.stdout.lines() {
@@ -190,7 +216,9 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         let args = Self::build_mutating_args(op, true)?;
-        if !matches!(op, MutatingOp::Rollback { .. }) {
+        if matches!(op, MutatingOp::Update { pkg: None } | MutatingOp::Upgrade) {
+            let _ = self.run_allow_unchanged(args)?;
+        } else if !matches!(op, MutatingOp::Rollback { .. }) {
             let _ = run_checked(self.runner, "rpm-ostree", &args, false)?;
         }
         let (_action, summary, changes) = op_action_and_changes(op, "native");

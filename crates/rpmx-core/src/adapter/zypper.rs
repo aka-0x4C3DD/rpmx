@@ -392,20 +392,48 @@ fn parse_zypp_history(content: &str) -> Vec<HistoryRecord> {
 
 pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
     let mut records = Vec::new();
+    let (mut id_col, mut ts_col, mut sum_col, mut cmd_col) = (1_usize, 4_usize, 5_usize, 6_usize);
     for (idx, line) in csv.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || (idx == 0 && trimmed.starts_with("config,")) {
+        if trimmed.is_empty() {
             continue;
         }
         let cols: Vec<&str> = trimmed.split(',').collect();
-        if cols.len() >= 7 {
-            records.push(HistoryRecord {
-                id: cols[1].trim().to_owned(),
-                timestamp: Some(cols[4].trim().to_owned()),
-                command: cols[6].trim().to_owned(),
-                summary: cols.get(5).map(|s| s.trim().to_owned()),
-            });
+        if idx == 0
+            && cols
+                .iter()
+                .any(|c| matches!(c.trim(), "config" | "number" | "subvolume" | "#"))
+        {
+            let find_col = |names: &[&str]| {
+                cols.iter()
+                    .position(|c| names.iter().any(|n| c.trim().eq_ignore_ascii_case(n)))
+            };
+            id_col = find_col(&["number", "#"]).unwrap_or(1);
+            ts_col = find_col(&["date", "pre-date"]).unwrap_or(4);
+            sum_col = find_col(&["cleanup"]).unwrap_or(5);
+            cmd_col = find_col(&["description"]).unwrap_or(6);
+            continue;
         }
+        let Some(id) = cols.get(id_col).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let command = cols.get(cmd_col).map_or("", |s| s.trim());
+        let timestamp = cols
+            .get(ts_col)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let summary = cols
+            .get(sum_col)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        records.push(HistoryRecord {
+            id: id.to_owned(),
+            timestamp,
+            command: command.to_owned(),
+            summary,
+        });
     }
     records
 }
@@ -444,4 +472,33 @@ fn unescape_xml(raw: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_and_legacy_snapper_csv_headers() {
+        let modern = "\
+number,type,pre-number,date,user,used-space,cleanup,description,userdata
+0,single,,,root,,,current,
+42,pre,,2026-11-29 05:10:00,root,1.2 MiB,number,transactional-update dup,important=yes
+";
+        let records = parse_snapper_csv(modern);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].id, "42");
+        assert_eq!(records[1].timestamp.as_deref(), Some("2026-11-29 05:10:00"));
+        assert_eq!(records[1].summary.as_deref(), Some("number"));
+        assert_eq!(records[1].command, "transactional-update dup");
+
+        let legacy = "\
+config,number,type,pre,date,cleanup,description
+root,7,pre,0,2026-11-29 04:00:00,number,zypper in tree
+";
+        let legacy_records = parse_snapper_csv(legacy);
+        assert_eq!(legacy_records.len(), 1);
+        assert_eq!(legacy_records[0].id, "7");
+        assert_eq!(legacy_records[0].command, "zypper in tree");
+    }
 }

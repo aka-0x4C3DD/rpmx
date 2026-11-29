@@ -57,7 +57,6 @@ impl<'r> TransactionalUpdateAdapter<'r> {
                     UpgradeMode::Dup => "dup".to_owned(),
                     UpgradeMode::Up | UpgradeMode::Upgrade => "up".to_owned(),
                 });
-                args.push("-y".to_owned());
             }
             MutatingOp::Rollback { tx_id } => {
                 args.push("rollback".to_owned());

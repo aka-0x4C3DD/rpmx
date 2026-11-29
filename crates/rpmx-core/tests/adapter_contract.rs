@@ -464,3 +464,75 @@ tree.x86_64\tFile system tree viewer
     assert_eq!(hits[0].name, "NearTree-devel");
     assert_eq!(hits[1].name, "tree");
 }
+
+#[test]
+fn rpm_ostree_upgrade_plan_uses_preview_and_handles_exit_77() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["upgrade", "--preview"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 77,
+                stdout: "No updates available.\n".to_owned(),
+                stderr: String::new(),
+            },
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["upgrade"],
+            expect_elevate: Some(true),
+            output: ok("No upgrade available.\n"),
+        },
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        &runner,
+    );
+    let plan = adapter.plan(&MutatingOp::Upgrade).expect("upgrade preview");
+    assert!(plan.staged);
+    assert!(plan.reboot_required);
+    assert!(!runner.calls()[0].args.iter().any(|a| a == "--dry-run"));
+
+    let applied = adapter.apply(&MutatingOp::Upgrade).expect("upgrade apply");
+    assert!(applied.staged);
+}
+
+#[test]
+fn transactional_update_upgrade_omits_unsupported_y_flag() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "transactional-update",
+            expect_args_contain: &["--non-interactive", "dup"],
+            expect_elevate: Some(true),
+            output: ok("Please reboot your machine to activate the changes.\n"),
+        },
+        MockResponse {
+            expect_program: "transactional-update",
+            expect_args_contain: &["--non-interactive", "up"],
+            expect_elevate: Some(true),
+            output: ok("Please reboot your machine to activate the changes.\n"),
+        },
+    ]);
+
+    let aeon = adapter_for(
+        &distro(PackageManager::TransactionalUpdate, UpgradeMode::Dup, true),
+        &runner,
+    );
+    let _ = aeon.apply(&MutatingOp::Upgrade).expect("dup");
+
+    let leap_imm = adapter_for(
+        &distro(PackageManager::TransactionalUpdate, UpgradeMode::Up, true),
+        &runner,
+    );
+    let _ = leap_imm.apply(&MutatingOp::Upgrade).expect("up");
+
+    for call in runner.calls() {
+        assert!(
+            !call.args.iter().any(|a| a == "-y"),
+            "unexpected -y in {:?}",
+            call.args
+        );
+    }
+}
