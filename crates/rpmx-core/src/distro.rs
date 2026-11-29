@@ -85,7 +85,6 @@ pub struct SystemProbe {
     pub os_release_content: String,
     pub ostree_booted: bool,
     pub has_dnf5: bool,
-    pub has_transactional_update: bool,
 }
 
 /// Failure modes for distribution detection.
@@ -152,7 +151,6 @@ pub fn detect_host() -> Result<DistroInfo, DetectError> {
         os_release_content,
         ostree_booted,
         has_dnf5: has_binary("dnf5", mock_dir.as_deref()),
-        has_transactional_update: has_binary("transactional-update", mock_dir.as_deref()),
     };
     detect_from_probe(&probe)
 }
@@ -169,12 +167,12 @@ pub fn detect_from_probe(probe: &SystemProbe) -> Result<DistroInfo, DetectError>
         .filter(|s| !s.is_empty())
         .ok_or(DetectError::MissingId)?;
 
-    let pretty_name = fields
+    let raw_pretty = fields
         .get("PRETTY_NAME")
         .or_else(|| fields.get("NAME"))
-        .cloned()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| id.clone());
+        .cloned();
+    let pretty_name = raw_pretty.clone().unwrap_or_else(|| id.clone());
     let variant = fields
         .get("VARIANT_ID")
         .map(|s| s.trim().to_ascii_lowercase())
@@ -192,22 +190,13 @@ pub fn detect_from_probe(probe: &SystemProbe) -> Result<DistroInfo, DetectError>
         ));
     }
 
-    if let Some(info) = detect_opensuse(
-        &id,
-        &pretty_name,
-        variant.clone(),
-        version_id.clone(),
-        probe,
-    ) {
+    if let Some(info) = detect_opensuse(&id, &pretty_name, variant, version_id) {
         return Ok(info);
     }
 
     Err(DetectError::UnsupportedDistro {
         id,
-        pretty_name: fields
-            .get("PRETTY_NAME")
-            .or_else(|| fields.get("NAME"))
-            .cloned(),
+        pretty_name: raw_pretty,
     })
 }
 
@@ -251,8 +240,8 @@ fn detect_opensuse(
     pretty_name: &str,
     variant: Option<String>,
     version_id: Option<String>,
-    probe: &SystemProbe,
 ) -> Option<DistroInfo> {
+    // shortcut: classifies openSUSE atomic variants via ID/VARIANT_ID only, probe transactional-update + ro rootfs if an unlabeled MicroOS image appears
     let is_atomic_id = SUSE_ATOMIC_IDS.contains(&id);
     let is_atomic_variant = variant
         .as_deref()
@@ -285,19 +274,14 @@ fn detect_opensuse(
         _ => return None,
     };
 
-    let is_immutable = probe.has_transactional_update && probe.ostree_booted;
     Some(DistroInfo {
         id: id.to_owned(),
         family: DistroFamily::OpenSuse,
         variant,
         version_id,
         pretty_name: pretty_name.to_owned(),
-        is_immutable,
-        package_manager: if is_immutable {
-            PackageManager::TransactionalUpdate
-        } else {
-            PackageManager::Zypper
-        },
+        is_immutable: false,
+        package_manager: PackageManager::Zypper,
         upgrade_mode,
         supports_rollback: true,
     })
@@ -375,6 +359,7 @@ fn read_ostree_booted() -> bool {
 }
 
 fn has_binary(name: &str, mock_dir: Option<&Path>) -> bool {
+    // shortcut: checks file existence rather than +x bit, check PermissionsExt if non-executable shadows appear
     if let Some(dir) = mock_dir {
         return dir.join(name).is_file();
     }

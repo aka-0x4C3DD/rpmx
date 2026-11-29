@@ -16,7 +16,6 @@ fn detects_fedora_workstation_with_dnf5() {
         os_release_content: fixture("fedora-41-workstation"),
         ostree_booted: false,
         has_dnf5: true,
-        has_transactional_update: false,
     };
     let info = detect_from_probe(&probe).expect("fedora detected");
     assert_eq!(info.id, "fedora");
@@ -35,7 +34,6 @@ fn falls_back_to_dnf_when_dnf5_absent() {
         os_release_content: fixture("fedora-41-workstation"),
         ostree_booted: false,
         has_dnf5: false,
-        has_transactional_update: false,
     };
     let info = detect_from_probe(&probe).expect("fedora detected");
     assert_eq!(info.package_manager, PackageManager::Dnf);
@@ -47,7 +45,6 @@ fn detects_fedora_silverblue_as_immutable_rpm_ostree() {
         os_release_content: fixture("fedora-41-silverblue"),
         ostree_booted: true,
         has_dnf5: false,
-        has_transactional_update: false,
     };
     let info = detect_from_probe(&probe).expect("silverblue detected");
     assert_eq!(info.family, DistroFamily::Fedora);
@@ -64,7 +61,6 @@ fn detects_fedora_ostree_booted_even_without_atomic_variant_id() {
         os_release_content: "ID=fedora\nPRETTY_NAME=\"Fedora Bootc\"\n".to_owned(),
         ostree_booted: true,
         has_dnf5: true,
-        has_transactional_update: false,
     };
     let info = detect_from_probe(&probe).expect("bootc detected");
     assert!(info.is_immutable);
@@ -77,7 +73,6 @@ fn detects_opensuse_tumbleweed_with_dup() {
         os_release_content: fixture("opensuse-tumbleweed"),
         ostree_booted: false,
         has_dnf5: false,
-        has_transactional_update: false,
     };
     let info = detect_from_probe(&probe).expect("tumbleweed detected");
     assert_eq!(info.id, "opensuse-tumbleweed");
@@ -93,7 +88,6 @@ fn detects_opensuse_leap_with_up() {
         os_release_content: fixture("opensuse-leap-15.6"),
         ostree_booted: false,
         has_dnf5: false,
-        has_transactional_update: false,
     };
     let info = detect_from_probe(&probe).expect("leap detected");
     assert_eq!(info.id, "opensuse-leap");
@@ -111,7 +105,6 @@ fn detects_opensuse_aeon_and_microos_as_transactional() {
             os_release_content: fixture(name),
             ostree_booted: false,
             has_dnf5: false,
-            has_transactional_update: true,
         };
         let info = detect_from_probe(&probe).expect("immutable suse detected");
         assert_eq!(info.family, DistroFamily::OpenSuse);
@@ -128,7 +121,6 @@ fn rejects_unsupported_distro_cleanly() {
         os_release_content: fixture("arch-linux"),
         ostree_booted: false,
         has_dnf5: false,
-        has_transactional_update: false,
     };
     let err = detect_from_probe(&probe).expect_err("arch should be unsupported");
     assert_eq!(
@@ -152,7 +144,6 @@ VARIANT_ID='kinoite'
         os_release_content: raw.to_owned(),
         ostree_booted: false,
         has_dnf5: false,
-        has_transactional_update: false,
     };
     let info = detect_from_probe(&probe).expect("parsed");
     assert_eq!(info.pretty_name, "Fedora \"Custom\" Linux");
@@ -167,7 +158,6 @@ fn errors_when_os_release_missing_id() {
         os_release_content: "NAME=Something\n".to_owned(),
         ostree_booted: false,
         has_dnf5: false,
-        has_transactional_update: false,
     };
     assert_eq!(detect_from_probe(&probe), Err(DetectError::MissingId));
 }
