@@ -1,0 +1,39 @@
+# Agent Guidelines for rpmX
+
+Repository instructions for AI coding assistants working in `rpmx`. Keep changes minimal, safe, and verified.
+
+## Repository Map
+
+- [`Cargo.toml`](Cargo.toml) — Workspace members, `edition = "2024"`, `rust-version = "1.85"`, `unsafe_code = "forbid"`, `clippy::pedantic`.
+- [`deny.toml`](deny.toml) — License allowlist (`MIT`, `Apache-2.0`, `Unicode-3.0`); no wildcard/git/unknown-registry deps.
+- [`crates/rpmx-core/`](crates/rpmx-core/) — Core library: `distro`, `events`, `config`, `state` (`rusqlite` bundled), `diagnostics`, `adapter/`, `source/`.
+- [`crates/rpmx/`](crates/rpmx/) — CLI frontend wrapping `rpmx-core`.
+- [`crates/rpmx-gui/`](crates/rpmx-gui/) — GUI consumer crate (spawns `rpmx --output json`, never links adapters directly).
+- [`dist/polkit/io.github.aka_0x4C3DD.rpmx.policy`](dist/polkit/io.github.aka_0x4C3DD.rpmx.policy) — App-specific Polkit `pkexec` policy.
+- [`docs/events.md`](docs/events.md) — Frozen `v1` NDJSON event schema & exit code contract.
+
+## Non-Negotiable Invariants
+
+1. **No `unsafe`:** Never weaken `unsafe_code = "forbid"`.
+2. **Feature-flag symmetry:** Ensure `--no-default-features` compiles and passes `clippy -D warnings` and `cargo test -p rpmx-core --no-default-features`. Guard optional provider imports/tests behind `#[cfg(feature = "provider-*")]`.
+3. **Privilege & input safety:**
+   - Do not weaken `ELEVATED_BACKENDS`, `FIXED_SYSTEM_DIRS`, `validate_non_flag`, `--elevated-worker` checks, or tarball symlink/hardlink checks.
+   - Keep SQLite journal mode compatible with unprivileged read-only directory queries (`DELETE` journal mode in `state.rs` so `SQLITE_OPEN_READ_ONLY` works on `0o555` root DB dirs without `-shm` creation).
+   - Never elevate or write root-owned state/logs under a user's `$HOME`.
+4. **System-controlled mirrors & privacy:** Never override distro mirror rankings or add silent telemetry. Scrub credentials, `$USER`, and `$HOME` in `diagnostics`.
+5. **CLI stability:** Preserve the frozen `v1` NDJSON schema and exit codes (`0`, `1`, `2`, `10`, `11`, `12`, `13`, `14`, `15`).
+
+## Verification Gate (Run Before Every Final Response)
+
+Always verify against the MSRV toolchain (`1.85`) when possible:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p rpmx --no-default-features -- -D warnings
+cargo test --workspace
+cargo test -p rpmx-core --no-default-features
+cargo-deny check licenses bans sources
+```
+
+Do not claim checks passed unless you executed them after your final edit and observed zero failures. Append a brief `Before / During / End` entry to [`docs/journal.md`](docs/journal.md) when completing a task milestone.

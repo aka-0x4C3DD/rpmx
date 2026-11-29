@@ -1,0 +1,22 @@
+name: Feedback
+description: Share general feedback on rpmX usability, performance, or documentation.
+title: "[Feedback]: "
+labels: ["feedback"]
+body:
+  - type: input
+    id: rpmx_version
+    attributes:
+      label: rpmX version
+      placeholder: e.g. 0.1.0
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution & variant
+      placeholder: e.g. Fedora / openSUSE
+  - type: textarea
+    id: feedback
+    attributes:
+      label: Your feedback
+      description: Tell us what worked well or what felt confusing.
+    validations:
+      required: true

@@ -1,0 +1,30 @@
+# Distro Adapters & Source Providers
+
+All package-manager integrations implement [`DistroAdapter`](../crates/rpmx-core/src/adapter/mod.rs) or [`SourceProvider`](../crates/rpmx-core/src/source/mod.rs) cleanly behind pure CLI subprocess wrappers (`CommandRunner`).
+
+## 1. Native Distro Adapters
+
+| Distro / Mode | Adapter | Query Commands | Mutating Commands | Immutable / Reboot |
+|---|---|---|---|---|
+| Fedora Workstation / Server | `DnfAdapter` (`dnf5` / `dnf`) | `search -q`, `provides -q`, `info -q`, `list`, `check-upgrade`, `repolist --all`, `history list` | `install`, `remove`, `upgrade` (`--assumeno` for `plan`, `-y` for `apply`, optional `--setopt=max_parallel_downloads=N`) | `staged: false`, `reboot_required: false` |
+| Fedora Atomic (Silverblue / Kinoite / Sericea / CoreOS) | `RpmOstreeAdapter` (`rpm-ostree`) | `status --json`, `upgrade --preview` (`77` tolerated on up-to-date) | `install`, `uninstall`, `upgrade`, `rollback` | `staged: true`, `reboot_required: true` |
+| openSUSE Leap / Tumbleweed | `ZypperAdapter` (`zypper --non-interactive`) | `--xmlout se -s`, `--xmlout se --provides --match-exact` (tolerates exit `106` with valid `<solvable-list>`), `info`, `--xmlout lr`, `snapper --csvout list` or `/var/log/zypp/history` fallback | `in`/`rm`/`up`/`dup` (`-D` dry-run for `plan`, `-y` for `apply`), `ar`/`mr`/`rr` | `staged: false`, `reboot_required: false` |
+| openSUSE Aeon / Kalpa / MicroOS | `TransactionalUpdateAdapter` | Delegates read-only queries to `ZypperAdapter` | `transactional-update --non-interactive pkg install\|remove\|up\|dup` (omits unsupported `-y` on `dup`), `rollback` | `staged: true`, `reboot_required: true` |
+
+## 2. Optional Multi-Source Providers
+
+Each provider compiles behind an additive feature flag (`default` enables all five; `--no-default-features` keeps `native` only):
+
+| Provider ID | Feature Flag | Scope & Elevation | Highlights |
+|---|---|---|---|
+| `flatpak` | `provider-flatpak` | `user` (no `pkexec`) / `system` (`pkexec`) | AppStream info fallback, `remote-ls` plan fallback, `remotes`, `history`. |
+| `copr` | `provider-copr` | Fedora only; `dnf copr` (`pkexec`) | Normalizes shorthand `owner/project`, `hub/owner/project`, and browser URLs (`/coprs/...`); fetches per-project packages via COPR API v3 on `info`. |
+| `obs` | `provider-obs` | openSUSE only; `zypper ar` (`pkexec`) | Accepts `project:sub` shorthand, `.repo`/baseurl URLs, and `build.opensuse.org/project/show/...` web links. |
+| `appimage` | `provider-appimage` | User-scoped (no `pkexec`) | Stores executable `.AppImage` files in `$XDG_DATA_HOME/rpmx/appimages`, creates XDG `.desktop` launchers, integrates `AppImageUpdate` when present. |
+| `tarball` | `provider-tarball` | `user` (`~/.local`) / `system` (`pkexec --elevated-worker` -> `/usr/local`) | Prebuilt binary & FHS (`bin/`, `lib/`, `share/`) archives only; verifies optional `--sha256`, rejects hardlinks, special files, path traversal, and escaping symlinks (`validate_tar_listing_text` + pre-copy ancestor checks), batches `sha256sum` checks, and persists installed file manifests in SQLite for complete removal. |
+
+## 3. Adding or Modifying an Adapter
+
+1. **Input sanitization:** Always call `validate_non_flag(arg, field)` or `validate_query(query)` before building argument vectors, and pass `--` before user-controlled RPM paths/names when supported by the backend.
+2. **Exit-code mapping:** Use `run_checked` or explicit status handling to return structured `BackendError` variants (`NotFound` -> `15`, `ElevationFailed` -> `12`, `Cancelled` -> `14`, `CommandFailed` -> `13`).
+3. **Contract tests:** Add unit/contract assertions to [`crates/rpmx-core/tests/adapter_contract.rs`](../crates/rpmx-core/tests/adapter_contract.rs), property fuzz cases to [`crates/rpmx-core/tests/property_and_stress.rs`](../crates/rpmx-core/tests/property_and_stress.rs), and end-to-end `MOCK_BACKEND` CLI tests to [`crates/rpmx/tests/cli_adapters.rs`](../crates/rpmx/tests/cli_adapters.rs).

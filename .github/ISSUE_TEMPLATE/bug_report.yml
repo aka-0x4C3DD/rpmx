@@ -1,0 +1,43 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected adapter behavior in rpmX.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! Run `rpmx diagnostics --export report.md` to generate a redacted bundle you can attach below.
+  - type: input
+    id: rpmx_version
+    attributes:
+      label: rpmX version
+      placeholder: e.g. 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution & variant
+      placeholder: e.g. Fedora Linux 41 Workstation / Silverblue / openSUSE Tumbleweed
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `rpmx --output json ...`
+        2. Observe ...
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics & redacted logs
+      description: Pre-filled by `rpmx diagnostics`, or drag-and-drop your exported `report.md`.
+      render: text

@@ -1,0 +1,27 @@
+name: Feature Request
+description: Propose a new capability, source provider improvement, or UX workflow.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: rpmx_version
+    attributes:
+      label: rpmX version
+      placeholder: e.g. 0.1.0
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution & variant
+      placeholder: e.g. Fedora Workstation / Silverblue / openSUSE Tumbleweed / Leap
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or pain point does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Share CLI flags, GUI behavior, or distro expectations.
