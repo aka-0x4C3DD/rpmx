@@ -1,0 +1,15 @@
+[package]
+name = "rpmx-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Relm4 / GTK4 GUI for rpmX (spawns the rpmx CLI)"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+rpmx-core = { path = "../rpmx-core" }

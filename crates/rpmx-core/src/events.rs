@@ -1,0 +1,219 @@
+//! `v1` NDJSON event schema and process exit codes shared between `rpmx` and `rpmx-gui`.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Frozen schema version tag emitted on every `v1` NDJSON line.
+pub const SCHEMA_VERSION: &str = "v1";
+
+/// Documented exit codes for `rpmx` (see `docs/events.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum ExitCode {
+    /// Command completed successfully.
+    Ok = 0,
+    /// Unclassified runtime error.
+    GeneralError = 1,
+    /// Invalid CLI arguments or flags.
+    CliUsage = 2,
+    /// Planning succeeded; awaiting `--yes` confirmation.
+    ConfirmRequired = 10,
+    /// Host OS is not a supported Fedora/openSUSE variant.
+    UnsupportedDistro = 11,
+    /// `pkexec`/polkit authentication failed or was cancelled.
+    ElevationFailed = 12,
+    /// Underlying package manager failed.
+    BackendError = 13,
+    /// Interrupted by `SIGINT`/`SIGTERM`.
+    Cancelled = 14,
+    /// Requested package or source was not found.
+    NotFound = 15,
+}
+
+impl ExitCode {
+    /// Returns the numeric process exit code.
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        self as i32
+    }
+}
+
+/// A single package change proposed in a `confirm-required` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedChange {
+    /// Action to perform (e.g. `"install"`, `"remove"`, `"upgrade"`).
+    pub action: String,
+    /// Package identifier.
+    pub name: String,
+    /// Target or current version, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Resolved source identifier (e.g. `"native"`, `"flatpak"`).
+    pub source: String,
+}
+
+/// Top-level `v1` NDJSON event envelope serialized one object per line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventEnvelope {
+    /// Event schema version (`"v1"`).
+    pub event: String,
+    /// UTC RFC 3339 timestamp.
+    pub ts: String,
+    /// Discriminated event payload (`"type"` + fields).
+    #[serde(flatten)]
+    pub payload: Event,
+}
+
+impl EventEnvelope {
+    /// Wraps an [`Event`] in a `"v1"` envelope stamped with the current UTC time.
+    #[must_use]
+    pub fn now(payload: Event) -> Self {
+        Self {
+            event: SCHEMA_VERSION.to_owned(),
+            ts: utc_rfc3339_now(),
+            payload,
+        }
+    }
+
+    /// Serializes this event to a single-line JSON string (without trailing newline).
+    ///
+    /// # Errors
+    /// Returns an error if serialization fails.
+    pub fn to_json_line(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+}
+
+/// Event variants carried inside [`EventEnvelope`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum Event {
+    /// Emitted once at the beginning of a command invocation.
+    Start {
+        command: String,
+        dry_run: bool,
+        elevated: bool,
+    },
+    /// Streamed result item for query/listing commands.
+    Item { kind: String, data: Value },
+    /// Progress update during long-running operations.
+    Progress {
+        stage: String,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        percent: Option<f32>,
+    },
+    /// Two-phase confirmation request emitted when `--yes` was omitted.
+    ConfirmRequired {
+        action: String,
+        source: String,
+        requires_elevation: bool,
+        reboot_required: bool,
+        summary: String,
+        changes: Vec<PlannedChange>,
+    },
+    /// Non-fatal diagnostic warning.
+    Warning { code: String, message: String },
+    /// Operation-aborting error.
+    Error {
+        code: String,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
+    /// Final event emitted before process exit.
+    Done {
+        ok: bool,
+        exit_code: i32,
+        staged: bool,
+        reboot_required: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+}
+
+fn utc_rfc3339_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format_unix_secs_rfc3339(secs)
+}
+
+fn format_unix_secs_rfc3339(secs: u64) -> String {
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil-from-days conversion (proleptic Gregorian).
+    let z = i64::try_from(days).unwrap_or(0) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year_base = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year_base + 1 } else { year_base };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_unix_epoch_and_known_date() {
+        assert_eq!(format_unix_secs_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_unix_secs_rfc3339(1_795_931_700),
+            "2026-11-29T05:55:00Z"
+        );
+    }
+
+    #[test]
+    fn serializes_confirm_required_with_v1_envelope() {
+        let env = EventEnvelope::now(Event::ConfirmRequired {
+            action: "install".to_owned(),
+            source: "native".to_owned(),
+            requires_elevation: true,
+            reboot_required: false,
+            summary: "Install 1 package".to_owned(),
+            changes: vec![PlannedChange {
+                action: "install".to_owned(),
+                name: "ripgrep".to_owned(),
+                version: Some("14.1.1".to_owned()),
+                source: "native".to_owned(),
+            }],
+        });
+
+        let json = env.to_json_line().expect("serialize");
+        let parsed: Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(parsed["event"], "v1");
+        assert_eq!(parsed["type"], "confirm-required");
+        assert_eq!(parsed["requires_elevation"], true);
+        assert_eq!(parsed["changes"][0]["name"], "ripgrep");
+    }
+
+    #[test]
+    fn deserializes_ignoring_unknown_fields() {
+        let raw = r#"{"event":"v1","ts":"2026-11-29T00:00:00Z","type":"done","ok":true,"exit_code":0,"staged":true,"reboot_required":true,"future_field":"ignored"}"#;
+        let env: EventEnvelope = serde_json::from_str(raw).expect("round-trip");
+        assert_eq!(env.event, "v1");
+        assert!(matches!(
+            env.payload,
+            Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: true,
+                reboot_required: true,
+                summary: None
+            }
+        ));
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "rpmx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Universal package management CLI for Fedora and openSUSE"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+rpmx-core = { path = "../rpmx-core" }
+serde_json.workspace = true
