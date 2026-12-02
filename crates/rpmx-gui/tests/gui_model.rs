@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
+use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rpmx_core::adapter::{MutatingOp, PackageSummary};
@@ -26,7 +27,7 @@ use rpmx_gui::model::{
 };
 use rpmx_gui::systemd::{
     FlatpakHostProbe, TimerOperation, TimerProbe, TimerStatus, TimerTarget,
-    apply_native_timer_op_with, resolve_timer_target_with,
+    apply_native_timer_op_with, detect_timer_probe, resolve_timer_target_with,
 };
 use serde_json::json;
 
@@ -938,4 +939,241 @@ printf '<svg xmlns="http://www.w3.org/2000/svg"></svg>' > "$out"
     .expect("mock https icon cached");
     assert!(fetched.is_file());
     let _ = fs::remove_dir_all(&dir);
+}
+
+struct RealTimerCleanup {
+    svc: PathBuf,
+    tmr: PathBuf,
+    flatpak: bool,
+}
+
+impl Drop for RealTimerCleanup {
+    fn drop(&mut self) {
+        if self.flatpak {
+            let _ = rpmx_gui::systemd::apply_timer_operation(TimerOperation::Remove);
+            return;
+        }
+        let _ = rpmx_gui::systemd::run_systemctl_user(&[
+            "--user".to_owned(),
+            "disable".to_owned(),
+            "--now".to_owned(),
+            "rpmx-update-check.timer".to_owned(),
+        ]);
+        let _ = fs::remove_file(&self.svc);
+        let _ = fs::remove_file(&self.tmr);
+        let _ = rpmx_gui::systemd::run_systemctl_user(&[
+            "--user".to_owned(),
+            "daemon-reload".to_owned(),
+        ]);
+    }
+}
+
+fn verify_real_native_systemd_lifecycle() {
+    let cfg_dir = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .expect("HOME or XDG_CONFIG_HOME for systemd --user");
+    let unit_dir = cfg_dir.join("systemd/user");
+    let svc = unit_dir.join("rpmx-update-check.service");
+    let tmr = unit_dir.join("rpmx-update-check.timer");
+    assert!(
+        !svc.exists() && !tmr.exists(),
+        "refusing to overwrite pre-existing user timer units in {}",
+        unit_dir.display()
+    );
+    let _cleanup = RealTimerCleanup {
+        svc: svc.clone(),
+        tmr: tmr.clone(),
+        flatpak: false,
+    };
+    let target = TimerTarget::Native {
+        exec_start: "/bin/true --check-updates".to_owned(),
+        unit_dir,
+    };
+
+    verify_native_install_and_update(&target, &tmr);
+    verify_native_dbus_failure_disable_and_remove(&target, &svc, &tmr);
+}
+
+fn verify_native_install_and_update(target: &TimerTarget, tmr: &Path) {
+    let installed = apply_native_timer_op_with(
+        TimerOperation::Install {
+            interval_minutes: 30,
+        },
+        target,
+        rpmx_gui::systemd::run_systemctl_user,
+    )
+    .expect("real systemd timer install + daemon-reload + enable --now");
+    assert_eq!(installed, TimerStatus::Enabled);
+    assert_eq!(
+        rpmx_gui::systemd::run_systemctl_user(&[
+            "--user".to_owned(),
+            "is-enabled".to_owned(),
+            "rpmx-update-check.timer".to_owned(),
+        ])
+        .expect("is-enabled")
+        .trim(),
+        "enabled"
+    );
+    assert_eq!(
+        rpmx_gui::systemd::run_systemctl_user(&[
+            "--user".to_owned(),
+            "is-active".to_owned(),
+            "rpmx-update-check.timer".to_owned(),
+        ])
+        .expect("is-active")
+        .trim(),
+        "active"
+    );
+    let timers_out = rpmx_gui::systemd::run_systemctl_user(&[
+        "--user".to_owned(),
+        "list-timers".to_owned(),
+        "--all".to_owned(),
+        "--no-pager".to_owned(),
+    ])
+    .expect("list-timers");
+    assert!(
+        timers_out.contains("rpmx-update-check.timer"),
+        "expected rpmx-update-check.timer in real list-timers: {timers_out}"
+    );
+
+    apply_native_timer_op_with(
+        TimerOperation::Install {
+            interval_minutes: 45,
+        },
+        target,
+        rpmx_gui::systemd::run_systemctl_user,
+    )
+    .expect("update interval");
+    assert!(
+        fs::read_to_string(tmr)
+            .expect("read timer")
+            .contains("OnUnitActiveSec=45m")
+    );
+}
+
+fn verify_native_dbus_failure_disable_and_remove(target: &TimerTarget, svc: &Path, tmr: &Path) {
+    use std::process::Command;
+
+    let broken_err = apply_native_timer_op_with(
+        TimerOperation::Install {
+            interval_minutes: 20,
+        },
+        target,
+        |args| {
+            let out = Command::new("systemctl")
+                .env(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "unix:path=/nonexistent/rpmx-bus",
+                )
+                .env("XDG_RUNTIME_DIR", "/nonexistent/rpmx-runtime")
+                .args(args)
+                .output()
+                .map_err(|e| format!("spawn systemctl: {e}"))?;
+            assert!(
+                !out.status.success(),
+                "broken user session runtime/bus must fail real systemctl"
+            );
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(format!("`systemctl {}` failed: {err}", args.join(" ")))
+        },
+    )
+    .expect_err("broken user bus failure must propagate");
+    assert!(
+        broken_err.contains("Failed")
+            || broken_err.contains("bus")
+            || broken_err.contains("connect"),
+        "unexpected real systemctl error: {broken_err}"
+    );
+    assert!(
+        fs::read_to_string(tmr)
+            .expect("timer rolled back")
+            .contains("OnUnitActiveSec=45m"),
+        "failed reload must roll back to prior 45m timer unit"
+    );
+
+    let disabled = apply_native_timer_op_with(
+        TimerOperation::Disable,
+        target,
+        rpmx_gui::systemd::run_systemctl_user,
+    )
+    .expect("real disable");
+    assert_eq!(disabled, TimerStatus::Disabled);
+    let dis_out = Command::new("systemctl")
+        .args(["--user", "is-enabled", "rpmx-update-check.timer"])
+        .output()
+        .expect("is-enabled disabled");
+    assert_eq!(String::from_utf8_lossy(&dis_out.stdout).trim(), "disabled");
+
+    let removed = apply_native_timer_op_with(
+        TimerOperation::Remove,
+        target,
+        rpmx_gui::systemd::run_systemctl_user,
+    )
+    .expect("real remove + daemon-reload");
+    assert_eq!(removed, TimerStatus::NotInstalled);
+    assert!(!svc.exists() && !tmr.exists());
+    let rm_out = Command::new("systemctl")
+        .args(["--user", "is-enabled", "rpmx-update-check.timer"])
+        .output()
+        .expect("is-enabled after remove");
+    assert!(!rm_out.status.success());
+}
+
+fn verify_real_flatpak_host_systemd_lifecycle() {
+    use rpmx_gui::systemd::{apply_timer_operation, query_timer_status};
+
+    let probe = detect_timer_probe();
+    assert!(
+        probe.flatpak_host.is_some(),
+        "expected /.flatpak-info host probe"
+    );
+    let target = resolve_timer_target_with(probe).expect("resolve FlatpakHost target");
+    assert!(matches!(target, TimerTarget::FlatpakHost { .. }));
+    assert_eq!(
+        query_timer_status(),
+        TimerStatus::NotInstalled,
+        "refusing to overwrite pre-existing host timer from Flatpak"
+    );
+
+    let _cleanup = RealTimerCleanup {
+        svc: PathBuf::new(),
+        tmr: PathBuf::new(),
+        flatpak: true,
+    };
+
+    assert_eq!(
+        apply_timer_operation(TimerOperation::Install {
+            interval_minutes: 30,
+        })
+        .expect("FlatpakHost timer install"),
+        TimerStatus::Enabled
+    );
+    assert_eq!(query_timer_status(), TimerStatus::Enabled);
+    assert_eq!(
+        apply_timer_operation(TimerOperation::Disable).expect("FlatpakHost timer disable"),
+        TimerStatus::Disabled
+    );
+    assert_eq!(query_timer_status(), TimerStatus::Disabled);
+    assert_eq!(
+        apply_timer_operation(TimerOperation::Remove).expect("FlatpakHost timer remove"),
+        TimerStatus::NotInstalled
+    );
+    assert_eq!(query_timer_status(), TimerStatus::NotInstalled);
+}
+
+#[test]
+fn real_systemd_user_timer_and_dbus_integration() {
+    if env::var_os("RPMX_REAL_FLATPAK_SYSTEMD_TEST").is_some() {
+        verify_real_flatpak_host_systemd_lifecycle();
+        return;
+    }
+    if env::var_os("RPMX_REAL_SYSTEMD_TEST").is_none() {
+        eprintln!(
+            "skipping real systemd --user timer lifecycle check (set RPMX_REAL_SYSTEMD_TEST=1 on a live systemd user session)"
+        );
+        return;
+    }
+    verify_real_native_systemd_lifecycle();
 }

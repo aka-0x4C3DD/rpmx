@@ -462,21 +462,31 @@ pub fn fetch_https_icon_with_program(
     }
     let tmp = cache_dir.join(format!(".tmp-{}", cached_icon_filename(url)));
     // shortcut: uses curl rather than adding a pure-Rust HTTP/TLS crate tree; replace if offline sandboxing ever strips curl.
-    let output = Command::new(curl_program)
-        .args([
-            "-fsSL",
-            "--max-time",
-            "8",
-            "--max-filesize",
-            MAX_ICON_BYTES,
-            "--proto",
-            "=https",
-            "--output",
-        ])
-        .arg(&tmp)
-        .arg(url)
-        .output()
-        .ok()?;
+    let mut attempts = 0_u8;
+    let output = loop {
+        match Command::new(curl_program)
+            .args([
+                "-fsSL",
+                "--max-time",
+                "8",
+                "--max-filesize",
+                MAX_ICON_BYTES,
+                "--proto",
+                "=https",
+                "--output",
+            ])
+            .arg(&tmp)
+            .arg(url)
+            .output()
+        {
+            Ok(out) => break out,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 3 => {
+                attempts += 1;
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    };
     if !output.status.success() || !tmp.is_file() {
         let _ = fs::remove_file(&tmp);
         return None;

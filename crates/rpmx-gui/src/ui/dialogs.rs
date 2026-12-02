@@ -653,12 +653,14 @@ fn build_updates_page(
     )
 }
 
-fn apply_timer_ui_status(
+/// Updates the Preferences `systemd --user` timer row subtitle and button availability.
+pub fn apply_timer_ui_status(
     row: &adw::ActionRow,
     install_btn: &gtk::Button,
     disable_btn: &gtk::Button,
     remove_btn: &gtk::Button,
     res: &Result<TimerStatus, String>,
+    fallback_status: Option<&TimerStatus>,
 ) {
     match res {
         Ok(TimerStatus::Enabled) => {
@@ -682,16 +684,36 @@ fn apply_timer_ui_status(
             disable_btn.set_sensitive(false);
             remove_btn.set_sensitive(false);
         }
-        Ok(TimerStatus::Unsupported(reason)) | Err(reason) => {
+        Ok(TimerStatus::Unsupported(reason)) => {
             row.set_subtitle(reason);
             install_btn.set_sensitive(false);
             disable_btn.set_sensitive(false);
             remove_btn.set_sensitive(false);
         }
+        Err(reason) => {
+            if let Some(live) = fallback_status {
+                apply_timer_ui_status(
+                    row,
+                    install_btn,
+                    disable_btn,
+                    remove_btn,
+                    &Ok(live.clone()),
+                    None,
+                );
+            } else {
+                install_btn.set_sensitive(true);
+                disable_btn.set_sensitive(false);
+                remove_btn.set_sensitive(false);
+            }
+            // Keep explicit systemctl stderr error visible after syncing controls.
+            row.set_subtitle(reason);
+        }
     }
 }
 
-fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
+/// Builds the Preferences timer control row (exposed for GTK widget verification).
+#[must_use]
+pub fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
     let systemd_row = adw::ActionRow::builder()
         .title("Background Update Check Timer (systemd --user)")
         .subtitle("Checking timer availability…")
@@ -718,13 +740,15 @@ fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
         let ib = install_btn.clone();
         let db = disable_btn.clone();
         let rb = remove_btn.clone();
-        move |res: Result<TimerStatus, String>| apply_timer_ui_status(&row_ref, &ib, &db, &rb, &res)
+        move |res: Result<TimerStatus, String>, fallback: Option<TimerStatus>| {
+            apply_timer_ui_status(&row_ref, &ib, &db, &rb, &res, fallback.as_ref());
+        }
     };
 
     let sync_init = sync_timer_ui.clone();
     glib::MainContext::default().spawn_local(async move {
         if let Ok(st) = gio::spawn_blocking(query_timer_status).await {
-            sync_init(Ok(st));
+            sync_init(Ok(st), None);
         }
     });
 
@@ -907,7 +931,7 @@ fn wire_timer_action<F>(
     is_install: bool,
     is_remove: bool,
 ) where
-    F: Fn(Result<TimerStatus, String>) + Clone + 'static,
+    F: Fn(Result<TimerStatus, String>, Option<TimerStatus>) + Clone + 'static,
 {
     let int_ref = interval.clone();
     let row_ref = row.clone();
@@ -932,12 +956,18 @@ fn wire_timer_action<F>(
         };
         let sync = sync_cb.clone();
         glib::MainContext::default().spawn_local(async move {
-            let outcome = gio::spawn_blocking(move || apply_timer_operation(op)).await;
+            let outcome = gio::spawn_blocking(move || {
+                let res = apply_timer_operation(op);
+                let fallback = res.is_err().then(query_timer_status);
+                (res, fallback)
+            })
+            .await;
             match outcome {
-                Ok(res) => sync(res),
-                Err(_) => sync(Err(
-                    "Background worker panicked while updating timer.".to_owned()
-                )),
+                Ok((res, fallback)) => sync(res, fallback),
+                Err(_) => sync(
+                    Err("Background worker panicked while updating timer.".to_owned()),
+                    None,
+                ),
             }
         });
     });

@@ -628,10 +628,71 @@ fn run_widget_checks() {
     flush_events(8);
     dialogs::present_feedback_dialog(&win, &cfg_snap);
     flush_events(8);
+    verify_timer_row_error_propagation();
 
     win.close();
     controller.detach_runtime();
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn verify_timer_row_error_propagation() {
+    use std::process::Command;
+
+    let interval = adw::SpinRow::with_range(15.0, 1440.0, 15.0);
+    interval.set_value(60.0);
+    let row = dialogs::build_timer_row(&interval);
+    let install_btn =
+        find_button_by_label(row.upcast_ref(), "Enable Timer").expect("Enable Timer btn");
+    let disable_btn = find_button_by_label(row.upcast_ref(), "Disable").expect("Disable btn");
+    let remove_btn = find_button_by_label(row.upcast_ref(), "Remove").expect("Remove btn");
+
+    let err = match Command::new("systemctl")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/rpmx-bus",
+        )
+        .env("XDG_RUNTIME_DIR", "/nonexistent/rpmx-runtime")
+        .args(["--user", "daemon-reload"])
+        .output()
+    {
+        Ok(out) => {
+            assert!(!out.status.success());
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            format!("`systemctl --user daemon-reload` failed: {stderr}")
+        }
+        Err(_) => "`systemctl --user daemon-reload` failed: systemctl unavailable".to_owned(),
+    };
+
+    dialogs::apply_timer_ui_status(
+        &row,
+        &install_btn,
+        &disable_btn,
+        &remove_btn,
+        &Err(err),
+        Some(&rpmx_gui::systemd::TimerStatus::NotInstalled),
+    );
+    let sub = row.subtitle().expect("timer subtitle after error");
+    assert!(
+        sub.contains("systemctl --user daemon-reload") && !sub.ends_with("failed: "),
+        "expected real systemctl error in Preferences row subtitle: {sub}"
+    );
+    assert!(
+        install_btn.is_sensitive(),
+        "recoverable timer error must keep Enable Timer button interactive for retry"
+    );
+
+    dialogs::apply_timer_ui_status(
+        &row,
+        &install_btn,
+        &disable_btn,
+        &remove_btn,
+        &Ok(rpmx_gui::systemd::TimerStatus::Unsupported(
+            "Unsupported environment".to_owned(),
+        )),
+        None,
+    );
+    assert_eq!(row.subtitle().as_deref(), Some("Unsupported environment"));
+    assert!(!install_btn.is_sensitive());
 }
 
 fn main() {

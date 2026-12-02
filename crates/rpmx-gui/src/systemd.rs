@@ -246,7 +246,7 @@ fn query_timer_status_for(target: &TimerTarget) -> TimerStatus {
         TimerTarget::FlatpakHost { host_unit_dir, .. } => {
             let arg = host_unit_dir.join(TIMER_UNIT_NAME);
             let s = arg.to_string_lossy().into_owned();
-            spawn_host_stdout(&["test", "-f", &s]).is_some()
+            run_host_command(&["test", "-f", &s]).is_ok()
         }
     };
     if !unit_exists {
@@ -274,9 +274,7 @@ fn query_timer_status_for(target: &TimerTarget) -> TimerStatus {
 pub fn apply_timer_operation(op: TimerOperation) -> Result<TimerStatus, String> {
     let target = resolve_timer_target_with(detect_timer_probe())?;
     match &target {
-        TimerTarget::Native { .. } => {
-            apply_native_timer_op_with(op, &target, run_systemctl_local_raw)
-        }
+        TimerTarget::Native { .. } => apply_native_timer_op_with(op, &target, run_systemctl_user),
         TimerTarget::FlatpakHost {
             exec_start,
             host_unit_dir,
@@ -484,10 +482,14 @@ fn restore_file_state(path: &Path, prev: Option<&[u8]>) {
 fn run_systemctl_local(sub_args: &[&str]) -> Result<String, String> {
     let mut args = vec!["--user".to_owned()];
     args.extend(sub_args.iter().map(|s| (*s).to_owned()));
-    run_systemctl_local_raw(&args)
+    run_systemctl_user(&args)
 }
 
-fn run_systemctl_local_raw(args: &[String]) -> Result<String, String> {
+/// Runs the real `systemctl` binary with explicit arguments (including `--user`).
+///
+/// # Errors
+/// Returns an explicit error string including exit status or captured `stderr`.
+pub fn run_systemctl_user(args: &[String]) -> Result<String, String> {
     let output = Command::new("systemctl")
         .args(args)
         .output()
