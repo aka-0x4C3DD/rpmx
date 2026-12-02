@@ -1,0 +1,6 @@
+[Unit]
+Description=rpmX Background Update Check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/rpmx-gui --check-updates

@@ -1,0 +1,10 @@
+[Unit]
+Description=rpmX Periodic Update Check Timer
+
+[Timer]
+OnStartupSec=2m
+OnUnitActiveSec=360m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

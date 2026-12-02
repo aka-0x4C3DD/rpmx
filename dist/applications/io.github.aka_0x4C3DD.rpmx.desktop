@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=rpmX
+GenericName=Software Manager
+Comment=Manage Fedora & openSUSE packages, Flatpaks, AppImages, and verified tarballs
+Exec=rpmx-gui %U
+Icon=io.github.aka_0x4C3DD.rpmx
+Terminal=false
+Categories=System;PackageManager;GTK;
+MimeType=application/x-rpm;application/vnd.flatpak;application/vnd.flatpak.ref;
+StartupNotify=true

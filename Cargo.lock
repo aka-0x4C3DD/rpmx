@@ -993,6 +993,7 @@ dependencies = [
  "clap",
  "relm4",
  "rpmx-core",
+ "serde_json",
 ]
 
 [[package]]

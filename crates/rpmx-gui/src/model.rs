@@ -1,0 +1,1083 @@
+//! Headless GUI view-model, backpressure ring buffers, confirmation/preferences state, and timers.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+use rpmx_core::adapter::{HistoryRecord, MutatingOp, PackageSummary, RepoSource};
+use rpmx_core::config::{RpmxConfig, ScopeSetting};
+use rpmx_core::diagnostics::{
+    DEFAULT_REPO_URL, DiagnosticLogger, DiagnosticReport, IssueTemplate, build_github_issue_url,
+    collect_diagnostics, export_report,
+};
+use rpmx_core::distro::DistroInfo;
+use rpmx_core::events::unix_now_secs;
+use rpmx_core::scheduler::{
+    ConfirmOverrides, ConfirmPlan, PlanDelta, ResourceLock, SchedulerEvent, SchedulerSnapshot,
+    ScopeChoice, TaskId, TaskState,
+};
+
+use crate::bridge::{CliBridge, infer_locks_for_action};
+use crate::catalog::AppStreamCatalog;
+
+/// Upper bound of retained live log lines rendered inside the Activity view.
+pub const MAX_ACTIVITY_LOG_LINES: usize = 500;
+
+/// Page size for virtualized/paginated package rendering (`10k`-item search responsiveness).
+pub const BROWSE_PAGE_SIZE: usize = 100;
+
+/// Bound on concurrent optional HTTP icon downloads when enabled.
+pub const MAX_CONCURRENT_ICON_DOWNLOADS: usize = 4;
+
+/// Top-level navigation pages shown in `adw::NavigationSplitView`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewTab {
+    Dashboard,
+    Browse,
+    Installed,
+    Updates,
+    Sources,
+    Activity,
+}
+
+/// Breakpoint layout width tier (`Compact` fits phone/narrow panes `< 720px`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutMode {
+    Compact,
+    Desktop,
+}
+
+impl LayoutMode {
+    /// Classifies window pixel width into phone/narrow (`Compact`) vs wide (`Desktop`).
+    #[must_use]
+    pub const fn for_width(width_px: i32) -> Self {
+        if width_px < 720 {
+            Self::Compact
+        } else {
+            Self::Desktop
+        }
+    }
+}
+
+/// Status banner rendered explicitly without masking other working UI views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiBanner {
+    None,
+    Offline,
+    MissingHostCli,
+    RebootRequired {
+        summary: String,
+    },
+    PermissionDenied {
+        message: String,
+    },
+    Error {
+        code: String,
+        message: String,
+        hint: Option<String>,
+    },
+    Success {
+        message: String,
+    },
+}
+
+/// Per-control availability derived from live scheduler locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionAvailability {
+    Available,
+    Busy(&'static str),
+}
+
+/// Checks whether candidate resource locks overlap any active task lock in `snapshot`.
+#[must_use]
+pub fn action_availability_for_locks(
+    snapshot: &SchedulerSnapshot,
+    candidate: &[ResourceLock],
+) -> ActionAvailability {
+    if !snapshot.conflicts_with(candidate) {
+        return ActionAvailability::Available;
+    }
+    if candidate.contains(&ResourceLock::NativeSystem) {
+        ActionAvailability::Busy("Waiting for active system transaction")
+    } else if candidate.contains(&ResourceLock::FlatpakUser) {
+        ActionAvailability::Busy("Waiting for active Flatpak user task")
+    } else {
+        ActionAvailability::Busy("Waiting for active operation on this target")
+    }
+}
+
+/// Supported drop/file-open local package artifacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactKind {
+    LocalRpm,
+    AppImage,
+    Tarball,
+    FlatpakBundle,
+}
+
+/// Classifies a dragged/dropped local package artifact or rejects unsupported types.
+///
+/// # Errors
+/// Returns a clear user-facing validation message for unsupported or empty paths.
+pub fn classify_local_artifact(path: &str) -> Result<ArtifactKind, String> {
+    let clean = path.trim();
+    if clean.is_empty() {
+        return Err("Empty file path dropped.".to_owned());
+    }
+    let path = std::path::Path::new(clean);
+    let ext = path.extension();
+    if ext.is_some_and(|e| e.eq_ignore_ascii_case("rpm")) {
+        Ok(ArtifactKind::LocalRpm)
+    } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("appimage")) {
+        Ok(ArtifactKind::AppImage)
+    } else if ext
+        .is_some_and(|e| e.eq_ignore_ascii_case("flatpak") || e.eq_ignore_ascii_case("flatpakref"))
+    {
+        Ok(ArtifactKind::FlatpakBundle)
+    } else {
+        let lower = clean.to_ascii_lowercase();
+        if [
+            ".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tgz", ".txz", ".tzst", ".tbz2", ".tar",
+        ]
+        .iter()
+        .any(|tar_ext| lower.ends_with(tar_ext))
+        {
+            Ok(ArtifactKind::Tarball)
+        } else {
+            Err(format!(
+                "Unsupported file `{clean}` (expected `.rpm`, `.AppImage`, `.tar.*`, `.flatpak`, or `.flatpakref`)."
+            ))
+        }
+    }
+}
+
+/// Draft backing the non-blocking Confirmation sheet (`confirm-required` + `PlanDelta`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmationDraft {
+    pub task_id: TaskId,
+    pub plan: ConfirmPlan,
+    pub delta: Option<PlanDelta>,
+    pub allow_scope_choice: bool,
+    pub selected_scope: Option<ScopeChoice>,
+    pub requires_sha256: bool,
+    pub sha256_hex: String,
+}
+
+impl ConfirmationDraft {
+    /// Builds a confirmation state matching `config` scope/security policy.
+    #[must_use]
+    pub fn from_plan(
+        task_id: TaskId,
+        plan: ConfirmPlan,
+        delta: Option<PlanDelta>,
+        config: &RpmxConfig,
+    ) -> Self {
+        let src = plan.source.to_ascii_lowercase();
+        let allow_scope_choice = (src == "flatpak"
+            && config.flatpak_scope_setting == ScopeSetting::Ask)
+            || (src == "tarball" && config.tarball_scope_setting == ScopeSetting::Ask);
+        let selected_scope = if allow_scope_choice {
+            Some(if plan.requires_elevation {
+                ScopeChoice::System
+            } else {
+                ScopeChoice::User
+            })
+        } else {
+            None
+        };
+        let requires_sha256 =
+            src == "tarball" && plan.action == "install" && config.security.require_sha256;
+
+        Self {
+            task_id,
+            plan,
+            delta,
+            allow_scope_choice,
+            selected_scope,
+            requires_sha256,
+            sha256_hex: String::new(),
+        }
+    }
+
+    /// Validates scope and optional/required SHA256 before returning [`ConfirmOverrides`].
+    ///
+    /// # Errors
+    /// Returns a field validation error suitable for inline display next to the control.
+    pub fn validate_before_confirm(&self) -> Result<ConfirmOverrides, String> {
+        let sha_clean = self.sha256_hex.trim();
+        let sha256 = if sha_clean.is_empty() {
+            if self.requires_sha256 {
+                return Err(
+                    "SHA256 verification is required for tarball installs by security policy."
+                        .to_owned(),
+                );
+            }
+            None
+        } else if sha_clean.len() == 64 && sha_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(sha_clean.to_ascii_lowercase())
+        } else {
+            return Err("SHA256 checksum must be exactly 64 hexadecimal characters.".to_owned());
+        };
+
+        let mut locks = None;
+        let mut requires_elevation = None;
+        if let Some(scope) = self.selected_scope {
+            let scope_setting = match scope {
+                ScopeChoice::User => ScopeSetting::User,
+                ScopeChoice::System => ScopeSetting::System,
+            };
+            let target = self.plan.changes.first().map_or("", |c| c.name.as_str());
+            locks = Some(infer_locks_for_action(
+                &self.plan.source,
+                scope_setting,
+                scope_setting,
+                target,
+            ));
+            requires_elevation = Some(scope == ScopeChoice::System);
+        }
+
+        Ok(ConfirmOverrides {
+            scope: self.selected_scope,
+            sha256,
+            locks,
+            requires_elevation,
+        })
+    }
+}
+
+/// Guided two-step third-party repo trust flow (enable repo -> install package).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwoStepRepoTrust {
+    pub repo_source: String,
+    pub repo_id: String,
+    pub package_target: String,
+}
+
+impl TwoStepRepoTrust {
+    /// Plans a guided two-step flow if installing from a third-party repo and trust prompts are enabled.
+    #[must_use]
+    pub fn plan_if_needed(
+        source: &str,
+        repo_id: &str,
+        package_target: &str,
+        config: &RpmxConfig,
+    ) -> Option<Self> {
+        if !config.security.confirm_third_party_repos {
+            return None;
+        }
+        let lower = source.to_ascii_lowercase();
+        if !matches!(lower.as_str(), "copr" | "obs") || repo_id.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            repo_source: lower,
+            repo_id: repo_id.trim().to_owned(),
+            package_target: package_target.trim().to_owned(),
+        })
+    }
+
+    /// Step 1: enable the repository explicitly before package installation.
+    #[must_use]
+    pub fn op_step_1(&self) -> MutatingOp {
+        MutatingOp::SourceAdd {
+            name: self.repo_id.clone(),
+            uri: None,
+        }
+    }
+
+    /// Step 2: install the selected package from that repository.
+    #[must_use]
+    pub fn op_step_2(&self) -> MutatingOp {
+        MutatingOp::Install {
+            target: self.package_target.clone(),
+        }
+    }
+}
+
+/// Preferences dialog top-level pages (`Sources`, `Updates & Behavior`, `Advanced`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreferencesPageId {
+    Sources,
+    UpdatesAndBehavior,
+    Advanced,
+}
+
+/// Searchable metadata descriptor for every setting in `RpmxConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreferenceDescriptor {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub page: PreferencesPageId,
+}
+
+/// All documented preferences across the 3 searchable dialog pages.
+pub const PREFERENCE_DESCRIPTORS: &[PreferenceDescriptor] = &[
+    PreferenceDescriptor {
+        key: "sources.enabled",
+        title: "Enabled Sources",
+        subtitle: "Toggle native, Flatpak, COPR, OBS, AppImage, and tarball backends",
+        page: PreferencesPageId::Sources,
+    },
+    PreferenceDescriptor {
+        key: "sources.priority",
+        title: "Source Priority Order",
+        subtitle: "Resolution precedence when installing or searching without --from",
+        page: PreferencesPageId::Sources,
+    },
+    PreferenceDescriptor {
+        key: "flatpak.scope",
+        title: "Flatpak Scope",
+        subtitle: "Default scope: user, system, or ask on each install",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "tarball.scope",
+        title: "Tarball Scope",
+        subtitle: "Install prebuilt tarballs to ~/.local (user), /usr/local (system), or ask",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "updates.check_interval",
+        title: "Update Check Interval",
+        subtitle: "Polling cadence in minutes (0 disables background checks)",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "updates.notifications",
+        title: "Update Notifications",
+        subtitle: "Desktop notification when updates are found",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "updates.ask_for_reboot",
+        title: "Prompt for Reboot",
+        subtitle: "Highlight reboot banner after atomic staged updates",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "updates.ignored",
+        title: "Ignored Packages",
+        subtitle: "Comma-separated package names omitted from update lists",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "appimage.desktop_entry",
+        title: "AppImage Desktop Entries",
+        subtitle: "Create .desktop shortcuts in ~/.local/share/applications",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "appimage.auto_update",
+        title: "AppImage Auto-Update",
+        subtitle: "Use AppImageUpdate delta updates when available",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "offline",
+        title: "Offline Mode",
+        subtitle: "Query local metadata caches only without touching network mirrors",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
+        key: "downloads.parallel",
+        title: "Parallel Downloads",
+        subtitle: "Concurrent downloads on Fedora dnf/dnf5 and provider searches (1-20)",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
+        key: "downloads.accelerator",
+        title: "Download Accelerator",
+        subtitle: "Optional tarball downloader backend (auto, curl, aria2c)",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
+        key: "downloads.icons",
+        title: "Download Remote Icons",
+        subtitle: "Allow bounded HTTPS AppStream icon fetching when local icons are absent",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
+        key: "security.require_sha256",
+        title: "Require Tarball SHA256",
+        subtitle: "Block prebuilt tarball installations unless a valid 64-hex checksum is given",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
+        key: "security.confirm_third_party_repos",
+        title: "Confirm Third-Party Repos",
+        subtitle: "Require two-step confirmation before adding COPR or OBS repositories",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
+        key: "rollback.backup_on_overwrite",
+        title: "Backup on Overwrite",
+        subtitle: "Preserve previous tarball/AppImage files before overwrite/remove",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
+        key: "rollback.max_backups",
+        title: "Max Rollback Backups",
+        subtitle: "Retention count for local rollback backups",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
+        key: "cache.ttl_minutes",
+        title: "Metadata Cache TTL",
+        subtitle: "Minutes before startup updates cache triggers a background refresh",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
+        key: "logs.retention",
+        title: "Diagnostic Log Retention",
+        subtitle: "Maximum rotated redacted log files kept in XDG state storage",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
+        key: "logs.verbose",
+        title: "Verbose Diagnostics",
+        subtitle: "Emit backend invocation details into rotated diagnostic logs",
+        page: PreferencesPageId::Advanced,
+    },
+];
+
+/// Filters searchable preferences across all 3 pages by `query`.
+#[must_use]
+pub fn filter_preferences_entries(query: &str) -> Vec<&'static PreferenceDescriptor> {
+    let q = query.trim().to_ascii_lowercase();
+    PREFERENCE_DESCRIPTORS
+        .iter()
+        .filter(|d| {
+            q.is_empty()
+                || d.key.to_ascii_lowercase().contains(&q)
+                || d.title.to_ascii_lowercase().contains(&q)
+                || d.subtitle.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Resets one configuration page section to built-in defaults while keeping other sections intact.
+pub fn reset_preferences_page(cfg: &mut RpmxConfig, page: PreferencesPageId) {
+    let defaults = RpmxConfig::default();
+    match page {
+        PreferencesPageId::Sources => {
+            cfg.priority = defaults.priority;
+            cfg.enabled = defaults.enabled;
+        }
+        PreferencesPageId::UpdatesAndBehavior => {
+            cfg.flatpak_scope_setting = defaults.flatpak_scope_setting;
+            cfg.flatpak_scope = defaults.flatpak_scope;
+            cfg.tarball_scope_setting = defaults.tarball_scope_setting;
+            cfg.updates = defaults.updates;
+            cfg.appimage = defaults.appimage;
+        }
+        PreferencesPageId::Advanced => {
+            cfg.offline = defaults.offline;
+            cfg.downloads = defaults.downloads;
+            cfg.security = defaults.security;
+            cfg.rollback = defaults.rollback;
+            cfg.cache_ttl_minutes = defaults.cache_ttl_minutes;
+            cfg.logs = defaults.logs;
+        }
+    }
+}
+
+/// In-app support/feedback draft state with opt-in redacted diagnostics attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackDraft {
+    pub template: IssueTemplate,
+    pub attach_diagnostics: bool,
+}
+
+impl FeedbackDraft {
+    /// Initializes opt-in diagnostics default ON only for `BugReport` and OFF for feedback/features.
+    #[must_use]
+    pub const fn for_template(template: IssueTemplate) -> Self {
+        Self {
+            template,
+            attach_diagnostics: matches!(template, IssueTemplate::BugReport),
+        }
+    }
+
+    /// Collects redacted diagnostics (`None` when user opted out) and builds the GitHub URL.
+    #[must_use]
+    pub fn build_url_and_report(
+        &self,
+        config: &RpmxConfig,
+    ) -> (String, Option<DiagnosticReport>, PathBuf) {
+        let logger = DiagnosticLogger::from_env(config.logs.retention);
+        let log_dir = logger.dir().to_path_buf();
+        let report = if self.attach_diagnostics {
+            collect_diagnostics(config, &logger, 60)
+        } else {
+            DiagnosticReport {
+                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                distro: "omitted (user opted out)".to_owned(),
+                package_manager: "omitted".to_owned(),
+                upgrade_mode: "omitted".to_owned(),
+                is_immutable: false,
+                enabled_sources: Vec::new(),
+                priority: Vec::new(),
+                parallel_downloads: config.downloads.parallel,
+                download_accelerator: config.downloads.accelerator.as_str().to_owned(),
+                zypp_max_concurrent_connections: None,
+                log_dir: log_dir.to_string_lossy().into_owned(),
+                log_files: Vec::new(),
+                recent_logs: Vec::new(),
+                redacted_config: "(omitted)".to_owned(),
+            }
+        };
+        let url = build_github_issue_url(DEFAULT_REPO_URL, self.template, &report);
+        (url, self.attach_diagnostics.then_some(report), log_dir)
+    }
+
+    /// Exports a redacted Markdown bundle to `$XDG_CACHE_HOME/rpmx/rpmx-diagnostics.md` or `/tmp`.
+    ///
+    /// # Errors
+    /// Returns an error string if writing the report fails.
+    pub fn export_bundle(&self, config: &RpmxConfig) -> Result<PathBuf, String> {
+        let logger = DiagnosticLogger::from_env(config.logs.retention);
+        let report = collect_diagnostics(config, &logger, 120);
+        let dir = env::var("XDG_CACHE_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(
+                || env::temp_dir().join("rpmx"),
+                |xdg| PathBuf::from(xdg).join("rpmx"),
+            );
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed creating diagnostics folder {}: {e}", dir.display()))?;
+        let path = dir.join("rpmx-diagnostics.md");
+        export_report(&path, &report)?;
+        Ok(path)
+    }
+}
+
+/// Checks whether updates metadata cache should trigger a startup refresh (`ttl_minutes == 0` disables).
+#[must_use]
+pub const fn should_refresh_updates_cache(
+    last_checked_secs: Option<u64>,
+    now_secs: u64,
+    ttl_minutes: u32,
+) -> bool {
+    if ttl_minutes == 0 {
+        return false;
+    }
+    let Some(last) = last_checked_secs else {
+        return true;
+    };
+    now_secs.saturating_sub(last) >= (ttl_minutes as u64).saturating_mul(60)
+}
+
+/// Path to the unprivileged GUI updates-check timestamp marker.
+#[must_use]
+pub fn updates_cache_marker_path() -> PathBuf {
+    let base = env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(
+            || {
+                env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(env::temp_dir, |h| PathBuf::from(h).join(".cache"))
+            },
+            PathBuf::from,
+        );
+    base.join("rpmx").join("updates-check.json")
+}
+
+/// Reads the last updates-check Unix timestamp from cache, returning `None` if absent.
+#[must_use]
+pub fn read_updates_cache_timestamp() -> Option<u64> {
+    let content = fs::read_to_string(updates_cache_marker_path()).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&content).ok()?;
+    val["last_checked_secs"].as_u64()
+}
+
+/// Writes the current updates-check timestamp to cache cleanly.
+pub fn record_updates_cache_now() {
+    let path = updates_cache_marker_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = format!("{{\"last_checked_secs\":{}}}\n", unix_now_secs());
+    let _ = fs::write(path, payload);
+}
+
+/// Renders lightweight opt-in `systemd --user` unit and timer contents for `--check-updates`.
+#[must_use]
+pub fn render_systemd_user_units(interval_minutes: u32) -> (String, String) {
+    let mins = interval_minutes.max(15);
+    let service = "[Unit]\n\
+Description=rpmX Background Update Check\n\
+\n\
+[Service]\n\
+Type=oneshot\n\
+ExecStart=/usr/bin/rpmx-gui --check-updates\n"
+        .to_owned();
+
+    let timer = format!(
+        "[Unit]\n\
+Description=rpmX Periodic Update Check Timer\n\
+\n\
+[Timer]\n\
+OnStartupSec=2m\n\
+OnUnitActiveSec={mins}m\n\
+Persistent=true\n\
+\n\
+[Install]\n\
+WantedBy=timers.target\n"
+    );
+
+    (service, timer)
+}
+
+/// Pure-Rust view-model driving `rpmx-gui` screens and headless regression tests.
+pub struct GuiModel {
+    config: RpmxConfig,
+    bridge: CliBridge,
+    tab: ViewTab,
+    layout: LayoutMode,
+    loading: bool,
+    banner: UiBanner,
+    distro: Option<DistroInfo>,
+    catalog: AppStreamCatalog,
+    active_browse_task: Option<TaskId>,
+    active_installed_task: Option<TaskId>,
+    active_updates_task: Option<TaskId>,
+    active_sources_task: Option<TaskId>,
+    active_detect_task: Option<TaskId>,
+    browse_items: Vec<PackageSummary>,
+    browse_page: usize,
+    installed_items: Vec<PackageSummary>,
+    updates_items: Vec<PackageSummary>,
+    sources_items: Vec<RepoSource>,
+    history_items: Vec<HistoryRecord>,
+    latest_progress: HashMap<TaskId, (String, Option<f32>, bool)>,
+    activity_logs: VecDeque<String>,
+    pending_confirmation: Option<ConfirmationDraft>,
+    pending_two_step: Option<TwoStepRepoTrust>,
+}
+
+impl GuiModel {
+    /// Creates an initial view-model from loaded `config` and host `bridge`.
+    #[must_use]
+    pub fn new(config: RpmxConfig, bridge: CliBridge) -> Self {
+        let banner = if !bridge.is_ready() {
+            UiBanner::MissingHostCli
+        } else if config.offline {
+            UiBanner::Offline
+        } else {
+            UiBanner::None
+        };
+        Self {
+            config,
+            bridge,
+            tab: ViewTab::Dashboard,
+            layout: LayoutMode::Desktop,
+            loading: false,
+            banner,
+            distro: None,
+            catalog: AppStreamCatalog::default(),
+            active_browse_task: None,
+            active_installed_task: None,
+            active_updates_task: None,
+            active_sources_task: None,
+            active_detect_task: None,
+            browse_items: Vec::new(),
+            browse_page: 0,
+            installed_items: Vec::new(),
+            updates_items: Vec::new(),
+            sources_items: Vec::new(),
+            history_items: Vec::new(),
+            latest_progress: HashMap::new(),
+            activity_logs: VecDeque::with_capacity(MAX_ACTIVITY_LOG_LINES),
+            pending_confirmation: None,
+            pending_two_step: None,
+        }
+    }
+
+    /// Sets preloaded offline `AppStream` catalog metadata.
+    pub fn set_catalog(&mut self, catalog: AppStreamCatalog) {
+        self.catalog = catalog;
+    }
+
+    #[must_use]
+    pub const fn catalog(&self) -> &AppStreamCatalog {
+        &self.catalog
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &RpmxConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub const fn bridge(&self) -> &CliBridge {
+        &self.bridge
+    }
+
+    #[must_use]
+    pub const fn banner(&self) -> &UiBanner {
+        &self.banner
+    }
+
+    #[must_use]
+    pub const fn tab(&self) -> ViewTab {
+        self.tab
+    }
+
+    pub fn set_tab(&mut self, tab: ViewTab) {
+        self.tab = tab;
+    }
+
+    #[must_use]
+    pub const fn layout(&self) -> LayoutMode {
+        self.layout
+    }
+
+    pub fn set_width(&mut self, width_px: i32) {
+        self.layout = LayoutMode::for_width(width_px);
+    }
+
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn set_loading(&mut self, loading: bool) {
+        self.loading = loading;
+    }
+
+    pub fn apply_config(&mut self, config: RpmxConfig) {
+        self.config = config;
+        if !self.bridge.is_ready() {
+            self.banner = UiBanner::MissingHostCli;
+        } else if self.config.offline {
+            self.banner = UiBanner::Offline;
+        } else if matches!(self.banner, UiBanner::Offline) {
+            self.banner = UiBanner::None;
+        }
+    }
+
+    pub fn set_active_browse_task(&mut self, id: Option<TaskId>) {
+        self.active_browse_task = id;
+        if id.is_some() {
+            self.browse_items.clear();
+            self.browse_page = 0;
+        }
+    }
+
+    pub fn set_active_installed_task(&mut self, id: Option<TaskId>) {
+        self.active_installed_task = id;
+        if id.is_some() {
+            self.installed_items.clear();
+        }
+    }
+
+    pub fn set_active_updates_task(&mut self, id: Option<TaskId>) {
+        self.active_updates_task = id;
+        if id.is_some() {
+            self.updates_items.clear();
+        }
+    }
+
+    pub fn set_active_sources_task(&mut self, id: Option<TaskId>) {
+        self.active_sources_task = id;
+        if id.is_some() {
+            self.sources_items.clear();
+        }
+    }
+
+    pub fn set_active_detect_task(&mut self, id: Option<TaskId>) {
+        self.active_detect_task = id;
+    }
+
+    #[must_use]
+    pub const fn browse_total_items(&self) -> usize {
+        self.browse_items.len()
+    }
+
+    #[must_use]
+    pub fn browse_visible_page(&self) -> &[PackageSummary] {
+        let start = self.browse_page.saturating_mul(BROWSE_PAGE_SIZE);
+        if start >= self.browse_items.len() {
+            return &[];
+        }
+        let end = (start + BROWSE_PAGE_SIZE).min(self.browse_items.len());
+        &self.browse_items[start..end]
+    }
+
+    pub fn set_browse_page(&mut self, page: usize) {
+        let max_page = self.browse_items.len().saturating_sub(1) / BROWSE_PAGE_SIZE;
+        self.browse_page = page.min(max_page);
+    }
+
+    #[must_use]
+    pub fn installed_items(&self) -> &[PackageSummary] {
+        &self.installed_items
+    }
+
+    #[must_use]
+    pub fn updates_items(&self) -> &[PackageSummary] {
+        &self.updates_items
+    }
+
+    #[must_use]
+    pub fn sources_items(&self) -> &[RepoSource] {
+        &self.sources_items
+    }
+
+    #[must_use]
+    pub fn history_items(&self) -> &[HistoryRecord] {
+        &self.history_items
+    }
+
+    #[must_use]
+    pub const fn distro(&self) -> Option<&DistroInfo> {
+        self.distro.as_ref()
+    }
+
+    #[must_use]
+    pub const fn activity_logs(&self) -> &VecDeque<String> {
+        &self.activity_logs
+    }
+
+    #[must_use]
+    pub fn latest_progress_message(&self, task_id: TaskId) -> Option<&str> {
+        self.latest_progress
+            .get(&task_id)
+            .map(|(m, _, _)| m.as_str())
+    }
+
+    #[must_use]
+    pub const fn pending_confirmation(&self) -> Option<&ConfirmationDraft> {
+        self.pending_confirmation.as_ref()
+    }
+
+    pub fn take_pending_confirmation(&mut self) -> Option<ConfirmationDraft> {
+        self.pending_confirmation.take()
+    }
+
+    pub fn set_pending_two_step(&mut self, flow: Option<TwoStepRepoTrust>) {
+        self.pending_two_step = flow;
+    }
+
+    pub fn take_pending_two_step(&mut self) -> Option<TwoStepRepoTrust> {
+        self.pending_two_step.take()
+    }
+
+    fn push_log(&mut self, line: String) {
+        if self.activity_logs.len() >= MAX_ACTIVITY_LOG_LINES {
+            self.activity_logs.pop_front();
+        }
+        self.activity_logs.push_back(line);
+    }
+
+    /// Ingests a batch of [`SchedulerEvent`] values with bounded progress/log coalescing.
+    /// Terminal errors, confirmation plans, and `RebootRequired` states are never dropped.
+    pub fn ingest_events(&mut self, events: &[SchedulerEvent]) {
+        let mut seen_progress: HashSet<TaskId> = HashSet::new();
+        for ev in events.iter().rev() {
+            if let SchedulerEvent::Progress {
+                task_id,
+                message,
+                percent,
+                cancellable,
+                ..
+            } = ev
+                && seen_progress.insert(*task_id)
+            {
+                self.latest_progress.insert(
+                    *task_id,
+                    (message.clone(), *percent, cancellable.unwrap_or(true)),
+                );
+            }
+        }
+
+        for ev in events {
+            match ev {
+                SchedulerEvent::TaskSubmitted { task_id, label } => {
+                    self.push_log(format!("[task {}] queued: {label}", task_id.0));
+                }
+                SchedulerEvent::StateChanged { task_id, from, to } => {
+                    self.push_log(format!("[task {}] {:?} -> {:?}", task_id.0, from, to));
+                }
+                SchedulerEvent::PlanReady {
+                    task_id,
+                    plan,
+                    delta,
+                } => {
+                    self.push_log(format!("[task {}] plan ready: {}", task_id.0, plan.summary));
+                    self.pending_confirmation = Some(ConfirmationDraft::from_plan(
+                        *task_id,
+                        plan.clone(),
+                        delta.clone(),
+                        &self.config,
+                    ));
+                }
+                SchedulerEvent::Progress {
+                    task_id,
+                    stage,
+                    message,
+                    ..
+                } => {
+                    // Coalesce burst progress lines in Activity logs by checking if latest matches.
+                    let is_latest = self
+                        .latest_progress
+                        .get(task_id)
+                        .is_some_and(|(m, _, _)| m == message);
+                    if is_latest {
+                        self.push_log(format!("[task {}] [{stage}] {message}", task_id.0));
+                    }
+                }
+                SchedulerEvent::Item {
+                    task_id,
+                    kind,
+                    data,
+                } => self.ingest_item(*task_id, kind, data),
+                SchedulerEvent::Warning {
+                    task_id,
+                    code,
+                    message,
+                } => {
+                    self.push_log(format!("[task {}] warning ({code}): {message}", task_id.0));
+                }
+                SchedulerEvent::Error {
+                    task_id,
+                    code,
+                    message,
+                    hint,
+                } => {
+                    self.push_log(format!("[task {}] error ({code}): {message}", task_id.0));
+                    self.banner = UiBanner::Error {
+                        code: code.clone(),
+                        message: message.clone(),
+                        hint: hint.clone(),
+                    };
+                }
+                SchedulerEvent::Finished {
+                    task_id,
+                    state,
+                    exit_code,
+                    reboot_required,
+                    summary,
+                    ..
+                } => self.handle_finished_event(
+                    *task_id,
+                    *state,
+                    *exit_code,
+                    *reboot_required,
+                    summary.as_deref(),
+                ),
+            }
+        }
+    }
+
+    fn handle_finished_event(
+        &mut self,
+        task_id: TaskId,
+        state: TaskState,
+        exit_code: i32,
+        reboot_required: bool,
+        summary: Option<&str>,
+    ) {
+        self.loading = false;
+        self.push_log(format!(
+            "[task {}] finished {:?} (exit {})",
+            task_id.0, state, exit_code
+        ));
+        match state {
+            TaskState::RebootRequired => {
+                self.banner = UiBanner::RebootRequired {
+                    summary: summary
+                        .unwrap_or("Restart required to apply staged updates.")
+                        .to_owned(),
+                };
+            }
+            TaskState::ElevationDenied => {
+                self.banner = UiBanner::PermissionDenied {
+                    message: summary
+                        .unwrap_or("Polkit authorization was cancelled or denied.")
+                        .to_owned(),
+                };
+            }
+            TaskState::Succeeded if reboot_required => {
+                self.banner = UiBanner::RebootRequired {
+                    summary: summary
+                        .unwrap_or("Restart required to finish operation.")
+                        .to_owned(),
+                };
+            }
+            TaskState::Succeeded => {
+                let is_query = self.active_browse_task == Some(task_id)
+                    || self.active_installed_task == Some(task_id)
+                    || self.active_updates_task == Some(task_id)
+                    || self.active_sources_task == Some(task_id)
+                    || self.active_detect_task == Some(task_id);
+                if let Some(msg) = summary
+                    && !is_query
+                    && !matches!(self.banner, UiBanner::RebootRequired { .. })
+                {
+                    self.banner = UiBanner::Success {
+                        message: msg.to_owned(),
+                    };
+                }
+            }
+            TaskState::Failed if !matches!(self.banner, UiBanner::Error { .. }) => {
+                self.banner = UiBanner::Error {
+                    code: format!("exit_{exit_code}"),
+                    message: summary
+                        .unwrap_or("Operation failed. Inspect Activity logs for details.")
+                        .to_owned(),
+                    hint: Some(
+                        "Open Activity or Report Issue to export redacted diagnostics.".to_owned(),
+                    ),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn ingest_item(&mut self, task_id: TaskId, kind: &str, data: &serde_json::Value) {
+        match kind {
+            "distro" => {
+                if let Ok(info) = serde_json::from_value::<DistroInfo>(data.clone()) {
+                    self.distro = Some(info);
+                }
+            }
+            "package" => {
+                if let Ok(pkg) = serde_json::from_value::<PackageSummary>(data.clone()) {
+                    if self.active_browse_task == Some(task_id) {
+                        self.browse_items.push(pkg);
+                    } else if self.active_installed_task == Some(task_id) {
+                        self.installed_items.push(pkg);
+                    } else if self.active_updates_task == Some(task_id) {
+                        let ignored = self
+                            .config
+                            .updates
+                            .ignored
+                            .iter()
+                            .any(|ign| ign.eq_ignore_ascii_case(&pkg.name));
+                        if !ignored {
+                            self.updates_items.push(pkg);
+                        }
+                    }
+                }
+            }
+            "source" => {
+                if let Ok(src) = serde_json::from_value::<RepoSource>(data.clone()) {
+                    self.sources_items.push(src);
+                }
+            }
+            "history-entry" => {
+                if let Ok(rec) = serde_json::from_value::<HistoryRecord>(data.clone()) {
+                    self.history_items.push(rec);
+                }
+            }
+            _ => {}
+        }
+    }
+}
