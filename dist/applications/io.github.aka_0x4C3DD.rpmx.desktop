@@ -6,6 +6,6 @@ Comment=Manage Fedora & openSUSE packages, Flatpaks, AppImages, and verified tar
 Exec=rpmx-gui %U
 Icon=io.github.aka_0x4C3DD.rpmx
 Terminal=false
-Categories=System;PackageManager;GTK;
+Categories=System;Settings;PackageManager;GTK;
 MimeType=application/x-rpm;application/vnd.flatpak;application/vnd.flatpak.ref;
 StartupNotify=true

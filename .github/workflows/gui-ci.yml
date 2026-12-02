@@ -1,0 +1,109 @@
+name: GUI CI
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/rpmx-core/**"
+      - "crates/rpmx-gui/**"
+      - "dist/**"
+      - ".github/workflows/gui-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/rpmx-core/**"
+      - "crates/rpmx-gui/**"
+      - "dist/**"
+      - ".github/workflows/gui-ci.yml"
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  headless-gui-and-scheduler:
+    name: Headless GUI Model & Scheduler
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy -p rpmx-core -p rpmx-gui --all-targets -- -D warnings
+      - run: cargo test -p rpmx-core --test scheduler
+      - run: cargo test -p rpmx-gui
+      - run: cargo run -p rpmx-gui -- --help
+
+  gtk-ui-ubuntu:
+    name: GTK4 / Libadwaita Build & Xvfb Smoke
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.93.0", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK4 / Libadwaita & Xvfb dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev pkg-config xvfb dbus-x11 desktop-file-utils
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p rpmx-gui --all-targets --features gtk -- -D warnings
+      - run: cargo test -p rpmx-gui --features gtk
+      - run: cargo build -p rpmx-gui --features gtk
+      - run: GSK_RENDERER=cairo xvfb-run -a target/debug/rpmx-gui --headless-smoke
+      - run: desktop-file-validate dist/applications/io.github.aka_0x4C3DD.rpmx.desktop
+
+  distro-gtk-containers:
+    name: Native Distro GTK4 Smoke (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: fedora-latest
+            image: registry.fedoraproject.org/fedora:latest
+            kind: fedora
+          - label: opensuse-tumbleweed
+            image: registry.opensuse.org/opensuse/tumbleweed:latest
+            kind: opensuse
+          - label: opensuse-leap-16.0
+            image: registry.opensuse.org/opensuse/leap:16.0
+            kind: opensuse
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install distro Rust, GTK4, Libadwaita & Xvfb packages
+        run: |
+          if [ "${{ matrix.kind }}" = "fedora" ]; then
+            dnf install -y rust cargo gcc pkgconf-pkg-config \
+              gtk4-devel libadwaita-devel xorg-x11-server-Xvfb desktop-file-utils dbus-daemon
+          else
+            zypper --non-interactive install --no-recommends \
+              rust cargo gcc pkgconf gtk4-devel libadwaita-devel xvfb-run desktop-file-utils dbus-1
+          fi
+      - name: Test, realize GTK window under Xvfb, and validate desktop file
+        run: |
+          cargo test -p rpmx-gui --features gtk
+          cargo build -p rpmx-gui --features gtk
+          GSK_RENDERER=cairo xvfb-run -a target/debug/rpmx-gui --headless-smoke
+          desktop-file-validate dist/applications/io.github.aka_0x4C3DD.rpmx.desktop
