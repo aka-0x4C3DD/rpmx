@@ -94,7 +94,20 @@ impl CommandInvocation {
                 ScopeChoice::User => "--user",
                 ScopeChoice::System => "--system",
             };
-            args.insert(0, flag.to_owned());
+            let insert_pos = args
+                .iter()
+                .position(|a| a == "--output")
+                .filter(|&i| i + 1 < args.len())
+                .map(|i| i + 2)
+                .or_else(|| {
+                    args.windows(2)
+                        .position(|w| {
+                            w[0] == "--host" && (w[1] == "rpmx" || w[1].ends_with("/rpmx"))
+                        })
+                        .map(|i| i + 2)
+                })
+                .unwrap_or(0);
+            args.insert(insert_pos, flag.to_owned());
         }
         if let Some(ref hex) = overrides.sha256 {
             let mut idx = 0;
@@ -475,7 +488,7 @@ impl CommandExecutor for SubprocessExecutor {
     fn spawn(
         &self,
         invocation: &CommandInvocation,
-        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+        on_event: Box<dyn FnMut(EventEnvelope) + Send>,
     ) -> Result<Box<dyn RunningCommand>, String> {
         let mut cmd = Command::new(&invocation.program);
         cmd.args(&invocation.args)
@@ -490,7 +503,9 @@ impl CommandExecutor for SubprocessExecutor {
         let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let shared_cb = Arc::new(Mutex::new(on_event));
 
+        let cb_out = Arc::clone(&shared_cb);
         let stdout_join = thread::spawn(move || {
             let Some(pipe) = stdout else {
                 return;
@@ -502,12 +517,13 @@ impl CommandExecutor for SubprocessExecutor {
                 if !trimmed.is_empty()
                     && let Ok(env) = serde_json::from_str::<EventEnvelope>(trimmed)
                 {
-                    on_event(env);
+                    (lock_unpoisoned(&cb_out))(env);
                 }
                 line.clear();
             }
         });
 
+        let cb_err = Arc::clone(&shared_cb);
         let stderr_join = thread::spawn(move || {
             let Some(pipe) = stderr else {
                 return;
@@ -515,6 +531,13 @@ impl CommandExecutor for SubprocessExecutor {
             let mut reader = BufReader::new(pipe);
             let mut line = String::new();
             while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    (lock_unpoisoned(&cb_err))(EventEnvelope::now(Event::Warning {
+                        code: "stderr".to_owned(),
+                        message: trimmed.to_owned(),
+                    }));
+                }
                 line.clear();
             }
         });

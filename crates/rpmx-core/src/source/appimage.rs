@@ -211,6 +211,7 @@ impl SourceProvider for AppImageProvider<'_> {
             name: "User AppImage directory".to_owned(),
             enabled: true,
             uri: Some(self.paths.appimages_dir.to_string_lossy().into_owned()),
+            source: Some("appimage".to_owned()),
         }])
     }
 

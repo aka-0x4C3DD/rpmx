@@ -1429,3 +1429,51 @@ echo "[100%] Complete!"
         "expected done ok=true after deferred cancel: {events:?}"
     );
 }
+
+#[test]
+fn sources_list_tags_provider_source_and_preserves_v1_compat() {
+    let legacy_json = r#"{"id":"fedora","name":"Fedora","enabled":true}"#;
+    let parsed_legacy: rpmx_core::adapter::RepoSource =
+        serde_json::from_str(legacy_json).expect("legacy RepoSource without source deserializes");
+    assert_eq!(parsed_legacy.source, None);
+
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+if [ "$1" = "repolist" ]; then
+  echo "fedora   Fedora 41 - x86_64   enabled"
+  exit 0
+fi
+exit 0
+"#,
+    );
+    mock.write_script(
+        "flatpak",
+        r#"
+case " $* " in
+  *" remotes "*) printf 'flathub\tFlathub\thttps://dl.flathub.org/repo/\tsystem\n' ;;
+esac
+exit 0
+"#,
+    );
+    let out = run_rpmx(&mock.dir, &[], &["--output", "json", "sources", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    let events = parse_ndjson(&out.stdout);
+    let sources: Vec<&Value> = events
+        .iter()
+        .filter(|v| v["type"] == "item" && v["kind"] == "source")
+        .collect();
+    assert!(
+        sources
+            .iter()
+            .any(|s| s["data"]["id"] == "fedora" && s["data"]["source"] == "native"),
+        "expected native repo tagged with source=native: {sources:?}"
+    );
+    assert!(
+        sources
+            .iter()
+            .any(|s| s["data"]["id"] == "flathub" && s["data"]["source"] == "flatpak"),
+        "expected flatpak remote tagged with source=flatpak: {sources:?}"
+    );
+}

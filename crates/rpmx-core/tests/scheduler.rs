@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use rpmx_core::events::{Event, EventEnvelope, PlannedChange};
 use rpmx_core::scheduler::{
     CancelHandle, CancelOutcome, CommandExecutor, CommandInvocation, ConfirmOverrides,
-    ExecutionScheduler, ResourceLock, RunningCommand, SchedulerConfig, SchedulerEvent,
+    ExecutionScheduler, ResourceLock, RunningCommand, SchedulerConfig, SchedulerEvent, ScopeChoice,
     SubprocessExecutor, TaskRequest, TaskState,
 };
 
@@ -1024,4 +1024,151 @@ fn revalidates_drifted_plan_before_commit_and_pauses_with_delta() {
         .expect("confirm updated drift");
     let events = wait_until_terminal(&rx, 1);
     assert!(events.iter().any(|e| matches!(e, SchedulerEvent::Finished { task_id, state: TaskState::RebootRequired, reboot_required: true, .. } if *task_id == drift_id)));
+}
+
+struct CaptureExecutor {
+    inner: Arc<MockExecutor>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl CommandExecutor for CaptureExecutor {
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        if invocation.args.iter().any(|a| a == "--yes") {
+            self.seen
+                .lock()
+                .expect("lock args")
+                .clone_from(&invocation.args);
+        }
+        self.inner.spawn(invocation, on_event)
+    }
+}
+
+#[test]
+fn scope_override_places_flag_after_flatpak_spawn_host_and_rpmx() {
+    let seen_args: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let inner = MockExecutor::new(vec![
+        scripted_plan(
+            "install",
+            "Install org.example.App",
+            false,
+            vec![planned_pkg("org.example.App", "1.0")],
+        ),
+        ScriptedStep {
+            match_arg: "--yes".to_owned(),
+            gate: None,
+            events: vec![Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Done".to_owned()),
+            }],
+            exit_code: 0,
+            wait_for_cancel: false,
+        },
+    ]);
+
+    let scheduler = ExecutionScheduler::new(
+        Arc::new(CaptureExecutor {
+            inner,
+            seen: Arc::clone(&seen_args),
+        }),
+        SchedulerConfig::default(),
+    );
+    let rx = scheduler.subscribe();
+    let tid = scheduler.submit(TaskRequest::two_phase(
+        "flatpak ask".to_owned(),
+        CommandInvocation {
+            program: "flatpak-spawn".to_owned(),
+            args: vec![
+                "--host".to_owned(),
+                "rpmx".to_owned(),
+                "--output".to_owned(),
+                "json".to_owned(),
+                "install".to_owned(),
+                "--from".to_owned(),
+                "flatpak".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        },
+        CommandInvocation {
+            program: "flatpak-spawn".to_owned(),
+            args: vec![
+                "--host".to_owned(),
+                "rpmx".to_owned(),
+                "--output".to_owned(),
+                "json".to_owned(),
+                "--yes".to_owned(),
+                "install".to_owned(),
+                "--from".to_owned(),
+                "flatpak".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        },
+        vec![ResourceLock::FlatpakUser],
+        false,
+    ));
+
+    loop {
+        if let SchedulerEvent::PlanReady { task_id, .. } =
+            rx.recv_timeout(Duration::from_secs(2)).expect("plan")
+            && task_id == tid
+        {
+            break;
+        }
+    }
+    scheduler
+        .confirm(
+            tid,
+            &ConfirmOverrides {
+                scope: Some(ScopeChoice::User),
+                ..Default::default()
+            },
+        )
+        .expect("confirm user scope");
+    let _ = wait_until_terminal(&rx, 1);
+
+    let args = seen_args.lock().expect("read captured args").clone();
+    assert_eq!(args.first().map(String::as_str), Some("--host"));
+    let rpmx_pos = args.iter().position(|a| a == "rpmx").expect("rpmx arg");
+    let user_pos = args.iter().position(|a| a == "--user").expect("--user arg");
+    assert!(
+        user_pos > rpmx_pos,
+        "--user must appear after `rpmx` under flatpak-spawn: {args:?}"
+    );
+}
+
+#[test]
+fn subprocess_executor_forwards_stderr_lines_as_warnings() {
+    let scheduler =
+        ExecutionScheduler::new(Arc::new(SubprocessExecutor), SchedulerConfig::default());
+    let rx = scheduler.subscribe();
+    let tid = scheduler.submit(TaskRequest::direct(
+        "stderr probe".to_owned(),
+        CommandInvocation {
+            program: "sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "echo '{\"event\":\"v1\",\"ts\":\"2026-12-02T00:00:00Z\",\"type\":\"done\",\"ok\":true,\"exit_code\":0,\"staged\":false,\"reboot_required\":false}'; echo 'cache warning line' >&2".to_owned(),
+            ],
+            env: Vec::new(),
+        },
+        Vec::new(),
+        false,
+    ));
+    let events = wait_until_terminal(&rx, 1);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            SchedulerEvent::Warning { task_id, code, message }
+            if *task_id == tid && code == "stderr" && message.contains("cache warning line")
+        )),
+        "expected stderr warning in scheduler events: {events:?}"
+    );
 }

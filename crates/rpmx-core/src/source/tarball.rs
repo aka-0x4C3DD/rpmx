@@ -302,6 +302,7 @@ impl SourceProvider for TarballProvider<'_> {
             name: format!("Verified prebuilt tarballs ({})", self.scope.as_str()),
             enabled: true,
             uri: Some(self.paths.prefix.to_string_lossy().into_owned()),
+            source: Some("tarball".to_owned()),
         }])
     }
 

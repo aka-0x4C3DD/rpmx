@@ -403,6 +403,7 @@ fn parse_flatpak_remotes(stdout: &str) -> Vec<RepoSource> {
             name,
             enabled: !disabled,
             uri,
+            source: Some("flatpak".to_owned()),
         });
     }
     repos

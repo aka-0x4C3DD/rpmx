@@ -324,6 +324,7 @@ pub(crate) fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
                 name,
                 enabled,
                 uri,
+                source: Some("native".to_owned()),
             });
         }
     }

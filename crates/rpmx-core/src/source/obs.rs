@@ -160,6 +160,10 @@ impl SourceProvider for ObsProvider<'_> {
         Ok(parse_zypper_repos(&stdout)
             .into_iter()
             .filter(is_obs_repo)
+            .map(|mut repo| {
+                repo.source = Some("obs".to_owned());
+                repo
+            })
             .collect())
     }
 

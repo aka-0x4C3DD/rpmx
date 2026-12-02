@@ -564,6 +564,7 @@ fn parse_dnf_repolist(stdout: &str) -> Vec<RepoSource> {
             name,
             enabled,
             uri: None,
+            source: Some("native".to_owned()),
         });
     }
     repos

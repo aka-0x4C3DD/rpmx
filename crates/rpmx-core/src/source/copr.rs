@@ -349,6 +349,7 @@ fn parse_copr_list(stdout: &str) -> Vec<RepoSource> {
             name: slug.to_owned(),
             enabled,
             uri,
+            source: Some("copr".to_owned()),
         });
     }
     repos

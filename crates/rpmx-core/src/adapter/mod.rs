@@ -378,6 +378,9 @@ pub struct RepoSource {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
+    /// Optional owning provider ID (`"native"`, `"flatpak"`, `"copr"`, `"obs"`, `"appimage"`, `"tarball"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Transaction/deployment history entry.
