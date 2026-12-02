@@ -13,13 +13,20 @@ use rpmx_core::scheduler::{
 };
 use rpmx_gui::bridge::{BridgeProbe, CliBridge, resolve_bridge_with};
 use rpmx_gui::catalog::{
-    AppStreamCatalog, AppStreamComponent, IconResolution, parse_appstream_xml, resolve_icon_policy,
+    AppStreamCatalog, AppStreamComponent, IconResolution, load_catalog_from_dirs,
+    parse_appstream_xml, resolve_icon_policy,
 };
 use rpmx_gui::model::{
     ActionAvailability, ArtifactKind, ConfirmationDraft, FeedbackDraft, GuiModel, LayoutMode,
     MAX_ACTIVITY_LOG_LINES, PreferencesPageId, TwoStepRepoTrust, UiBanner, ViewTab,
     action_availability_for_locks, classify_local_artifact, filter_preferences_entries,
-    render_systemd_user_units, should_refresh_updates_cache,
+    format_task_state_label, ignore_update_package, move_source_priority,
+    render_systemd_user_units, should_refresh_updates_cache, source_provider_id,
+    source_supports_toggle,
+};
+use rpmx_gui::systemd::{
+    FlatpakHostProbe, TimerOperation, TimerProbe, TimerStatus, TimerTarget,
+    apply_native_timer_op_with, resolve_timer_target_with,
 };
 use serde_json::json;
 
@@ -458,4 +465,477 @@ fn preferences_search_cache_ttl_systemd_units_and_feedback_defaults_work() {
     assert!(!feedback_draft.attach_diagnostics);
     let empty_diag = json!({ "ignored": true });
     let _ = empty_diag;
+}
+
+#[test]
+fn catalog_loads_gzip_appstream_cached_icons_and_bounded_https_cache() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = temp_dir("catalog-gz");
+    let sw_dir = dir.join("swcatalog/xml");
+    let icon_dir = dir.join("swcatalog/icons/fedora/64x64");
+    fs::create_dir_all(&sw_dir).expect("mkdir swcatalog");
+    fs::create_dir_all(&icon_dir).expect("mkdir icon_dir");
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<components>
+  <component type="desktop-application">
+    <id>org.example.Editor</id>
+    <pkgname>ed-gui</pkgname>
+    <name>Example Editor</name>
+    <summary>Edit files cleanly</summary>
+    <icon type="cached">editor.png</icon>
+    <icon type="remote">https://example.invalid/editor.png</icon>
+  </component>
+</components>"#;
+
+    let gz_path = sw_dir.join("fedora.xml.gz");
+    let mut gzip = Command::new("gzip")
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn gzip");
+    gzip.stdin
+        .take()
+        .expect("gzip stdin")
+        .write_all(xml.as_bytes())
+        .expect("write xml to gzip");
+    let output = gzip.wait_with_output().expect("wait gzip");
+    assert!(output.status.success());
+    fs::write(&gz_path, &output.stdout).expect("write xml.gz");
+
+    let cached_png = icon_dir.join("editor.png");
+    fs::write(&cached_png, b"PNG_BYTES").expect("write dummy icon");
+
+    let catalog = load_catalog_from_dirs(std::slice::from_ref(&sw_dir));
+    let comp = catalog
+        .find_for_package("ed-gui")
+        .expect("gzip AppStream component should be indexed");
+    assert_eq!(comp.name, "Example Editor");
+
+    let cfg = RpmxConfig::default();
+    assert_eq!(
+        resolve_icon_policy(comp, std::slice::from_ref(&icon_dir), &cfg),
+        IconResolution::CachedFile(cached_png)
+    );
+
+    let key = rpmx_gui::catalog::cached_icon_filename("https://example.invalid/editor.svg?v=1");
+    assert!(
+        std::path::Path::new(&key)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+            && !key.contains('/')
+            && !key.contains("..")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn systemd_timer_resolves_native_rpm_flatpak_and_rejects_dev_builds() {
+    let dev_only = resolve_timer_target_with(TimerProbe {
+        flatpak_host: None,
+        current_exe: Some(PathBuf::from("/home/dev/rpmx/target/debug/rpmx-gui")),
+        current_exe_is_executable: true,
+        rpm_binary_valid: false,
+        user_xdg_config_home: Some(PathBuf::from("/home/dev/.config")),
+        local_systemd_available: true,
+    });
+    assert!(
+        dev_only.is_err(),
+        "must reject cargo target/debug binary when no valid RPM install exists"
+    );
+
+    let dev_with_rpm = resolve_timer_target_with(TimerProbe {
+        flatpak_host: None,
+        current_exe: Some(PathBuf::from("/home/dev/rpmx/target/debug/rpmx-gui")),
+        current_exe_is_executable: true,
+        rpm_binary_valid: true,
+        user_xdg_config_home: Some(PathBuf::from("/home/dev/.config")),
+        local_systemd_available: true,
+    })
+    .expect("valid RPM binary fallback");
+    assert_eq!(
+        dev_with_rpm,
+        TimerTarget::Native {
+            exec_start: "/usr/bin/rpmx-gui --check-updates".to_owned(),
+            unit_dir: PathBuf::from("/home/dev/.config/systemd/user"),
+        }
+    );
+
+    let installed_custom = resolve_timer_target_with(TimerProbe {
+        flatpak_host: None,
+        current_exe: Some(PathBuf::from("/usr/local/bin/rpmx-gui")),
+        current_exe_is_executable: true,
+        rpm_binary_valid: false,
+        user_xdg_config_home: Some(PathBuf::from("/home/alice/.config")),
+        local_systemd_available: true,
+    })
+    .expect("installed non-RPM native prefix");
+    assert_eq!(
+        installed_custom,
+        TimerTarget::Native {
+            exec_start: "/usr/local/bin/rpmx-gui --check-updates".to_owned(),
+            unit_dir: PathBuf::from("/home/alice/.config/systemd/user"),
+        }
+    );
+
+    let flatpak_ok = resolve_timer_target_with(TimerProbe {
+        flatpak_host: Some(FlatpakHostProbe {
+            host_flatpak_bin: Some(PathBuf::from("/usr/bin/flatpak")),
+            host_xdg_config_home: Some(PathBuf::from("/home/alice/.config")),
+            host_systemd_available: true,
+        }),
+        current_exe: Some(PathBuf::from("/app/bin/rpmx-gui")),
+        current_exe_is_executable: true,
+        rpm_binary_valid: false,
+        user_xdg_config_home: Some(PathBuf::from("/home/alice/.var/app/rpmx/config")),
+        local_systemd_available: false,
+    })
+    .expect("flatpak host timer");
+    assert_eq!(
+        flatpak_ok,
+        TimerTarget::FlatpakHost {
+            exec_start:
+                "/usr/bin/flatpak run --command=rpmx-gui io.github.aka_0x4C3DD.rpmx --check-updates"
+                    .to_owned(),
+            host_unit_dir: PathBuf::from("/home/alice/.config/systemd/user"),
+        }
+    );
+
+    let flatpak_blocked = resolve_timer_target_with(TimerProbe {
+        flatpak_host: Some(FlatpakHostProbe {
+            host_flatpak_bin: Some(PathBuf::from("/usr/bin/flatpak")),
+            host_xdg_config_home: None,
+            host_systemd_available: false,
+        }),
+        current_exe: Some(PathBuf::from("/app/bin/rpmx-gui")),
+        current_exe_is_executable: true,
+        rpm_binary_valid: false,
+        user_xdg_config_home: Some(PathBuf::from("/home/alice/.var/app/rpmx/config")),
+        local_systemd_available: false,
+    });
+    assert!(
+        flatpak_blocked.is_err(),
+        "must fail cleanly when host config/systemd access is absent"
+    );
+}
+
+#[test]
+fn systemd_timer_installer_runs_daemon_reload_atomically_and_handles_failures() {
+    let dir = temp_dir("systemd-atomic");
+    let unit_dir = dir.join("config/systemd/user");
+    let target = TimerTarget::Native {
+        exec_start: "/usr/local/bin/rpmx-gui --check-updates".to_owned(),
+        unit_dir: unit_dir.clone(),
+    };
+
+    let mut real_calls: Vec<Vec<String>> = Vec::new();
+    let status = apply_native_timer_op_with(
+        TimerOperation::Install {
+            interval_minutes: 90,
+        },
+        &target,
+        |args| {
+            real_calls.push(args.to_vec());
+            Ok(String::new())
+        },
+    )
+    .expect("atomic install succeeds");
+    assert_eq!(status, TimerStatus::Enabled);
+    assert!(unit_dir.join("rpmx-update-check.service").is_file());
+    assert!(unit_dir.join("rpmx-update-check.timer").is_file());
+    assert_eq!(
+        real_calls,
+        vec![
+            vec!["--user".to_owned(), "daemon-reload".to_owned()],
+            vec![
+                "--user".to_owned(),
+                "enable".to_owned(),
+                "--now".to_owned(),
+                "rpmx-update-check.timer".to_owned()
+            ],
+        ]
+    );
+    for entry in fs::read_dir(&unit_dir).expect("read unit dir").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".rpmx-tmp"), "leftover tmp file: {name}");
+    }
+
+    // Failure in systemctl enable cleans up newly written unit files and surfaces stderr.
+    let fail_dir = dir.join("fail/systemd/user");
+    let fail_target = TimerTarget::Native {
+        exec_start: "/usr/bin/rpmx-gui --check-updates".to_owned(),
+        unit_dir: fail_dir.clone(),
+    };
+    let err = apply_native_timer_op_with(
+        TimerOperation::Install {
+            interval_minutes: 60,
+        },
+        &fail_target,
+        |args| {
+            if args.contains(&"enable".to_owned()) {
+                Err("systemctl stderr: Failed to connect to user scope bus".to_owned())
+            } else {
+                Ok(String::new())
+            }
+        },
+    )
+    .expect_err("enable failure must return Err");
+    assert!(err.contains("Failed to connect to user scope bus"));
+    assert!(!fail_dir.join("rpmx-update-check.service").exists());
+    assert!(!fail_dir.join("rpmx-update-check.timer").exists());
+
+    let mut dis_calls = Vec::new();
+    let dis = apply_native_timer_op_with(TimerOperation::Disable, &target, |args| {
+        dis_calls.push(args.to_vec());
+        Ok(String::new())
+    })
+    .expect("disable timer");
+    assert_eq!(dis, TimerStatus::Disabled);
+    assert!(dis_calls[0].contains(&"disable".to_owned()));
+
+    let mut rm_calls = Vec::new();
+    let rm = apply_native_timer_op_with(TimerOperation::Remove, &target, |args| {
+        rm_calls.push(args.to_vec());
+        Ok(String::new())
+    })
+    .expect("remove timer");
+    assert_eq!(rm, TimerStatus::NotInstalled);
+    assert!(
+        rm_calls
+            .last()
+            .is_some_and(|a| a.contains(&"daemon-reload".to_owned()))
+    );
+    assert!(!unit_dir.join("rpmx-update-check.timer").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn headless_check_updates_runs_without_display_or_gtk_and_updates_cache() {
+    use std::process::Command;
+
+    let dir = temp_dir("check-updates-nodisplay");
+    let mock_cli = dir.join("rpmx");
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&cache_dir).expect("mkdir cache");
+    fs::write(
+        &mock_cli,
+        r#"#!/bin/sh
+printf '{"event":"v1","ts":"2026-12-02T00:00:00Z","type":"start","command":"list","dry_run":false,"elevated":false}\n'
+printf '{"event":"v1","ts":"2026-12-02T00:00:00Z","type":"item","kind":"package","data":{"name":"ripgrep","version":"14.1.1","source":"native","installed":false,"summary":"fast grep"}}\n'
+printf '{"event":"v1","ts":"2026-12-02T00:00:00Z","type":"done","ok":true,"exit_code":0,"staged":false,"reboot_required":false}\n'
+"#,
+    )
+    .expect("write mock cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_cli, fs::Permissions::from_mode(0o755)).expect("chmod mock cli");
+    }
+
+    let out = Command::new(env!("CARGO_BIN_EXE_rpmx-gui"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("RPMX_CLI_BIN", &mock_cli)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .arg("--check-updates")
+        .output()
+        .expect("run rpmx-gui --check-updates without display");
+    assert!(
+        out.status.success(),
+        "must succeed without display: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("1 update(s) available."));
+    assert!(cache_dir.join("rpmx/updates-check.json").is_file());
+
+    // Failing check must propagate non-zero exit without claiming up-to-date or poisoning cache.
+    let fail_cli = dir.join("rpmx-fail");
+    let fail_cache = dir.join("fail-cache");
+    fs::create_dir_all(&fail_cache).expect("mkdir fail cache");
+    fs::write(
+        &fail_cli,
+        r#"#!/bin/sh
+printf '{"event":"v1","ts":"2026-12-02T00:00:00Z","type":"error","code":"unsupported_distro","message":"Unsupported Linux distribution"}\n'
+printf '{"event":"v1","ts":"2026-12-02T00:00:00Z","type":"done","ok":false,"exit_code":11,"staged":false,"reboot_required":false}\n'
+exit 11
+"#,
+    )
+    .expect("write failing mock cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fail_cli, fs::Permissions::from_mode(0o755))
+            .expect("chmod failing mock cli");
+    }
+    let fail_out = Command::new(env!("CARGO_BIN_EXE_rpmx-gui"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("RPMX_CLI_BIN", &fail_cli)
+        .env("XDG_CACHE_HOME", &fail_cache)
+        .arg("--check-updates")
+        .output()
+        .expect("run rpmx-gui --check-updates failing");
+    assert_eq!(fail_out.status.code(), Some(11));
+    assert!(
+        !String::from_utf8_lossy(&fail_out.stdout).contains("System is up to date"),
+        "failed check must not report up-to-date"
+    );
+    assert!(
+        !fail_cache.join("rpmx/updates-check.json").exists(),
+        "failed check must not write cache marker"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn model_tracks_per_query_loading_no_results_pagination_ignore_priority_and_plain_labels() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+
+    // Background detect completing must NOT clear active Browse loading.
+    let detect_id = TaskId(1);
+    let browse_id = TaskId(2);
+    model.set_active_detect_task(Some(detect_id));
+    model.begin_browse_search("nonexistent-pkg", Some(browse_id));
+    assert!(model.is_browse_loading());
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: detect_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Detected Fedora".to_owned()),
+    }]);
+    assert!(model.is_browse_loading());
+
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: browse_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Listed 0 result(s)".to_owned()),
+    }]);
+    assert!(!model.is_browse_loading());
+    assert!(model.browse_has_searched());
+    assert_eq!(model.last_browse_query(), Some("nonexistent-pkg"));
+
+    // Paginate installed and updates beyond 100 items cleanly.
+    let upd_id = TaskId(3);
+    model.set_active_updates_task(Some(upd_id));
+    let mut upd_events = Vec::new();
+    for i in 0..150 {
+        let pkg = PackageSummary {
+            name: format!("upd-{i:03}"),
+            version: Some("2.0".to_owned()),
+            source: "native".to_owned(),
+            installed: true,
+            summary: None,
+        };
+        upd_events.push(SchedulerEvent::Item {
+            task_id: upd_id,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(pkg).expect("upd json"),
+        });
+    }
+    model.ingest_events(&upd_events);
+    assert_eq!(model.updates_total_pages(), 2);
+    assert_eq!(model.updates_visible_page().len(), 100);
+    model.set_updates_page(1);
+    assert_eq!(model.updates_visible_page().len(), 50);
+
+    // Ignore updates package deduplicates case-insensitively and updates in-memory list.
+    assert!(ignore_update_package(model.config_mut(), "upd-000"));
+    assert!(!ignore_update_package(model.config_mut(), "UPD-000"));
+    model.drop_ignored_update("upd-000");
+    assert!(!model.updates_items().iter().any(|p| p.name == "upd-000"));
+
+    // Priority movement stays bounded cleanly.
+    let mut cfg = RpmxConfig::default();
+    let orig_first = cfg.priority[0].clone();
+    let orig_second = cfg.priority[1].clone();
+    assert!(!move_source_priority(&mut cfg, 0, -1));
+    assert!(move_source_priority(&mut cfg, 0, 1));
+    assert_eq!(cfg.priority[0], orig_second);
+    assert_eq!(cfg.priority[1], orig_first);
+
+    // Plain-English state formatting avoids debug variant strings.
+    assert_eq!(
+        format_task_state_label(TaskState::AwaitingAuthorization),
+        "Waiting for administrator permission"
+    );
+    assert_eq!(
+        format_task_state_label(TaskState::RunningNonInterruptible),
+        "Committing changes"
+    );
+
+    // Provider resolution & toggleability.
+    let native_src = rpmx_core::adapter::RepoSource {
+        id: "fedora".to_owned(),
+        name: "Fedora".to_owned(),
+        enabled: true,
+        uri: None,
+        source: Some("native".to_owned()),
+    };
+    let virtual_src = rpmx_core::adapter::RepoSource {
+        id: "appimage-user".to_owned(),
+        name: "AppImage".to_owned(),
+        enabled: true,
+        uri: None,
+        source: Some("appimage".to_owned()),
+    };
+    assert_eq!(source_provider_id(&native_src), "native");
+    assert!(source_supports_toggle(&native_src));
+    assert!(!source_supports_toggle(&virtual_src));
+}
+
+#[test]
+fn fetch_https_icon_caches_via_curl_and_blocks_insecure_or_empty() {
+    let dir = temp_dir("icon-curl");
+    let bin_dir = dir.join("bin");
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let curl_stub = bin_dir.join("curl");
+    fs::write(
+        &curl_stub,
+        r#"#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output|-o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '<svg xmlns="http://www.w3.org/2000/svg"></svg>' > "$out"
+"#,
+    )
+    .expect("write mock curl");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&curl_stub, fs::Permissions::from_mode(0o755)).expect("chmod curl");
+    }
+
+    assert!(rpmx_gui::catalog::fetch_https_icon("http://bad.example/a.svg", &cache_dir).is_none());
+    let fetched = rpmx_gui::catalog::fetch_https_icon_with_program(
+        curl_stub.to_str().expect("utf8 curl"),
+        "https://example.invalid/app.svg",
+        &cache_dir,
+    )
+    .expect("mock https icon cached");
+    assert!(fetched.is_file());
+    let _ = fs::remove_dir_all(&dir);
 }

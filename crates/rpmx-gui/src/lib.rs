@@ -3,5 +3,6 @@
 pub mod bridge;
 pub mod catalog;
 pub mod model;
+pub mod systemd;
 #[cfg(feature = "gtk")]
 pub mod ui;

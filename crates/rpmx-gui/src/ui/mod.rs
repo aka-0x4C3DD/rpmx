@@ -3,35 +3,49 @@
 pub mod dialogs;
 pub mod pages;
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use relm4::adw;
 use relm4::adw::prelude::*;
-use relm4::gtk;
 use relm4::gtk::{gdk, gio, glib};
+use relm4::{Component, ComponentParts, ComponentSender, RelmApp, Sender, gtk};
 use rpmx_core::APP_ID;
 use rpmx_core::adapter::MutatingOp;
 use rpmx_core::config::RpmxConfig;
 use rpmx_core::events::unix_now_secs;
 use rpmx_core::scheduler::{
-    ExecutionScheduler, ResourceLock, SchedulerConfig, SubprocessExecutor, TaskRequest, TaskState,
+    ExecutionScheduler, ResourceLock, SchedulerConfig, SchedulerEvent, SubprocessExecutor, TaskId,
+    TaskRequest, TaskState,
 };
 
 use crate::bridge::{detect_cli_bridge, infer_locks_for_action};
-use crate::catalog::load_default_catalog;
+use crate::catalog::{
+    AppStreamCatalog, IconResolution, default_icon_cache_dirs, load_default_catalog,
+    resolve_cached_or_policy, spawn_remote_icon_downloads, user_icon_cache_dir,
+};
 use crate::model::{
-    ArtifactKind, ConfirmationDraft, GuiModel, TwoStepRepoTrust, UiBanner, ViewTab,
-    classify_local_artifact, read_updates_cache_timestamp, record_updates_cache_now,
-    should_refresh_updates_cache,
+    GuiModel, MAX_CONCURRENT_ICON_DOWNLOADS, TwoStepRepoTrust, UiBanner, ViewTab,
+    classify_local_artifact, format_task_state_label, ignore_update_package, move_source_priority,
+    read_updates_cache_timestamp, record_updates_cache_now, should_refresh_updates_cache,
 };
 
 const APP_CSS: &str = "
 .rpmx-btn {
   border-radius: 8px;
+}
+button.rpmx-btn:disabled {
+  background-color: alpha(@window_fg_color, 0.06);
+  color: alpha(@window_fg_color, 0.72);
+}
+.rpmx-installed-badge {
+  border-radius: 8px;
+  padding: 4px 10px;
+  border: 1px solid @borders;
+  color: alpha(@window_fg_color, 0.78);
+  background-color: alpha(@window_fg_color, 0.06);
+  font-size: 0.9em;
 }
 .rpmx-pill {
   border-radius: 8px;
@@ -41,17 +55,221 @@ const APP_CSS: &str = "
 }
 ";
 
-/// Sends an OS desktop notification when background update checks discover new updates.
-pub fn send_update_notification(count: usize) {
-    if gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).is_err() {
-        return;
+const TABS: [(&str, ViewTab); 6] = [
+    ("Dashboard", ViewTab::Dashboard),
+    ("Browse", ViewTab::Browse),
+    ("Installed", ViewTab::Installed),
+    ("Updates", ViewTab::Updates),
+    ("Sources", ViewTab::Sources),
+    ("Activity", ViewTab::Activity),
+];
+
+/// Initialization payload for [`AppModel`].
+#[derive(Default)]
+pub struct AppInit {
+    pub headless_smoke: bool,
+    pub open_file: Option<PathBuf>,
+    pub model: Option<GuiModel>,
+    pub scheduler: Option<Arc<ExecutionScheduler>>,
+    pub icon_cache_dirs: Option<Vec<PathBuf>>,
+    pub skip_startup_queries: bool,
+}
+
+/// UI inputs handled cleanly inside the Relm4 event loop.
+#[derive(Debug)]
+pub enum AppMsg {
+    SelectTab(ViewTab),
+    OpenPreferences,
+    OpenAbout,
+    OpenTaskCentre,
+    OpenFeedback,
+    BannerAction,
+    CheckUpdates,
+    SystemUpgrade,
+    OpenLocalFileChooser,
+    DropLocalFile(PathBuf),
+    Search {
+        query: String,
+        provides: bool,
+        source: Option<String>,
+    },
+    ClearSearch,
+    BrowsePage(usize),
+    InstalledPage(usize),
+    UpdatesPage(usize),
+    RefreshInstalled,
+    RefreshHistory,
+    RefreshActiveTab,
+    Install {
+        source: String,
+        pkg: String,
+        repo: Option<String>,
+    },
+    Remove {
+        source: String,
+        pkg: String,
+    },
+    UpdatePkg {
+        source: String,
+        pkg: String,
+    },
+    UpdateAll,
+    IgnoreUpdate(String),
+    SourceAdd {
+        from: String,
+        name: String,
+        uri: Option<String>,
+    },
+    SourceToggle {
+        from: String,
+        id: String,
+        remove: bool,
+    },
+    MoveSourcePriority {
+        index: usize,
+        delta: isize,
+    },
+    ApplySavedConfig(Box<RpmxConfig>),
+    RefreshAfterConfirm,
+    FocusSearch,
+    QuitApp,
+}
+
+/// Background command messages delivered into [`AppModel::update_cmd`].
+#[derive(Debug)]
+pub enum AppCmd {
+    SchedulerBatch(Vec<SchedulerEvent>),
+    IconsCached(usize),
+    CatalogLoaded(AppStreamCatalog),
+}
+
+/// Main Relm4 component owning application state and scheduler coordination.
+pub struct AppModel {
+    model: GuiModel,
+    scheduler: Arc<ExecutionScheduler>,
+    icon_cache_dirs: Vec<PathBuf>,
+    content_dirty: bool,
+    toast_queue: Vec<String>,
+    sender: ComponentSender<Self>,
+}
+
+/// Widget references retained by [`AppModel`] across updates.
+pub struct AppWidgets {
+    pub window: adw::ApplicationWindow,
+    pub split_view: adw::NavigationSplitView,
+    pub nav_list: gtk::ListBox,
+    pub search_bar: gtk::SearchBar,
+    pub search_entry: gtk::SearchEntry,
+    pub provides_toggle: gtk::ToggleButton,
+    pub source_dropdown: gtk::DropDown,
+    pub banner: adw::Banner,
+    pub content_box: gtk::Box,
+    pub pill_revealer: gtk::Revealer,
+    pub pill_label: gtk::Label,
+    pub pill_progress: gtk::ProgressBar,
+    pub toast_overlay: adw::ToastOverlay,
+}
+
+#[derive(Clone, Copy)]
+enum QueryKind {
+    Detect,
+    Installed,
+    Updates,
+    Sources,
+    History,
+}
+
+/// Cloneable Relm4 callback wrapper passed to pure GTK page builders.
+#[derive(Clone)]
+pub struct UiCallbacks(pub Sender<AppMsg>);
+
+impl pages::PageCallbacks for UiCallbacks {
+    fn on_check_updates(&self) {
+        let _ = self.0.send(AppMsg::CheckUpdates);
     }
-    let app = gio::Application::new(Some(APP_ID), gio::ApplicationFlags::NON_UNIQUE);
-    if app.register(gio::Cancellable::NONE).is_ok() {
-        let notif = gio::Notification::new("Updates Available");
-        notif.set_body(Some(&format!("{count} software update(s) ready in rpmX.")));
-        notif.set_icon(&gio::ThemedIcon::new("system-software-update-symbolic"));
-        app.send_notification(Some("rpmx-updates"), &notif);
+
+    fn on_upgrade(&self) {
+        let _ = self.0.send(AppMsg::SystemUpgrade);
+    }
+
+    fn on_open_local_file(&self) {
+        let _ = self.0.send(AppMsg::OpenLocalFileChooser);
+    }
+
+    fn on_open_task_centre(&self) {
+        let _ = self.0.send(AppMsg::OpenTaskCentre);
+    }
+
+    fn on_browse_tab(&self) {
+        let _ = self.0.send(AppMsg::SelectTab(ViewTab::Browse));
+    }
+
+    fn on_refresh_installed(&self) {
+        let _ = self.0.send(AppMsg::RefreshInstalled);
+    }
+
+    fn on_refresh_history(&self) {
+        let _ = self.0.send(AppMsg::RefreshHistory);
+    }
+
+    fn on_search(&self, query: String, provides: bool, source: Option<String>) {
+        let _ = self.0.send(AppMsg::Search {
+            query,
+            provides,
+            source,
+        });
+    }
+
+    fn on_clear_search(&self) {
+        let _ = self.0.send(AppMsg::ClearSearch);
+    }
+
+    fn on_browse_page(&self, page: usize) {
+        let _ = self.0.send(AppMsg::BrowsePage(page));
+    }
+
+    fn on_installed_page(&self, page: usize) {
+        let _ = self.0.send(AppMsg::InstalledPage(page));
+    }
+
+    fn on_updates_page(&self, page: usize) {
+        let _ = self.0.send(AppMsg::UpdatesPage(page));
+    }
+
+    fn on_install(&self, source: String, pkg: String, repo: Option<String>) {
+        let _ = self.0.send(AppMsg::Install { source, pkg, repo });
+    }
+
+    fn on_remove(&self, source: String, pkg: String) {
+        let _ = self.0.send(AppMsg::Remove { source, pkg });
+    }
+
+    fn on_update_pkg(&self, source: String, pkg: String) {
+        let _ = self.0.send(AppMsg::UpdatePkg { source, pkg });
+    }
+
+    fn on_update_all(&self) {
+        let _ = self.0.send(AppMsg::UpdateAll);
+    }
+
+    fn on_ignore_update(&self, pkg: String) {
+        let _ = self.0.send(AppMsg::IgnoreUpdate(pkg));
+    }
+
+    fn on_source_add(&self, from: String, name: String, uri: Option<String>) {
+        let _ = self.0.send(AppMsg::SourceAdd { from, name, uri });
+    }
+
+    fn on_source_toggle(&self, from: String, id: String, remove: bool) {
+        let _ = self.0.send(AppMsg::SourceToggle { from, id, remove });
+    }
+
+    fn on_move_priority(&self, index: usize, delta: isize) {
+        let _ = self.0.send(AppMsg::MoveSourcePriority { index, delta });
+    }
+
+    fn on_export_diagnostics(&self) {
+        let _ = self.0.send(AppMsg::OpenFeedback);
     }
 }
 
@@ -63,90 +281,306 @@ pub fn launch_gtk(headless_smoke: bool, open_file: Option<&PathBuf>) -> i32 {
         return 1;
     }
 
-    let app = adw::Application::builder()
+    let adw_app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
+    relm4::set_global_css(APP_CSS);
 
-    let open_shared = Rc::new(RefCell::new(open_file.cloned()));
-    app.connect_activate(move |application| {
-        if let Some(win) = application.active_window() {
-            win.present();
-            return;
-        }
-        install_css();
-        let initial_file = open_shared.borrow_mut().take();
-        build_and_present_window(application, headless_smoke, initial_file.as_deref());
+    let relm_app = RelmApp::from_app(adw_app).with_args(Vec::new());
+    relm_app.run::<AppModel>(AppInit {
+        headless_smoke,
+        open_file: open_file.cloned(),
+        ..Default::default()
     });
-
-    i32::from(app.run_with_args::<&str>(&[]) != glib::ExitCode::SUCCESS)
+    0
 }
 
-fn install_css() {
-    if let Some(display) = gdk::Display::default() {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(APP_CSS);
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+impl Component for AppModel {
+    type CommandOutput = AppCmd;
+    type Input = AppMsg;
+    type Output = ();
+    type Init = AppInit;
+    type Root = adw::ApplicationWindow;
+    type Widgets = AppWidgets;
+
+    fn init_root() -> Self::Root {
+        adw::ApplicationWindow::builder()
+            .title("rpmX")
+            .default_width(1024)
+            .default_height(680)
+            .build()
+    }
+
+    fn init(
+        init: Self::Init,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
+        relm4::set_global_css(APP_CSS);
+
+        let model = init.model.unwrap_or_else(|| {
+            GuiModel::new(RpmxConfig::load().unwrap_or_default(), detect_cli_bridge())
+        });
+        let scheduler = init.scheduler.unwrap_or_else(|| {
+            Arc::new(ExecutionScheduler::new(
+                Arc::new(SubprocessExecutor),
+                SchedulerConfig::default(),
+            ))
+        });
+        let icon_cache_dirs = init.icon_cache_dirs.unwrap_or_else(default_icon_cache_dirs);
+
+        let widgets = build_shell_widgets(&root, &sender);
+
+        // Event-driven scheduler subscription (zero polling timer).
+        let rx = scheduler.subscribe();
+        sender.spawn_command(move |out| {
+            while let Ok(first) = rx.recv() {
+                let mut batch = vec![first];
+                while batch.len() < 256 {
+                    match rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
+                }
+                if out.send(AppCmd::SchedulerBatch(batch)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut app = Self {
+            model,
+            scheduler,
+            icon_cache_dirs,
+            content_dirty: true,
+            toast_queue: Vec::new(),
+            sender: sender.clone(),
+        };
+
+        if !init.headless_smoke && !init.skip_startup_queries {
+            sender.spawn_command(move |out| {
+                let cat = load_default_catalog();
+                let _ = out.send(AppCmd::CatalogLoaded(cat));
+            });
+            app.dispatch_query("Detect host", &["detect"], QueryKind::Detect);
+            let ttl = app.model.config().cache_ttl_minutes;
+            if should_refresh_updates_cache(read_updates_cache_timestamp(), unix_now_secs(), ttl) {
+                app.dispatch_query("Check updates", &["list", "--updates"], QueryKind::Updates);
+                record_updates_cache_now();
+            }
+            if let Some(ref f) = init.open_file {
+                app.handle_local_file(f);
+            }
+        }
+
+        if init.headless_smoke {
+            let win_close = root.clone();
+            glib::timeout_add_local_once(Duration::from_millis(100), move || {
+                win_close.close();
+            });
+        }
+
+        app.update_view(&mut widgets_clone_ref(&widgets), sender);
+        ComponentParts {
+            model: app,
+            widgets,
+        }
+    }
+
+    fn update(&mut self, message: Self::Input, _sender: ComponentSender<Self>, root: &Self::Root) {
+        self.handle_input(message, root);
+    }
+
+    fn update_cmd(
+        &mut self,
+        message: Self::CommandOutput,
+        _sender: ComponentSender<Self>,
+        root: &Self::Root,
+    ) {
+        match message {
+            AppCmd::SchedulerBatch(batch) => self.handle_scheduler_batch(&batch, root),
+            AppCmd::IconsCached(count) => {
+                if count > 0 {
+                    self.content_dirty = true;
+                }
+            }
+            AppCmd::CatalogLoaded(catalog) => {
+                self.model.set_catalog(catalog);
+                self.content_dirty = true;
+            }
+        }
+    }
+
+    fn update_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        let snap = self.scheduler.snapshot();
+        sync_progress_pill(
+            &widgets.pill_revealer,
+            &widgets.pill_label,
+            &widgets.pill_progress,
+            &snap,
         );
+        let is_browse = self.model.tab() == ViewTab::Browse;
+        widgets.split_view.set_show_content(true);
+        widgets.search_bar.set_visible(is_browse);
+        widgets.search_bar.set_search_mode(is_browse);
+        sync_banner(&widgets.banner, self.model.banner());
+
+        if let Some(idx) = TABS.iter().position(|(_, t)| *t == self.model.tab())
+            && let Some(row) = widgets
+                .nav_list
+                .row_at_index(i32::try_from(idx).unwrap_or(0))
+            && widgets.nav_list.selected_row().as_ref() != Some(&row)
+        {
+            widgets.nav_list.select_row(Some(&row));
+        }
+
+        let cb = UiCallbacks(self.sender.input_sender().clone());
+        match self.model.tab() {
+            ViewTab::Dashboard => {
+                pages::populate_dashboard(&widgets.content_box, &self.model, &snap, &cb);
+            }
+            ViewTab::Browse => pages::populate_browse(
+                &widgets.content_box,
+                &self.model,
+                &snap,
+                &self.icon_cache_dirs,
+                &cb,
+            ),
+            ViewTab::Installed => {
+                pages::populate_installed(&widgets.content_box, &self.model, &snap, &cb);
+            }
+            ViewTab::Updates => {
+                pages::populate_updates(&widgets.content_box, &self.model, &snap, &cb);
+            }
+            ViewTab::Sources => {
+                pages::populate_sources(&widgets.content_box, &self.model, &snap, &cb);
+            }
+            ViewTab::Activity => pages::populate_activity(&widgets.content_box, &self.model, &cb),
+        }
+    }
+
+    fn update_with_view(
+        &mut self,
+        widgets: &mut Self::Widgets,
+        message: Self::Input,
+        sender: ComponentSender<Self>,
+        root: &Self::Root,
+    ) {
+        self.content_dirty = false;
+        let handle_focus = matches!(message, AppMsg::FocusSearch);
+        let clear_entry = matches!(message, AppMsg::ClearSearch);
+        self.handle_input(message, root);
+        self.flush_toasts(&widgets.toast_overlay);
+        if handle_focus {
+            widgets.search_entry.grab_focus();
+        }
+        if clear_entry {
+            widgets.search_entry.set_text("");
+            widgets.source_dropdown.set_selected(0);
+        }
+        if self.content_dirty {
+            self.update_view(widgets, sender);
+        } else {
+            let snap = self.scheduler.snapshot();
+            sync_progress_pill(
+                &widgets.pill_revealer,
+                &widgets.pill_label,
+                &widgets.pill_progress,
+                &snap,
+            );
+            sync_banner(&widgets.banner, self.model.banner());
+        }
+    }
+
+    fn update_cmd_with_view(
+        &mut self,
+        widgets: &mut Self::Widgets,
+        message: Self::CommandOutput,
+        sender: ComponentSender<Self>,
+        root: &Self::Root,
+    ) {
+        self.content_dirty = false;
+        self.update_cmd(message, sender.clone(), root);
+        self.flush_toasts(&widgets.toast_overlay);
+        if self.content_dirty {
+            self.update_view(widgets, sender);
+        } else {
+            let snap = self.scheduler.snapshot();
+            sync_progress_pill(
+                &widgets.pill_revealer,
+                &widgets.pill_label,
+                &widgets.pill_progress,
+                &snap,
+            );
+            sync_banner(&widgets.banner, self.model.banner());
+        }
     }
 }
 
-#[derive(Clone)]
-struct Controller {
-    window: adw::ApplicationWindow,
-    scheduler: Arc<ExecutionScheduler>,
-    model: Rc<RefCell<GuiModel>>,
-    content_box: gtk::Box,
-    search_bar: gtk::SearchBar,
-    banner: adw::Banner,
-    pill_revealer: gtk::Revealer,
-    pill_label: gtk::Label,
-    pill_progress: gtk::ProgressBar,
-    toast_overlay: adw::ToastOverlay,
+fn widgets_clone_ref(w: &AppWidgets) -> AppWidgets {
+    AppWidgets {
+        window: w.window.clone(),
+        split_view: w.split_view.clone(),
+        nav_list: w.nav_list.clone(),
+        search_bar: w.search_bar.clone(),
+        search_entry: w.search_entry.clone(),
+        provides_toggle: w.provides_toggle.clone(),
+        source_dropdown: w.source_dropdown.clone(),
+        banner: w.banner.clone(),
+        content_box: w.content_box.clone(),
+        pill_revealer: w.pill_revealer.clone(),
+        pill_label: w.pill_label.clone(),
+        pill_progress: w.pill_progress.clone(),
+        toast_overlay: w.toast_overlay.clone(),
+    }
 }
 
-impl Controller {
-    fn dispatch_query(&self, label: &str, args: &[&str], kind: QueryKind) {
-        let Some(inv) = self.model.borrow().bridge().invocation(args) else {
+impl AppModel {
+    fn flush_toasts(&mut self, overlay: &adw::ToastOverlay) {
+        for msg in self.toast_queue.drain(..) {
+            let toast = adw::Toast::new(&msg);
+            toast.set_use_markup(false);
+            overlay.add_toast(toast);
+        }
+    }
+
+    fn dispatch_query(&mut self, label: &str, args: &[&str], kind: QueryKind) {
+        let Some(inv) = self.model.bridge().invocation(args) else {
             return;
         };
-        self.model.borrow_mut().set_loading(true);
         let id = self.scheduler.submit(TaskRequest::direct(
             label.to_owned(),
             inv,
             Vec::new(),
             false,
         ));
-        let mut m = self.model.borrow_mut();
+        self.assign_query_task(id, kind);
+        self.content_dirty = true;
+    }
+
+    fn assign_query_task(&mut self, id: TaskId, kind: QueryKind) {
         match kind {
-            QueryKind::Detect => m.set_active_detect_task(Some(id)),
-            QueryKind::Browse => m.set_active_browse_task(Some(id)),
-            QueryKind::Installed => m.set_active_installed_task(Some(id)),
-            QueryKind::Updates => m.set_active_updates_task(Some(id)),
-            QueryKind::Sources => m.set_active_sources_task(Some(id)),
-            QueryKind::History => {}
+            QueryKind::Detect => self.model.set_active_detect_task(Some(id)),
+            QueryKind::Installed => self.model.set_active_installed_task(Some(id)),
+            QueryKind::Updates => self.model.set_active_updates_task(Some(id)),
+            QueryKind::Sources => self.model.set_active_sources_task(Some(id)),
+            QueryKind::History => self.model.set_active_history_task(Some(id)),
         }
     }
 
     fn dispatch_two_phase(
-        &self,
+        &mut self,
         label: &str,
         plan_args: &[String],
         apply_args: &[String],
         locks: Vec<ResourceLock>,
     ) {
-        let (plan_inv, apply_inv) = {
-            let m = self.model.borrow();
-            let Some(p) = m.bridge().invocation_strings(plan_args) else {
-                return;
-            };
-            let Some(a) = m.bridge().invocation_strings(apply_args) else {
-                return;
-            };
-            (p, a)
+        let Some(plan_inv) = self.model.bridge().invocation_strings(plan_args) else {
+            return;
+        };
+        let Some(apply_inv) = self.model.bridge().invocation_strings(apply_args) else {
+            return;
         };
         let _ = self.scheduler.submit(TaskRequest::two_phase(
             label.to_owned(),
@@ -155,25 +589,25 @@ impl Controller {
             locks,
             true,
         ));
-        self.refresh_ui();
+        self.content_dirty = true;
     }
 
-    fn handle_local_file(&self, path: &Path) {
+    fn handle_local_file(&mut self, path: &Path) {
         let path_str = path.to_string_lossy().into_owned();
         let kind = match classify_local_artifact(&path_str) {
             Ok(k) => k,
             Err(err) => {
-                self.toast_overlay.add_toast(adw::Toast::new(&err));
+                self.toast_queue.push(err);
                 return;
             }
         };
         let from = match kind {
-            ArtifactKind::LocalRpm => "native",
-            ArtifactKind::AppImage => "appimage",
-            ArtifactKind::Tarball => "tarball",
-            ArtifactKind::FlatpakBundle => "flatpak",
+            crate::model::ArtifactKind::LocalRpm => "native",
+            crate::model::ArtifactKind::AppImage => "appimage",
+            crate::model::ArtifactKind::Tarball => "tarball",
+            crate::model::ArtifactKind::FlatpakBundle => "flatpak",
         };
-        let cfg = self.model.borrow().config().clone();
+        let cfg = self.model.config();
         let locks = infer_locks_for_action(
             from,
             cfg.flatpak_scope_setting,
@@ -204,152 +638,461 @@ impl Controller {
         );
     }
 
-    fn refresh_ui(&self) {
-        let snap = self.scheduler.snapshot();
-        let active_opt = snap.tasks.iter().rev().find(|t| !t.state.is_terminal());
-        if let Some(task) = active_opt {
-            let label = task.progress_message.as_deref().map_or_else(
-                || format!("{} ({:?})", task.label, task.state),
-                |msg| format!("{}: {msg}", task.label),
-            );
-            self.pill_label.set_text(&label);
-            if let Some(pct) = task.progress_percent {
-                self.pill_progress
-                    .set_fraction(f64::from((pct / 100.0).clamp(0.0, 1.0)));
-            } else {
-                self.pill_progress.pulse();
+    fn maybe_fetch_remote_icons(&self) {
+        let cfg = self.model.config();
+        if cfg.offline || !cfg.downloads.icons {
+            return;
+        }
+        let mut urls = Vec::new();
+        for pkg in self.model.browse_visible_page() {
+            if let Some(comp) = self.model.catalog().find_for_package(&pkg.name)
+                && let IconResolution::RemoteDownload(url) =
+                    resolve_cached_or_policy(comp, &self.icon_cache_dirs, cfg)
+                && !urls.contains(&url)
+            {
+                urls.push(url);
             }
-            self.pill_revealer.set_reveal_child(true);
-        } else {
-            self.pill_revealer.set_reveal_child(false);
         }
-
-        let m = self.model.borrow();
-        self.search_bar.set_search_mode(m.tab() == ViewTab::Browse);
-        sync_banner(&self.banner, m.banner());
-        match m.tab() {
-            ViewTab::Dashboard => pages::populate_dashboard(&self.content_box, &m, &snap, self),
-            ViewTab::Browse => pages::populate_browse(&self.content_box, &m, &snap, self),
-            ViewTab::Installed => pages::populate_installed(&self.content_box, &m, &snap, self),
-            ViewTab::Updates => pages::populate_updates(&self.content_box, &m, &snap, self),
-            ViewTab::Sources => pages::populate_sources(&self.content_box, &m, &snap, self),
-            ViewTab::Activity => pages::populate_activity(&self.content_box, &m, self),
+        if urls.is_empty() {
+            return;
         }
-    }
-
-    fn maybe_present_confirmation(&self) {
-        let draft: Option<ConfirmationDraft> = self.model.borrow_mut().take_pending_confirmation();
-        if let Some(d) = draft {
-            let ctrl = self.clone();
-            dialogs::present_confirmation_dialog(&self.window, &d, &self.scheduler, move |_| {
-                ctrl.refresh_ui();
-            });
-        }
-    }
-
-    fn maybe_continue_two_step(&self) {
-        let next: Option<TwoStepRepoTrust> = self.model.borrow_mut().take_pending_two_step();
-        if let Some(flow) = next
-            && let MutatingOp::Install { target } = flow.op_step_2()
-        {
-            let locks = infer_locks_for_action(
-                &flow.repo_source,
-                self.model.borrow().config().flatpak_scope_setting,
-                self.model.borrow().config().tarball_scope_setting,
-                &target,
-            );
-            self.dispatch_two_phase(
-                &format!("Install {target}"),
-                &[
-                    "install".into(),
-                    "--from".into(),
-                    flow.repo_source.clone(),
-                    target.clone(),
-                ],
-                &[
-                    "--yes".into(),
-                    "install".into(),
-                    "--from".into(),
-                    flow.repo_source,
-                    target,
-                ],
-                locks,
-            );
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum QueryKind {
-    Detect,
-    Browse,
-    Installed,
-    Updates,
-    Sources,
-    History,
-}
-
-impl pages::PageCallbacks for Controller {
-    fn on_check_updates(&self) {
-        self.dispatch_query("Check updates", &["list", "--updates"], QueryKind::Updates);
-        record_updates_cache_now();
-        self.refresh_ui();
-    }
-
-    fn on_upgrade(&self) {
-        self.dispatch_two_phase(
-            "System upgrade",
-            &["upgrade".into()],
-            &["--yes".into(), "upgrade".into()],
-            vec![ResourceLock::NativeSystem],
+        let cmd_sender = self.sender.command_sender().clone();
+        spawn_remote_icon_downloads(
+            urls,
+            user_icon_cache_dir(),
+            MAX_CONCURRENT_ICON_DOWNLOADS,
+            move |count| {
+                let _ = cmd_sender.send(AppCmd::IconsCached(count));
+            },
         );
     }
 
-    fn on_open_local_file(&self) {
-        let chooser = gtk::FileDialog::builder()
-            .title("Open Local Package")
-            .build();
-        let ctrl = self.clone();
-        chooser.open(Some(&self.window), gio::Cancellable::NONE, move |res| {
-            if let Ok(file) = res
-                && let Some(path) = file.path()
-            {
-                ctrl.handle_local_file(&path);
+    fn handle_scheduler_batch(&mut self, batch: &[SchedulerEvent], root: &adw::ApplicationWindow) {
+        let mut completed_mutation = false;
+        let mut mutation_toast: Option<String> = None;
+        let mut finished_browse = false;
+        let mut saw_structural_change = false;
+
+        for ev in batch {
+            match ev {
+                SchedulerEvent::StateChanged { .. }
+                | SchedulerEvent::TaskSubmitted { .. }
+                | SchedulerEvent::PlanReady { .. }
+                | SchedulerEvent::Error { .. }
+                | SchedulerEvent::Item { .. } => {
+                    saw_structural_change = true;
+                }
+                SchedulerEvent::Finished {
+                    task_id,
+                    state,
+                    summary,
+                    ..
+                } => {
+                    saw_structural_change = true;
+                    if self.model.is_query_task(*task_id) {
+                        finished_browse = true;
+                    } else if matches!(state, TaskState::Succeeded | TaskState::RebootRequired) {
+                        completed_mutation = true;
+                        if *state == TaskState::Succeeded {
+                            mutation_toast = Some(
+                                summary
+                                    .clone()
+                                    .unwrap_or_else(|| "Operation completed.".to_owned()),
+                            );
+                        }
+                    }
+                }
+                SchedulerEvent::Progress { .. } | SchedulerEvent::Warning { .. } => {}
             }
-        });
+        }
+
+        self.model.ingest_events(batch);
+        if saw_structural_change {
+            self.content_dirty = true;
+        }
+
+        if let Some(toast_msg) = mutation_toast {
+            self.toast_queue.push(toast_msg);
+            if matches!(self.model.banner(), UiBanner::Success { .. }) {
+                self.model.dismiss_banner();
+            }
+        }
+
+        if let Some(draft) = self.model.take_pending_confirmation() {
+            let input_tx = self.sender.input_sender().clone();
+            dialogs::present_confirmation_dialog(root, &draft, &self.scheduler, move |_| {
+                let _ = input_tx.send(AppMsg::RefreshAfterConfirm);
+            });
+        }
+
+        if completed_mutation {
+            if let Some(flow) = self.model.take_pending_two_step()
+                && let MutatingOp::Install { target } = flow.op_step_2()
+            {
+                let cfg = self.model.config();
+                let locks = infer_locks_for_action(
+                    &flow.repo_source,
+                    cfg.flatpak_scope_setting,
+                    cfg.tarball_scope_setting,
+                    &target,
+                );
+                self.dispatch_two_phase(
+                    &format!("Install {target}"),
+                    &[
+                        "install".into(),
+                        "--from".into(),
+                        flow.repo_source.clone(),
+                        target.clone(),
+                    ],
+                    &[
+                        "--yes".into(),
+                        "install".into(),
+                        "--from".into(),
+                        flow.repo_source,
+                        target,
+                    ],
+                    locks,
+                );
+            } else {
+                self.refresh_lists_after_mutation();
+            }
+        }
+
+        if finished_browse && self.model.tab() == ViewTab::Browse {
+            self.maybe_fetch_remote_icons();
+        }
     }
 
-    fn on_search(&self, query: String, provides: bool, source: Option<String>) {
-        if query.trim().is_empty() {
-            return;
+    fn refresh_lists_after_mutation(&mut self) {
+        self.dispatch_query("Check updates", &["list", "--updates"], QueryKind::Updates);
+        if self.model.tab() == ViewTab::Installed || !self.model.installed_items().is_empty() {
+            self.dispatch_query(
+                "List installed",
+                &["list", "--installed"],
+                QueryKind::Installed,
+            );
         }
-        let mut args = vec!["search".to_owned()];
-        if provides {
-            args.push("--provides".to_owned());
+        if self.model.tab() == ViewTab::Sources || !self.model.sources_items().is_empty() {
+            self.dispatch_query("List sources", &["sources", "list"], QueryKind::Sources);
         }
-        if let Some(src) = source {
-            args.push("--from".to_owned());
-            args.push(src);
-        }
-        args.push(query);
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.dispatch_query("Search packages", &refs, QueryKind::Browse);
-        self.refresh_ui();
     }
 
-    fn on_browse_page(&self, page: usize) {
-        self.model.borrow_mut().set_browse_page(page);
-        self.refresh_ui();
+    #[allow(clippy::too_many_lines)]
+    fn handle_input(&mut self, msg: AppMsg, root: &adw::ApplicationWindow) {
+        match msg {
+            AppMsg::SelectTab(tab) => {
+                self.model.set_tab(tab);
+                match tab {
+                    ViewTab::Installed if self.model.installed_items().is_empty() => {
+                        self.dispatch_query(
+                            "List installed",
+                            &["list", "--installed"],
+                            QueryKind::Installed,
+                        );
+                    }
+                    ViewTab::Sources if self.model.sources_items().is_empty() => {
+                        self.dispatch_query(
+                            "List sources",
+                            &["sources", "list"],
+                            QueryKind::Sources,
+                        );
+                    }
+                    ViewTab::Activity if self.model.history_items().is_empty() => {
+                        self.dispatch_query("Load history", &["history"], QueryKind::History);
+                    }
+                    _ => {}
+                }
+                self.content_dirty = true;
+            }
+            AppMsg::OpenPreferences => {
+                let cfg = self.model.config().clone();
+                let input_tx = self.sender.input_sender().clone();
+                dialogs::present_preferences_dialog(root, &cfg, move |new_cfg| {
+                    let _ = input_tx.send(AppMsg::ApplySavedConfig(Box::new(new_cfg)));
+                });
+            }
+            AppMsg::OpenAbout => dialogs::present_about_dialog(root),
+            AppMsg::OpenTaskCentre => dialogs::present_task_centre_dialog(root, &self.scheduler),
+            AppMsg::OpenFeedback => dialogs::present_feedback_dialog(root, self.model.config()),
+            AppMsg::BannerAction => match self.model.banner().clone() {
+                UiBanner::Error { .. } | UiBanner::MissingHostCli => {
+                    dialogs::present_feedback_dialog(root, self.model.config());
+                }
+                UiBanner::Offline => {
+                    let cfg = self.model.config().clone();
+                    let input_tx = self.sender.input_sender().clone();
+                    dialogs::present_preferences_dialog(root, &cfg, move |new_cfg| {
+                        let _ = input_tx.send(AppMsg::ApplySavedConfig(Box::new(new_cfg)));
+                    });
+                }
+                _ => {
+                    self.model.dismiss_banner();
+                    self.content_dirty = true;
+                }
+            },
+            AppMsg::CheckUpdates => {
+                self.dispatch_query("Check updates", &["list", "--updates"], QueryKind::Updates);
+                record_updates_cache_now();
+            }
+            AppMsg::SystemUpgrade => {
+                self.dispatch_two_phase(
+                    "System upgrade",
+                    &["upgrade".into()],
+                    &["--yes".into(), "upgrade".into()],
+                    vec![ResourceLock::NativeSystem],
+                );
+            }
+            AppMsg::OpenLocalFileChooser => {
+                let chooser = gtk::FileDialog::builder()
+                    .title("Open Local Package")
+                    .build();
+                let input_tx = self.sender.input_sender().clone();
+                chooser.open(Some(root), gio::Cancellable::NONE, move |res| {
+                    if let Ok(file) = res
+                        && let Some(path) = file.path()
+                    {
+                        let _ = input_tx.send(AppMsg::DropLocalFile(path));
+                    }
+                });
+            }
+            AppMsg::DropLocalFile(path) => self.handle_local_file(&path),
+            AppMsg::Search {
+                query,
+                provides,
+                source,
+            } => {
+                let q = query.trim().to_owned();
+                if q.is_empty() {
+                    return;
+                }
+                let mut args = vec!["search".to_owned()];
+                if provides {
+                    args.push("--provides".to_owned());
+                }
+                if let Some(src) = source {
+                    args.push("--from".to_owned());
+                    args.push(src);
+                }
+                args.push(q.clone());
+                if let Some(inv) = self.model.bridge().invocation_strings(&args) {
+                    let id = self.scheduler.submit(TaskRequest::direct(
+                        format!("Search {q}"),
+                        inv,
+                        Vec::new(),
+                        false,
+                    ));
+                    self.model.begin_browse_search(&q, Some(id));
+                    self.content_dirty = true;
+                }
+            }
+            AppMsg::ClearSearch => {
+                self.model.clear_browse_search();
+                self.content_dirty = true;
+            }
+            AppMsg::BrowsePage(p) => {
+                self.model.set_browse_page(p);
+                self.content_dirty = true;
+                self.maybe_fetch_remote_icons();
+            }
+            AppMsg::InstalledPage(p) => {
+                self.model.set_installed_page(p);
+                self.content_dirty = true;
+            }
+            AppMsg::UpdatesPage(p) => {
+                self.model.set_updates_page(p);
+                self.content_dirty = true;
+            }
+            AppMsg::RefreshInstalled => {
+                self.dispatch_query(
+                    "List installed",
+                    &["list", "--installed"],
+                    QueryKind::Installed,
+                );
+            }
+            AppMsg::RefreshHistory => {
+                self.dispatch_query("Load history", &["history"], QueryKind::History);
+            }
+            AppMsg::RefreshActiveTab => match self.model.tab() {
+                ViewTab::Dashboard | ViewTab::Updates => {
+                    self.dispatch_query(
+                        "Check updates",
+                        &["list", "--updates"],
+                        QueryKind::Updates,
+                    );
+                }
+                ViewTab::Installed => {
+                    self.dispatch_query(
+                        "List installed",
+                        &["list", "--installed"],
+                        QueryKind::Installed,
+                    );
+                }
+                ViewTab::Sources => {
+                    self.dispatch_query("List sources", &["sources", "list"], QueryKind::Sources);
+                }
+                ViewTab::Activity => {
+                    self.dispatch_query("Load history", &["history"], QueryKind::History);
+                }
+                ViewTab::Browse => {
+                    if let Some(q) = self.model.last_browse_query().map(str::to_owned) {
+                        let _ = self.sender.input_sender().send(AppMsg::Search {
+                            query: q,
+                            provides: false,
+                            source: None,
+                        });
+                    }
+                }
+            },
+            AppMsg::Install { source, pkg, repo } => {
+                self.handle_install(source, pkg, repo.as_deref());
+            }
+            AppMsg::Remove { source, pkg } => {
+                let cfg = self.model.config();
+                let locks = infer_locks_for_action(
+                    &source,
+                    cfg.flatpak_scope_setting,
+                    cfg.tarball_scope_setting,
+                    &pkg,
+                );
+                self.dispatch_two_phase(
+                    &format!("Remove {pkg}"),
+                    &[
+                        "remove".into(),
+                        "--from".into(),
+                        source.clone(),
+                        pkg.clone(),
+                    ],
+                    &[
+                        "--yes".into(),
+                        "remove".into(),
+                        "--from".into(),
+                        source,
+                        pkg,
+                    ],
+                    locks,
+                );
+            }
+            AppMsg::UpdatePkg { source, pkg } => {
+                let cfg = self.model.config();
+                let locks = infer_locks_for_action(
+                    &source,
+                    cfg.flatpak_scope_setting,
+                    cfg.tarball_scope_setting,
+                    &pkg,
+                );
+                self.dispatch_two_phase(
+                    &format!("Update {pkg}"),
+                    &[
+                        "update".into(),
+                        "--from".into(),
+                        source.clone(),
+                        pkg.clone(),
+                    ],
+                    &[
+                        "--yes".into(),
+                        "update".into(),
+                        "--from".into(),
+                        source,
+                        pkg,
+                    ],
+                    locks,
+                );
+            }
+            AppMsg::UpdateAll => self.handle_update_all(),
+            AppMsg::IgnoreUpdate(pkg) => {
+                if ignore_update_package(self.model.config_mut(), &pkg)
+                    && self.model.config().save().is_ok()
+                {
+                    self.model.drop_ignored_update(&pkg);
+                    self.toast_queue.push(format!("Ignored updates for {pkg}."));
+                    self.content_dirty = true;
+                }
+            }
+            AppMsg::SourceAdd { from, name, uri } => {
+                let mut plan = vec![
+                    "sources".into(),
+                    "add".into(),
+                    "--from".into(),
+                    from,
+                    name.clone(),
+                ];
+                if let Some(u) = uri {
+                    plan.push("--uri".into());
+                    plan.push(u);
+                }
+                let mut apply = vec!["--yes".into()];
+                apply.extend(plan.iter().cloned());
+                self.dispatch_two_phase(
+                    &format!("Add source {name}"),
+                    &plan,
+                    &apply,
+                    vec![ResourceLock::NativeSystem],
+                );
+            }
+            AppMsg::SourceToggle { from, id, remove } => {
+                let verb = if remove { "remove" } else { "disable" };
+                let plan = vec![
+                    "sources".into(),
+                    verb.into(),
+                    "--from".into(),
+                    from.clone(),
+                    id.clone(),
+                ];
+                let mut apply = vec!["--yes".into()];
+                apply.extend(plan.iter().cloned());
+                let locks = if from == "flatpak" {
+                    infer_locks_for_action(
+                        "flatpak",
+                        self.model.config().flatpak_scope_setting,
+                        self.model.config().tarball_scope_setting,
+                        &id,
+                    )
+                } else {
+                    vec![ResourceLock::NativeSystem]
+                };
+                self.dispatch_two_phase(&format!("Source {verb} {id}"), &plan, &apply, locks);
+            }
+            AppMsg::MoveSourcePriority { index, delta } => {
+                if move_source_priority(self.model.config_mut(), index, delta)
+                    && self.model.config().save().is_ok()
+                {
+                    self.toast_queue
+                        .push("Saved source priority order.".to_owned());
+                    self.content_dirty = true;
+                }
+            }
+            AppMsg::ApplySavedConfig(cfg) => {
+                self.model.apply_config(*cfg);
+                self.toast_queue.push("Configuration saved.".to_owned());
+                self.content_dirty = true;
+            }
+            AppMsg::RefreshAfterConfirm => self.content_dirty = true,
+            AppMsg::FocusSearch => {
+                self.model.set_tab(ViewTab::Browse);
+                self.content_dirty = true;
+            }
+            AppMsg::QuitApp => root.close(),
+        }
     }
 
-    fn on_install(&self, source: String, pkg: String, repo: Option<String>) {
-        let cfg = self.model.borrow().config().clone();
-        if let Some(repo_id) = repo.as_deref()
+    /// Returns an immutable reference to the underlying pure-Rust [`GuiModel`].
+    #[must_use]
+    pub const fn state(&self) -> &GuiModel {
+        &self.model
+    }
+
+    /// Returns the shared [`ExecutionScheduler`].
+    #[must_use]
+    pub const fn scheduler(&self) -> &Arc<ExecutionScheduler> {
+        &self.scheduler
+    }
+
+    fn handle_install(&mut self, source: String, pkg: String, repo: Option<&str>) {
+        let cfg = self.model.config().clone();
+        if let Some(repo_id) = repo
             && let Some(flow) = TwoStepRepoTrust::plan_if_needed(&source, repo_id, &pkg, &cfg)
         {
-            self.model
-                .borrow_mut()
-                .set_pending_two_step(Some(flow.clone()));
+            self.model.set_pending_two_step(Some(flow.clone()));
             if let MutatingOp::SourceAdd { name, .. } = flow.op_step_1() {
                 self.dispatch_two_phase(
                     &format!("Enable repo {name}"),
@@ -398,188 +1141,179 @@ impl pages::PageCallbacks for Controller {
         );
     }
 
-    fn on_remove(&self, source: String, pkg: String) {
-        let cfg = self.model.borrow().config().clone();
-        let locks = infer_locks_for_action(
-            &source,
-            cfg.flatpak_scope_setting,
-            cfg.tarball_scope_setting,
-            &pkg,
-        );
-        self.dispatch_two_phase(
-            &format!("Remove {pkg}"),
-            &[
-                "remove".into(),
-                "--from".into(),
-                source.clone(),
-                pkg.clone(),
-            ],
-            &[
-                "--yes".into(),
-                "remove".into(),
-                "--from".into(),
-                source,
-                pkg,
-            ],
-            locks,
-        );
-    }
-
-    fn on_update_pkg(&self, source: String, pkg: String) {
-        let cfg = self.model.borrow().config().clone();
-        let locks = infer_locks_for_action(
-            &source,
-            cfg.flatpak_scope_setting,
-            cfg.tarball_scope_setting,
-            &pkg,
-        );
-        self.dispatch_two_phase(
-            &format!("Update {pkg}"),
-            &[
-                "update".into(),
-                "--from".into(),
-                source.clone(),
-                pkg.clone(),
-            ],
-            &[
-                "--yes".into(),
-                "update".into(),
-                "--from".into(),
-                source,
-                pkg,
-            ],
-            locks,
-        );
-    }
-
-    fn on_source_add(&self, from: String, name: String, uri: Option<String>) {
-        let mut plan = vec![
-            "sources".into(),
-            "add".into(),
-            "--from".into(),
-            from,
-            name.clone(),
-        ];
-        if let Some(u) = uri {
-            plan.push("--uri".into());
-            plan.push(u);
+    fn handle_update_all(&mut self) {
+        let updates = self.model.updates_items().to_vec();
+        if updates.is_empty() {
+            return;
         }
-        let mut apply = vec!["--yes".into()];
-        apply.extend(plan.iter().cloned());
-        self.dispatch_two_phase(
-            &format!("Add source {name}"),
-            &plan,
-            &apply,
-            vec![ResourceLock::NativeSystem],
-        );
-    }
-
-    fn on_source_toggle(&self, from: String, id: String, remove: bool) {
-        let verb = if remove { "remove" } else { "disable" };
-        let plan = vec![
-            "sources".into(),
-            verb.into(),
-            "--from".into(),
-            from,
-            id.clone(),
-        ];
-        let mut apply = vec!["--yes".into()];
-        apply.extend(plan.iter().cloned());
-        self.dispatch_two_phase(
-            &format!("Source {verb} {id}"),
-            &plan,
-            &apply,
-            vec![ResourceLock::NativeSystem],
-        );
-    }
-
-    fn on_export_diagnostics(&self) {
-        let cfg = self.model.borrow().config().clone();
-        dialogs::present_feedback_dialog(&self.window, &cfg);
-    }
-}
-
-fn sync_banner(widget: &adw::Banner, state: &UiBanner) {
-    match state {
-        UiBanner::None => widget.set_revealed(false),
-        UiBanner::MissingHostCli => {
-            widget
-                .set_title("Install host `rpmx` CLI to execute package operations inside Flatpak.");
-            widget.set_revealed(true);
+        let has_native = updates.iter().any(|u| u.source == "native");
+        let has_flatpak = updates.iter().any(|u| u.source == "flatpak");
+        if has_native {
+            self.dispatch_two_phase(
+                "Update all native packages",
+                &["update".into(), "--from".into(), "native".into()],
+                &[
+                    "--yes".into(),
+                    "update".into(),
+                    "--from".into(),
+                    "native".into(),
+                ],
+                vec![ResourceLock::NativeSystem],
+            );
         }
-        UiBanner::Offline => {
-            widget.set_title("Offline Mode enabled — querying local caches only.");
-            widget.set_revealed(true);
+        if has_flatpak {
+            let locks = infer_locks_for_action(
+                "flatpak",
+                self.model.config().flatpak_scope_setting,
+                self.model.config().tarball_scope_setting,
+                "flatpak",
+            );
+            self.dispatch_two_phase(
+                "Update all Flatpaks",
+                &["update".into(), "--from".into(), "flatpak".into()],
+                &[
+                    "--yes".into(),
+                    "update".into(),
+                    "--from".into(),
+                    "flatpak".into(),
+                ],
+                locks,
+            );
         }
-        UiBanner::RebootRequired { summary } => {
-            widget.set_title(&format!("Restart Required: {summary}"));
-            widget.set_revealed(true);
-        }
-        UiBanner::PermissionDenied { message } => {
-            widget.set_title(&format!("Authorization Cancelled: {message}"));
-            widget.set_revealed(true);
-        }
-        UiBanner::Error { message, .. } => {
-            widget.set_title(&format!("Error: {message}"));
-            widget.set_revealed(true);
-        }
-        UiBanner::Success { message } => {
-            widget.set_title(message);
-            widget.set_revealed(true);
+        for pkg in updates.into_iter().filter(|u| u.source == "appimage") {
+            let locks = infer_locks_for_action(
+                "appimage",
+                self.model.config().flatpak_scope_setting,
+                self.model.config().tarball_scope_setting,
+                &pkg.name,
+            );
+            self.dispatch_two_phase(
+                &format!("Update {}", pkg.name),
+                &[
+                    "update".into(),
+                    "--from".into(),
+                    "appimage".into(),
+                    pkg.name.clone(),
+                ],
+                &[
+                    "--yes".into(),
+                    "update".into(),
+                    "--from".into(),
+                    "appimage".into(),
+                    pkg.name,
+                ],
+                locks,
+            );
         }
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn build_and_present_window(
-    app: &adw::Application,
-    headless_smoke: bool,
-    open_file: Option<&Path>,
-) {
-    let config = RpmxConfig::load().unwrap_or_default();
-    let bridge = detect_cli_bridge();
-    let mut gui_model = GuiModel::new(config.clone(), bridge);
-    if !headless_smoke {
-        gui_model.set_catalog(load_default_catalog());
-    }
+fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::HeaderBar {
+    let header_bar = adw::HeaderBar::new();
+    let menu_model = gio::Menu::new();
+    menu_model.append(Some("Task Centre"), Some("win.tasks"));
+    menu_model.append(Some("Preferences"), Some("win.preferences"));
+    menu_model.append(Some("Report Issue or Feedback"), Some("win.feedback"));
+    menu_model.append(Some("About rpmX"), Some("win.about"));
 
-    let scheduler = Arc::new(ExecutionScheduler::new(
-        Arc::new(SubprocessExecutor),
-        SchedulerConfig::default(),
-    ));
-    let rx = scheduler.subscribe();
-
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title("rpmX")
-        .default_width(1024)
-        .default_height(680)
+    let menu_btn = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .menu_model(&menu_model)
+        .primary(true)
+        .tooltip_text("Main Menu")
         .build();
+    menu_btn.update_property(&[gtk::accessible::Property::Label("Main menu")]);
 
-    let split_view = adw::NavigationSplitView::new();
-    let bp_cond = adw::BreakpointCondition::new_length(
-        adw::BreakpointConditionLengthType::MaxWidth,
-        720.0,
-        adw::LengthUnit::Sp,
-    );
-    let breakpoint = adw::Breakpoint::new(bp_cond);
-    breakpoint.add_setter(&split_view, "collapsed", Some(&true.to_value()));
-    window.add_breakpoint(breakpoint);
+    let actions: [(&str, u8); 4] = [
+        ("tasks", 0),
+        ("preferences", 1),
+        ("feedback", 2),
+        ("about", 3),
+    ];
+    for (name, kind) in actions {
+        let act = gio::SimpleAction::new(name, None);
+        let t = tx.clone();
+        act.connect_activate(move |_, _| {
+            let msg = match kind {
+                0 => AppMsg::OpenTaskCentre,
+                1 => AppMsg::OpenPreferences,
+                2 => AppMsg::OpenFeedback,
+                _ => AppMsg::OpenAbout,
+            };
+            let _ = t.send(msg);
+        });
+        root.add_action(&act);
+    }
 
-    // Sidebar navigation
+    header_bar.pack_end(&menu_btn);
+    header_bar
+}
+
+fn build_search_widgets() -> (
+    gtk::SearchBar,
+    gtk::Box,
+    gtk::SearchEntry,
+    gtk::ToggleButton,
+    gtk::DropDown,
+) {
+    let search_bar = gtk::SearchBar::new();
+    let search_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    let search_entry = gtk::SearchEntry::builder()
+        .hexpand(true)
+        .width_chars(8)
+        .placeholder_text("Search packages or file capabilities…")
+        .build();
+    search_entry.update_property(&[gtk::accessible::Property::Label("Search packages")]);
+
+    let filter_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    let provides_toggle = gtk::ToggleButton::with_label("Match Files");
+    provides_toggle.add_css_class("rpmx-btn");
+    provides_toggle.set_tooltip_text(Some(
+        "Match package file paths and provided capabilities (--provides)",
+    ));
+    provides_toggle.update_property(&[gtk::accessible::Property::Label("Match provided files")]);
+
+    let source_items = [
+        "All Sources",
+        "native",
+        "flatpak",
+        "copr",
+        "obs",
+        "appimage",
+        "tarball",
+    ];
+    let source_model = gtk::StringList::new(&source_items);
+    let source_dropdown = gtk::DropDown::new(Some(source_model), gtk::Expression::NONE);
+    source_dropdown.set_tooltip_text(Some("Filter search results by package source"));
+    source_dropdown.update_property(&[gtk::accessible::Property::Label("Filter by source")]);
+
+    filter_box.append(&source_dropdown);
+    filter_box.append(&provides_toggle);
+    search_box.append(&search_entry);
+    search_box.append(&filter_box);
+    search_bar.set_child(Some(&search_box));
+    (
+        search_bar,
+        search_box,
+        search_entry,
+        provides_toggle,
+        source_dropdown,
+    )
+}
+
+fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox) {
     let nav_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .build();
     nav_list.add_css_class("navigation-sidebar");
-    let tabs = [
-        ("Dashboard", ViewTab::Dashboard),
-        ("Browse & Search", ViewTab::Browse),
-        ("Installed", ViewTab::Installed),
-        ("Updates", ViewTab::Updates),
-        ("Sources", ViewTab::Sources),
-        ("Activity & History", ViewTab::Activity),
-    ];
-    for (title, _) in tabs {
+    nav_list.update_property(&[gtk::accessible::Property::Label("Primary sections")]);
+    for (title, _) in TABS {
         nav_list.append(
             &gtk::Label::builder()
                 .label(title)
@@ -595,41 +1329,46 @@ fn build_and_present_window(
         .title("rpmX")
         .child(&nav_list)
         .build();
+    (sidebar_page, nav_list)
+}
 
-    // Content chrome + persistent bottom progress pill
+fn build_shell_widgets(
+    root: &adw::ApplicationWindow,
+    sender: &ComponentSender<AppModel>,
+) -> AppWidgets {
+    let split_view = adw::NavigationSplitView::new();
+    let bp_cond = adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        720.0,
+        adw::LengthUnit::Sp,
+    );
+    let breakpoint = adw::Breakpoint::new(bp_cond);
+    breakpoint.add_setter(&split_view, "collapsed", Some(&true.to_value()));
+    root.add_breakpoint(breakpoint);
+
+    let (sidebar_page, nav_list) = build_sidebar_page();
+
     let content_toolbar = adw::ToolbarView::new();
-    let header_bar = adw::HeaderBar::new();
-    let prefs_btn = gtk::Button::from_icon_name("preferences-system-symbolic");
-    prefs_btn.set_tooltip_text(Some("Preferences"));
-    let report_btn = gtk::Button::from_icon_name("dialog-warning-symbolic");
-    report_btn.set_tooltip_text(Some("Report Issue / Send Feedback"));
-    let about_btn = gtk::Button::from_icon_name("help-about-symbolic");
-    about_btn.set_tooltip_text(Some("About rpmX"));
-    header_bar.pack_end(&about_btn);
-    header_bar.pack_end(&report_btn);
-    header_bar.pack_end(&prefs_btn);
+    let header_bar = build_header_bar(root, sender.input_sender());
     content_toolbar.add_top_bar(&header_bar);
-
-    let search_bar = gtk::SearchBar::new();
-    let search_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
-        .build();
-    let search_entry = gtk::SearchEntry::builder()
-        .hexpand(true)
-        .placeholder_text("Search packages or file path…")
-        .build();
-    let provides_toggle = gtk::ToggleButton::with_label("--provides");
-    provides_toggle.add_css_class("rpmx-btn");
-    search_box.append(&search_entry);
-    search_box.append(&provides_toggle);
-    search_bar.set_child(Some(&search_box));
+    let (search_bar, search_box, search_entry, provides_toggle, source_dropdown) =
+        build_search_widgets();
+    search_bar.set_visible(false);
+    let sb_ref = search_box.clone();
+    split_view.connect_collapsed_notify(move |sv| {
+        sb_ref.set_orientation(if sv.is_collapsed() {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        });
+    });
     content_toolbar.add_top_bar(&search_bar);
 
     let main_col = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
     let banner = adw::Banner::new("");
+    banner.set_use_markup(false);
     main_col.append(&banner);
 
     let content_box = gtk::Box::builder()
@@ -637,8 +1376,8 @@ fn build_and_present_window(
         .spacing(12)
         .margin_top(16)
         .margin_bottom(16)
-        .margin_start(16)
-        .margin_end(16)
+        .margin_start(12)
+        .margin_end(12)
         .build();
     let content_scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
@@ -646,26 +1385,7 @@ fn build_and_present_window(
         .build();
     main_col.append(&content_scroll);
 
-    let pill_revealer = gtk::Revealer::new();
-    let pill_btn = gtk::Button::new();
-    pill_btn.add_css_class("rpmx-pill");
-    let pill_row = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .build();
-    let pill_label = gtk::Label::builder()
-        .label("Idle")
-        .xalign(0.0)
-        .hexpand(true)
-        .build();
-    let pill_progress = gtk::ProgressBar::builder()
-        .valign(gtk::Align::Center)
-        .width_request(120)
-        .build();
-    pill_row.append(&pill_label);
-    pill_row.append(&pill_progress);
-    pill_btn.set_child(Some(&pill_row));
-    pill_revealer.set_child(Some(&pill_btn));
+    let (pill_revealer, pill_btn, pill_label, pill_progress) = build_progress_pill();
     main_col.append(&pill_revealer);
 
     content_toolbar.set_content(Some(&main_col));
@@ -678,150 +1398,228 @@ fn build_and_present_window(
         .build();
     split_view.set_sidebar(Some(&sidebar_page));
     split_view.set_content(Some(&content_page));
-    window.set_content(Some(&split_view));
+    split_view.set_show_content(true);
+    root.set_content(Some(&split_view));
 
-    let ctrl = Controller {
-        window: window.clone(),
-        scheduler: Arc::clone(&scheduler),
-        model: Rc::new(RefCell::new(gui_model)),
-        content_box,
+    wire_shell_events(
+        root,
+        &nav_list,
+        &search_entry,
+        &provides_toggle,
+        &source_dropdown,
+        &banner,
+        &pill_btn,
+        sender.input_sender(),
+    );
+    install_shortcuts(root, sender.input_sender());
+
+    AppWidgets {
+        window: root.clone(),
+        split_view,
+        nav_list,
         search_bar,
+        search_entry,
+        provides_toggle,
+        source_dropdown,
         banner,
+        content_box,
         pill_revealer,
         pill_label,
         pill_progress,
         toast_overlay,
-    };
+    }
+}
 
-    // Navigation & menu actions
-    {
-        let c = ctrl.clone();
-        nav_list.connect_row_selected(move |_, row| {
-            if let Some(r) = row
-                && let Ok(idx) = usize::try_from(r.index())
-                && let Some((_, tab)) = tabs.get(idx)
-            {
-                c.model.borrow_mut().set_tab(*tab);
-                match tab {
-                    ViewTab::Installed if c.model.borrow().installed_items().is_empty() => {
-                        c.dispatch_query(
-                            "List installed",
-                            &["list", "--installed"],
-                            QueryKind::Installed,
-                        );
-                    }
-                    ViewTab::Sources if c.model.borrow().sources_items().is_empty() => {
-                        c.dispatch_query("List sources", &["sources", "list"], QueryKind::Sources);
-                    }
-                    ViewTab::Activity if c.model.borrow().history_items().is_empty() => {
-                        c.dispatch_query("Load history", &["history"], QueryKind::History);
-                    }
-                    _ => {}
-                }
-                c.refresh_ui();
-            }
-        });
-    }
-    {
-        let c = ctrl.clone();
-        let pt = provides_toggle;
-        search_entry.connect_activate(move |entry| {
-            let q = entry.text().to_string();
-            pages::PageCallbacks::on_search(&c, q, pt.is_active(), None);
-        });
-    }
-    {
-        let win = window.clone();
-        let sched = Arc::clone(&scheduler);
-        pill_btn.connect_clicked(move |_| dialogs::present_task_centre_dialog(&win, &sched));
-    }
-    {
-        let c = ctrl.clone();
-        prefs_btn.connect_clicked(move |_| {
-            let cfg = c.model.borrow().config().clone();
-            let c2 = c.clone();
-            dialogs::present_preferences_dialog(&c.window, &cfg, move |new_cfg| {
-                c2.model.borrow_mut().apply_config(new_cfg);
-                c2.refresh_ui();
-            });
-        });
-    }
-    {
-        let c = ctrl.clone();
-        report_btn.connect_clicked(move |_| pages::PageCallbacks::on_export_diagnostics(&c));
-    }
-    {
-        let win = window.clone();
-        about_btn.connect_clicked(move |_| dialogs::present_about_dialog(&win));
-    }
+fn build_progress_pill() -> (gtk::Revealer, gtk::Button, gtk::Label, gtk::ProgressBar) {
+    let pill_revealer = gtk::Revealer::new();
+    let pill_btn = gtk::Button::new();
+    pill_btn.add_css_class("rpmx-pill");
+    pill_btn.update_property(&[gtk::accessible::Property::Label("Open Task Centre")]);
+    let pill_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .build();
+    let pill_label = gtk::Label::builder()
+        .label("Idle")
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(relm4::gtk::pango::EllipsizeMode::End)
+        .build();
+    let pill_progress = gtk::ProgressBar::builder()
+        .valign(gtk::Align::Center)
+        .width_request(120)
+        .build();
+    pill_row.append(&pill_label);
+    pill_row.append(&pill_progress);
+    pill_btn.set_child(Some(&pill_row));
+    pill_revealer.set_child(Some(&pill_btn));
+    (pill_revealer, pill_btn, pill_label, pill_progress)
+}
 
-    // Drag & Drop support for local .rpm / .AppImage / .tar.* / .flatpak
+#[allow(clippy::too_many_arguments)]
+fn wire_shell_events(
+    root: &adw::ApplicationWindow,
+    nav_list: &gtk::ListBox,
+    search_entry: &gtk::SearchEntry,
+    provides_toggle: &gtk::ToggleButton,
+    source_dropdown: &gtk::DropDown,
+    banner: &adw::Banner,
+    pill_btn: &gtk::Button,
+    tx: &Sender<AppMsg>,
+) {
+    let nav_tx = tx.clone();
+    nav_list.connect_row_selected(move |_, row| {
+        if let Some(r) = row
+            && let Ok(idx) = usize::try_from(r.index())
+            && let Some((_, tab)) = TABS.get(idx)
+        {
+            let _ = nav_tx.send(AppMsg::SelectTab(*tab));
+        }
+    });
+
+    let search_tx = tx.clone();
+    let pt = provides_toggle.clone();
+    let sd = source_dropdown.clone();
+    search_entry.connect_activate(move |entry| {
+        let query = entry.text().to_string();
+        let src = selected_source_filter(&sd);
+        let _ = search_tx.send(AppMsg::Search {
+            query,
+            provides: pt.is_active(),
+            source: src,
+        });
+    });
+
+    let b_tx = tx.clone();
+    banner.connect_button_clicked(move |_| {
+        let _ = b_tx.send(AppMsg::BannerAction);
+    });
+
+    let p_tx = tx.clone();
+    pill_btn.connect_clicked(move |_| {
+        let _ = p_tx.send(AppMsg::OpenTaskCentre);
+    });
+
     let drop_target = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
-    {
-        let c = ctrl.clone();
-        drop_target.connect_drop(move |_, value, _, _| {
-            if let Ok(file) = value.get::<gio::File>()
-                && let Some(path) = file.path()
-            {
-                c.handle_local_file(&path);
-                return true;
-            }
-            false
-        });
-    }
-    window.add_controller(drop_target);
-
-    // Event batch draining every 50ms + background update polling check
-    {
-        let c = ctrl.clone();
-        glib::timeout_add_local(Duration::from_millis(50), move || {
-            let mut batch = Vec::new();
-            while let Ok(ev) = rx.try_recv() {
-                batch.push(ev);
-            }
-            if !batch.is_empty() {
-                let any_repo_done = batch.iter().any(|e| {
-                    matches!(
-                        e,
-                        rpmx_core::scheduler::SchedulerEvent::Finished {
-                            state: TaskState::Succeeded,
-                            ..
-                        }
-                    )
-                });
-                c.model.borrow_mut().ingest_events(&batch);
-                c.maybe_present_confirmation();
-                if any_repo_done {
-                    c.maybe_continue_two_step();
-                }
-                c.refresh_ui();
-            }
-            glib::ControlFlow::Continue
-        });
-    }
-
-    if !headless_smoke {
-        ctrl.dispatch_query("Detect host", &["detect"], QueryKind::Detect);
-        if should_refresh_updates_cache(
-            read_updates_cache_timestamp(),
-            unix_now_secs(),
-            config.cache_ttl_minutes,
-        ) {
-            ctrl.dispatch_query("Check updates", &["list", "--updates"], QueryKind::Updates);
-            record_updates_cache_now();
+    let d_tx = tx.clone();
+    drop_target.connect_drop(move |_, value, _, _| {
+        if let Ok(file) = value.get::<gio::File>()
+            && let Some(path) = file.path()
+        {
+            let _ = d_tx.send(AppMsg::DropLocalFile(path));
+            return true;
         }
-        if let Some(f) = open_file {
-            ctrl.handle_local_file(f);
+        false
+    });
+    root.add_controller(drop_target);
+}
+
+fn install_shortcuts(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) {
+    let ctrl = gtk::ShortcutController::new();
+    ctrl.set_scope(gtk::ShortcutScope::Local);
+    let pairs: [(&str, AppMsg); 4] = [
+        ("<Primary>f", AppMsg::FocusSearch),
+        ("<Primary>comma", AppMsg::OpenPreferences),
+        ("F5", AppMsg::RefreshActiveTab),
+        ("<Primary>q", AppMsg::QuitApp),
+    ];
+    for (accel, msg) in pairs {
+        let t = tx.clone();
+        let variant = match msg {
+            AppMsg::FocusSearch => 0_u8,
+            AppMsg::OpenPreferences => 1,
+            AppMsg::RefreshActiveTab => 2,
+            _ => 3,
+        };
+        let action = gtk::CallbackAction::new(move |_, _| {
+            let next = match variant {
+                0 => AppMsg::FocusSearch,
+                1 => AppMsg::OpenPreferences,
+                2 => AppMsg::RefreshActiveTab,
+                _ => AppMsg::QuitApp,
+            };
+            let _ = t.send(next);
+            glib::Propagation::Stop
+        });
+        if let Some(trigger) = gtk::ShortcutTrigger::parse_string(accel) {
+            ctrl.add_shortcut(gtk::Shortcut::new(Some(trigger), Some(action)));
         }
     }
+    root.add_controller(ctrl);
+}
 
-    ctrl.refresh_ui();
-    window.present();
+fn selected_source_filter(dd: &gtk::DropDown) -> Option<String> {
+    match dd.selected() {
+        1 => Some("native".to_owned()),
+        2 => Some("flatpak".to_owned()),
+        3 => Some("copr".to_owned()),
+        4 => Some("obs".to_owned()),
+        5 => Some("appimage".to_owned()),
+        6 => Some("tarball".to_owned()),
+        _ => None,
+    }
+}
 
-    if headless_smoke {
-        let win_close = window.clone();
-        glib::timeout_add_local_once(Duration::from_millis(100), move || {
-            win_close.close();
-        });
+fn sync_progress_pill(
+    revealer: &gtk::Revealer,
+    label: &gtk::Label,
+    progress: &gtk::ProgressBar,
+    snap: &rpmx_core::scheduler::SchedulerSnapshot,
+) {
+    if let Some(task) = snap.tasks.iter().rev().find(|t| !t.state.is_terminal()) {
+        let text = task.progress_message.as_deref().map_or_else(
+            || format!("{} — {}", task.label, format_task_state_label(task.state)),
+            |msg| format!("{}: {msg}", task.label),
+        );
+        label.set_text(&text);
+        if let Some(pct) = task.progress_percent {
+            progress.set_fraction(f64::from((pct / 100.0).clamp(0.0, 1.0)));
+        } else {
+            progress.pulse();
+        }
+        revealer.set_reveal_child(true);
+    } else {
+        revealer.set_reveal_child(false);
+    }
+}
+
+fn sync_banner(widget: &adw::Banner, state: &UiBanner) {
+    match state {
+        UiBanner::None => {
+            widget.set_button_label(None);
+            widget.set_revealed(false);
+        }
+        UiBanner::MissingHostCli => {
+            widget.set_title(
+                "Host rpmx CLI not found. Install rpmx on the host to execute package actions.",
+            );
+            widget.set_button_label(Some("Report Issue"));
+            widget.set_revealed(true);
+        }
+        UiBanner::Offline => {
+            widget.set_title("Offline Mode enabled — querying local caches only.");
+            widget.set_button_label(Some("Preferences"));
+            widget.set_revealed(true);
+        }
+        UiBanner::RebootRequired { summary } => {
+            widget.set_title(&format!("Restart Required: {summary}"));
+            widget.set_button_label(Some("Dismiss"));
+            widget.set_revealed(true);
+        }
+        UiBanner::PermissionDenied { message } => {
+            widget.set_title(&format!("Authorization Cancelled: {message}"));
+            widget.set_button_label(Some("Dismiss"));
+            widget.set_revealed(true);
+        }
+        UiBanner::Error { message, .. } => {
+            widget.set_title(message);
+            widget.set_button_label(Some("Report Issue"));
+            widget.set_revealed(true);
+        }
+        UiBanner::Success { message } => {
+            widget.set_title(message);
+            widget.set_button_label(Some("Dismiss"));
+            widget.set_revealed(true);
+        }
     }
 }

@@ -606,41 +606,111 @@ pub fn record_updates_cache_now() {
     let _ = fs::write(path, payload);
 }
 
-/// Renders lightweight opt-in `systemd --user` unit and timer contents for `--check-updates`.
+/// Renders lightweight opt-in `systemd --user` unit and timer contents for `/usr/bin/rpmx-gui`.
 #[must_use]
 pub fn render_systemd_user_units(interval_minutes: u32) -> (String, String) {
-    let mins = interval_minutes.max(15);
-    let service = "[Unit]\n\
-Description=rpmX Background Update Check\n\
-\n\
-[Service]\n\
-Type=oneshot\n\
-ExecStart=/usr/bin/rpmx-gui --check-updates\n"
-        .to_owned();
+    crate::systemd::render_systemd_units("/usr/bin/rpmx-gui --check-updates", interval_minutes)
+}
 
-    let timer = format!(
-        "[Unit]\n\
-Description=rpmX Periodic Update Check Timer\n\
-\n\
-[Timer]\n\
-OnStartupSec=2m\n\
-OnUnitActiveSec={mins}m\n\
-Persistent=true\n\
-\n\
-[Install]\n\
-WantedBy=timers.target\n"
-    );
+/// Returns a plain-English status label for [`TaskState`] without Rust debug formatting.
+#[must_use]
+pub const fn format_task_state_label(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Queued => "Queued",
+        TaskState::ValidatingPlan => "Preparing plan",
+        TaskState::AwaitingConfirmation => "Waiting for confirmation",
+        TaskState::AwaitingAuthorization => "Waiting for administrator permission",
+        TaskState::Running => "Running",
+        TaskState::RunningNonInterruptible => "Committing changes",
+        TaskState::Cancelling => "Cancelling",
+        TaskState::Succeeded => "Completed",
+        TaskState::RebootRequired => "Restart required",
+        TaskState::Cancelled => "Cancelled",
+        TaskState::ElevationDenied => "Authorization cancelled",
+        TaskState::Failed => "Failed",
+    }
+}
 
-    (service, timer)
+/// Resolves the owning provider ID of a [`RepoSource`], falling back cleanly for legacy `v1` payloads.
+#[must_use]
+pub fn source_provider_id(src: &RepoSource) -> &str {
+    if let Some(ref p) = src.source {
+        return p.as_str();
+    }
+    if src.id == "appimage-user" {
+        "appimage"
+    } else if src.id.starts_with("tarball-") {
+        "tarball"
+    } else {
+        "native"
+    }
+}
+
+/// Returns `true` for repository/remote sources supporting disable or removal actions.
+#[must_use]
+pub fn source_supports_toggle(src: &RepoSource) -> bool {
+    matches!(
+        source_provider_id(src),
+        "native" | "flatpak" | "copr" | "obs"
+    )
+}
+
+/// Appends `package` to `updates.ignored` case-insensitively, returning `true` if newly added.
+pub fn ignore_update_package(cfg: &mut RpmxConfig, package: &str) -> bool {
+    let trimmed = package.trim();
+    if trimmed.is_empty()
+        || cfg
+            .updates
+            .ignored
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        return false;
+    }
+    cfg.updates.ignored.push(trimmed.to_owned());
+    true
+}
+
+/// Shifts a priority item at `index` up (`delta = -1`) or down (`delta = 1`).
+pub fn move_source_priority(cfg: &mut RpmxConfig, index: usize, delta: isize) -> bool {
+    let Some(target_idx) = index.checked_add_signed(delta) else {
+        return false;
+    };
+    if index >= cfg.priority.len() || target_idx >= cfg.priority.len() || index == target_idx {
+        return false;
+    }
+    cfg.priority.swap(index, target_idx);
+    true
+}
+
+const fn total_pages_for(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        len.div_ceil(BROWSE_PAGE_SIZE)
+    }
+}
+
+fn clamp_page_for(len: usize, page: usize) -> usize {
+    page.min(len.saturating_sub(1) / BROWSE_PAGE_SIZE)
+}
+
+fn slice_page_items<T>(items: &[T], page: usize) -> &[T] {
+    let start = page.saturating_mul(BROWSE_PAGE_SIZE);
+    if start >= items.len() {
+        return &[];
+    }
+    let end = (start + BROWSE_PAGE_SIZE).min(items.len());
+    &items[start..end]
 }
 
 /// Pure-Rust view-model driving `rpmx-gui` screens and headless regression tests.
+#[allow(clippy::struct_excessive_bools)]
 pub struct GuiModel {
     config: RpmxConfig,
     bridge: CliBridge,
     tab: ViewTab,
     layout: LayoutMode,
-    loading: bool,
     banner: UiBanner,
     distro: Option<DistroInfo>,
     catalog: AppStreamCatalog,
@@ -648,11 +718,21 @@ pub struct GuiModel {
     active_installed_task: Option<TaskId>,
     active_updates_task: Option<TaskId>,
     active_sources_task: Option<TaskId>,
+    active_history_task: Option<TaskId>,
     active_detect_task: Option<TaskId>,
+    browse_loading: bool,
+    installed_loading: bool,
+    updates_loading: bool,
+    sources_loading: bool,
+    history_loading: bool,
+    last_browse_query: Option<String>,
+    browse_has_searched: bool,
     browse_items: Vec<PackageSummary>,
     browse_page: usize,
     installed_items: Vec<PackageSummary>,
+    installed_page: usize,
     updates_items: Vec<PackageSummary>,
+    updates_page: usize,
     sources_items: Vec<RepoSource>,
     history_items: Vec<HistoryRecord>,
     latest_progress: HashMap<TaskId, (String, Option<f32>, bool)>,
@@ -677,7 +757,6 @@ impl GuiModel {
             bridge,
             tab: ViewTab::Dashboard,
             layout: LayoutMode::Desktop,
-            loading: false,
             banner,
             distro: None,
             catalog: AppStreamCatalog::default(),
@@ -685,11 +764,21 @@ impl GuiModel {
             active_installed_task: None,
             active_updates_task: None,
             active_sources_task: None,
+            active_history_task: None,
             active_detect_task: None,
+            browse_loading: false,
+            installed_loading: false,
+            updates_loading: false,
+            sources_loading: false,
+            history_loading: false,
+            last_browse_query: None,
+            browse_has_searched: false,
             browse_items: Vec::new(),
             browse_page: 0,
             installed_items: Vec::new(),
+            installed_page: 0,
             updates_items: Vec::new(),
+            updates_page: 0,
             sources_items: Vec::new(),
             history_items: Vec::new(),
             latest_progress: HashMap::new(),
@@ -714,6 +803,10 @@ impl GuiModel {
         &self.config
     }
 
+    pub const fn config_mut(&mut self) -> &mut RpmxConfig {
+        &mut self.config
+    }
+
     #[must_use]
     pub const fn bridge(&self) -> &CliBridge {
         &self.bridge
@@ -722,6 +815,16 @@ impl GuiModel {
     #[must_use]
     pub const fn banner(&self) -> &UiBanner {
         &self.banner
+    }
+
+    pub fn dismiss_banner(&mut self) {
+        self.banner = if !self.bridge.is_ready() {
+            UiBanner::MissingHostCli
+        } else if self.config.offline {
+            UiBanner::Offline
+        } else {
+            UiBanner::None
+        };
     }
 
     #[must_use]
@@ -744,11 +847,50 @@ impl GuiModel {
 
     #[must_use]
     pub const fn is_loading(&self) -> bool {
-        self.loading
+        match self.tab {
+            ViewTab::Browse => self.browse_loading,
+            ViewTab::Installed => self.installed_loading,
+            ViewTab::Updates => self.updates_loading,
+            ViewTab::Sources => self.sources_loading,
+            ViewTab::Activity => self.history_loading,
+            ViewTab::Dashboard => false,
+        }
     }
 
     pub fn set_loading(&mut self, loading: bool) {
-        self.loading = loading;
+        match self.tab {
+            ViewTab::Browse => self.browse_loading = loading,
+            ViewTab::Installed => self.installed_loading = loading,
+            ViewTab::Updates => self.updates_loading = loading,
+            ViewTab::Sources => self.sources_loading = loading,
+            ViewTab::Activity => self.history_loading = loading,
+            ViewTab::Dashboard => {}
+        }
+    }
+
+    #[must_use]
+    pub const fn is_browse_loading(&self) -> bool {
+        self.browse_loading
+    }
+
+    #[must_use]
+    pub const fn is_installed_loading(&self) -> bool {
+        self.installed_loading
+    }
+
+    #[must_use]
+    pub const fn is_updates_loading(&self) -> bool {
+        self.updates_loading
+    }
+
+    #[must_use]
+    pub const fn is_sources_loading(&self) -> bool {
+        self.sources_loading
+    }
+
+    #[must_use]
+    pub const fn is_history_loading(&self) -> bool {
+        self.history_loading
     }
 
     pub fn apply_config(&mut self, config: RpmxConfig) {
@@ -762,8 +904,33 @@ impl GuiModel {
         }
     }
 
+    pub fn begin_browse_search(&mut self, query: &str, id: Option<TaskId>) {
+        self.last_browse_query = Some(query.trim().to_owned());
+        self.browse_has_searched = true;
+        self.set_active_browse_task(id);
+    }
+
+    pub fn clear_browse_search(&mut self) {
+        self.last_browse_query = None;
+        self.browse_has_searched = false;
+        self.browse_items.clear();
+        self.browse_page = 0;
+        self.browse_loading = false;
+    }
+
+    #[must_use]
+    pub const fn browse_has_searched(&self) -> bool {
+        self.browse_has_searched
+    }
+
+    #[must_use]
+    pub fn last_browse_query(&self) -> Option<&str> {
+        self.last_browse_query.as_deref()
+    }
+
     pub fn set_active_browse_task(&mut self, id: Option<TaskId>) {
         self.active_browse_task = id;
+        self.browse_loading = id.is_some();
         if id.is_some() {
             self.browse_items.clear();
             self.browse_page = 0;
@@ -772,22 +939,35 @@ impl GuiModel {
 
     pub fn set_active_installed_task(&mut self, id: Option<TaskId>) {
         self.active_installed_task = id;
+        self.installed_loading = id.is_some();
         if id.is_some() {
             self.installed_items.clear();
+            self.installed_page = 0;
         }
     }
 
     pub fn set_active_updates_task(&mut self, id: Option<TaskId>) {
         self.active_updates_task = id;
+        self.updates_loading = id.is_some();
         if id.is_some() {
             self.updates_items.clear();
+            self.updates_page = 0;
         }
     }
 
     pub fn set_active_sources_task(&mut self, id: Option<TaskId>) {
         self.active_sources_task = id;
+        self.sources_loading = id.is_some();
         if id.is_some() {
             self.sources_items.clear();
+        }
+    }
+
+    pub fn set_active_history_task(&mut self, id: Option<TaskId>) {
+        self.active_history_task = id;
+        self.history_loading = id.is_some();
+        if id.is_some() {
+            self.history_items.clear();
         }
     }
 
@@ -801,18 +981,22 @@ impl GuiModel {
     }
 
     #[must_use]
+    pub const fn browse_page(&self) -> usize {
+        self.browse_page
+    }
+
+    #[must_use]
+    pub const fn browse_total_pages(&self) -> usize {
+        total_pages_for(self.browse_items.len())
+    }
+
+    #[must_use]
     pub fn browse_visible_page(&self) -> &[PackageSummary] {
-        let start = self.browse_page.saturating_mul(BROWSE_PAGE_SIZE);
-        if start >= self.browse_items.len() {
-            return &[];
-        }
-        let end = (start + BROWSE_PAGE_SIZE).min(self.browse_items.len());
-        &self.browse_items[start..end]
+        slice_page_items(&self.browse_items, self.browse_page)
     }
 
     pub fn set_browse_page(&mut self, page: usize) {
-        let max_page = self.browse_items.len().saturating_sub(1) / BROWSE_PAGE_SIZE;
-        self.browse_page = page.min(max_page);
+        self.browse_page = clamp_page_for(self.browse_items.len(), page);
     }
 
     #[must_use]
@@ -821,8 +1005,52 @@ impl GuiModel {
     }
 
     #[must_use]
+    pub const fn installed_page(&self) -> usize {
+        self.installed_page
+    }
+
+    #[must_use]
+    pub const fn installed_total_pages(&self) -> usize {
+        total_pages_for(self.installed_items.len())
+    }
+
+    #[must_use]
+    pub fn installed_visible_page(&self) -> &[PackageSummary] {
+        slice_page_items(&self.installed_items, self.installed_page)
+    }
+
+    pub fn set_installed_page(&mut self, page: usize) {
+        self.installed_page = clamp_page_for(self.installed_items.len(), page);
+    }
+
+    #[must_use]
     pub fn updates_items(&self) -> &[PackageSummary] {
         &self.updates_items
+    }
+
+    #[must_use]
+    pub const fn updates_page(&self) -> usize {
+        self.updates_page
+    }
+
+    #[must_use]
+    pub const fn updates_total_pages(&self) -> usize {
+        total_pages_for(self.updates_items.len())
+    }
+
+    #[must_use]
+    pub fn updates_visible_page(&self) -> &[PackageSummary] {
+        slice_page_items(&self.updates_items, self.updates_page)
+    }
+
+    pub fn set_updates_page(&mut self, page: usize) {
+        self.updates_page = clamp_page_for(self.updates_items.len(), page);
+    }
+
+    pub fn drop_ignored_update(&mut self, package: &str) {
+        self.updates_items
+            .retain(|pkg| !pkg.name.eq_ignore_ascii_case(package));
+        self.updates_page = clamp_page_for(self.updates_items.len(), self.updates_page);
     }
 
     #[must_use]
@@ -903,7 +1131,12 @@ impl GuiModel {
                     self.push_log(format!("[task {}] queued: {label}", task_id.0));
                 }
                 SchedulerEvent::StateChanged { task_id, from, to } => {
-                    self.push_log(format!("[task {}] {:?} -> {:?}", task_id.0, from, to));
+                    self.push_log(format!(
+                        "[task {}] {} -> {}",
+                        task_id.0,
+                        format_task_state_label(*from),
+                        format_task_state_label(*to)
+                    ));
                 }
                 SchedulerEvent::PlanReady {
                     task_id,
@@ -984,10 +1217,26 @@ impl GuiModel {
         reboot_required: bool,
         summary: Option<&str>,
     ) {
-        self.loading = false;
+        if self.active_browse_task == Some(task_id) {
+            self.browse_loading = false;
+        }
+        if self.active_installed_task == Some(task_id) {
+            self.installed_loading = false;
+        }
+        if self.active_updates_task == Some(task_id) {
+            self.updates_loading = false;
+        }
+        if self.active_sources_task == Some(task_id) {
+            self.sources_loading = false;
+        }
+        if self.active_history_task == Some(task_id) {
+            self.history_loading = false;
+        }
         self.push_log(format!(
-            "[task {}] finished {:?} (exit {})",
-            task_id.0, state, exit_code
+            "[task {}] {} (exit {})",
+            task_id.0,
+            format_task_state_label(state),
+            exit_code
         ));
         match state {
             TaskState::RebootRequired => {
@@ -1012,11 +1261,7 @@ impl GuiModel {
                 };
             }
             TaskState::Succeeded => {
-                let is_query = self.active_browse_task == Some(task_id)
-                    || self.active_installed_task == Some(task_id)
-                    || self.active_updates_task == Some(task_id)
-                    || self.active_sources_task == Some(task_id)
-                    || self.active_detect_task == Some(task_id);
+                let is_query = self.is_query_task(task_id);
                 if let Some(msg) = summary
                     && !is_query
                     && !matches!(self.banner, UiBanner::RebootRequired { .. })
@@ -1039,6 +1284,16 @@ impl GuiModel {
             }
             _ => {}
         }
+    }
+
+    #[must_use]
+    pub const fn is_query_task(&self, task_id: TaskId) -> bool {
+        matches!(self.active_browse_task, Some(id) if id.0 == task_id.0)
+            || matches!(self.active_installed_task, Some(id) if id.0 == task_id.0)
+            || matches!(self.active_updates_task, Some(id) if id.0 == task_id.0)
+            || matches!(self.active_sources_task, Some(id) if id.0 == task_id.0)
+            || matches!(self.active_history_task, Some(id) if id.0 == task_id.0)
+            || matches!(self.active_detect_task, Some(id) if id.0 == task_id.0)
     }
 
     fn ingest_item(&mut self, task_id: TaskId, kind: &str, data: &serde_json::Value) {
@@ -1068,12 +1323,16 @@ impl GuiModel {
                 }
             }
             "source" => {
-                if let Ok(src) = serde_json::from_value::<RepoSource>(data.clone()) {
+                if self.active_sources_task.is_none_or(|id| id == task_id)
+                    && let Ok(src) = serde_json::from_value::<RepoSource>(data.clone())
+                {
                     self.sources_items.push(src);
                 }
             }
             "history-entry" => {
-                if let Ok(rec) = serde_json::from_value::<HistoryRecord>(data.clone()) {
+                if self.active_history_task.is_none_or(|id| id == task_id)
+                    && let Ok(rec) = serde_json::from_value::<HistoryRecord>(data.clone())
+                {
                     self.history_items.push(rec);
                 }
             }

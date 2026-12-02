@@ -14,6 +14,7 @@ use rpmx_core::scheduler::{
 };
 use rpmx_gui::bridge::detect_cli_bridge;
 use rpmx_gui::model::{GuiModel, record_updates_cache_now};
+use rpmx_gui::systemd::send_headless_update_notification;
 
 #[derive(Debug, Parser)]
 #[command(name = "rpmx-gui", version, about)]
@@ -75,17 +76,33 @@ fn run_check_updates() -> i32 {
         }
     }
     model.ingest_events(&events);
-    record_updates_cache_now();
+    if exit_code != 0 {
+        let err = events
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                SchedulerEvent::Error { message, .. } => Some(message.as_str()),
+                SchedulerEvent::Finished {
+                    summary: Some(msg), ..
+                } => Some(msg.as_str()),
+                _ => None,
+            })
+            .unwrap_or("Update check failed.");
+        eprintln!("{err}");
+        return exit_code;
+    }
 
+    record_updates_cache_now();
     let count = model.updates_items().len();
-    if count > 0 && model.config().updates.notifications {
-        #[cfg(feature = "gtk")]
-        rpmx_gui::ui::send_update_notification(count);
+    if count > 0 {
+        if model.config().updates.notifications {
+            send_headless_update_notification(count);
+        }
         println!("{count} update(s) available.");
     } else {
         println!("System is up to date.");
     }
-    exit_code
+    0
 }
 
 fn main() -> ExitCode {

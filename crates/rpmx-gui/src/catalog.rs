@@ -3,11 +3,15 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
 
 use rpmx_core::config::RpmxConfig;
 
 const MAX_XML_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ICON_BYTES: &str = "2097152";
 
 /// Parsed `AppStream` component metadata used to enrich package cards with icons and summaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,15 +119,45 @@ fn collect_xml_in_dir(dir: &Path, depth: u8, catalog: &mut AppStreamCatalog) {
         let path = entry.path();
         if path.is_dir() {
             collect_xml_in_dir(&path, depth + 1, catalog);
-        } else if path
+            continue;
+        }
+        let lower_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase);
+        if path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
             && path.metadata().is_ok_and(|m| m.len() <= MAX_XML_BYTES)
             && let Ok(content) = fs::read_to_string(&path)
         {
             catalog.insert_components(parse_appstream_xml(&content));
+        } else if lower_name.is_some_and(|n| n.ends_with(".xml.gz"))
+            && path.metadata().is_ok_and(|m| m.len() <= MAX_XML_BYTES)
+            && let Some(content) = read_gzip_xml_bounded(&path)
+        {
+            catalog.insert_components(parse_appstream_xml(&content));
         }
     }
+}
+
+fn read_gzip_xml_bounded(path: &Path) -> Option<String> {
+    let mut child = Command::new("gzip")
+        .arg("-dc")
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let mut buf = Vec::new();
+    let max_plus_one = MAX_XML_BYTES + 1;
+    let read_ok = stdout.take(max_plus_one).read_to_end(&mut buf).is_ok();
+    let status = child.wait().ok()?;
+    if !read_ok || !status.success() || (buf.len() as u64) > MAX_XML_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// Extracts `<component>` metadata entries from uncompressed `AppStream` XML safely.
@@ -271,4 +305,188 @@ pub fn resolve_icon_policy(
     }
 
     IconResolution::FallbackIcon("package-x-generic".to_owned())
+}
+
+/// Returns standard offline `AppStream` and local `rpmx` icon cache leaf directories.
+#[must_use]
+pub fn default_icon_cache_dirs() -> Vec<PathBuf> {
+    let mut roots = vec![
+        user_icon_cache_dir(),
+        PathBuf::from("/usr/share/swcatalog/icons"),
+        PathBuf::from("/usr/share/app-info/icons"),
+        PathBuf::from("/var/lib/flatpak/appstream"),
+    ];
+    if let Ok(xdg_data) = env::var("XDG_DATA_HOME")
+        && !xdg_data.trim().is_empty()
+    {
+        roots.push(PathBuf::from(xdg_data).join("flatpak/appstream"));
+    } else if let Ok(home) = env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        roots.push(PathBuf::from(home).join(".local/share/flatpak/appstream"));
+    }
+
+    let mut dirs = Vec::new();
+    for root in roots {
+        collect_subdirs(&root, 0, &mut dirs);
+    }
+    dirs
+}
+
+fn collect_subdirs(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    if depth > 4 || !dir.is_dir() {
+        return;
+    }
+    out.push(dir.to_path_buf());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_subdirs(&p, depth + 1, out);
+        }
+    }
+}
+
+/// Path to the user icon cache directory (`$XDG_CACHE_HOME/rpmx/icons`).
+#[must_use]
+pub fn user_icon_cache_dir() -> PathBuf {
+    let base = env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(
+            || {
+                env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(env::temp_dir, |h| PathBuf::from(h).join(".cache"))
+            },
+            PathBuf::from,
+        );
+    base.join("rpmx").join("icons")
+}
+
+/// Maps an HTTPS icon URL to a safe single-segment cache filename (`icon-<hash>.<ext>`).
+#[must_use]
+pub fn cached_icon_filename(url: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in url.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let path_part = url.split('?').next().unwrap_or(url);
+    let ext = Path::new(path_part)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|e| matches!(e.as_str(), "png" | "svg" | "jpg" | "jpeg" | "webp"))
+        .unwrap_or_else(|| "png".to_owned());
+    format!("icon-{hash:016x}.{ext}")
+}
+
+/// Resolves an icon offline-first and checks the local downloaded remote-icon cache before
+/// scheduling a background fetch.
+#[must_use]
+pub fn resolve_cached_or_policy(
+    comp: &AppStreamComponent,
+    cached_dirs: &[PathBuf],
+    config: &RpmxConfig,
+) -> IconResolution {
+    match resolve_icon_policy(comp, cached_dirs, config) {
+        IconResolution::RemoteDownload(url) => {
+            let local = user_icon_cache_dir().join(cached_icon_filename(&url));
+            if local.is_file() {
+                IconResolution::CachedFile(local)
+            } else {
+                IconResolution::RemoteDownload(url)
+            }
+        }
+        other => other,
+    }
+}
+
+/// Downloads up to `max_concurrent` remote HTTPS icons into `cache_dir` atomically using `curl`.
+pub fn spawn_remote_icon_downloads<F>(
+    urls: Vec<String>,
+    cache_dir: PathBuf,
+    max_concurrent: usize,
+    on_complete: F,
+) where
+    F: FnOnce(usize) + Send + 'static,
+{
+    let workers = max_concurrent.clamp(1, 4);
+    thread::spawn(move || {
+        let mut downloaded = 0_usize;
+        for chunk in urls.chunks(workers) {
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(chunk.len());
+                for url in chunk {
+                    let dir = cache_dir.clone();
+                    handles.push(scope.spawn(move || fetch_https_icon(url, &dir).is_some()));
+                }
+                for h in handles {
+                    if h.join().unwrap_or(false) {
+                        downloaded += 1;
+                    }
+                }
+            });
+        }
+        on_complete(downloaded);
+    });
+}
+
+/// Downloads a single HTTPS icon URL via `curl` into `cache_dir` atomically.
+#[must_use]
+pub fn fetch_https_icon(url: &str, cache_dir: &Path) -> Option<PathBuf> {
+    fetch_https_icon_with_program("curl", url, cache_dir)
+}
+
+/// Downloads a single HTTPS icon URL using `curl_program` into `cache_dir` atomically.
+#[must_use]
+pub fn fetch_https_icon_with_program(
+    curl_program: &str,
+    url: &str,
+    cache_dir: &Path,
+) -> Option<PathBuf> {
+    if !url.starts_with("https://")
+        || url.starts_with('-')
+        || url.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    fs::create_dir_all(cache_dir).ok()?;
+    let dest = cache_dir.join(cached_icon_filename(url));
+    if dest.is_file() {
+        return Some(dest);
+    }
+    let tmp = cache_dir.join(format!(".tmp-{}", cached_icon_filename(url)));
+    // shortcut: uses curl rather than adding a pure-Rust HTTP/TLS crate tree; replace if offline sandboxing ever strips curl.
+    let output = Command::new(curl_program)
+        .args([
+            "-fsSL",
+            "--max-time",
+            "8",
+            "--max-filesize",
+            MAX_ICON_BYTES,
+            "--proto",
+            "=https",
+            "--output",
+        ])
+        .arg(&tmp)
+        .arg(url)
+        .output()
+        .ok()?;
+    if !output.status.success() || !tmp.is_file() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    if let Ok(meta) = fs::metadata(&tmp)
+        && meta.len() == 0
+    {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    fs::rename(&tmp, &dest).ok()?;
+    Some(dest)
 }

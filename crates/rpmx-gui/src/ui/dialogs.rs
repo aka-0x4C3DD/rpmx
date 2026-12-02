@@ -14,9 +14,10 @@ use rpmx_core::diagnostics::IssueTemplate;
 use rpmx_core::scheduler::{ExecutionScheduler, PlanDelta, ScopeChoice, TaskState};
 
 use crate::model::{
-    ConfirmationDraft, FeedbackDraft, PreferencesPageId, render_systemd_user_units,
+    ConfirmationDraft, FeedbackDraft, PreferencesPageId, format_task_state_label,
     reset_preferences_page, updates_cache_marker_path,
 };
+use crate::systemd::{TimerOperation, TimerStatus, apply_timer_operation, query_timer_status};
 
 /// Shows the multi-row Task Centre dialog listing queued, active, and recent tasks.
 pub fn present_task_centre_dialog(
@@ -52,16 +53,18 @@ pub fn present_task_centre_dialog(
         );
     } else {
         let group = adw::PreferencesGroup::builder()
-            .title("Scheduled & Active Operations")
+            .title("Scheduled and Active Operations")
             .build();
         for task in snap.tasks.iter().rev().take(20) {
+            let state_label = format_task_state_label(task.state);
             let subtitle = task.progress_message.as_deref().map_or_else(
-                || format!("State: {:?}", task.state),
-                |msg| format!("{:?} — {msg}", task.state),
+                || state_label.to_owned(),
+                |msg| format!("{state_label} — {msg}"),
             );
             let row = adw::ActionRow::builder()
                 .title(&task.label)
                 .subtitle(&subtitle)
+                .use_markup(false)
                 .build();
             if let Some(pct) = task.progress_percent {
                 let pct_lbl = gtk::Label::new(Some(&format!("{pct:.0}%")));
@@ -131,8 +134,7 @@ pub fn present_confirmation_dialog<F>(
 
     let state = Rc::new(RefCell::new(draft.clone()));
     let sha_err_lbl = append_confirmation_options(&body, draft, &state);
-    append_confirmation_buttons(
-        &body,
+    let actions = build_confirmation_actions(
         &dialog,
         draft.task_id,
         &state,
@@ -142,6 +144,7 @@ pub fn present_confirmation_dialog<F>(
     );
 
     toolbar.set_content(Some(&gtk::ScrolledWindow::builder().child(&body).build()));
+    toolbar.add_bottom_bar(&actions);
     dialog.set_child(Some(&toolbar));
     dialog.present(Some(parent));
 }
@@ -153,11 +156,12 @@ fn append_confirmation_summary(body: &gtk::Box, draft: &ConfirmationDraft) {
             "Source: {} • Elevation: {}",
             draft.plan.source,
             if draft.plan.requires_elevation {
-                "Admin (Polkit)"
+                "Administrator (Polkit)"
             } else {
                 "Unprivileged"
             }
         ))
+        .use_markup(false)
         .build();
     let header_group = adw::PreferencesGroup::new();
     header_group.add(&header);
@@ -172,6 +176,7 @@ fn append_confirmation_summary(body: &gtk::Box, draft: &ConfirmationDraft) {
                 &adw::ActionRow::builder()
                     .title(format!("{} {}", ch.action, ch.name))
                     .subtitle(ch.version.as_deref().unwrap_or(&ch.source))
+                    .use_markup(false)
                     .build(),
             );
         }
@@ -189,6 +194,7 @@ fn append_delta_group(body: &gtk::Box, delta: &PlanDelta) {
             &adw::ActionRow::builder()
                 .title(format!("+ {} {}", ch.action, ch.name))
                 .subtitle(ch.version.as_deref().unwrap_or("latest"))
+                .use_markup(false)
                 .build(),
         );
     }
@@ -196,6 +202,7 @@ fn append_delta_group(body: &gtk::Box, delta: &PlanDelta) {
         delta_group.add(
             &adw::ActionRow::builder()
                 .title(format!("- {} {}", ch.action, ch.name))
+                .use_markup(false)
                 .build(),
         );
     }
@@ -208,6 +215,7 @@ fn append_delta_group(body: &gtk::Box, delta: &PlanDelta) {
                     old.version.as_deref().unwrap_or("?"),
                     new.version.as_deref().unwrap_or("?")
                 ))
+                .use_markup(false)
                 .build(),
         );
     }
@@ -221,8 +229,7 @@ fn append_confirmation_options(
 ) -> gtk::Label {
     let opts_group = adw::PreferencesGroup::new();
     if draft.allow_scope_choice {
-        let model =
-            gtk::StringList::new(&["User (~/.local / --user)", "System (/usr/local / --system)"]);
+        let model = gtk::StringList::new(&["User (~/.local)", "System (/usr/local)"]);
         let combo = adw::ComboRow::builder()
             .title("Installation Scope")
             .subtitle("Configured to ask per transaction")
@@ -268,20 +275,24 @@ fn append_confirmation_options(
     sha_err_lbl
 }
 
-fn append_confirmation_buttons<F>(
-    body: &gtk::Box,
+fn build_confirmation_actions<F>(
     dialog: &adw::Dialog,
     tid: rpmx_core::scheduler::TaskId,
     state: &Rc<RefCell<ConfirmationDraft>>,
     sha_err_lbl: gtk::Label,
     scheduler: &Arc<ExecutionScheduler>,
     on_complete: F,
-) where
+) -> gtk::Box
+where
     F: Fn(bool) + 'static,
 {
     let actions = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
+        .margin_top(10)
+        .margin_bottom(12)
+        .margin_start(16)
+        .margin_end(16)
         .halign(gtk::Align::End)
         .build();
     let cancel_btn = gtk::Button::with_label("Cancel");
@@ -323,7 +334,7 @@ fn append_confirmation_buttons<F>(
     }
     actions.append(&cancel_btn);
     actions.append(&confirm_btn);
-    body.append(&actions);
+    actions
 }
 
 #[derive(Clone)]
@@ -383,6 +394,38 @@ impl PrefInputs {
         cfg.rollback.backup_on_overwrite = self.backup.is_active();
         cfg.logs.verbose = self.log_verb.is_active();
         cfg
+    }
+
+    fn sync_from_config(&self, cfg: &RpmxConfig) {
+        self.enabled.set_text(&cfg.enabled.join(","));
+        self.priority.set_text(&cfg.priority.join(","));
+        self.fp_scope
+            .set_selected(scope_to_index(cfg.flatpak_scope_setting));
+        self.tb_scope
+            .set_selected(scope_to_index(cfg.tarball_scope_setting));
+        self.interval
+            .set_value(f64::from(cfg.updates.check_interval));
+        self.notif.set_active(cfg.updates.notifications);
+        self.reboot.set_active(cfg.updates.ask_for_reboot);
+        self.ignored.set_text(&cfg.updates.ignored.join(","));
+        self.ai_desktop.set_active(cfg.appimage.desktop_entry);
+        self.ai_auto.set_active(cfg.appimage.auto_update);
+        self.offline.set_active(cfg.offline);
+        self.parallel.set_value(f64::from(cfg.downloads.parallel));
+        self.accel.set_selected(match cfg.downloads.accelerator {
+            DownloadAccelerator::Auto => 0,
+            DownloadAccelerator::Curl => 1,
+            DownloadAccelerator::Aria2c => 2,
+        });
+        self.icons.set_active(cfg.downloads.icons);
+        self.ttl.set_value(f64::from(cfg.cache_ttl_minutes));
+        self.req_sha.set_active(cfg.security.require_sha256);
+        self.trust_repos
+            .set_active(cfg.security.confirm_third_party_repos);
+        self.backup.set_active(cfg.rollback.backup_on_overwrite);
+        self.max_bk.set_value(f64::from(cfg.rollback.max_backups));
+        self.log_ret.set_value(f64::from(cfg.logs.retention));
+        self.log_verb.set_active(cfg.logs.verbose);
     }
 }
 
@@ -462,8 +505,9 @@ pub fn present_preferences_dialog<F>(
     let dlg = dialog.clone();
     let cb = Rc::clone(&on_saved);
     let st = Rc::clone(&state);
+    let save_inputs = inputs.clone();
     save_btn.connect_clicked(move |_| {
-        let cfg = inputs.read_into_config(st.borrow().clone());
+        let cfg = save_inputs.read_into_config(st.borrow().clone());
         if cfg.save().is_ok() {
             *st.borrow_mut() = cfg.clone();
             cb(cfg);
@@ -475,21 +519,21 @@ pub fn present_preferences_dialog<F>(
         &reset_src,
         &state,
         &on_saved,
-        &dialog,
+        &inputs,
         PreferencesPageId::Sources,
     );
     wire_section_reset(
         &reset_upd,
         &state,
         &on_saved,
-        &dialog,
+        &inputs,
         PreferencesPageId::UpdatesAndBehavior,
     );
     wire_section_reset(
         &reset_adv,
         &state,
         &on_saved,
-        &dialog,
+        &inputs,
         PreferencesPageId::Advanced,
     );
     dialog.present(Some(parent));
@@ -508,7 +552,7 @@ fn build_sources_page(
         .icon_name("network-server-symbolic")
         .build();
     let group = adw::PreferencesGroup::builder()
-        .title("Source Routing & Priority")
+        .title("Source Routing and Priority")
         .description("Configure active sources and search/install fallback order.")
         .build();
     let enabled = adw::EntryRow::builder()
@@ -544,11 +588,11 @@ fn build_updates_page(
     gtk::Button,
 ) {
     let page = adw::PreferencesPage::builder()
-        .title("Updates & Behavior")
+        .title("Updates")
         .icon_name("software-update-available-symbolic")
         .build();
     let scope_group = adw::PreferencesGroup::builder()
-        .title("Scopes & AppImage Integration")
+        .title("Scopes and AppImage Integration")
         .build();
     let scope_model = gtk::StringList::new(&["user", "system", "ask"]);
     let fp_scope = adw::ComboRow::builder()
@@ -576,7 +620,7 @@ fn build_updates_page(
     page.add(&scope_group);
 
     let upd_group = adw::PreferencesGroup::builder()
-        .title("Update Polling, Notifications & Ignored Packages")
+        .title("Update Polling, Notifications, and Ignored Packages")
         .build();
     let interval = adw::SpinRow::with_range(0.0, 10080.0, 30.0);
     interval.set_title("Check Interval (minutes)");
@@ -593,35 +637,7 @@ fn build_updates_page(
         .title("Ignored Packages")
         .text(cfg.updates.ignored.join(","))
         .build();
-    let systemd_row = adw::ActionRow::builder()
-        .title("Background Update Check Timer (systemd --user)")
-        .subtitle("Opt-in timer invoking `rpmx-gui --check-updates`")
-        .build();
-    let systemd_btn = gtk::Button::with_label("Install Timer Units");
-    systemd_btn.add_css_class("rpmx-btn");
-    systemd_row.add_suffix(&systemd_btn);
-    {
-        let int_ref = interval.clone();
-        let row_ref = systemd_row.clone();
-        systemd_btn.connect_clicked(move |btn| {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let mins = int_ref.value().max(15.0) as u32;
-            let (service, timer) = render_systemd_user_units(mins);
-            if let Ok(home) = std::env::var("HOME") {
-                let unit_dir = std::path::PathBuf::from(home).join(".config/systemd/user");
-                if std::fs::create_dir_all(&unit_dir).is_ok()
-                    && std::fs::write(unit_dir.join("rpmx-update-check.service"), service).is_ok()
-                    && std::fs::write(unit_dir.join("rpmx-update-check.timer"), timer).is_ok()
-                {
-                    let _ = std::process::Command::new("systemctl")
-                        .args(["--user", "enable", "--now", "rpmx-update-check.timer"])
-                        .status();
-                    btn.set_label("Installed");
-                    row_ref.set_subtitle("Installed to ~/.config/systemd/user/");
-                }
-            }
-        });
-    }
+    let systemd_row = build_timer_row(&interval);
     let reset = gtk::Button::with_label("Reset Behavior to Defaults");
     reset.add_css_class("rpmx-btn");
     upd_group.add(&interval);
@@ -635,6 +651,101 @@ fn build_updates_page(
     (
         page, fp_scope, tb_scope, ai_desktop, ai_auto, interval, notif, reboot, ignored, reset,
     )
+}
+
+fn apply_timer_ui_status(
+    row: &adw::ActionRow,
+    install_btn: &gtk::Button,
+    disable_btn: &gtk::Button,
+    remove_btn: &gtk::Button,
+    res: &Result<TimerStatus, String>,
+) {
+    match res {
+        Ok(TimerStatus::Enabled) => {
+            row.set_subtitle("Active — checks periodically in the background");
+            install_btn.set_label("Update Interval");
+            install_btn.set_sensitive(true);
+            disable_btn.set_sensitive(true);
+            remove_btn.set_sensitive(true);
+        }
+        Ok(TimerStatus::Disabled) => {
+            row.set_subtitle("Installed but disabled");
+            install_btn.set_label("Enable Timer");
+            install_btn.set_sensitive(true);
+            disable_btn.set_sensitive(false);
+            remove_btn.set_sensitive(true);
+        }
+        Ok(TimerStatus::NotInstalled) => {
+            row.set_subtitle("Not installed (opt-in background timer)");
+            install_btn.set_label("Enable Timer");
+            install_btn.set_sensitive(true);
+            disable_btn.set_sensitive(false);
+            remove_btn.set_sensitive(false);
+        }
+        Ok(TimerStatus::Unsupported(reason)) | Err(reason) => {
+            row.set_subtitle(reason);
+            install_btn.set_sensitive(false);
+            disable_btn.set_sensitive(false);
+            remove_btn.set_sensitive(false);
+        }
+    }
+}
+
+fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
+    let systemd_row = adw::ActionRow::builder()
+        .title("Background Update Check Timer (systemd --user)")
+        .subtitle("Checking timer availability…")
+        .use_markup(false)
+        .build();
+    let timer_btns = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    let install_btn = gtk::Button::with_label("Enable Timer");
+    let disable_btn = gtk::Button::with_label("Disable");
+    let remove_btn = gtk::Button::with_label("Remove");
+    remove_btn.add_css_class("destructive-action");
+    for b in [&install_btn, &disable_btn, &remove_btn] {
+        b.add_css_class("rpmx-btn");
+        b.set_sensitive(false);
+        timer_btns.append(b);
+    }
+    systemd_row.add_suffix(&timer_btns);
+
+    let sync_timer_ui = {
+        let row_ref = systemd_row.clone();
+        let ib = install_btn.clone();
+        let db = disable_btn.clone();
+        let rb = remove_btn.clone();
+        move |res: Result<TimerStatus, String>| apply_timer_ui_status(&row_ref, &ib, &db, &rb, &res)
+    };
+
+    let sync_init = sync_timer_ui.clone();
+    glib::MainContext::default().spawn_local(async move {
+        if let Ok(st) = gio::spawn_blocking(query_timer_status).await {
+            sync_init(Ok(st));
+        }
+    });
+
+    for (trigger, is_install, is_remove) in [
+        (&install_btn, true, false),
+        (&disable_btn, false, false),
+        (&remove_btn, false, true),
+    ] {
+        wire_timer_action(
+            trigger,
+            interval,
+            &systemd_row,
+            &install_btn,
+            &disable_btn,
+            &remove_btn,
+            sync_timer_ui.clone(),
+            is_install,
+            is_remove,
+        );
+    }
+    systemd_row
 }
 
 #[allow(clippy::type_complexity)]
@@ -661,7 +772,7 @@ fn build_advanced_page(
         .icon_name("preferences-system-symbolic")
         .build();
     let group = adw::PreferencesGroup::builder()
-        .title("Network, Parallel Downloads & Cache")
+        .title("Network, Parallel Downloads, and Cache")
         .build();
     let offline = adw::SwitchRow::builder()
         .title("Offline Mode")
@@ -750,7 +861,7 @@ fn build_security_expander(
     adw::SwitchRow,
 ) {
     let exp = adw::ExpanderRow::builder()
-        .title("Security, Rollback & Diagnostics")
+        .title("Security, Rollback, and Diagnostics")
         .subtitle("Trust prompts, SHA256 policy, backup retention, and redacted logs")
         .build();
     let req_sha = adw::SwitchRow::builder()
@@ -784,23 +895,71 @@ fn build_security_expander(
     (exp, req_sha, trust_repos, backup, max_bk, log_ret, log_verb)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn wire_timer_action<F>(
+    trigger: &gtk::Button,
+    interval: &adw::SpinRow,
+    row: &adw::ActionRow,
+    install_btn: &gtk::Button,
+    disable_btn: &gtk::Button,
+    remove_btn: &gtk::Button,
+    sync_cb: F,
+    is_install: bool,
+    is_remove: bool,
+) where
+    F: Fn(Result<TimerStatus, String>) + Clone + 'static,
+{
+    let int_ref = interval.clone();
+    let row_ref = row.clone();
+    let ib = install_btn.clone();
+    let db = disable_btn.clone();
+    let rb = remove_btn.clone();
+    trigger.connect_clicked(move |_| {
+        ib.set_sensitive(false);
+        db.set_sensitive(false);
+        rb.set_sensitive(false);
+        row_ref.set_subtitle("Updating background timer…");
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mins = int_ref.value().max(15.0) as u32;
+        let op = if is_install {
+            TimerOperation::Install {
+                interval_minutes: mins,
+            }
+        } else if is_remove {
+            TimerOperation::Remove
+        } else {
+            TimerOperation::Disable
+        };
+        let sync = sync_cb.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let outcome = gio::spawn_blocking(move || apply_timer_operation(op)).await;
+            match outcome {
+                Ok(res) => sync(res),
+                Err(_) => sync(Err(
+                    "Background worker panicked while updating timer.".to_owned()
+                )),
+            }
+        });
+    });
+}
+
 fn wire_section_reset(
     btn: &gtk::Button,
     state: &Rc<RefCell<RpmxConfig>>,
     on_saved: &Rc<dyn Fn(RpmxConfig)>,
-    dialog: &adw::PreferencesDialog,
+    inputs: &PrefInputs,
     page: PreferencesPageId,
 ) {
     let st = Rc::clone(state);
     let cb = Rc::clone(on_saved);
-    let dlg = dialog.clone();
+    let inp = inputs.clone();
     btn.connect_clicked(move |_| {
         let mut cfg = st.borrow().clone();
         reset_preferences_page(&mut cfg, page);
         if cfg.save().is_ok() {
             *st.borrow_mut() = cfg.clone();
+            inp.sync_from_config(&cfg);
             cb(cfg);
-            dlg.close();
         }
     });
 }
@@ -827,7 +986,7 @@ pub fn present_feedback_dialog(parent: &adw::ApplicationWindow, config: &RpmxCon
         IssueTemplate::BugReport,
     )));
     let group = adw::PreferencesGroup::builder()
-        .title("GitHub Support & Feedback")
+        .title("GitHub Support and Feedback")
         .description("Zero silent telemetry: logs are only included if opted in below.")
         .build();
     let tmpl_model = gtk::StringList::new(&["Bug Report", "Feature Request", "General Feedback"]);
@@ -836,7 +995,7 @@ pub fn present_feedback_dialog(parent: &adw::ApplicationWindow, config: &RpmxCon
         .model(&tmpl_model)
         .build();
     let attach_sw = adw::SwitchRow::builder()
-        .title("Attach redacted system info & logs")
+        .title("Attach redacted system info and logs")
         .subtitle("Scrubs $USER, $HOME, credentials, and tokens automatically")
         .active(true)
         .build();
@@ -938,7 +1097,7 @@ pub fn present_about_dialog(parent: &adw::ApplicationWindow) {
         .website("https://github.com/aka-0x4C3DD/rpmx")
         .issue_url("https://github.com/aka-0x4C3DD/rpmx/issues/new/choose")
         .license_type(gtk::License::MitX11)
-        .comments("Universal Fedora & openSUSE software manager driving the headless `rpmx` CLI.")
+        .comments("Universal Fedora and openSUSE software manager driving the headless rpmx CLI.")
         .build();
     about.present(Some(parent));
 }
