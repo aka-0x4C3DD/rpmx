@@ -5,6 +5,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod distro;
 pub mod events;
+pub mod scheduler;
 pub mod source;
 pub mod state;
 

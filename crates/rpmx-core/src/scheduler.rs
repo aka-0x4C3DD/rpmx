@@ -1,0 +1,1435 @@
+//! Resource-aware headless task execution scheduler independent of UI toolkits.
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::{self, JoinHandle};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::events::{Event, EventEnvelope, PlannedChange};
+
+/// Exclusive resource domain used to serialize conflicting mutations safely.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "target", rename_all = "kebab-case")]
+pub enum ResourceLock {
+    /// System package managers (`dnf`, `dnf5`, `zypper`, `rpm-ostree`, `transactional-update`,
+    /// `flatpak --system`, `tarball --system`, and repo/source mutations).
+    NativeSystem,
+    /// Unprivileged `flatpak --user` operations and remotes.
+    FlatpakUser,
+    /// Per-target lock for unprivileged `AppImage` install/remove/update flows.
+    AppImageTarget(String),
+    /// Per-target lock for tarball install/remove flows.
+    TarballTarget(String),
+}
+
+/// Twelve-state lifecycle of a scheduled operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskState {
+    Queued,
+    ValidatingPlan,
+    AwaitingConfirmation,
+    AwaitingAuthorization,
+    Running,
+    RunningNonInterruptible,
+    Cancelling,
+    Succeeded,
+    RebootRequired,
+    Cancelled,
+    ElevationDenied,
+    Failed,
+}
+
+impl TaskState {
+    /// Returns `true` when the task has reached a finished state and holds no locks.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded
+                | Self::RebootRequired
+                | Self::Cancelled
+                | Self::ElevationDenied
+                | Self::Failed
+        )
+    }
+
+    /// Returns `true` when the task currently occupies a scheduler worker slot.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::ValidatingPlan
+                | Self::AwaitingAuthorization
+                | Self::Running
+                | Self::RunningNonInterruptible
+                | Self::Cancelling
+        )
+    }
+}
+
+/// Opaque identifier returned when submitting a task to [`ExecutionScheduler`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct TaskId(pub u64);
+
+/// Process invocation payload executed by a [`CommandExecutor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInvocation {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl CommandInvocation {
+    fn apply_overrides(&self, overrides: &ConfirmOverrides) -> Self {
+        let mut args = self.args.clone();
+        if let Some(scope) = overrides.scope {
+            args.retain(|a| a != "--user" && a != "--system");
+            let flag = match scope {
+                ScopeChoice::User => "--user",
+                ScopeChoice::System => "--system",
+            };
+            args.insert(0, flag.to_owned());
+        }
+        if let Some(ref hex) = overrides.sha256 {
+            let mut idx = 0;
+            while idx < args.len() {
+                if args[idx] == "--sha256" {
+                    args.remove(idx);
+                    if idx < args.len() {
+                        args.remove(idx);
+                    }
+                } else if args[idx].starts_with("--sha256=") {
+                    args.remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
+            if let Some(pos) = args.iter().position(|a| a == "install") {
+                args.insert(pos + 1, hex.clone());
+                args.insert(pos + 1, "--sha256".to_owned());
+            } else {
+                args.push("--sha256".to_owned());
+                args.push(hex.clone());
+            }
+        }
+        Self {
+            program: self.program.clone(),
+            args,
+            env: self.env.clone(),
+        }
+    }
+}
+
+/// User-selected installation scope during confirmation (for `"ask"` scope prompts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScopeChoice {
+    User,
+    System,
+}
+
+/// Overrides supplied by the caller when confirming an `AwaitingConfirmation` task.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfirmOverrides {
+    pub scope: Option<ScopeChoice>,
+    pub sha256: Option<String>,
+    pub locks: Option<Vec<ResourceLock>>,
+    pub requires_elevation: Option<bool>,
+}
+
+/// Captured phase-1 `confirm-required` transaction plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmPlan {
+    pub action: String,
+    pub source: String,
+    pub requires_elevation: bool,
+    pub reboot_required: bool,
+    pub summary: String,
+    pub changes: Vec<PlannedChange>,
+}
+
+/// Difference computed when pre-commit revalidation drifts from the user-confirmed plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanDelta {
+    pub added: Vec<PlannedChange>,
+    pub removed: Vec<PlannedChange>,
+    pub version_changed: Vec<(PlannedChange, PlannedChange)>,
+    pub elevation_changed: bool,
+    pub reboot_changed: bool,
+}
+
+impl PlanDelta {
+    /// Computes changes between `original` and `updated`, returning `None` when identical.
+    #[must_use]
+    pub fn diff(original: &ConfirmPlan, updated: &ConfirmPlan) -> Option<Self> {
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        let mut version_changed = Vec::new();
+
+        for upd in &updated.changes {
+            match original.changes.iter().find(|orig| {
+                orig.action == upd.action && orig.name == upd.name && orig.source == upd.source
+            }) {
+                None => added.push(upd.clone()),
+                Some(orig) if orig.version != upd.version => {
+                    version_changed.push((orig.clone(), upd.clone()));
+                }
+                Some(_) => {}
+            }
+        }
+
+        for orig in &original.changes {
+            if !updated.changes.iter().any(|upd| {
+                upd.action == orig.action && upd.name == orig.name && upd.source == orig.source
+            }) {
+                removed.push(orig.clone());
+            }
+        }
+
+        let elevation_changed = original.requires_elevation != updated.requires_elevation;
+        let reboot_changed = original.reboot_required != updated.reboot_required;
+
+        if added.is_empty()
+            && removed.is_empty()
+            && version_changed.is_empty()
+            && !elevation_changed
+            && !reboot_changed
+        {
+            None
+        } else {
+            Some(Self {
+                added,
+                removed,
+                version_changed,
+                elevation_changed,
+                reboot_changed,
+            })
+        }
+    }
+}
+
+/// Task submission specification.
+#[derive(Debug, Clone)]
+pub struct TaskRequest {
+    pub label: String,
+    pub locks: Vec<ResourceLock>,
+    pub requires_elevation: bool,
+    mode: RequestMode,
+}
+
+#[derive(Debug, Clone)]
+enum RequestMode {
+    Direct {
+        invoke: CommandInvocation,
+    },
+    TwoPhase {
+        plan: CommandInvocation,
+        apply: CommandInvocation,
+        revalidate_before_commit: bool,
+    },
+}
+
+impl TaskRequest {
+    /// Submits a single-phase invocation (queries or already-confirmed mutations).
+    #[must_use]
+    pub fn direct(
+        label: String,
+        invoke: CommandInvocation,
+        locks: Vec<ResourceLock>,
+        requires_elevation: bool,
+    ) -> Self {
+        Self {
+            label,
+            locks,
+            requires_elevation,
+            mode: RequestMode::Direct { invoke },
+        }
+    }
+
+    /// Submits a two-phase plan (`confirm-required`) -> user approval -> apply workflow.
+    #[must_use]
+    pub fn two_phase(
+        label: String,
+        plan: CommandInvocation,
+        apply: CommandInvocation,
+        locks: Vec<ResourceLock>,
+        revalidate_before_commit: bool,
+    ) -> Self {
+        Self {
+            label,
+            locks,
+            requires_elevation: false,
+            mode: RequestMode::TwoPhase {
+                plan,
+                apply,
+                revalidate_before_commit,
+            },
+        }
+    }
+}
+
+/// Scheduler configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerConfig {
+    /// Maximum concurrent non-conflicting unprivileged operations (queries + user-scope mutations).
+    pub max_parallel_unprivileged: usize,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_parallel_unprivileged: 4,
+        }
+    }
+}
+
+/// Result of calling [`ExecutionScheduler::cancel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    CancelledImmediately,
+    CancellationRequested,
+    DeferredNonInterruptible,
+    AlreadyTerminal,
+}
+
+/// Error returned on invalid scheduler operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchedulerError {
+    UnknownTask(TaskId),
+    InvalidState {
+        task_id: TaskId,
+        expected: TaskState,
+        actual: TaskState,
+    },
+}
+
+/// Events streamed from [`ExecutionScheduler`] to UI or headless subscribers.
+#[derive(Debug, Clone)]
+pub enum SchedulerEvent {
+    TaskSubmitted {
+        task_id: TaskId,
+        label: String,
+    },
+    StateChanged {
+        task_id: TaskId,
+        from: TaskState,
+        to: TaskState,
+    },
+    PlanReady {
+        task_id: TaskId,
+        plan: ConfirmPlan,
+        delta: Option<PlanDelta>,
+    },
+    Progress {
+        task_id: TaskId,
+        stage: String,
+        message: String,
+        percent: Option<f32>,
+        cancellable: Option<bool>,
+    },
+    Item {
+        task_id: TaskId,
+        kind: String,
+        data: Value,
+    },
+    Warning {
+        task_id: TaskId,
+        code: String,
+        message: String,
+    },
+    Error {
+        task_id: TaskId,
+        code: String,
+        message: String,
+        hint: Option<String>,
+    },
+    Finished {
+        task_id: TaskId,
+        state: TaskState,
+        exit_code: i32,
+        staged: bool,
+        reboot_required: bool,
+        summary: Option<String>,
+    },
+}
+
+/// Point-in-time task descriptor returned inside [`SchedulerSnapshot`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskSnapshot {
+    pub id: TaskId,
+    pub label: String,
+    pub state: TaskState,
+    pub locks: Vec<ResourceLock>,
+    pub requires_elevation: bool,
+    pub progress_message: Option<String>,
+    pub progress_percent: Option<f32>,
+    pub cancellable: bool,
+}
+
+/// Consistent snapshot of all tasks, held locks, and active Polkit elevation activity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchedulerSnapshot {
+    pub tasks: Vec<TaskSnapshot>,
+    pub held_locks: BTreeSet<ResourceLock>,
+    pub auth_busy: bool,
+}
+
+impl SchedulerSnapshot {
+    /// Returns `true` when any lock in `candidate` overlaps a currently held lock.
+    #[must_use]
+    pub fn conflicts_with(&self, candidate: &[ResourceLock]) -> bool {
+        candidate.iter().any(|lock| self.held_locks.contains(lock))
+    }
+}
+
+/// Cooperative cancellation handle valid for the lifetime of a spawned command.
+pub trait CancelHandle: Send + Sync {
+    /// Requests cooperative cancellation (`SIGTERM` / signal flag).
+    fn cancel(&self);
+}
+
+/// Running child process / mock command handle managed by [`ExecutionScheduler`].
+pub trait RunningCommand: Send {
+    /// Returns a thread-safe handle to request cancellation while `wait()` runs.
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle>;
+
+    /// Waits for process completion, reaping the child and returning its exit status code.
+    ///
+    /// # Errors
+    /// Returns an error description if waiting or pipe collection fails.
+    fn wait(self: Box<Self>) -> Result<i32, String>;
+}
+
+/// Spawns `rpmx --output json` invocations (or deterministic mocks in unit tests).
+pub trait CommandExecutor: Send + Sync {
+    /// Spawns `invocation`, forwarding parsed `v1` NDJSON events to `on_event`.
+    ///
+    /// # Errors
+    /// Returns an error description if the process cannot be spawned.
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String>;
+}
+
+/// Default OS subprocess executor for [`ExecutionScheduler`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SubprocessExecutor;
+
+struct SubprocessCancel {
+    pid: u32,
+    finished: Arc<AtomicBool>,
+}
+
+impl CancelHandle for SubprocessCancel {
+    fn cancel(&self) {
+        if self.finished.load(Ordering::SeqCst) {
+            return;
+        }
+        let pid_str = self.pid.to_string();
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+struct SubprocessHandle {
+    cancel: Arc<SubprocessCancel>,
+    child: Child,
+    stdout_join: Option<JoinHandle<()>>,
+    stderr_join: Option<JoinHandle<()>>,
+}
+
+impl RunningCommand for SubprocessHandle {
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+        Arc::clone(&self.cancel) as Arc<dyn CancelHandle>
+    }
+
+    fn wait(mut self: Box<Self>) -> Result<i32, String> {
+        let status = self
+            .child
+            .wait()
+            .map_err(|e| format!("failed waiting for child process: {e}"))?;
+        self.cancel.finished.store(true, Ordering::SeqCst);
+
+        if let Some(h) = self.stdout_join.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.stderr_join.take() {
+            let _ = h.join();
+        }
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
+impl CommandExecutor for SubprocessExecutor {
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        let mut cmd = Command::new(&invocation.program);
+        cmd.args(&invocation.args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in &invocation.env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed spawning `{}`: {e}", invocation.program))?;
+        let pid = child.id();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let stdout_join = thread::spawn(move || {
+            let Some(pipe) = stdout else {
+                return;
+            };
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim();
+                if !trimmed.is_empty()
+                    && let Ok(env) = serde_json::from_str::<EventEnvelope>(trimmed)
+                {
+                    on_event(env);
+                }
+                line.clear();
+            }
+        });
+
+        let stderr_join = thread::spawn(move || {
+            let Some(pipe) = stderr else {
+                return;
+            };
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                line.clear();
+            }
+        });
+
+        Ok(Box::new(SubprocessHandle {
+            cancel: Arc::new(SubprocessCancel {
+                pid,
+                finished: Arc::new(AtomicBool::new(false)),
+            }),
+            child,
+            stdout_join: Some(stdout_join),
+            stderr_join: Some(stderr_join),
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskStep {
+    DirectRun,
+    InitialPlan,
+    RevalidateAndApply,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelMode {
+    Normal,
+    Requested,
+    NonInterruptible,
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn wait_unpoisoned<'a, T>(cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    cv.wait(guard).unwrap_or_else(PoisonError::into_inner)
+}
+
+struct TaskRecord {
+    id: TaskId,
+    label: String,
+    locks: Vec<ResourceLock>,
+    requires_elevation: bool,
+    state: TaskState,
+    step: TaskStep,
+    plan_inv: Option<CommandInvocation>,
+    apply_inv: CommandInvocation,
+    revalidate_before_commit: bool,
+    confirmed_plan: Option<ConfirmPlan>,
+    active_cancel: Option<Arc<dyn CancelHandle>>,
+    cancel_mode: CancelMode,
+    progress_message: Option<String>,
+    progress_percent: Option<f32>,
+}
+
+struct InnerState {
+    next_id: u64,
+    tasks: HashMap<TaskId, TaskRecord>,
+    queue_order: Vec<TaskId>,
+    held_locks: HashMap<ResourceLock, TaskId>,
+    active_auth: Option<TaskId>,
+    active_unprivileged_count: usize,
+    max_parallel_unprivileged: usize,
+    shutdown: bool,
+}
+
+impl InnerState {
+    fn set_state(&mut self, id: TaskId, to: TaskState, events_out: &mut Vec<SchedulerEvent>) {
+        if let Some(task) = self.tasks.get_mut(&id) {
+            let from = task.state;
+            if from != to {
+                task.state = to;
+                events_out.push(SchedulerEvent::StateChanged {
+                    task_id: id,
+                    from,
+                    to,
+                });
+            }
+        }
+    }
+
+    fn can_schedule(&self, task: &TaskRecord) -> bool {
+        if self.shutdown || task.state != TaskState::Queued {
+            return false;
+        }
+        if task
+            .locks
+            .iter()
+            .any(|lock| self.held_locks.contains_key(lock))
+        {
+            return false;
+        }
+        let needs_auth_now = matches!(
+            task.step,
+            TaskStep::DirectRun | TaskStep::RevalidateAndApply
+        ) && task.requires_elevation;
+        if needs_auth_now && self.active_auth.is_some() {
+            return false;
+        }
+        if !needs_auth_now && self.active_unprivileged_count >= self.max_parallel_unprivileged {
+            return false;
+        }
+        true
+    }
+}
+
+struct SharedEngine {
+    inner: Mutex<InnerState>,
+    subscribers: Mutex<Vec<mpsc::Sender<SchedulerEvent>>>,
+    cv: Condvar,
+    executor: Arc<dyn CommandExecutor>,
+}
+
+impl SharedEngine {
+    fn broadcast(&self, events: Vec<SchedulerEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut subs = lock_unpoisoned(&self.subscribers);
+        for ev in events {
+            subs.retain(|tx| tx.send(ev.clone()).is_ok());
+        }
+    }
+
+    fn acquire_ready_task(&self) -> Option<DispatchGrant> {
+        let mut inner = lock_unpoisoned(&self.inner);
+        loop {
+            if inner.shutdown {
+                return None;
+            }
+            let pos = inner.queue_order.iter().position(|id| {
+                inner
+                    .tasks
+                    .get(id)
+                    .is_some_and(|task| inner.can_schedule(task))
+            });
+            if let Some(idx) = pos {
+                let id = inner.queue_order.remove(idx);
+                let task = inner.tasks.get_mut(&id)?;
+                let locks = task.locks.clone();
+                let step = task.step;
+                let uses_auth = matches!(step, TaskStep::DirectRun | TaskStep::RevalidateAndApply)
+                    && task.requires_elevation;
+                let next_state = match step {
+                    TaskStep::InitialPlan => TaskState::ValidatingPlan,
+                    TaskStep::RevalidateAndApply if task.revalidate_before_commit => {
+                        TaskState::ValidatingPlan
+                    }
+                    _ if uses_auth => TaskState::AwaitingAuthorization,
+                    _ => TaskState::Running,
+                };
+                let from = task.state;
+                task.state = next_state;
+                task.cancel_mode = CancelMode::Normal;
+
+                let plan_inv = task.plan_inv.clone();
+                let apply_inv = task.apply_inv.clone();
+                let revalidate = task.revalidate_before_commit;
+                let confirmed_plan = task.confirmed_plan.clone();
+                let requires_elevation = task.requires_elevation;
+
+                for lock in &locks {
+                    inner.held_locks.insert(lock.clone(), id);
+                }
+                if uses_auth {
+                    inner.active_auth = Some(id);
+                } else {
+                    inner.active_unprivileged_count += 1;
+                }
+                drop(inner);
+
+                self.broadcast(vec![SchedulerEvent::StateChanged {
+                    task_id: id,
+                    from,
+                    to: next_state,
+                }]);
+
+                return Some(DispatchGrant {
+                    id,
+                    step,
+                    locks,
+                    uses_auth,
+                    requires_elevation,
+                    plan_inv,
+                    apply_inv,
+                    revalidate,
+                    confirmed_plan,
+                });
+            }
+            inner = wait_unpoisoned(&self.cv, inner);
+        }
+    }
+}
+
+struct DispatchGrant {
+    id: TaskId,
+    step: TaskStep,
+    locks: Vec<ResourceLock>,
+    uses_auth: bool,
+    requires_elevation: bool,
+    plan_inv: Option<CommandInvocation>,
+    apply_inv: CommandInvocation,
+    revalidate: bool,
+    confirmed_plan: Option<ConfirmPlan>,
+}
+
+struct LeaseGuard {
+    engine: Arc<SharedEngine>,
+    task_id: TaskId,
+    locks: Vec<ResourceLock>,
+    uses_auth: bool,
+    released: bool,
+}
+
+impl LeaseGuard {
+    fn release_now(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut inner = lock_unpoisoned(&self.engine.inner);
+        for lock in &self.locks {
+            if inner.held_locks.get(lock) == Some(&self.task_id) {
+                inner.held_locks.remove(lock);
+            }
+        }
+        if self.uses_auth && inner.active_auth == Some(self.task_id) {
+            inner.active_auth = None;
+        }
+        if !self.uses_auth {
+            inner.active_unprivileged_count = inner.active_unprivileged_count.saturating_sub(1);
+        }
+        if let Some(task) = inner.tasks.get_mut(&self.task_id) {
+            task.active_cancel = None;
+        }
+        self.engine.cv.notify_all();
+    }
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+/// Headless concurrency scheduler serializing conflicting resources and single `pkexec` prompts.
+pub struct ExecutionScheduler {
+    engine: Arc<SharedEngine>,
+    dispatcher: Mutex<Option<JoinHandle<()>>>,
+    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl ExecutionScheduler {
+    /// Creates and starts a new scheduler backed by `executor`.
+    #[must_use]
+    pub fn new(executor: Arc<dyn CommandExecutor>, config: SchedulerConfig) -> Self {
+        let engine = Arc::new(SharedEngine {
+            inner: Mutex::new(InnerState {
+                next_id: 1,
+                tasks: HashMap::new(),
+                queue_order: Vec::new(),
+                held_locks: HashMap::new(),
+                active_auth: None,
+                active_unprivileged_count: 0,
+                max_parallel_unprivileged: config.max_parallel_unprivileged.max(1),
+                shutdown: false,
+            }),
+            subscribers: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+            executor,
+        });
+        let workers = Arc::new(Mutex::new(Vec::<JoinHandle<()>>::new()));
+
+        let disp_engine = Arc::clone(&engine);
+        let disp_workers = Arc::clone(&workers);
+        let dispatcher = thread::spawn(move || {
+            while let Some(grant) = disp_engine.acquire_ready_task() {
+                let worker_engine = Arc::clone(&disp_engine);
+                let handle = thread::spawn(move || run_worker_grant(&worker_engine, grant));
+                if let Ok(mut list) = disp_workers.lock() {
+                    list.retain(|h| !h.is_finished());
+                    list.push(handle);
+                }
+            }
+        });
+
+        Self {
+            engine,
+            dispatcher: Mutex::new(Some(dispatcher)),
+            workers,
+        }
+    }
+
+    /// Subscribes to real-time [`SchedulerEvent`] notifications.
+    #[must_use]
+    pub fn subscribe(&self) -> mpsc::Receiver<SchedulerEvent> {
+        let (tx, rx) = mpsc::channel();
+        lock_unpoisoned(&self.engine.subscribers).push(tx);
+        rx
+    }
+
+    /// Queues a task and returns its unique [`TaskId`].
+    #[must_use]
+    pub fn submit(&self, req: TaskRequest) -> TaskId {
+        let (id, events) = {
+            let mut inner = lock_unpoisoned(&self.engine.inner);
+            let id = TaskId(inner.next_id);
+            inner.next_id += 1;
+            let (step, plan_inv, apply_inv, revalidate_before_commit) = match req.mode {
+                RequestMode::Direct { invoke } => (TaskStep::DirectRun, None, invoke, false),
+                RequestMode::TwoPhase {
+                    plan,
+                    apply,
+                    revalidate_before_commit,
+                } => (
+                    TaskStep::InitialPlan,
+                    Some(plan),
+                    apply,
+                    revalidate_before_commit,
+                ),
+            };
+            let label = req.label.clone();
+            inner.tasks.insert(
+                id,
+                TaskRecord {
+                    id,
+                    label: req.label,
+                    locks: req.locks,
+                    requires_elevation: req.requires_elevation,
+                    state: TaskState::Queued,
+                    step,
+                    plan_inv,
+                    apply_inv,
+                    revalidate_before_commit,
+                    confirmed_plan: None,
+                    active_cancel: None,
+                    cancel_mode: CancelMode::Normal,
+                    progress_message: None,
+                    progress_percent: None,
+                },
+            );
+            inner.queue_order.push(id);
+            self.engine.cv.notify_all();
+            (
+                id,
+                vec![SchedulerEvent::TaskSubmitted { task_id: id, label }],
+            )
+        };
+        self.engine.broadcast(events);
+        id
+    }
+
+    /// Confirms an `AwaitingConfirmation` task, optionally applying scope/`--sha256` overrides.
+    ///
+    /// # Errors
+    /// Returns [`SchedulerError`] if `task_id` does not exist or is not awaiting confirmation.
+    pub fn confirm(
+        &self,
+        task_id: TaskId,
+        overrides: &ConfirmOverrides,
+    ) -> Result<(), SchedulerError> {
+        let events = {
+            let mut inner = lock_unpoisoned(&self.engine.inner);
+            let task = inner
+                .tasks
+                .get_mut(&task_id)
+                .ok_or(SchedulerError::UnknownTask(task_id))?;
+            if task.state != TaskState::AwaitingConfirmation {
+                return Err(SchedulerError::InvalidState {
+                    task_id,
+                    expected: TaskState::AwaitingConfirmation,
+                    actual: task.state,
+                });
+            }
+            if let Some(locks) = overrides.locks.clone() {
+                task.locks = locks;
+            }
+            if let Some(el) = overrides.requires_elevation {
+                task.requires_elevation = el;
+            } else if let Some(ref mut plan) = task.confirmed_plan {
+                if let Some(scope) = overrides.scope {
+                    plan.requires_elevation = scope == ScopeChoice::System;
+                }
+                task.requires_elevation = plan.requires_elevation;
+            }
+            if let Some(ref mut p_inv) = task.plan_inv {
+                *p_inv = p_inv.apply_overrides(overrides);
+            }
+            task.apply_inv = task.apply_inv.apply_overrides(overrides);
+            task.step = TaskStep::RevalidateAndApply;
+            task.state = TaskState::Queued;
+            inner.queue_order.push(task_id);
+            self.engine.cv.notify_all();
+            vec![SchedulerEvent::StateChanged {
+                task_id,
+                from: TaskState::AwaitingConfirmation,
+                to: TaskState::Queued,
+            }]
+        };
+        self.engine.broadcast(events);
+        Ok(())
+    }
+
+    /// Cancels a queued, awaiting, or safely-running task, deferring during commit stages.
+    ///
+    /// # Errors
+    /// Returns [`SchedulerError::UnknownTask`] if `task_id` is not registered.
+    pub fn cancel(&self, task_id: TaskId) -> Result<CancelOutcome, SchedulerError> {
+        let mut cancel_handle: Option<Arc<dyn CancelHandle>> = None;
+        let (outcome, events) = {
+            let mut inner = lock_unpoisoned(&self.engine.inner);
+            let state = inner
+                .tasks
+                .get(&task_id)
+                .ok_or(SchedulerError::UnknownTask(task_id))?
+                .state;
+
+            if state.is_terminal() {
+                return Ok(CancelOutcome::AlreadyTerminal);
+            }
+            if matches!(state, TaskState::Queued | TaskState::AwaitingConfirmation) {
+                inner.queue_order.retain(|id| *id != task_id);
+                let mut ev = Vec::new();
+                inner.set_state(task_id, TaskState::Cancelled, &mut ev);
+                ev.push(SchedulerEvent::Finished {
+                    task_id,
+                    state: TaskState::Cancelled,
+                    exit_code: 14,
+                    staged: false,
+                    reboot_required: false,
+                    summary: Some("Cancelled before execution".to_owned()),
+                });
+                (CancelOutcome::CancelledImmediately, ev)
+            } else if state == TaskState::RunningNonInterruptible {
+                (CancelOutcome::DeferredNonInterruptible, Vec::new())
+            } else {
+                let mut ev = Vec::new();
+                if let Some(task) = inner.tasks.get_mut(&task_id) {
+                    task.cancel_mode = CancelMode::Requested;
+                    cancel_handle.clone_from(&task.active_cancel);
+                }
+                if state != TaskState::Cancelling {
+                    inner.set_state(task_id, TaskState::Cancelling, &mut ev);
+                }
+                (CancelOutcome::CancellationRequested, ev)
+            }
+        };
+
+        self.engine.broadcast(events);
+        if let Some(handle) = cancel_handle {
+            handle.cancel();
+        }
+        Ok(outcome)
+    }
+
+    /// Captures a consistent snapshot of all tasks, active locks, and Polkit elevation activity.
+    #[must_use]
+    pub fn snapshot(&self) -> SchedulerSnapshot {
+        let inner = lock_unpoisoned(&self.engine.inner);
+        let mut tasks: Vec<TaskSnapshot> = inner
+            .tasks
+            .values()
+            .map(|t| TaskSnapshot {
+                id: t.id,
+                label: t.label.clone(),
+                state: t.state,
+                locks: t.locks.clone(),
+                requires_elevation: t.requires_elevation,
+                progress_message: t.progress_message.clone(),
+                progress_percent: t.progress_percent,
+                cancellable: t.cancel_mode != CancelMode::NonInterruptible
+                    && !t.state.is_terminal(),
+            })
+            .collect();
+        tasks.sort_by_key(|t| t.id);
+        SchedulerSnapshot {
+            tasks,
+            held_locks: inner.held_locks.keys().cloned().collect(),
+            auth_busy: inner.active_auth.is_some(),
+        }
+    }
+}
+
+impl Drop for ExecutionScheduler {
+    fn drop(&mut self) {
+        let handles_to_cancel: Vec<Arc<dyn CancelHandle>> = {
+            let mut inner = lock_unpoisoned(&self.engine.inner);
+            inner.shutdown = true;
+            inner.queue_order.clear();
+            let mut handles = Vec::new();
+            for task in inner.tasks.values_mut() {
+                if task.state.is_active() {
+                    task.cancel_mode = CancelMode::Requested;
+                    if let Some(ref h) = task.active_cancel {
+                        handles.push(Arc::clone(h));
+                    }
+                } else if !task.state.is_terminal() {
+                    task.state = TaskState::Cancelled;
+                }
+            }
+            self.engine.cv.notify_all();
+            handles
+        };
+
+        for handle in handles_to_cancel {
+            handle.cancel();
+        }
+        if let Ok(mut disp) = self.dispatcher.lock()
+            && let Some(h) = disp.take()
+        {
+            let _ = h.join();
+        }
+        if let Ok(mut workers) = self.workers.lock() {
+            for h in workers.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RunCapture {
+    plan: Option<ConfirmPlan>,
+    staged: bool,
+    reboot_required: bool,
+    summary: Option<String>,
+}
+
+fn record_progress_event(
+    engine: &SharedEngine,
+    task_id: TaskId,
+    message: &str,
+    percent: Option<f32>,
+    cancellable: Option<bool>,
+    promote_from_auth: bool,
+    out_events: &mut Vec<SchedulerEvent>,
+) {
+    let mut inner = lock_unpoisoned(&engine.inner);
+    let Some(task) = inner.tasks.get_mut(&task_id) else {
+        return;
+    };
+    task.progress_message = Some(message.to_owned());
+    task.progress_percent = percent;
+    if cancellable == Some(false) {
+        task.cancel_mode = CancelMode::NonInterruptible;
+        if matches!(
+            task.state,
+            TaskState::AwaitingAuthorization | TaskState::Running | TaskState::Cancelling
+        ) {
+            inner.set_state(task_id, TaskState::RunningNonInterruptible, out_events);
+        }
+    } else if promote_from_auth && task.state == TaskState::AwaitingAuthorization {
+        inner.set_state(task_id, TaskState::Running, out_events);
+    }
+}
+
+fn dispatch_envelope(
+    eng_ref: &Arc<SharedEngine>,
+    cap_ref: &Arc<Mutex<RunCapture>>,
+    task_id: TaskId,
+    promote_from_auth: bool,
+    payload: Event,
+) {
+    let mut out_events = Vec::new();
+    match payload {
+        Event::Progress {
+            stage,
+            message,
+            percent,
+            cancellable,
+        } => {
+            record_progress_event(
+                eng_ref,
+                task_id,
+                &message,
+                percent,
+                cancellable,
+                promote_from_auth,
+                &mut out_events,
+            );
+            out_events.push(SchedulerEvent::Progress {
+                task_id,
+                stage,
+                message,
+                percent,
+                cancellable,
+            });
+        }
+        Event::ConfirmRequired {
+            action,
+            source,
+            requires_elevation,
+            reboot_required,
+            summary,
+            changes,
+        } => {
+            if let Ok(mut c) = cap_ref.lock() {
+                c.plan = Some(ConfirmPlan {
+                    action,
+                    source,
+                    requires_elevation,
+                    reboot_required,
+                    summary,
+                    changes,
+                });
+            }
+        }
+        Event::Item { kind, data } => {
+            if promote_from_auth {
+                let mut inner = lock_unpoisoned(&eng_ref.inner);
+                if inner
+                    .tasks
+                    .get(&task_id)
+                    .is_some_and(|t| t.state == TaskState::AwaitingAuthorization)
+                {
+                    inner.set_state(task_id, TaskState::Running, &mut out_events);
+                }
+            }
+            out_events.push(SchedulerEvent::Item {
+                task_id,
+                kind,
+                data,
+            });
+        }
+        Event::Warning { code, message } => {
+            out_events.push(SchedulerEvent::Warning {
+                task_id,
+                code,
+                message,
+            });
+        }
+        Event::Error {
+            code,
+            message,
+            hint,
+        } => {
+            out_events.push(SchedulerEvent::Error {
+                task_id,
+                code,
+                message,
+                hint,
+            });
+        }
+        Event::Done {
+            staged,
+            reboot_required,
+            summary,
+            ..
+        } => {
+            if let Ok(mut c) = cap_ref.lock() {
+                c.staged = staged;
+                c.reboot_required = reboot_required;
+                if summary.is_some() {
+                    c.summary = summary;
+                }
+            }
+        }
+        Event::Start { .. } => {}
+    }
+    eng_ref.broadcast(out_events);
+}
+
+fn build_event_callback(
+    engine: &Arc<SharedEngine>,
+    capture: &Arc<Mutex<RunCapture>>,
+    task_id: TaskId,
+    promote_from_auth_on_progress: bool,
+) -> Box<dyn FnMut(EventEnvelope) + Send> {
+    let cap_ref = Arc::clone(capture);
+    let eng_ref = Arc::clone(engine);
+
+    Box::new(move |env: EventEnvelope| {
+        dispatch_envelope(
+            &eng_ref,
+            &cap_ref,
+            task_id,
+            promote_from_auth_on_progress,
+            env.payload,
+        );
+    })
+}
+
+fn execute_invocation(
+    engine: &Arc<SharedEngine>,
+    task_id: TaskId,
+    inv: &CommandInvocation,
+    promote_from_auth_on_progress: bool,
+) -> Result<(i32, RunCapture), String> {
+    let capture = Arc::new(Mutex::new(RunCapture::default()));
+    let on_event = build_event_callback(engine, &capture, task_id, promote_from_auth_on_progress);
+
+    let running = engine.executor.spawn(inv, on_event)?;
+    let cancel_handle = running.cancel_handle();
+    let abort_early = {
+        let mut inner = lock_unpoisoned(&engine.inner);
+        if let Some(task) = inner.tasks.get_mut(&task_id) {
+            let cancel_now = task.cancel_mode == CancelMode::Requested;
+            task.active_cancel = Some(Arc::clone(&cancel_handle));
+            cancel_now
+        } else {
+            false
+        }
+    };
+    if abort_early {
+        cancel_handle.cancel();
+    }
+
+    let exit_code = running.wait()?;
+
+    {
+        let mut inner = lock_unpoisoned(&engine.inner);
+        if let Some(task) = inner.tasks.get_mut(&task_id) {
+            task.active_cancel = None;
+        }
+    }
+
+    let captured = capture
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .unwrap_or_default();
+    Ok((exit_code, captured))
+}
+
+fn finalize_terminal(
+    engine: &Arc<SharedEngine>,
+    lease: &mut LeaseGuard,
+    task_id: TaskId,
+    exit_code: i32,
+    capture: RunCapture,
+    err_msg: Option<String>,
+) {
+    let mut events = Vec::new();
+    {
+        let mut inner = lock_unpoisoned(&engine.inner);
+        let cancelled_before_commit = inner
+            .tasks
+            .get(&task_id)
+            .is_some_and(|t| t.cancel_mode == CancelMode::Requested);
+        let state = if err_msg.is_some() && cancelled_before_commit {
+            TaskState::Cancelled
+        } else if err_msg.is_some() {
+            TaskState::Failed
+        } else if cancelled_before_commit || exit_code == 14 {
+            TaskState::Cancelled
+        } else if exit_code == 12 {
+            TaskState::ElevationDenied
+        } else if exit_code == 0 {
+            if capture.reboot_required {
+                TaskState::RebootRequired
+            } else {
+                TaskState::Succeeded
+            }
+        } else {
+            TaskState::Failed
+        };
+        if let Some(msg) = err_msg {
+            events.push(SchedulerEvent::Error {
+                task_id,
+                code: "execution_error".to_owned(),
+                message: msg,
+                hint: None,
+            });
+        }
+        inner.set_state(task_id, state, &mut events);
+        events.push(SchedulerEvent::Finished {
+            task_id,
+            state,
+            exit_code,
+            staged: capture.staged,
+            reboot_required: capture.reboot_required,
+            summary: capture.summary,
+        });
+    }
+    lease.release_now();
+    engine.broadcast(events);
+}
+
+fn pause_for_confirmation(
+    engine: &Arc<SharedEngine>,
+    lease: &mut LeaseGuard,
+    task_id: TaskId,
+    plan: ConfirmPlan,
+    delta: Option<PlanDelta>,
+) {
+    let mut events = Vec::new();
+    {
+        let mut inner = lock_unpoisoned(&engine.inner);
+        if let Some(task) = inner.tasks.get_mut(&task_id) {
+            task.confirmed_plan = Some(plan.clone());
+            task.requires_elevation = plan.requires_elevation;
+        }
+        inner.set_state(task_id, TaskState::AwaitingConfirmation, &mut events);
+        events.push(SchedulerEvent::PlanReady {
+            task_id,
+            plan,
+            delta,
+        });
+    }
+    lease.release_now();
+    engine.broadcast(events);
+}
+
+fn revalidate_before_apply(
+    engine: &Arc<SharedEngine>,
+    lease: &mut LeaseGuard,
+    grant: &DispatchGrant,
+) -> bool {
+    let Some(ref plan_inv) = grant.plan_inv else {
+        return true;
+    };
+    match execute_invocation(engine, grant.id, plan_inv, false) {
+        Ok((code, cap)) if (code == 10 || code == 0) && cap.plan.is_some() => {
+            if let Some(fresh_plan) = cap.plan {
+                let delta = grant
+                    .confirmed_plan
+                    .as_ref()
+                    .and_then(|orig| PlanDelta::diff(orig, &fresh_plan));
+                if delta.is_some() {
+                    pause_for_confirmation(engine, lease, grant.id, fresh_plan, delta);
+                    return false;
+                }
+            }
+            let next_state = if grant.requires_elevation {
+                TaskState::AwaitingAuthorization
+            } else {
+                TaskState::Running
+            };
+            let mut ev = Vec::new();
+            lock_unpoisoned(&engine.inner).set_state(grant.id, next_state, &mut ev);
+            engine.broadcast(ev);
+            true
+        }
+        Ok((code, cap)) => {
+            finalize_terminal(engine, lease, grant.id, code, cap, None);
+            false
+        }
+        Err(e) => {
+            finalize_terminal(engine, lease, grant.id, 1, RunCapture::default(), Some(e));
+            false
+        }
+    }
+}
+
+fn run_worker_grant(engine: &Arc<SharedEngine>, grant: DispatchGrant) {
+    let task_id = grant.id;
+    let mut lease = LeaseGuard {
+        engine: Arc::clone(engine),
+        task_id,
+        locks: grant.locks.clone(),
+        uses_auth: grant.uses_auth,
+        released: false,
+    };
+
+    match grant.step {
+        TaskStep::DirectRun => match execute_invocation(engine, task_id, &grant.apply_inv, true) {
+            Ok((code, cap)) => finalize_terminal(engine, &mut lease, task_id, code, cap, None),
+            Err(e) => {
+                finalize_terminal(
+                    engine,
+                    &mut lease,
+                    task_id,
+                    1,
+                    RunCapture::default(),
+                    Some(e),
+                );
+            }
+        },
+        TaskStep::InitialPlan => {
+            let Some(plan_inv) = grant.plan_inv else {
+                finalize_terminal(
+                    engine,
+                    &mut lease,
+                    task_id,
+                    1,
+                    RunCapture::default(),
+                    Some("missing plan invocation".to_owned()),
+                );
+                return;
+            };
+            match execute_invocation(engine, task_id, &plan_inv, false) {
+                Ok((code, cap)) if (code == 10 || code == 0) && cap.plan.is_some() => {
+                    if let Some(plan) = cap.plan {
+                        pause_for_confirmation(engine, &mut lease, task_id, plan, None);
+                    }
+                }
+                Ok((code, cap)) => finalize_terminal(engine, &mut lease, task_id, code, cap, None),
+                Err(e) => {
+                    finalize_terminal(
+                        engine,
+                        &mut lease,
+                        task_id,
+                        1,
+                        RunCapture::default(),
+                        Some(e),
+                    );
+                }
+            }
+        }
+        TaskStep::RevalidateAndApply => {
+            if grant.revalidate && !revalidate_before_apply(engine, &mut lease, &grant) {
+                return;
+            }
+            match execute_invocation(engine, task_id, &grant.apply_inv, true) {
+                Ok((code, cap)) => finalize_terminal(engine, &mut lease, task_id, code, cap, None),
+                Err(e) => {
+                    finalize_terminal(
+                        engine,
+                        &mut lease,
+                        task_id,
+                        1,
+                        RunCapture::default(),
+                        Some(e),
+                    );
+                }
+            }
+        }
+    }
+}

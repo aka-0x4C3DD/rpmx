@@ -4,7 +4,7 @@ A universal software manager for Fedora and openSUSE (both mutable and immutable
 
 ## 0. Project Baseline & Standards
 
-- **Rust Toolchain:** Edition `2024`, MSRV `1.93` pinned via `rust-toolchain.toml` (`rustfmt`, `clippy`) and aligned with Fedora/openSUSE Rust packaging (incl. `opensuse/leap:16.0`).
+- **Rust Toolchain:** Edition `2024`, MSRV `1.93` (`Cargo.toml` `rust-version` + CI `1.93.0` job; [`rust-toolchain.toml`](rust-toolchain.toml) tracks `stable` + `rustfmt`/`clippy` for local dev & `rust-analyzer`) and aligned with Fedora/openSUSE Rust packaging (incl. `opensuse/leap:16.0`).
 - **Licensing:** Dual-licensed `MIT OR Apache-2.0`.
 - **App ID (Reverse-DNS / Flathub):** `io.github.aka_0x4C3DD.rpmx`.
 - **Engineering Workflow (`GEMINI.md`):** Inspect and apply matching agent skills (`ponytail` `full` mode on every coding turn, `rust-pro`, `test-driven-development`, `create-branch`, `commit`) before each task; follow strict TDD (failing unit + `MOCK_BACKEND` tests first -> minimal implementation -> `fmt`/`clippy`/`test` green); avoid premature `"for later"` stubs; create a feature branch per milestone/task with Conventional Commits after verified checks; and push/open PRs only on explicit request.
@@ -28,7 +28,7 @@ A universal software manager for Fedora and openSUSE (both mutable and immutable
 ```
 rpmx/
 ├── Cargo.toml                  # workspace (edition 2024, MSRV 1.93, MIT OR Apache-2.0)
-├── rust-toolchain.toml         # pinned MSRV 1.93 + rustfmt + clippy
+├── rust-toolchain.toml         # local dev channel (stable) + rustfmt + clippy (MSRV 1.93 checked in CI)
 ├── deny.toml                   # cargo-deny license/advisory/source policy
 ├── rustfmt.toml                # formatting rules
 ├── README.md / CONTRIBUTING.md / AGENTS.md

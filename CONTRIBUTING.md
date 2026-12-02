@@ -4,7 +4,7 @@ Thank you for helping build rpmX (`io.github.aka_0x4C3DD.rpmx`)! Both human cont
 
 ## Development Setup
 
-- **Rust toolchain:** Rust `1.93` or newer ([`rust-toolchain.toml`](rust-toolchain.toml) pins MSRV checks; see [`Cargo.toml`](Cargo.toml)).
+- **Rust toolchain:** Rust `1.93` or newer (`rust-version = "1.93"` in [`Cargo.toml`](Cargo.toml); [`rust-toolchain.toml`](rust-toolchain.toml) defaults local dev/IDE to `stable`, while CI enforces MSRV `1.93.0`).
 - **Native build dependencies:** a C compiler (`gcc`) for the bundled `sqlite3` compilation inside `rusqlite`, `gtk4` + `libadwaita` dev headers when building `--features gtk`, plus `tar`, `sha256sum`, and `rpm` for integration tests.
 - **License & supply-chain checks:** [`deny.toml`](deny.toml) restricts workspace dependencies to `MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, and `Unicode-3.0`. Install `cargo-deny` (`cargo install cargo-deny`) before adding or upgrading crates.
 
