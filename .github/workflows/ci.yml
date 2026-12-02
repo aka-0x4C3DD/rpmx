@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
@@ -16,19 +19,24 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install GTK4 / Libadwaita dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (--all-features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Clippy (--no-default-features)
         run: cargo clippy -p rpmx --no-default-features -- -D warnings
-      - name: Run tests
-        run: cargo test --workspace
+      - name: Run tests (--all-features)
+        run: cargo test --workspace --all-features
       - name: Run core tests (--no-default-features)
         run: cargo test -p rpmx-core --no-default-features
       - name: Check rpmx --version
@@ -40,18 +48,29 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.93.0"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.93.0
-      - uses: Swatinem/rust-cache@v2
-      - name: Check workspace on MSRV
-        run: cargo check --workspace --all-targets
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install GTK4 / Libadwaita dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@2b28c52cef68d77e9a4de0b428559db37728c04f # 1.93.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Clippy on MSRV (--all-features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Clippy on MSRV (--no-default-features)
+        run: cargo clippy -p rpmx --no-default-features -- -D warnings
+      - name: Check tests on MSRV (--all-features)
+        run: cargo test --workspace --all-features
 
   deny:
     name: Cargo Deny (Licenses, Bans, Sources)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check
 
@@ -73,7 +92,7 @@ jobs:
     container:
       image: ${{ matrix.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust toolchain & smoke tools
         run: ${{ matrix.install_cmd }}
       - name: Build and test workspace
