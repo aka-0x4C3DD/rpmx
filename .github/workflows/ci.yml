@@ -75,27 +75,60 @@ jobs:
           command: check
 
   distro-containers:
-    name: Build & Test (${{ matrix.image }})
+    name: Podman Distro Smoke (${{ matrix.image }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - image: fedora:latest
-            install_cmd: dnf install -y rust cargo gcc tar rpm-build
-          - image: fedora:rawhide
-            install_cmd: dnf install -y rust cargo gcc tar rpm-build
+          - image: registry.fedoraproject.org/fedora:latest
+            install_cmd: dnf install -y --setopt=install_weak_deps=False rust cargo gcc tar rpm-build flatpak ostree gzip
+          - image: registry.fedoraproject.org/fedora:rawhide
+            install_cmd: dnf install -y --setopt=install_weak_deps=False rust cargo gcc tar rpm-build flatpak ostree gzip
           - image: registry.opensuse.org/opensuse/tumbleweed:latest
-            install_cmd: zypper --non-interactive install -y rust cargo gcc tar rpm-build
+            install_cmd: zypper --non-interactive install --no-recommends rust cargo gcc tar rpm-build flatpak ostree gzip
           - image: registry.opensuse.org/opensuse/leap:16.0
-            install_cmd: zypper --non-interactive install -y rust cargo gcc tar rpm-build
-    container:
-      image: ${{ matrix.image }}
+            install_cmd: zypper --non-interactive install --no-recommends rust cargo gcc tar rpm-build flatpak ostree gzip
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install Rust toolchain & smoke tools
-        run: ${{ matrix.install_cmd }}
-      - name: Build and test workspace
-        run: cargo test --workspace && cargo build -p rpmx
-      - name: Run offline non-mock smoke checks
-        run: sh scripts/offline-container-smoke.sh target/debug/rpmx
+      - name: Install Podman on Ubuntu VM runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman
+      - name: Build, test, and run offline non-mock smoke in Podman
+        run: |
+          podman run --rm -v "$GITHUB_WORKSPACE:/work:ro" "${{ matrix.image }}" sh -eu -c '
+            '"${{ matrix.install_cmd }}"'
+            mkdir -p /tmp/src
+            tar -C /work --exclude=target --exclude=.git -cf - . | tar -C /tmp/src -xf -
+            cd /tmp/src
+            cargo test --workspace
+            cargo build -p rpmx
+            sh scripts/offline-container-smoke.sh target/debug/rpmx
+          '
+
+  systemd-timer-integration:
+    name: Real Systemd User Timer Integration (Ubuntu VM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install GTK4 / Libadwaita, Xvfb & systemd user-session tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev pkg-config xvfb dbus-x11 systemd \
+            adwaita-icon-theme fonts-dejavu-core
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Start real user systemd & D-Bus session and run live integration checks
+        run: |
+          uid="$(id -u)"
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@${uid}.service"
+          export XDG_RUNTIME_DIR="/run/user/${uid}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+          systemctl --user is-system-running --wait || systemctl --user status --no-pager -n 0
+          RPMX_REAL_SYSTEMD_TEST=1 cargo test -p rpmx-gui --features gtk --test gui_model real_systemd_user_timer_and_dbus_integration -- --nocapture
+          RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a cargo test -p rpmx-gui --features gtk --test gtk_widgets

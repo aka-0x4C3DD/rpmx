@@ -9,6 +9,7 @@ on:
       - "crates/rpmx-core/**"
       - "crates/rpmx-gui/**"
       - "dist/**"
+      - "scripts/**"
       - ".github/workflows/gui-ci.yml"
   push:
     branches: [main]
@@ -19,10 +20,17 @@ on:
       - "crates/rpmx-core/**"
       - "crates/rpmx-gui/**"
       - "dist/**"
+      - "scripts/**"
       - ".github/workflows/gui-ci.yml"
   schedule:
     - cron: "0 4 * * 1"
   workflow_dispatch:
+    inputs:
+      run_native_vm:
+        description: "Run optional self-hosted Fedora/openSUSE VM native integration job"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -60,20 +68,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libadwaita-1-dev pkg-config xvfb dbus-x11 desktop-file-utils
+            libgtk-4-dev libadwaita-1-dev pkg-config xvfb dbus-x11 desktop-file-utils \
+            adwaita-icon-theme fonts-dejavu-core
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy -p rpmx-gui --all-targets --features gtk -- -D warnings
-      - run: RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a cargo test -p rpmx-gui --features gtk
+      - run: dbus-run-session -- sh -c "RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a cargo test -p rpmx-gui --features gtk"
       - run: cargo build -p rpmx-gui --features gtk
-      - run: GSK_RENDERER=cairo xvfb-run -a target/debug/rpmx-gui --headless-smoke
+      - run: dbus-run-session -- sh -c "GSK_RENDERER=cairo xvfb-run -a target/debug/rpmx-gui --headless-smoke"
       - run: desktop-file-validate dist/applications/io.github.aka_0x4C3DD.rpmx.desktop
 
   distro-gtk-containers:
-    name: Native Distro GTK4 Smoke (${{ matrix.label }})
+    name: Podman Native Distro GTK4 & Backend Integration (${{ matrix.label }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -84,26 +93,79 @@ jobs:
             kind: fedora
           - label: opensuse-tumbleweed
             image: registry.opensuse.org/opensuse/tumbleweed:latest
-            kind: opensuse
+            kind: opensuse-tumbleweed
           - label: opensuse-leap-16.0
             image: registry.opensuse.org/opensuse/leap:16.0
-            kind: opensuse
-    container:
-      image: ${{ matrix.image }}
+            kind: opensuse-leap
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install distro Rust, GTK4, Libadwaita & Xvfb packages
+      - name: Install Podman on Ubuntu VM runner
         run: |
-          if [ "${{ matrix.kind }}" = "fedora" ]; then
-            dnf install -y rust cargo gcc pkgconf-pkg-config \
-              gtk4-devel libadwaita-devel xorg-x11-server-Xvfb desktop-file-utils dbus-daemon
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman
+      - name: Run Fedora/openSUSE build, Xvfb GTK, and real backend suite in Podman
+        run: |
+          podman run --rm -v "$GITHUB_WORKSPACE:/work:ro" "${{ matrix.image }}" \
+            sh /work/scripts/distro-container-integration.sh "${{ matrix.kind }}"
+
+  flatpak-integration:
+    name: Flatpak Sandbox & Host-Bridge Integration (Ubuntu VM)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Podman, Flatpak, OSTree, Xvfb & systemd tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            podman flatpak ostree xvfb dbus-x11 systemd
+          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install -y flathub org.gnome.Platform//49
+      - name: Build glibc-2.40 Flatpak-compatible binaries via openSUSE Leap 16.0 Podman
+        run: |
+          mkdir -p /tmp/rpmx-fp-stage
+          podman run --rm -v "$GITHUB_WORKSPACE:/work:ro" -v /tmp/rpmx-fp-stage:/out \
+            registry.opensuse.org/opensuse/leap:16.0 sh -eu -c '
+              zypper --non-interactive refresh
+              zypper --non-interactive install --no-recommends \
+                rust cargo gcc pkgconf gtk4-devel libadwaita-devel tar gzip
+              mkdir -p /tmp/src
+              tar -C /work --exclude=target --exclude=.git -cf - . | tar -C /tmp/src -xf -
+              export CARGO_TARGET_DIR=/tmp/target
+              cd /tmp/src
+              cargo build -p rpmx -p rpmx-gui --features gtk
+              BIN_TEST=$(cargo test -p rpmx-gui --no-default-features --test gui_model --no-run --message-format=json | grep -o "\"executable\":\"[^\"]*gui_model[^\"]*\"" | head -n 1 | cut -d"\"" -f4)
+              cp /tmp/target/debug/rpmx /out/rpmx
+              cp /tmp/target/debug/rpmx-gui /out/rpmx-gui
+              cp "$BIN_TEST" /out/rpmx-fp-systemd-test
+              chmod 755 /out/rpmx /out/rpmx-gui /out/rpmx-fp-systemd-test
+            '
+      - name: Execute Flatpak runtime, host-bridge & systemd user timer integration
+        run: |
+          uid="$(id -u)"
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@${uid}.service"
+          export XDG_RUNTIME_DIR="/run/user/${uid}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+          RPMX_REAL_FLATPAK_SYSTEMD_TEST=1 xvfb-run -a \
+            sh scripts/flatpak-integration.sh /tmp/rpmx-fp-stage
+
+  native-distro-vm:
+    name: Native Fedora / openSUSE VM Integration (Self-Hosted)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_native_vm
+    runs-on: [self-hosted, linux, x64, rpmx-native]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Run full workspace, Xvfb/Wayland GTK, and live systemd user timer tests
+        run: |
+          cargo test --workspace --all-features
+          RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a cargo test -p rpmx-gui --features gtk --test gtk_widgets
+          if command -v systemctl >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
+            RPMX_REAL_SYSTEMD_TEST=1 cargo test -p rpmx-gui --features gtk --test gui_model real_systemd_user_timer_and_dbus_integration -- --nocapture
           else
-            zypper --non-interactive install --no-recommends \
-              rust cargo gcc pkgconf gtk4-devel libadwaita-devel xvfb-run desktop-file-utils dbus-1
+            echo "No active systemd user session on self-hosted runner" >&2
+            exit 1
           fi
-      - name: Test, realize GTK window under Xvfb, and validate desktop file
-        run: |
-          RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a cargo test -p rpmx-gui --features gtk
-          cargo build -p rpmx-gui --features gtk
-          GSK_RENDERER=cairo xvfb-run -a target/debug/rpmx-gui --headless-smoke
-          desktop-file-validate dist/applications/io.github.aka_0x4C3DD.rpmx.desktop
+          cargo build -p rpmx
+          sh scripts/offline-container-smoke.sh target/debug/rpmx
