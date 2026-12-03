@@ -1,0 +1,50 @@
+id: io.github.aka_0x4C3DD.rpmx
+runtime: org.gnome.Platform
+runtime-version: '49'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: rpmx-gui
+
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --share=ipc
+  - --share=network
+  - --talk-name=org.freedesktop.Flatpak
+  - --env=PATH=/app/bin:/usr/bin:/usr/lib/sdk/rust-stable/bin
+
+modules:
+  - name: yapa-rpmx
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/yapa-rpmx/cargo
+    build-commands:
+      - |
+        if [ -d vendor ]; then
+          mkdir -p .cargo
+          printf '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "vendor"\n' > .cargo/config.toml
+          OFFLINE_FLAG="--offline"
+        else
+          OFFLINE_FLAG=""
+        fi
+        cargo build --release --locked $OFFLINE_FLAG -p rpmx-gui --features gtk
+      - install -Dm755 target/release/rpmx-gui /app/bin/rpmx-gui
+      - install -Dm644 dist/applications/io.github.aka_0x4C3DD.rpmx.desktop /app/share/applications/io.github.aka_0x4C3DD.rpmx.desktop
+      - install -Dm644 dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml /app/share/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml
+      - install -Dm644 assets/icon.svg /app/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg
+      - |
+        cat << 'EOF' > /app/bin/rpmx-via-host
+        #!/bin/sh
+        exec flatpak-spawn --host rpmx "$@"
+        EOF
+        chmod 755 /app/bin/rpmx-via-host
+    sources:
+      - type: git
+        url: https://github.com/aka-0x4C3DD/rpmx.git
+        tag: gui-v0.1.0
+      # For offline Flathub submissions, generate cargo-sources.json via flatpak-cargo-generator
+      # against Cargo.lock and include it cleanly in `sources`.

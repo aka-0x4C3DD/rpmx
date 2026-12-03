@@ -19,7 +19,11 @@ cleanup() {
 trap cleanup EXIT
 
 rm -rf "$APP_DIR" "$REPO_DIR"
-mkdir -p "$APP_DIR/files/bin" "$APP_DIR/files/share/applications" "$REPO_DIR"
+mkdir -p "$APP_DIR/files/bin" \
+  "$APP_DIR/files/share/applications" \
+  "$APP_DIR/files/share/metainfo" \
+  "$APP_DIR/files/share/icons/hicolor/scalable/apps" \
+  "$REPO_DIR"
 
 cp "$STAGE/rpmx-gui" "$APP_DIR/files/bin/rpmx-gui"
 chmod 755 "$APP_DIR/files/bin/rpmx-gui"
@@ -36,6 +40,10 @@ fi
 
 cp dist/applications/io.github.aka_0x4C3DD.rpmx.desktop \
   "$APP_DIR/files/share/applications/io.github.aka_0x4C3DD.rpmx.desktop"
+cp dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml \
+  "$APP_DIR/files/share/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml"
+cp assets/icon.svg \
+  "$APP_DIR/files/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg"
 
 RUNTIME_VER="${RPMX_FLATPAK_RUNTIME:-49}"
 SDK_VER="${RPMX_FLATPAK_SDK:-25.08}"

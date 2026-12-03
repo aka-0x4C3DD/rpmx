@@ -1,0 +1,17 @@
+[changelog]
+header = "# Changelog\n"
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+commit_parsers = [
+  { message = "^feat", group = "Features" },
+  { message = "^fix", group = "Bug Fixes" },
+  { message = "^perf", group = "Performance" },
+  { message = "^refactor", group = "Refactoring" },
+  { message = "^docs", group = "Documentation" },
+  { message = "^(build|ci)", group = "Packaging & CI" },
+  { message = "^test", group = "Tests" },
+]
+sort_commits = "newest"

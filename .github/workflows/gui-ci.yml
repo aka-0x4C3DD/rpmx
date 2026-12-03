@@ -133,11 +133,11 @@ jobs:
               tar -C /work --exclude=target --exclude=.git -cf - . | tar -C /tmp/src -xf -
               export CARGO_TARGET_DIR=/tmp/target
               cd /tmp/src
-              cargo build -p rpmx -p rpmx-gui --features gtk
               BIN_TEST=$(cargo test -p rpmx-gui --no-default-features --test gui_model --no-run --message-format=json | grep -o "\"executable\":\"[^\"]*gui_model[^\"]*\"" | head -n 1 | cut -d"\"" -f4)
+              cp "$BIN_TEST" /out/rpmx-fp-systemd-test
+              cargo build -p rpmx -p rpmx-gui --features gtk
               cp /tmp/target/debug/rpmx /out/rpmx
               cp /tmp/target/debug/rpmx-gui /out/rpmx-gui
-              cp "$BIN_TEST" /out/rpmx-fp-systemd-test
               chmod 755 /out/rpmx /out/rpmx-gui /out/rpmx-fp-systemd-test
             '
       - name: Execute Flatpak runtime, host-bridge & systemd user timer integration

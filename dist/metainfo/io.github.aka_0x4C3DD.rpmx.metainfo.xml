@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.aka_0x4C3DD.rpmx</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+
+  <name>YAPA</name>
+  <summary>Yet Another Package management Application for Fedora and openSUSE</summary>
+
+  <description>
+    <p>
+      YAPA (powered by the headless rpmx CLI and its frozen v1 NDJSON contract) provides a unified,
+      policy-safe software manager for Fedora and openSUSE systems.
+    </p>
+    <p>
+      It supports mutable host package managers (dnf, dnf5, zypper) alongside immutable/atomic
+      desktops (rpm-ostree, transactional-update) and user-scoped application sources including
+      Flatpak, Fedora COPR, openSUSE OBS, AppImage, verified tarballs, cargo-binstall, and GitHub Releases.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.github.aka_0x4C3DD.rpmx.desktop</launchable>
+  <icon type="stock">io.github.aka_0x4C3DD.rpmx</icon>
+
+  <provides>
+    <binary>rpmx</binary>
+    <binary>rpmx-gui</binary>
+  </provides>
+
+  <categories>
+    <category>System</category>
+    <category>PackageManager</category>
+  </categories>
+
+  <url type="homepage">https://github.com/aka-0x4C3DD/rpmx</url>
+  <url type="bugtracker">https://github.com/aka-0x4C3DD/rpmx/issues</url>
+  <url type="vcs-browser">https://github.com/aka-0x4C3DD/rpmx</url>
+
+  <developer id="io.github.aka-0x4c3dd">
+    <name>aka-0x4C3DD</name>
+  </developer>
+
+  <content_rating type="oars-1.1" />
+
+  <branding>
+    <color type="primary" scheme_preference="light">#3584e4</color>
+    <color type="primary" scheme_preference="dark">#1a5fb4</color>
+  </branding>
+
+  <releases>
+    <release version="0.1.0" date="2026-12-03">
+      <description>
+        <p>
+          Initial YAPA release featuring native Fedora and openSUSE distro detection, mutable and
+          immutable backends, split Polkit privilege escalation, rollback history, and multi-source routing.
+        </p>
+      </description>
+    </release>
+  </releases>
+</component>

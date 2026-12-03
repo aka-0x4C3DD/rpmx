@@ -1,0 +1,337 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "cli-v*"
+      - "gui-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag or label to package (dry-run; skips publishing GitHub Release/COPR/OBS)"
+        type: string
+        required: false
+        default: "gui-v0.1.0"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-and-source:
+    name: Validate Metadata, Source & Vendor Tarballs
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_gui: ${{ steps.meta.outputs.is_gui }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release tag and semantic version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VER="${TAG#cli-v}"
+          VER="${VER#gui-v}"
+          IS_GUI="false"
+          case "$TAG" in
+            gui-v*) IS_GUI="true" ;;
+          esac
+          {
+            echo "tag=$TAG"
+            echo "version=$VER"
+            echo "is_gui=$IS_GUI"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Validate formatting, desktop entry, and AppStream metadata
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
+          cargo fmt --all -- --check
+          desktop-file-validate dist/applications/io.github.aka_0x4C3DD.rpmx.desktop
+          appstreamcli validate --no-net dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml
+
+      - name: Build offline source & vendor tarballs
+        run: |
+          mkdir -p /tmp/release-sources
+          sed -i "s/^Version:.*/Version:        ${{ steps.meta.outputs.version }}/" dist/rpm/rpmx.spec
+          sh dist/rpm/build-vendor-tarball.sh "${{ steps.meta.outputs.version }}" /tmp/release-sources
+
+      - name: Generate changelog notes
+        run: |
+          if command -v git-cliff >/dev/null 2>&1; then
+            git-cliff --config cliff.toml --tag "${{ steps.meta.outputs.tag }}" -o /tmp/release-sources/release-notes.md
+          else
+            cat <<EOF > /tmp/release-sources/release-notes.md
+          ## YAPA / rpmx ${{ steps.meta.outputs.tag }}
+
+          ### Recent Changes
+          $(git log -n 25 --pretty='- %s (%h)')
+          EOF
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-sources
+          path: /tmp/release-sources/*
+
+  build-binaries:
+    name: Build Release Binaries (${{ matrix.arch }})
+    needs: verify-and-source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install GTK4 / Libadwaita development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build and archive binaries
+        run: |
+          TAG="${{ needs.verify-and-source.outputs.tag }}"
+          ARCH="${{ matrix.arch }}"
+          mkdir -p /tmp/release-bins
+          cargo build --release --locked -p rpmx
+          mkdir -p "/tmp/pkg-cli"
+          cp target/release/rpmx dist/polkit/io.github.aka_0x4C3DD.rpmx.policy README.md LICENSE-MIT LICENSE-APACHE /tmp/pkg-cli/
+          tar -C /tmp/pkg-cli -czf "/tmp/release-bins/rpmx-${TAG}-linux-${ARCH}.tar.gz" .
+
+          if [ "${{ needs.verify-and-source.outputs.is_gui }}" = "true" ]; then
+            cargo build --release --locked -p rpmx-gui --features gtk
+            mkdir -p /tmp/pkg-gui
+            cp target/release/rpmx target/release/rpmx-gui \
+               dist/applications/io.github.aka_0x4C3DD.rpmx.desktop \
+               dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml \
+               assets/icon.svg \
+               dist/polkit/io.github.aka_0x4C3DD.rpmx.policy \
+               dist/systemd/rpmx-update-check.service \
+               dist/systemd/rpmx-update-check.timer \
+               README.md LICENSE-MIT LICENSE-APACHE /tmp/pkg-gui/
+            tar -C /tmp/pkg-gui -czf "/tmp/release-bins/yapa-${TAG}-linux-${ARCH}.tar.gz" .
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: /tmp/release-bins/*.tar.gz
+
+  build-rpm:
+    name: Build Split RPM & SRPM (${{ matrix.label }})
+    needs: verify-and-source
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: fedora-latest
+            image: registry.fedoraproject.org/fedora:latest
+            kind: fedora
+          - label: opensuse-tumbleweed
+            image: registry.opensuse.org/opensuse/tumbleweed:latest
+            kind: opensuse
+    steps:
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: release-sources
+          path: /tmp/rpm-sources
+
+      - name: Install Podman
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman
+
+      - name: Build RPMs and SRPM inside ${{ matrix.label }}
+        run: |
+          mkdir -p /tmp/rpm-out
+          podman run --rm -v /tmp/rpm-sources:/sources:ro -v /tmp/rpm-out:/out \
+            "${{ matrix.image }}" sh -eu -c '
+              if [ "${{ matrix.kind }}" = "fedora" ]; then
+                dnf install -y rpm-build rpmdevtools cargo rust gcc gtk4-devel libadwaita-devel desktop-file-utils systemd-rpm-macros
+              else
+                zypper --non-interactive refresh
+                zypper --non-interactive install --no-recommends rpm-build cargo rust gcc gtk4-devel libadwaita-devel desktop-file-utils systemd
+              fi
+              TOP=/tmp/rpmbuild
+              mkdir -p "$TOP/SOURCES" "$TOP/SPECS" "$TOP/RPMS" "$TOP/SRPMS"
+              cp /sources/rpmx-*.tar.gz /sources/rpmx-*-vendor.tar.xz "$TOP/SOURCES/"
+              cp /sources/rpmx.spec "$TOP/SPECS/rpmx.spec"
+              if [ "${{ matrix.kind }}" = "fedora" ]; then
+                rpmbuild --define "_topdir $TOP" -ba "$TOP/SPECS/rpmx.spec"
+              else
+                rpmbuild --define "_topdir $TOP" --define "dist .opensuse" -ba "$TOP/SPECS/rpmx.spec"
+              fi
+              find "$TOP/RPMS" "$TOP/SRPMS" -name "*.rpm" -exec cp {} /out/ \;
+            '
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rpms-${{ matrix.label }}
+          path: /tmp/rpm-out/*.rpm
+
+  build-flatpak:
+    name: Build Flatpak Bundle
+    needs: verify-and-source
+    if: needs.verify-and-source.outputs.is_gui == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: release-sources
+          path: /tmp/fp-sources
+
+      - name: Install Flatpak, OSTree & Podman
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak ostree podman
+          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install -y flathub org.gnome.Platform//49
+
+      - name: Build Leap 16.0 glibc-compatible binary & export Flatpak bundle
+        run: |
+          mkdir -p /tmp/fp-stage /tmp/fp-bundle
+          podman run --rm -v "$GITHUB_WORKSPACE:/work:ro" -v /tmp/fp-stage:/out \
+            registry.opensuse.org/opensuse/leap:16.0 sh -eu -c '
+              zypper --non-interactive refresh
+              zypper --non-interactive install --no-recommends rust cargo gcc pkgconf gtk4-devel libadwaita-devel tar gzip
+              mkdir -p /tmp/src
+              tar -C /work --exclude=target --exclude=.git -cf - . | tar -C /tmp/src -xf -
+              cd /tmp/src
+              export CARGO_TARGET_DIR=/tmp/target
+              cargo build --release --locked -p rpmx -p rpmx-gui --features gtk
+              cp /tmp/target/release/rpmx /out/rpmx
+              cp /tmp/target/release/rpmx-gui /out/rpmx-gui
+            '
+          APP_DIR=/tmp/fp-app
+          REPO_DIR=/tmp/fp-repo
+          mkdir -p "$APP_DIR/files/bin" "$APP_DIR/files/share/applications" "$APP_DIR/files/share/metainfo" "$APP_DIR/files/share/icons/hicolor/scalable/apps" "$REPO_DIR"
+          cp /tmp/fp-stage/rpmx-gui "$APP_DIR/files/bin/rpmx-gui"
+          chmod 755 "$APP_DIR/files/bin/rpmx-gui"
+          printf '#!/bin/sh\nexec flatpak-spawn --host rpmx "$@"\n' > "$APP_DIR/files/bin/rpmx-via-host"
+          chmod 755 "$APP_DIR/files/bin/rpmx-via-host"
+          cp dist/applications/io.github.aka_0x4C3DD.rpmx.desktop "$APP_DIR/files/share/applications/"
+          cp dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml "$APP_DIR/files/share/metainfo/"
+          cp assets/icon.svg "$APP_DIR/files/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg"
+          cat <<'EOF' > "$APP_DIR/metadata"
+          [Application]
+          name=io.github.aka_0x4C3DD.rpmx
+          runtime=org.gnome.Platform/x86_64/49
+          sdk=org.freedesktop.Sdk/x86_64/25.08
+          command=rpmx-gui
+          EOF
+          ostree --repo="$REPO_DIR" init --mode=archive-z2
+          flatpak build-finish "$APP_DIR" \
+            --socket=wayland --socket=fallback-x11 --share=ipc --share=network \
+            --talk-name=org.freedesktop.Flatpak --command=rpmx-gui
+          flatpak build-export "$REPO_DIR" "$APP_DIR"
+          flatpak build-bundle "$REPO_DIR" "/tmp/fp-bundle/yapa-${{ needs.verify-and-source.outputs.tag }}.flatpak" io.github.aka_0x4C3DD.rpmx
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flatpak-bundle
+          path: /tmp/fp-bundle/*.flatpak
+
+  publish-release:
+    name: Publish GitHub Release, COPR & OBS
+    needs: [verify-and-source, build-binaries, build-rpm, build-flatpak]
+    if: always() && startsWith(github.ref, 'refs/tags/') && needs.verify-and-source.result == 'success' && needs.build-binaries.result == 'success' && needs.build-rpm.result == 'success' && (needs.build-flatpak.result == 'success' || needs.build-flatpak.result == 'skipped')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          path: /tmp/all-artifacts
+
+      - name: Create GitHub Release with SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/release-upload
+          find /tmp/all-artifacts -type f ! -name "release-notes.md" ! -name "*.sha256" -exec cp {} /tmp/release-upload/ \;
+          cp /tmp/all-artifacts/release-sources/release-notes.md /tmp/release-notes.md
+          (
+            cd /tmp/release-upload
+            sha256sum * > SHA256SUMS.txt
+          )
+          PRE_FLAG=""
+          case "${{ needs.verify-and-source.outputs.tag }}" in
+            *-*)
+              if printf '%s' "${{ needs.verify-and-source.outputs.tag }}" | grep -qE -- '-(alpha|beta|rc)'; then
+                PRE_FLAG="--prerelease"
+              fi
+              ;;
+          esac
+          gh release create "${{ needs.verify-and-source.outputs.tag }}" \
+            --title "YAPA / rpmx ${{ needs.verify-and-source.outputs.tag }}" \
+            --notes-file /tmp/release-notes.md \
+            $PRE_FLAG \
+            /tmp/release-upload/*
+
+      - name: Trigger Fedora COPR build (if COPR_CONFIG secret set)
+        if: ${{ secrets.COPR_CONFIG != '' && secrets.COPR_PROJECT != '' }}
+        env:
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+          COPR_PROJECT: ${{ secrets.COPR_PROJECT }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends copr-cli
+          umask 077
+          mkdir -p ~/.config
+          printf '%s\n' "$COPR_CONFIG" > ~/.config/copr
+          SRPM=$(ls /tmp/all-artifacts/rpms-fedora-latest/*.src.rpm | head -n1)
+          copr-cli build --nowait "$COPR_PROJECT" "$SRPM"
+          rm -f ~/.config/copr
+
+      - name: Push updated sources to openSUSE OBS (if OBS secrets set)
+        if: ${{ secrets.OBS_USER != '' && secrets.OBS_PASSWORD != '' && secrets.OBS_PROJECT != '' }}
+        env:
+          OBS_USER: ${{ secrets.OBS_USER }}
+          OBS_PASSWORD: ${{ secrets.OBS_PASSWORD }}
+          OBS_PROJECT: ${{ secrets.OBS_PROJECT }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends osc
+          umask 077
+          cat <<EOF > ~/.oscrc
+          [general]
+          apiurl = https://api.opensuse.org
+          [https://api.opensuse.org]
+          user = ${OBS_USER}
+          pass = ${OBS_PASSWORD}
+          EOF
+          mkdir -p /tmp/obs-checkout
+          cd /tmp/obs-checkout
+          osc checkout "$OBS_PROJECT" rpmx
+          cd "$OBS_PROJECT/rpmx"
+          rm -f rpmx-*.tar.gz rpmx-*-vendor.tar.xz
+          cp /tmp/all-artifacts/release-sources/rpmx-*.tar.gz .
+          cp /tmp/all-artifacts/release-sources/rpmx-*-vendor.tar.xz .
+          cp /tmp/all-artifacts/release-sources/rpmx.spec .
+          osc addremove
+          osc commit -m "Release ${{ needs.verify-and-source.outputs.tag }}"
+          rm -f ~/.oscrc
