@@ -1,11 +1,14 @@
 //! Fedora immutable/atomic package adapter (`rpm-ostree`).
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
     ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
-    op_action_and_changes, run_checked, validate_non_flag, validate_op, validate_query,
+    op_action_and_changes, query_rpm_whatprovides, run_checked, validate_non_flag, validate_op,
+    validate_query,
 };
 use crate::distro::PackageManager;
 
@@ -27,23 +30,13 @@ impl<'r> RpmOstreeAdapter<'r> {
             .map_err(|e| BackendError::Io(format!("invalid rpm-ostree JSON: {e}")))
     }
 
-    fn build_mutating_args(op: &MutatingOp, dry_run: bool) -> Result<Vec<String>, BackendError> {
-        let mut args = match op {
+    fn build_mutating_args(op: &MutatingOp, preview: bool) -> Result<Vec<String>, BackendError> {
+        let args = match op {
             MutatingOp::Install { target } => {
-                let mut v = vec!["install".to_owned()];
-                if !dry_run {
-                    v.push("-y".to_owned());
-                }
-                v.push(target.clone());
-                v
+                vec!["install".to_owned(), "-y".to_owned(), target.clone()]
             }
             MutatingOp::Remove { pkg } => {
-                let mut v = vec!["uninstall".to_owned()];
-                if !dry_run {
-                    v.push("-y".to_owned());
-                }
-                v.push(pkg.clone());
-                v
+                vec!["uninstall".to_owned(), "-y".to_owned(), pkg.clone()]
             }
             MutatingOp::Update { pkg: Some(pkg) } => {
                 return Err(BackendError::UnsupportedOp(format!(
@@ -52,7 +45,7 @@ impl<'r> RpmOstreeAdapter<'r> {
             }
             MutatingOp::Update { pkg: None } | MutatingOp::Upgrade => {
                 let mut v = vec!["upgrade".to_owned()];
-                if dry_run {
+                if preview {
                     v.push("--preview".to_owned());
                 }
                 v
@@ -66,9 +59,6 @@ impl<'r> RpmOstreeAdapter<'r> {
                 ));
             }
         };
-        if dry_run && matches!(op, MutatingOp::Install { .. } | MutatingOp::Remove { .. }) {
-            args.push("--dry-run".to_owned());
-        }
         Ok(args)
     }
 
@@ -109,6 +99,15 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
         ))
     }
 
+    fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        validate_non_flag(target, "provides target")?;
+        query_rpm_whatprovides(self.runner, target).ok_or_else(|| {
+            BackendError::UnsupportedOp(format!(
+                "rpm-ostree `--provides` only queries locally installed RPMs (`rpm` lookup failed for `{target}`)"
+            ))
+        })
+    }
+
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         validate_non_flag(pkg, "package name")?;
         let installed = self.list(ListFilter::Installed)?;
@@ -143,21 +142,27 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
                     return Ok(Vec::new());
                 };
                 let version = deployment["version"].as_str().map(str::to_owned);
-                let pkgs = deployment["requested-packages"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(|name| PackageSummary {
-                                name: name.to_owned(),
-                                version: version.clone(),
-                                source: "native".to_owned(),
-                                installed: true,
-                                summary: Some("Layered rpm-ostree package".to_owned()),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut seen = HashSet::new();
+                let mut pkgs = Vec::new();
+                for field in [
+                    "requested-packages",
+                    "requested-local-packages",
+                    "requested-local-fileoverride-packages",
+                ] {
+                    if let Some(arr) = deployment[field].as_array() {
+                        for name in arr.iter().filter_map(Value::as_str) {
+                            if seen.insert(name.to_owned()) {
+                                pkgs.push(PackageSummary {
+                                    name: name.to_owned(),
+                                    version: version.clone(),
+                                    source: "native".to_owned(),
+                                    installed: true,
+                                    summary: Some("Layered rpm-ostree package".to_owned()),
+                                });
+                            }
+                        }
+                    }
+                }
                 Ok(pkgs)
             }
             ListFilter::Updates => {
@@ -220,10 +225,10 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         let args = Self::build_mutating_args(op, true)?;
+        // `rpm-ostree install/uninstall --dry-run` requires privileged D-Bus `UpdateDeployment`;
+        // keep phase-1 planning unprivileged like `Rollback` and run `upgrade --preview` only for upgrades.
         if matches!(op, MutatingOp::Update { pkg: None } | MutatingOp::Upgrade) {
             let _ = self.run_allow_unchanged(args)?;
-        } else if !matches!(op, MutatingOp::Rollback { .. }) {
-            let _ = run_checked(self.runner, "rpm-ostree", &args, false)?;
         }
         let (_action, summary, changes) = op_action_and_changes(op, "native");
         Ok(ActionOutcome {

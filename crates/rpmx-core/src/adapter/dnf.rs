@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
     ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
-    looks_like_not_found, op_action_and_changes, run_checked, strip_rpm_arch, validate_non_flag,
-    validate_op, validate_query,
+    looks_like_not_found, op_action_and_changes, query_rpm_whatprovides, run_checked,
+    strip_rpm_arch, validate_non_flag, validate_op, validate_query,
 };
 use crate::distro::PackageManager;
 
@@ -206,28 +206,8 @@ impl DistroAdapter for DnfAdapter<'_> {
                     return Ok(parse_dnf_provides(&cached.stdout));
                 }
             }
-            if let Ok(rpm_out) = self.runner.run(&CommandRequest {
-                program: "rpm".to_owned(),
-                args: vec![
-                    "-q".to_owned(),
-                    "--whatprovides".to_owned(),
-                    "--qf".to_owned(),
-                    "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SUMMARY}\n".to_owned(),
-                    "--".to_owned(),
-                    target.to_owned(),
-                ],
-                elevate: false,
-            }) {
-                if rpm_out.exit_code == 0 {
-                    return Ok(parse_rpm_whatprovides(&rpm_out.stdout));
-                }
-                let rpm_combined =
-                    format!("{}\n{}", rpm_out.stderr, rpm_out.stdout).to_ascii_lowercase();
-                if rpm_combined.contains("not owned by any package")
-                    || rpm_combined.contains("no package provides")
-                {
-                    return Ok(Vec::new());
-                }
+            if let Some(items) = query_rpm_whatprovides(self.runner, target) {
+                return Ok(items);
             }
         }
 
@@ -652,39 +632,4 @@ fn looks_like_metadata_offline_error(lower_combined: &str) -> bool {
         || lower_combined.contains("cannot prepare internal mirrorlist")
         || lower_combined.contains("could not resolve host")
         || lower_combined.contains("download failed: curl error")
-}
-
-fn parse_rpm_whatprovides(stdout: &str) -> Vec<PackageSummary> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut cols = trimmed.splitn(3, '\t');
-        let Some(name) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let version = cols
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let summary = cols
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if seen.insert(name.to_owned()) {
-            out.push(PackageSummary {
-                name: name.to_owned(),
-                version,
-                source: "native".to_owned(),
-                installed: true,
-                summary,
-            });
-        }
-    }
-    out
 }

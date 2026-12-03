@@ -6,6 +6,7 @@ mod rpm_ostree;
 mod transactional_update;
 pub(crate) mod zypper;
 
+use std::collections::HashSet;
 use std::env;
 use std::fmt;
 use std::fs;
@@ -803,6 +804,69 @@ pub(crate) fn run_checked(
         exit_code: out.exit_code,
         stderr: first_non_empty(&out.stderr, &out.stdout),
     })
+}
+
+pub(crate) fn query_rpm_whatprovides(
+    runner: &dyn CommandRunner,
+    target: &str,
+) -> Option<Vec<PackageSummary>> {
+    let rpm_out = runner
+        .run(&CommandRequest {
+            program: "rpm".to_owned(),
+            args: vec![
+                "-q".to_owned(),
+                "--whatprovides".to_owned(),
+                "--qf".to_owned(),
+                "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SUMMARY}\n".to_owned(),
+                "--".to_owned(),
+                target.to_owned(),
+            ],
+            elevate: false,
+        })
+        .ok()?;
+    if rpm_out.exit_code == 0 {
+        return Some(parse_rpm_whatprovides(&rpm_out.stdout));
+    }
+    let combined = format!("{}\n{}", rpm_out.stderr, rpm_out.stdout).to_ascii_lowercase();
+    if combined.contains("not owned by any package") || combined.contains("no package provides") {
+        return Some(Vec::new());
+    }
+    None
+}
+
+fn parse_rpm_whatprovides(stdout: &str) -> Vec<PackageSummary> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cols = trimmed.splitn(3, '\t');
+        let Some(name) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let version = cols
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let summary = cols
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if seen.insert(name.to_owned()) {
+            out.push(PackageSummary {
+                name: name.to_owned(),
+                version,
+                source: "native".to_owned(),
+                installed: true,
+                summary,
+            });
+        }
+    }
+    out
 }
 
 pub(crate) fn looks_like_not_found(lower_text: &str) -> bool {

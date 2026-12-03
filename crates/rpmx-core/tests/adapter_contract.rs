@@ -527,6 +527,188 @@ fn rpm_ostree_upgrade_plan_uses_preview_and_handles_exit_77() {
 }
 
 #[test]
+fn rpm_ostree_install_remove_rollback_plan_avoids_privileged_update_deployment() {
+    let runner = StubRunner::new(vec![]);
+    let adapter = adapter_for(
+        &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        &runner,
+    );
+
+    let missing_rpm = adapter.plan(&MutatingOp::Install {
+        target: "/nonexistent/rpmx-missing.rpm".to_owned(),
+    });
+    assert!(matches!(missing_rpm, Err(BackendError::NotFound(_))));
+
+    let install_plan = adapter
+        .plan(&MutatingOp::Install {
+            target: "vim".to_owned(),
+        })
+        .expect("unprivileged install plan");
+    assert!(install_plan.staged);
+    assert!(install_plan.reboot_required);
+
+    let remove_plan = adapter
+        .plan(&MutatingOp::Remove {
+            pkg: "vim".to_owned(),
+        })
+        .expect("unprivileged remove plan");
+    assert!(remove_plan.staged);
+    assert!(remove_plan.reboot_required);
+
+    let rollback_plan = adapter
+        .plan(&MutatingOp::Rollback { tx_id: None })
+        .expect("unprivileged rollback plan");
+    assert!(rollback_plan.staged);
+    assert!(rollback_plan.reboot_required);
+
+    assert_eq!(runner.calls(), Vec::new());
+}
+
+#[test]
+fn rpm_ostree_search_provides_queries_local_rpm_db() {
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "rpm",
+        expect_args_contain: &["-q", "--whatprovides", "/usr/bin/sh"],
+        expect_elevate: Some(false),
+        output: ok("bash\t5.3.0-1.fc45\tThe GNU Bourne Again shell\n"),
+    }]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        &runner,
+    );
+    let hits = adapter
+        .search_provides("/usr/bin/sh")
+        .expect("rpm-ostree provides queries local rpm db");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "bash");
+    assert_eq!(hits[0].version.as_deref(), Some("5.3.0-1.fc45"));
+    assert!(hits[0].installed);
+}
+
+#[test]
+fn rpm_ostree_lists_requested_local_and_fileoverride_packages() {
+    let status_json = r#"{
+      "deployments": [
+        {
+          "id": "fedora-coreos-abc.0",
+          "version": "45.20261030.3.1",
+          "booted": true,
+          "requested-packages": [],
+          "requested-local-packages": ["rpmx-dummy-1.0-1.noarch"],
+          "requested-local-fileoverride-packages": ["override-pkg-2.0-1.x86_64"]
+        }
+      ]
+    }"#;
+
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "rpm-ostree",
+        expect_args_contain: &["status", "--json"],
+        expect_elevate: Some(false),
+        output: ok(status_json),
+    }]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        &runner,
+    );
+    let installed = adapter
+        .list(ListFilter::Installed)
+        .expect("installed local rpm-ostree packages");
+    assert_eq!(installed.len(), 2);
+    assert_eq!(installed[0].name, "rpmx-dummy-1.0-1.noarch");
+    assert_eq!(installed[1].name, "override-pkg-2.0-1.x86_64");
+}
+
+#[test]
+fn zypper_and_transactional_plan_handle_unprivileged_exit_5_dry_run() {
+    for (pm, expect_immutable) in [
+        (PackageManager::Zypper, false),
+        (PackageManager::TransactionalUpdate, true),
+    ] {
+        let runner = StubRunner::new(vec![
+            MockResponse {
+                expect_program: "zypper",
+                expect_args_contain: &["--non-interactive", "in", "--dry-run", "flatpak"],
+                expect_elevate: Some(false),
+                output: CommandOutput {
+                    exit_code: 5,
+                    stdout: String::new(),
+                    stderr: "Root privileges are required to run this command.\n".to_owned(),
+                },
+            },
+            MockResponse {
+                expect_program: "zypper",
+                expect_args_contain: &["--non-interactive", "in", "--dry-run", "flatpak"],
+                expect_elevate: Some(false),
+                output: CommandOutput {
+                    exit_code: 4,
+                    stdout: String::new(),
+                    stderr: "System management is locked\n".to_owned(),
+                },
+            },
+        ]);
+
+        let adapter = adapter_for(&distro(pm, UpgradeMode::Dup, expect_immutable), &runner);
+        let plan = adapter
+            .plan(&MutatingOp::Install {
+                target: "flatpak".to_owned(),
+            })
+            .expect("zypper exit 5 privilege error should not block phase-1 plan");
+        assert_eq!(plan.staged, expect_immutable);
+        assert_eq!(plan.reboot_required, expect_immutable);
+        assert!(plan.summary.contains("Install flatpak"));
+
+        let err = adapter
+            .plan(&MutatingOp::Install {
+                target: "flatpak".to_owned(),
+            })
+            .expect_err("non-privilege zypper errors must still fail");
+        assert!(matches!(
+            err,
+            BackendError::CommandFailed { exit_code: 4, .. }
+        ));
+    }
+}
+
+#[test]
+fn transactional_update_rollback_defaults_to_last_when_no_tx_id_given() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "transactional-update",
+            expect_args_contain: &["--non-interactive", "rollback", "last"],
+            expect_elevate: Some(true),
+            output: ok("ID: 2\nPlease reboot to finish rollback!\n"),
+        },
+        MockResponse {
+            expect_program: "transactional-update",
+            expect_args_contain: &["--non-interactive", "rollback", "2"],
+            expect_elevate: Some(true),
+            output: ok("ID: 2\nPlease reboot to finish rollback!\n"),
+        },
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::TransactionalUpdate, UpgradeMode::Dup, true),
+        &runner,
+    );
+
+    let default_rb = adapter
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("default rollback passes last");
+    assert!(default_rb.staged);
+    assert!(default_rb.reboot_required);
+
+    let explicit_rb = adapter
+        .apply(&MutatingOp::Rollback {
+            tx_id: Some("2".to_owned()),
+        })
+        .expect("explicit rollback passes id");
+    assert!(explicit_rb.staged);
+    assert!(explicit_rb.reboot_required);
+}
+
+#[test]
 fn transactional_update_upgrade_omits_unsupported_y_flag() {
     let runner = StubRunner::new(vec![
         MockResponse {

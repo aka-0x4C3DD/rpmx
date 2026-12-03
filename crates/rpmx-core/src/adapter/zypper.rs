@@ -221,7 +221,19 @@ impl DistroAdapter for ZypperAdapter<'_> {
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         let args = self.build_mutating_args(op, true)?;
-        let _ = run_checked(self.runner, "zypper", &args, false)?;
+        match run_checked(self.runner, "zypper", &args, false) {
+            Ok(_) => {}
+            // `zypper in/rm/up/dup --dry-run` exits 5 when unprivileged; fall back cleanly to
+            // the validated confirmation plan and enforce real elevation during `apply()`.
+            Err(BackendError::CommandFailed {
+                exit_code: 5,
+                ref stderr,
+                ..
+            }) if stderr
+                .to_ascii_lowercase()
+                .contains("root privileges are required") => {}
+            Err(err) => return Err(err),
+        }
         let (_action, summary, changes) = op_action_and_changes(op, "native");
         Ok(ActionOutcome {
             staged: false,

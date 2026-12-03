@@ -66,10 +66,10 @@ impl<'r> TransactionalUpdateAdapter<'r> {
                 });
             }
             MutatingOp::Rollback { tx_id } => {
-                args.push("rollback".to_owned());
-                if let Some(id) = tx_id {
-                    args.push(id.clone());
-                }
+                args.extend([
+                    "rollback".to_owned(),
+                    tx_id.as_deref().unwrap_or("last").to_owned(),
+                ]);
             }
             MutatingOp::SourceAdd { .. }
             | MutatingOp::SourceDisable { .. }
