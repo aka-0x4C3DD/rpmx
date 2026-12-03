@@ -1,0 +1,601 @@
+//! Verified user-scoped GitHub Releases binary [`SourceProvider`].
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+use crate::adapter::{
+    ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
+    PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked, validate_op,
+    validate_query,
+};
+use crate::config::DownloadAccelerator;
+use crate::source::{
+    AppImagePaths, AppImageProvider, SourceProvider, TarballPaths, TarballProvider,
+    appimage::resolve_appimage_paths, encode_query_component, tarball::resolve_tarball_paths,
+};
+use crate::state::{StateScope, StateStore};
+
+const DEFAULT_GITHUB_API: &str = "https://api.github.com";
+const GITHUB_USER_AGENT: &str = "rpmx/0.1.0 (https://github.com/aka-0x4C3DD/rpmx)";
+static DL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Resolved installation prefixes and DB paths for user-scoped GitHub Releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubReleasePaths {
+    pub tarball: TarballPaths,
+    pub appimages_dir: PathBuf,
+    pub applications_dir: PathBuf,
+}
+
+/// Resolves user-scoped archive and `AppImage` destination paths for GitHub Releases.
+#[must_use]
+pub fn resolve_github_release_paths() -> GithubReleasePaths {
+    let app = resolve_appimage_paths();
+    GithubReleasePaths {
+        tarball: resolve_tarball_paths(StateScope::User),
+        appimages_dir: app.appimages_dir,
+        applications_dir: app.applications_dir,
+    }
+}
+
+/// Normalizes `<owner>/<repo>` or `https://github.com/<owner>/<repo>` strictly without path traversal.
+///
+/// # Errors
+/// Returns [`BackendError::UnsupportedOp`] if the repository specifier is invalid or untrusted.
+pub fn normalize_github_repo(raw: &str) -> Result<String, BackendError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let slug = if trimmed.starts_with("https://github.com/") {
+        trimmed.trim_start_matches("https://github.com/")
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Err(BackendError::UnsupportedOp(format!(
+            "unsupported GitHub repository URL `{raw}` (expected https://github.com/owner/repo)"
+        )));
+    } else {
+        trimmed
+    };
+    let clean = slug.strip_suffix(".git").unwrap_or(slug);
+    let parts: Vec<&str> = clean.split('/').collect();
+    if parts.len() != 2 {
+        return Err(BackendError::UnsupportedOp(format!(
+            "invalid GitHub repository `{raw}` (expected owner/repo)"
+        )));
+    }
+    for seg in parts {
+        if seg.is_empty()
+            || seg.starts_with('-')
+            || seg == "."
+            || seg == ".."
+            || !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(BackendError::UnsupportedOp(format!(
+                "invalid GitHub repository identifier `{raw}`"
+            )));
+        }
+    }
+    Ok(clean.to_owned())
+}
+
+/// User-scoped GitHub Releases binary provider delegating installs cleanly to verified
+/// [`TarballProvider`] and [`AppImageProvider`] handlers.
+pub struct GithubReleasesProvider<'r> {
+    paths: GithubReleasePaths,
+    expected_sha256: Option<String>,
+    accelerator: DownloadAccelerator,
+    parallel_downloads: u8,
+    backup_on_overwrite: bool,
+    max_backups: usize,
+    runner: &'r dyn CommandRunner,
+}
+
+impl<'r> GithubReleasesProvider<'r> {
+    #[must_use]
+    pub fn from_env(expected_sha256: Option<String>, runner: &'r dyn CommandRunner) -> Self {
+        Self {
+            paths: resolve_github_release_paths(),
+            expected_sha256,
+            accelerator: DownloadAccelerator::Auto,
+            parallel_downloads: 5,
+            backup_on_overwrite: true,
+            max_backups: 5,
+            runner,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_paths(
+        paths: GithubReleasePaths,
+        expected_sha256: Option<String>,
+        runner: &'r dyn CommandRunner,
+    ) -> Self {
+        Self {
+            paths,
+            expected_sha256,
+            accelerator: DownloadAccelerator::Auto,
+            parallel_downloads: 5,
+            backup_on_overwrite: true,
+            max_backups: 5,
+            runner,
+        }
+    }
+
+    /// Configures archive download accelerator and concurrency limit.
+    #[must_use]
+    pub const fn with_accelerator(
+        mut self,
+        accelerator: DownloadAccelerator,
+        parallel_downloads: u8,
+    ) -> Self {
+        self.accelerator = accelerator;
+        self.parallel_downloads = parallel_downloads;
+        self
+    }
+
+    /// Configures backup retention when overwriting or removing installed releases.
+    #[must_use]
+    pub const fn with_backup_policy(
+        mut self,
+        backup_on_overwrite: bool,
+        max_backups: usize,
+    ) -> Self {
+        self.backup_on_overwrite = backup_on_overwrite;
+        self.max_backups = max_backups;
+        self
+    }
+
+    fn state_store(&self) -> StateStore {
+        StateStore::with_paths(
+            self.paths.tarball.state.user_db.clone(),
+            self.paths.tarball.state.system_db.clone(),
+        )
+    }
+
+    fn tarball_delegate(&self) -> TarballProvider<'r> {
+        TarballProvider::with_paths(
+            StateScope::User,
+            self.paths.tarball.clone(),
+            self.expected_sha256.clone(),
+            self.runner,
+        )
+        .with_source_id("github-releases")
+        .with_accelerator(self.accelerator, self.parallel_downloads)
+        .with_backup_policy(self.backup_on_overwrite, self.max_backups)
+    }
+
+    fn appimage_delegate(&self) -> AppImageProvider<'r> {
+        AppImageProvider::with_paths(
+            AppImagePaths {
+                appimages_dir: self.paths.appimages_dir.clone(),
+                applications_dir: self.paths.applications_dir.clone(),
+                state: self.paths.tarball.state.clone(),
+            },
+            false,
+            self.runner,
+        )
+        .with_backup_policy(self.backup_on_overwrite, self.max_backups)
+    }
+
+    fn fetch_latest_release(&self, repo_slug: &str) -> Result<ReleaseMeta, BackendError> {
+        let url = format!(
+            "{}/repos/{}/releases/latest",
+            github_api_base().trim_end_matches('/'),
+            repo_slug
+        );
+        let out = run_checked(
+            self.runner,
+            "curl",
+            &[
+                "-fsSL".to_owned(),
+                "-H".to_owned(),
+                "Accept: application/vnd.github+json".to_owned(),
+                "-A".to_owned(),
+                GITHUB_USER_AGENT.to_owned(),
+                url,
+            ],
+            false,
+        )?;
+        parse_release_json(&out.stdout, repo_slug)
+    }
+}
+
+impl SourceProvider for GithubReleasesProvider<'_> {
+    fn id(&self) -> &'static str {
+        "github-releases"
+    }
+
+    fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
+        false
+    }
+
+    fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
+        validate_query(query)?;
+        let installed: std::collections::HashSet<String> = self
+            .list(ListFilter::Installed)?
+            .into_iter()
+            .map(|p| p.name.to_ascii_lowercase())
+            .collect();
+        let url = format!(
+            "{}/search/repositories?q={}&per_page=10",
+            github_api_base().trim_end_matches('/'),
+            encode_query_component(query.trim())
+        );
+        let out = run_checked(
+            self.runner,
+            "curl",
+            &[
+                "-fsSL".to_owned(),
+                "-H".to_owned(),
+                "Accept: application/vnd.github+json".to_owned(),
+                "-A".to_owned(),
+                GITHUB_USER_AGENT.to_owned(),
+                url,
+            ],
+            false,
+        )?;
+        parse_repo_search_json(&out.stdout, &installed)
+    }
+
+    fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+        let repo = normalize_github_repo(pkg)?;
+        let release = self.fetch_latest_release(&repo)?;
+        let installed = self
+            .state_store()
+            .find_manifest_for_source(StateScope::User, "github-releases", &repo)?
+            .is_some();
+        Ok(PackageDetails {
+            name: repo.clone(),
+            version: release.tag_name,
+            source: "github-releases".to_owned(),
+            installed,
+            summary: Some(format!("Asset: {}", release.asset_name)),
+            description: release.description,
+            arch: Some(env::consts::ARCH.to_owned()),
+            repo: Some(format!("https://github.com/{repo}")),
+            license: None,
+        })
+    }
+
+    fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
+        if filter == ListFilter::Updates {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .state_store()
+            .list_manifests_for_source(Some(StateScope::User), "github-releases")?;
+        Ok(rows
+            .into_iter()
+            .map(|r| PackageSummary {
+                name: r.name,
+                version: Some(r.version),
+                source: "github-releases".to_owned(),
+                installed: true,
+                summary: Some(format!("GitHub Release -> {}", r.prefix)),
+            })
+            .collect())
+    }
+
+    fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
+        Ok(vec![RepoSource {
+            id: "github-releases-user".to_owned(),
+            name: "GitHub Releases (~/.local)".to_owned(),
+            enabled: true,
+            uri: Some("https://github.com".to_owned()),
+            source: Some("github-releases".to_owned()),
+        }])
+    }
+
+    fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
+        let store = self.state_store();
+        let mut records =
+            store.history_from_journal(Some(StateScope::User), Some("github-releases"))?;
+        records.extend(store.read_source_history("github-releases")?);
+        Ok(records)
+    }
+
+    fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        validate_op(op)?;
+        match op {
+            MutatingOp::Install { target } => {
+                let repo = normalize_github_repo(target)?;
+                let release = self.fetch_latest_release(&repo)?;
+                let (_action, _, mut changes) = op_action_and_changes(op, "github-releases");
+                if let Some(first) = changes.first_mut() {
+                    first.name.clone_from(&repo);
+                    first.version = Some(release.tag_name.clone());
+                }
+                Ok(ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: format!(
+                        "Install GitHub release {repo} {} ({})",
+                        release.tag_name, release.asset_name
+                    ),
+                    changes,
+                })
+            }
+            MutatingOp::Update { pkg: Some(pkg) } => {
+                let repo = normalize_github_repo(pkg)?;
+                let release = self.fetch_latest_release(&repo)?;
+                let (_action, _, mut changes) = op_action_and_changes(op, "github-releases");
+                if let Some(first) = changes.first_mut() {
+                    first.name.clone_from(&repo);
+                    first.version = Some(release.tag_name.clone());
+                }
+                Ok(ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: format!(
+                        "Update GitHub release {repo} to {} ({})",
+                        release.tag_name, release.asset_name
+                    ),
+                    changes,
+                })
+            }
+            MutatingOp::Remove { pkg } => {
+                let repo = normalize_github_repo(pkg)?;
+                self.tarball_delegate()
+                    .plan(&MutatingOp::Remove { pkg: repo })
+            }
+            MutatingOp::Rollback { .. } => self.tarball_delegate().plan(op),
+            _ => Err(BackendError::UnsupportedOp(format!(
+                "operation not supported on `github-releases`: {op:?}"
+            ))),
+        }
+    }
+
+    fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        validate_op(op)?;
+        match op {
+            MutatingOp::Install { target } => {
+                let repo = normalize_github_repo(target)?;
+                let release = self.fetch_latest_release(&repo)?;
+                self.install_release(&repo, &release, op)
+            }
+            MutatingOp::Update { pkg: Some(pkg) } => {
+                let repo = normalize_github_repo(pkg)?;
+                let release = self.fetch_latest_release(&repo)?;
+                self.install_release(&repo, &release, op)
+            }
+            MutatingOp::Remove { pkg } => {
+                let repo = normalize_github_repo(pkg)?;
+                self.tarball_delegate()
+                    .apply(&MutatingOp::Remove { pkg: repo })
+            }
+            MutatingOp::Rollback { .. } => self.tarball_delegate().apply(op),
+            _ => Err(BackendError::UnsupportedOp(format!(
+                "operation not supported on `github-releases`: {op:?}"
+            ))),
+        }
+    }
+}
+
+impl GithubReleasesProvider<'_> {
+    fn install_release(
+        &self,
+        repo: &str,
+        release: &ReleaseMeta,
+        op: &MutatingOp,
+    ) -> Result<ActionOutcome, BackendError> {
+        let dl_guard = DlTempDir::new()?;
+        let dest = dl_guard.path.join(&release.asset_name);
+        let _ = run_checked(
+            self.runner,
+            "curl",
+            &[
+                "-fsSL".to_owned(),
+                "-A".to_owned(),
+                GITHUB_USER_AGENT.to_owned(),
+                "-o".to_owned(),
+                dest.to_string_lossy().into_owned(),
+                release.asset_url.clone(),
+            ],
+            false,
+        )?;
+
+        if release
+            .asset_name
+            .to_ascii_lowercase()
+            .ends_with(".appimage")
+        {
+            return self.appimage_delegate().apply(&MutatingOp::Install {
+                target: dest.to_string_lossy().into_owned(),
+            });
+        }
+
+        self.tarball_delegate().apply_local_archive_install(
+            &dest,
+            repo,
+            Some(&release.tag_name),
+            &release.asset_url,
+            op,
+        )
+    }
+}
+
+struct DlTempDir {
+    path: PathBuf,
+}
+
+impl DlTempDir {
+    fn new() -> Result<Self, BackendError> {
+        let id = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("rpmx-gh-dl-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path)
+            .map_err(|e| BackendError::Io(format!("failed creating download temp dir: {e}")))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for DlTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct ReleaseMeta {
+    tag_name: String,
+    asset_name: String,
+    asset_url: String,
+    description: Option<String>,
+}
+
+fn github_api_base() -> String {
+    env::var("RPMX_GITHUB_API")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_GITHUB_API.to_owned())
+}
+
+fn validate_asset_url(url: &str) -> Result<(), BackendError> {
+    let custom = env::var("RPMX_GITHUB_API")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let allowed = url.starts_with("https://github.com/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || custom
+            .as_deref()
+            .is_some_and(|prefix| url.starts_with(prefix));
+    if allowed {
+        return Ok(());
+    }
+    Err(BackendError::UnsupportedOp(format!(
+        "refusing untrusted GitHub release asset URL `{url}`"
+    )))
+}
+
+fn parse_repo_search_json(
+    stdout: &str,
+    installed: &std::collections::HashSet<String>,
+) -> Result<Vec<PackageSummary>, BackendError> {
+    let val: Value = serde_json::from_str(stdout)
+        .map_err(|e| BackendError::Io(format!("invalid GitHub search JSON: {e}")))?;
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(name) = item.get("full_name").and_then(Value::as_str) else {
+            continue;
+        };
+        let summary = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned());
+        out.push(PackageSummary {
+            name: name.to_owned(),
+            version: None,
+            source: "github-releases".to_owned(),
+            installed: installed.contains(&name.to_ascii_lowercase()),
+            summary,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_release_json(stdout: &str, repo: &str) -> Result<ReleaseMeta, BackendError> {
+    let val: Value = serde_json::from_str(stdout)
+        .map_err(|e| BackendError::Io(format!("invalid GitHub release JSON: {e}")))?;
+    let tag_name = val
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or("latest")
+        .to_owned();
+    let description = val
+        .get("body")
+        .and_then(Value::as_str)
+        .map(|s| s.lines().take(6).collect::<Vec<_>>().join(" "));
+    let assets = val
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| BackendError::NotFound(format!("no release assets found for `{repo}`")))?;
+
+    let mut best: Option<(u8, String, String)> = None;
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) else {
+            continue;
+        };
+        let score = score_linux_asset(name);
+        if score == 0 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| score > b.0) {
+            best = Some((score, name.to_owned(), url.to_owned()));
+        }
+    }
+
+    let (_, asset_name, asset_url) = best.ok_or_else(|| {
+        BackendError::NotFound(format!(
+            "no compatible Linux release tarball/AppImage found for `{repo}` ({tag_name})"
+        ))
+    })?;
+    validate_asset_url(&asset_url)?;
+
+    Ok(ReleaseMeta {
+        tag_name,
+        asset_name,
+        asset_url,
+        description,
+    })
+}
+
+fn score_linux_asset(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if lower.contains("windows")
+        || lower.contains("darwin")
+        || lower.contains("macos")
+        || matches!(
+            ext.as_deref(),
+            Some("sha256" | "sig" | "asc" | "zip" | "exe" | "msi" | "dmg")
+        )
+    {
+        return 0;
+    }
+
+    let ext_score: u8 = if lower.ends_with(".tar.zst") {
+        40
+    } else if lower.ends_with(".tar.xz")
+        || lower.ends_with(".tar.gz")
+        || ext.as_deref() == Some("tgz")
+    {
+        35
+    } else if ext.as_deref() == Some("appimage") {
+        30
+    } else {
+        return 0;
+    };
+
+    let arch_score: u8 = if env::consts::ARCH == "aarch64" {
+        if lower.contains("x86_64") || lower.contains("amd64") {
+            return 0;
+        }
+        if lower.contains("aarch64") || lower.contains("arm64") {
+            20
+        } else {
+            5
+        }
+    } else {
+        if lower.contains("aarch64") || lower.contains("arm64") || lower.contains("i686") {
+            return 0;
+        }
+        if lower.contains("x86_64") || lower.contains("amd64") {
+            20
+        } else {
+            5
+        }
+    };
+
+    let os_bonus: u8 = if lower.contains("linux") { 10 } else { 0 };
+    ext_score + arch_score + os_bonus
+}

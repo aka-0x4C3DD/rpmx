@@ -1748,3 +1748,173 @@ fn tarball_system_rollback_elevates_single_pkexec_and_rejects_flag_injection() {
     );
     assert_eq!(bad_worker.status.code(), Some(2));
 }
+
+#[cfg(feature = "provider-cargo-binstall")]
+#[test]
+fn cli_routes_cargo_binstall_and_rejects_sha256_flag() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    mock.write_script(
+        "curl",
+        r#"
+echo '{"crates":[{"id":"bat","max_stable_version":"0.24.0","description":"Cat clone"}]}'
+"#,
+    );
+    mock.write_script("cargo-binstall", r#"echo "Installed bat v0.24.0""#);
+    mock.write_script("cargo", r#"echo "Removing bat""#);
+
+    let cargo_home = mock.dir.join("cargo-home");
+    fs::create_dir_all(&cargo_home).expect("mkdir cargo-home");
+    let cargo_home_s = cargo_home.to_string_lossy().into_owned();
+    let user_db_s = mock
+        .dir
+        .join("user-state.db")
+        .to_string_lossy()
+        .into_owned();
+    let sys_db_s = mock.dir.join("sys-state.db").to_string_lossy().into_owned();
+    let env_vars = [
+        ("RPMX_CARGO_HOME", cargo_home_s.as_str()),
+        ("RPMX_USER_STATE_DB", user_db_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db_s.as_str()),
+    ];
+
+    let search = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "search",
+            "--from",
+            "cargo-binstall",
+            "bat",
+        ],
+    );
+    assert_eq!(search.status.code(), Some(0));
+    let search_lines = parse_ndjson(&search.stdout);
+    assert_eq!(search_lines[1]["type"], "item");
+    assert_eq!(search_lines[1]["data"]["source"], "cargo-binstall");
+    assert_eq!(search_lines[1]["data"]["name"], "bat");
+
+    let bad_sha = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "install",
+            "--from",
+            "cargo-binstall",
+            "--sha256",
+            &"a".repeat(64),
+            "bat",
+        ],
+    );
+    assert_eq!(bad_sha.status.code(), Some(1));
+    let bad_lines = parse_ndjson(&bad_sha.stdout);
+    assert!(
+        bad_lines
+            .iter()
+            .any(|ev| ev["code"] == "unsupported_operation")
+    );
+
+    let install = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "install",
+            "--from",
+            "cargo-binstall",
+            "bat",
+        ],
+    );
+    assert_eq!(install.status.code(), Some(0));
+}
+
+#[cfg(feature = "provider-github-releases")]
+#[test]
+fn cli_routes_github_releases_with_sha256_verification() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    write_mock_tarball_tools(&mock);
+    let (tar_path, sha_hex) = build_mock_tarball(&mock.dir);
+    let arch_tag = match std::env::consts::ARCH {
+        "aarch64" => "aarch64-unknown-linux-gnu",
+        _ => "x86_64-unknown-linux-gnu",
+    };
+    let tar_s = tar_path.to_string_lossy().into_owned();
+    mock.write_script(
+        "curl",
+        &format!(
+            r#"
+out_file=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out_file="$2"; shift 2 ;;
+    -H|-A) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+if [ -n "$out_file" ]; then
+  cp "{tar_s}" "$out_file"
+elif printf '%s' "$url" | grep -q '/releases/latest'; then
+  printf '{{"tag_name":"v1.0.0","assets":[{{"name":"demotool-1.0-{arch_tag}.tar.gz","browser_download_url":"https://github.com/acme/demo/releases/download/v1.0.0/demotool-1.0-{arch_tag}.tar.gz"}}]}}'
+else
+  printf '{{"items":[{{"full_name":"acme/demo","description":"Demo release tool"}}]}}'
+fi
+"#
+        ),
+    );
+
+    let cfg_path = mock.dir.join("rpmx.toml");
+    fs::write(
+        &cfg_path,
+        "[sources]\npriority = [\"github-releases\", \"native\"]\nenabled = [\"github-releases\"]\n",
+    )
+    .expect("write cfg");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let user_prefix = mock.dir.join("user-prefix");
+    let user_prefix_s = user_prefix.to_string_lossy().into_owned();
+    let user_db_s = mock
+        .dir
+        .join("user-state.db")
+        .to_string_lossy()
+        .into_owned();
+    let sys_db_s = mock.dir.join("sys-state.db").to_string_lossy().into_owned();
+    let env_vars = [
+        ("RPMX_CONFIG", cfg_s.as_str()),
+        ("RPMX_USER_PREFIX", user_prefix_s.as_str()),
+        ("RPMX_USER_STATE_DB", user_db_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db_s.as_str()),
+    ];
+
+    let install = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "install",
+            "--from",
+            "github-releases",
+            "--sha256",
+            &sha_hex,
+            "acme/demo",
+        ],
+    );
+    assert_eq!(install.status.code(), Some(0));
+    assert!(user_prefix.join("bin/demotool").is_file());
+
+    let listed = run_rpmx(&mock.dir, &env_vars, &["--output", "json", "list"]);
+    assert_eq!(listed.status.code(), Some(0));
+    let lines = parse_ndjson(&listed.stdout);
+    assert_eq!(lines[1]["type"], "item");
+    assert_eq!(lines[1]["data"]["source"], "github-releases");
+    assert_eq!(lines[1]["data"]["name"], "acme/demo");
+}

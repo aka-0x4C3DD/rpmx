@@ -314,19 +314,33 @@ impl StateStore {
     /// # Errors
     /// Returns [`BackendError`] on invalid input or `SQLite` failure.
     pub fn remove_tarball(&self, scope: StateScope, name: &str) -> Result<(), BackendError> {
+        self.remove_manifest_for_source(scope, "tarball", name)
+    }
+
+    /// Removes a recorded source package manifest and its files from the scoped DB.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on invalid input or `SQLite` failure.
+    pub fn remove_manifest_for_source(
+        &self,
+        scope: StateScope,
+        source: &str,
+        name: &str,
+    ) -> Result<(), BackendError> {
+        check_no_nul(source)?;
         check_no_nul(name)?;
         if !self.db_path(scope).is_file() {
             return Ok(());
         }
         self.with_write_tx(scope, |tx, db_path| {
             tx.execute(
-                "DELETE FROM package_files WHERE scope = ?1 AND source = 'tarball' AND package_name = ?2",
-                params![scope.as_str(), name],
+                "DELETE FROM package_files WHERE scope = ?1 AND source = ?2 AND package_name = ?3",
+                params![scope.as_str(), source, name],
             )
             .map_err(|e| map_sqlite_err(db_path, &e))?;
             tx.execute(
-                "DELETE FROM packages WHERE scope = ?1 AND source = 'tarball' AND name = ?2",
-                params![scope.as_str(), name],
+                "DELETE FROM packages WHERE scope = ?1 AND source = ?2 AND name = ?3",
+                params![scope.as_str(), source, name],
             )
             .map_err(|e| map_sqlite_err(db_path, &e))?;
             Ok(())
@@ -372,6 +386,20 @@ impl StateStore {
         &self,
         scope: Option<StateScope>,
     ) -> Result<Vec<InstalledTarball>, BackendError> {
+        self.list_manifests_for_source(scope, "tarball")
+    }
+
+    /// Lists recorded manifests for `source` across the requested scope(s).
+    /// Read-only: missing DB files are skipped cleanly without creating directories or files.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on invalid input or `SQLite` query failure.
+    pub fn list_manifests_for_source(
+        &self,
+        scope: Option<StateScope>,
+        source: &str,
+    ) -> Result<Vec<InstalledTarball>, BackendError> {
+        check_no_nul(source)?;
         let scopes: &[StateScope] = match scope {
             Some(StateScope::User) => &[StateScope::User],
             Some(StateScope::System) => &[StateScope::System],
@@ -379,21 +407,22 @@ impl StateStore {
         };
         let mut out = Vec::new();
         for sc in scopes {
-            out.extend(self.list_tarballs_in_scope(*sc)?);
+            out.extend(self.list_manifests_in_scope(*sc, source)?);
         }
         Ok(out)
     }
 
-    fn list_tarballs_in_scope(
+    fn list_manifests_in_scope(
         &self,
         scope: StateScope,
+        source: &str,
     ) -> Result<Vec<InstalledTarball>, BackendError> {
         let Some((conn, db_path)) = self.open_readonly(scope)? else {
             return Ok(Vec::new());
         };
         let mut stmt = match conn.prepare(
             "SELECT source, name, version, prefix, sha256, uri, installed_at \
-             FROM packages WHERE scope = ?1 AND source = 'tarball' \
+             FROM packages WHERE scope = ?1 AND source = ?2 \
              ORDER BY installed_at DESC, name ASC",
         ) {
             Ok(stmt) => stmt,
@@ -402,7 +431,7 @@ impl StateStore {
         };
 
         let rows = stmt
-            .query_map(params![scope.as_str()], |row| {
+            .query_map(params![scope.as_str(), source], |row| {
                 Ok(InstalledTarball {
                     scope,
                     source: row.get(0)?,
@@ -433,8 +462,24 @@ impl StateStore {
         scope: StateScope,
         name: &str,
     ) -> Result<Option<(InstalledTarball, Vec<InstalledFileEntry>)>, BackendError> {
+        self.find_manifest_for_source(scope, "tarball", name)
+    }
+
+    /// Finds a recorded manifest for `source` and its installed file entries in `scope`.
+    /// Read-only: returns `Ok(None)` if the DB file does not exist or package is absent.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on invalid input or `SQLite` query failure.
+    pub fn find_manifest_for_source(
+        &self,
+        scope: StateScope,
+        source: &str,
+        name: &str,
+    ) -> Result<Option<(InstalledTarball, Vec<InstalledFileEntry>)>, BackendError> {
+        check_no_nul(source)?;
+        check_no_nul(name)?;
         let Some(pkg) = self
-            .list_tarballs_in_scope(scope)?
+            .list_manifests_in_scope(scope, source)?
             .into_iter()
             .find(|p| p.name.eq_ignore_ascii_case(name))
         else {
@@ -446,7 +491,7 @@ impl StateStore {
         };
         let mut stmt = match conn.prepare(
             "SELECT path, sha256 FROM package_files \
-             WHERE scope = ?1 AND source = 'tarball' AND package_name = ?2 \
+             WHERE scope = ?1 AND source = ?2 AND package_name = ?3 \
              ORDER BY path ASC",
         ) {
             Ok(stmt) => stmt,
@@ -455,7 +500,7 @@ impl StateStore {
         };
 
         let rows = stmt
-            .query_map(params![scope.as_str(), pkg.name], |row| {
+            .query_map(params![scope.as_str(), source, pkg.name], |row| {
                 Ok(InstalledFileEntry {
                     path: row.get(0)?,
                     sha256: row.get(1)?,

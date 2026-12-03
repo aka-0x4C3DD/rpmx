@@ -268,6 +268,14 @@ fn append_semantic_tokens(css: &mut String) {
     );
     let _ = writeln!(
         css,
+        "@define-color rpmx_src_cargo_binstall mix(#d97706, @window_fg_color, 0.34);"
+    );
+    let _ = writeln!(
+        css,
+        "@define-color rpmx_src_github_releases mix(#6e7681, @window_fg_color, 0.36);"
+    );
+    let _ = writeln!(
+        css,
         "@define-color rpmx_status_ok mix(#26a269, @window_fg_color, 0.34);"
     );
     let _ = writeln!(
@@ -465,6 +473,16 @@ button.rpmx-stat-cell:hover {
   background-color: alpha(@rpmx_src_tarball, 0.13);
   border-color: alpha(@rpmx_src_tarball, 0.28);
   color: @rpmx_src_tarball;
+}
+.rpmx-src-cargo-binstall {
+  background-color: alpha(@rpmx_src_cargo_binstall, 0.13);
+  border-color: alpha(@rpmx_src_cargo_binstall, 0.28);
+  color: @rpmx_src_cargo_binstall;
+}
+.rpmx-src-github-releases {
+  background-color: alpha(@rpmx_src_github_releases, 0.13);
+  border-color: alpha(@rpmx_src_github_releases, 0.28);
+  color: @rpmx_src_github_releases;
 }
 
 .rpmx-status-ok {

@@ -76,6 +76,7 @@ pub fn resolve_tarball_paths(scope: StateScope) -> TarballPaths {
 /// Verified prebuilt-binary / FHS tarball provider backed by split `SQLite` manifests.
 pub struct TarballProvider<'r> {
     scope: StateScope,
+    source_id: &'static str,
     paths: TarballPaths,
     expected_sha256: Option<String>,
     accelerator: DownloadAccelerator,
@@ -94,6 +95,7 @@ impl<'r> TarballProvider<'r> {
     ) -> Self {
         Self {
             scope,
+            source_id: "tarball",
             paths: resolve_tarball_paths(scope),
             expected_sha256,
             accelerator: DownloadAccelerator::Auto,
@@ -113,6 +115,7 @@ impl<'r> TarballProvider<'r> {
     ) -> Self {
         Self {
             scope,
+            source_id: "tarball",
             paths,
             expected_sha256,
             accelerator: DownloadAccelerator::Auto,
@@ -121,6 +124,13 @@ impl<'r> TarballProvider<'r> {
             max_backups: 5,
             runner,
         }
+    }
+
+    #[cfg(feature = "provider-github-releases")]
+    #[must_use]
+    pub(crate) const fn with_source_id(mut self, source_id: &'static str) -> Self {
+        self.source_id = source_id;
+        self
     }
 
     /// Configures backup retention when overwriting or removing existing tarball packages.
@@ -251,7 +261,7 @@ impl<'r> TarballProvider<'r> {
 
 impl SourceProvider for TarballProvider<'_> {
     fn id(&self) -> &'static str {
-        "tarball"
+        self.source_id
     }
 
     fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
@@ -277,13 +287,16 @@ impl SourceProvider for TarballProvider<'_> {
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         validate_non_flag(pkg, "tarball package name")?;
-        let Some((row, files)) = self.state_store().find_tarball(self.scope, pkg)? else {
+        let Some((row, files)) =
+            self.state_store()
+                .find_manifest_for_source(self.scope, self.source_id, pkg)?
+        else {
             return Err(BackendError::NotFound(pkg.to_owned()));
         };
         Ok(PackageDetails {
             name: row.name,
             version: row.version,
-            source: "tarball".to_owned(),
+            source: self.source_id.to_owned(),
             installed: true,
             summary: Some(format!(
                 "Installed under {} ({} file(s))",
@@ -305,13 +318,15 @@ impl SourceProvider for TarballProvider<'_> {
         if filter == ListFilter::Updates {
             return Ok(Vec::new());
         }
-        let rows = self.state_store().list_tarballs(Some(self.scope))?;
+        let rows = self
+            .state_store()
+            .list_manifests_for_source(Some(self.scope), self.source_id)?;
         Ok(rows
             .into_iter()
             .map(|row| PackageSummary {
                 name: row.name,
                 version: Some(row.version),
-                source: "tarball".to_owned(),
+                source: self.source_id.to_owned(),
                 installed: true,
                 summary: Some(format!("{} ({})", row.prefix, row.scope.as_str())),
             })
@@ -320,18 +335,18 @@ impl SourceProvider for TarballProvider<'_> {
 
     fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
         Ok(vec![RepoSource {
-            id: format!("tarball-{}", self.scope.as_str()),
+            id: format!("{}-{}", self.source_id, self.scope.as_str()),
             name: format!("Verified prebuilt tarballs ({})", self.scope.as_str()),
             enabled: true,
             uri: Some(self.paths.prefix.to_string_lossy().into_owned()),
-            source: Some("tarball".to_owned()),
+            source: Some(self.source_id.to_owned()),
         }])
     }
 
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
         let store = self.state_store();
-        let mut records = store.history_from_journal(Some(self.scope), Some("tarball"))?;
-        records.extend(store.read_source_history("tarball")?);
+        let mut records = store.history_from_journal(Some(self.scope), Some(self.source_id))?;
+        records.extend(store.read_source_history(self.source_id)?);
         Ok(records)
     }
 
@@ -354,12 +369,13 @@ impl SourceProvider for TarballProvider<'_> {
                     check_destination_conflicts(
                         &self.state_store(),
                         self.scope,
+                        self.source_id,
                         &name,
                         &self.paths.prefix,
                         &inspected.mappings,
                     )?;
                 }
-                let (_action, _, mut changes) = op_action_and_changes(op, "tarball");
+                let (_action, _, mut changes) = op_action_and_changes(op, self.source_id);
                 if let Some(first) = changes.first_mut() {
                     first.name.clone_from(&name);
                 }
@@ -375,10 +391,13 @@ impl SourceProvider for TarballProvider<'_> {
                 })
             }
             MutatingOp::Remove { pkg } => {
-                let Some((row, _)) = self.state_store().find_tarball(self.scope, pkg)? else {
+                let Some((row, _)) = self
+                    .state_store()
+                    .find_manifest_for_source(self.scope, self.source_id, pkg)?
+                else {
                     return Err(BackendError::NotFound(pkg.clone()));
                 };
-                let (_action, _, changes) = op_action_and_changes(op, "tarball");
+                let (_action, _, changes) = op_action_and_changes(op, self.source_id);
                 Ok(ActionOutcome {
                     staged: false,
                     reboot_required: false,
@@ -549,15 +568,31 @@ impl TarballProvider<'_> {
         }
         let (name, version) = derive_tarball_name_version(target)?;
         let (_dl_guard, archive_path) = self.fetch_target_archive(target)?;
-        let archive_sha = self.compute_sha256(&archive_path)?;
-        let inspected = self.verify_and_inspect_archive(&archive_path)?;
+        self.apply_local_archive_install(&archive_path, &name, Some(&version), target, op)
+    }
+
+    pub(crate) fn apply_local_archive_install(
+        &self,
+        archive_path: &Path,
+        logical_name: &str,
+        version_override: Option<&str>,
+        source_uri: &str,
+        op: &MutatingOp,
+    ) -> Result<ActionOutcome, BackendError> {
+        if let Some(ref hex) = self.expected_sha256 {
+            validate_sha256_hex(hex)?;
+        }
+        let version = version_override.unwrap_or("prebuilt").to_owned();
+        let archive_sha = self.compute_sha256(archive_path)?;
+        let inspected = self.verify_and_inspect_archive(archive_path)?;
 
         let store = self.state_store();
-        let previous = store.find_tarball(self.scope, &name)?;
+        let previous = store.find_manifest_for_source(self.scope, self.source_id, logical_name)?;
         check_destination_conflicts(
             &store,
             self.scope,
-            &name,
+            self.source_id,
+            logical_name,
             &self.paths.prefix,
             &inspected.mappings,
         )?;
@@ -567,19 +602,19 @@ impl TarballProvider<'_> {
 
         self.runner.emit_progress(
             "tarball-commit",
-            &format!("Installing {name} files and SQLite manifest"),
+            &format!("Installing {logical_name} files and SQLite manifest"),
             Some(90.0),
             Some(false),
         );
         let (copied_paths, manifest_entries) = self.install_mapped_files(&inspected.mappings)?;
         let pkg_row = InstalledTarball {
             scope: self.scope,
-            source: "tarball".to_owned(),
-            name: name.clone(),
-            version,
+            source: self.source_id.to_owned(),
+            name: logical_name.to_owned(),
+            version: version.clone(),
             prefix: self.paths.prefix.to_string_lossy().into_owned(),
             sha256: Some(archive_sha),
-            uri: Some(target.to_owned()),
+            uri: Some(source_uri.to_owned()),
             installed_at: unix_now_secs(),
         };
         if let Err(err) = store.record_tarball(&pkg_row, &manifest_entries) {
@@ -588,9 +623,9 @@ impl TarballProvider<'_> {
         }
         let _ = store.record_history(
             self.scope,
-            "tarball",
+            self.source_id,
             pkg_row.installed_at,
-            &format!("install {name}"),
+            &format!("install {logical_name}"),
             Some(&format!(
                 "{} file(s) -> {}",
                 manifest_entries.len(),
@@ -598,15 +633,17 @@ impl TarballProvider<'_> {
             )),
         );
 
-        let (_action, _, mut changes) = op_action_and_changes(op, "tarball");
+        let (_action, _, mut changes) = op_action_and_changes(op, self.source_id);
         if let Some(first) = changes.first_mut() {
-            first.name.clone_from(&name);
+            logical_name.clone_into(&mut first.name);
+            first.version = Some(version);
         }
         Ok(ActionOutcome {
             staged: false,
             reboot_required: false,
             summary: format!(
-                "Installed tarball {name} ({} file(s)) to {}",
+                "Installed {} {logical_name} ({} file(s)) to {}",
+                self.source_id,
                 manifest_entries.len(),
                 self.paths.prefix.display()
             ),
@@ -616,7 +653,8 @@ impl TarballProvider<'_> {
 
     fn apply_remove(&self, pkg: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         let store = self.state_store();
-        let Some((row, files)) = store.find_tarball(self.scope, pkg)? else {
+        let Some((row, files)) = store.find_manifest_for_source(self.scope, self.source_id, pkg)?
+        else {
             return Err(BackendError::NotFound(pkg.to_owned()));
         };
         self.save_tarball_backup(&store, &row, &files, "remove")?;
@@ -624,20 +662,25 @@ impl TarballProvider<'_> {
         let prefix = Path::new(&row.prefix);
         remove_managed_files(prefix, &files)?;
 
-        store.remove_tarball(self.scope, &row.name)?;
+        store.remove_manifest_for_source(self.scope, self.source_id, &row.name)?;
         let _ = store.record_history(
             self.scope,
-            "tarball",
+            self.source_id,
             unix_now_secs(),
             &format!("remove {}", row.name),
             Some(&format!("Removed {} file(s)", files.len())),
         );
 
-        let (_action, _, changes) = op_action_and_changes(op, "tarball");
+        let (_action, _, changes) = op_action_and_changes(op, self.source_id);
         Ok(ActionOutcome {
             staged: false,
             reboot_required: false,
-            summary: format!("Removed tarball {} ({} file(s))", row.name, files.len()),
+            summary: format!(
+                "Removed {} {} ({} file(s))",
+                self.source_id,
+                row.name,
+                files.len()
+            ),
             changes,
         })
     }
@@ -656,7 +699,7 @@ impl TarballProvider<'_> {
         let jid = store.record_journal(
             self.scope,
             &NewJournalEntry {
-                source: "tarball",
+                source: self.source_id,
                 op,
                 target: &row.name,
                 previous_ref: Some(&row.version),
@@ -665,7 +708,7 @@ impl TarballProvider<'_> {
                 ts,
             },
         )?;
-        let dir = store.backup_dir_for(self.scope, "tarball", jid);
+        let dir = store.backup_dir_for(self.scope, self.source_id, jid);
         let prefix = Path::new(&row.prefix);
         let meta_res = (|| -> Result<TarballBackupMeta, BackendError> {
             let mut backup_files = Vec::new();
@@ -737,14 +780,14 @@ impl TarballProvider<'_> {
         let parsed_id = parse_rollback_id(tx_id, "tarball")?;
         let store = self.state_store();
         let entry = store
-            .find_journal(self.scope, "tarball", parsed_id)?
+            .find_journal(self.scope, self.source_id, parsed_id)?
             .ok_or_else(|| {
                 BackendError::NotFound(match parsed_id {
-                    Some(id) => format!("tarball rollback transaction `{id}`"),
-                    None => "no rollbackable tarball transaction recorded".to_owned(),
+                    Some(id) => format!("{} rollback transaction `{id}`", self.source_id),
+                    None => format!("no rollbackable {} transaction recorded", self.source_id),
                 })
             })?;
-        let dir = verified_backup_dir(&store, self.scope, "tarball", &entry)?;
+        let dir = verified_backup_dir(&store, self.scope, self.source_id, &entry)?;
         let meta_raw = entry.metadata_json.as_deref().ok_or_else(|| {
             BackendError::UnsupportedOp("tarball backup metadata missing".to_owned())
         })?;
@@ -788,7 +831,9 @@ impl TarballProvider<'_> {
             }
         }
 
-        if let Some((cur_row, cur_files)) = store.find_tarball(self.scope, &meta.name)? {
+        if let Some((cur_row, cur_files)) =
+            store.find_manifest_for_source(self.scope, self.source_id, &meta.name)?
+        {
             remove_managed_files(Path::new(&cur_row.prefix), &cur_files)?;
         }
 
@@ -813,7 +858,7 @@ impl TarballProvider<'_> {
 
         let pkg_row = InstalledTarball {
             scope: self.scope,
-            source: "tarball".to_owned(),
+            source: self.source_id.to_owned(),
             name: meta.name.clone(),
             version: meta.version.clone(),
             prefix: meta.prefix.clone(),
@@ -831,7 +876,8 @@ impl TarballProvider<'_> {
             staged: false,
             reboot_required: false,
             summary: format!(
-                "Rolled back tarball {} to version {} ({})",
+                "Rolled back {} {} to version {} ({})",
+                self.source_id,
                 meta.name,
                 meta.version,
                 self.scope.as_str()
@@ -840,7 +886,7 @@ impl TarballProvider<'_> {
                 action: "rollback".to_owned(),
                 name: meta.name,
                 version: Some(meta.version),
-                source: "tarball".to_owned(),
+                source: self.source_id.to_owned(),
             }],
         })
     }
@@ -1325,12 +1371,13 @@ fn is_prebuilt_binary(path: &Path) -> bool {
 fn check_destination_conflicts(
     store: &StateStore,
     scope: StateScope,
+    source: &str,
     pkg_name: &str,
     prefix: &Path,
     mappings: &[FileMapping],
 ) -> Result<(), BackendError> {
     let owned: HashSet<String> = store
-        .find_tarball(scope, pkg_name)?
+        .find_manifest_for_source(scope, source, pkg_name)?
         .map_or_else(HashSet::new, |(_, files)| {
             files.into_iter().map(|f| f.path).collect()
         });

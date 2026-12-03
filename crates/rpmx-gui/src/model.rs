@@ -418,7 +418,7 @@ pub const PREFERENCE_DESCRIPTORS: &[PreferenceDescriptor] = &[
     PreferenceDescriptor {
         key: "ui.startup_tab",
         title: "Startup Tab",
-        subtitle: "Default section displayed when opening rpmX",
+        subtitle: "Default section displayed when opening YAPA",
         page: PreferencesPageId::UpdatesAndBehavior,
     },
     PreferenceDescriptor {
@@ -837,6 +837,8 @@ pub fn source_badge_label(source: &str) -> &'static str {
         "obs" => "OBS",
         "appimage" => "AppImage",
         "tarball" => "Tarball",
+        "cargo-binstall" => "Cargo",
+        "github-releases" => "GitHub",
         _ => "Source",
     }
 }
@@ -852,6 +854,8 @@ pub fn source_css_class(source: &str) -> &'static str {
         "copr" => "rpmx-src-copr",
         "obs" => "rpmx-src-obs",
         "appimage" => "rpmx-src-appimage",
+        "cargo-binstall" => "rpmx-src-cargo-binstall",
+        "github-releases" => "rpmx-src-github-releases",
         _ => "rpmx-src-tarball",
     }
 }
@@ -865,6 +869,8 @@ pub fn source_icon_name(source: &str) -> &'static str {
         "obs" => "network-server-symbolic",
         "appimage" => "application-x-executable-symbolic",
         "tarball" => "package-x-generic-symbolic",
+        "cargo-binstall" => "utilities-terminal-symbolic",
+        "github-releases" => "folder-download-symbolic",
         _ => "system-software-install-symbolic",
     }
 }

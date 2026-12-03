@@ -490,6 +490,8 @@ impl Default for RpmxConfig {
                 "flatpak".to_owned(),
                 "copr".to_owned(),
                 "obs".to_owned(),
+                "cargo-binstall".to_owned(),
+                "github-releases".to_owned(),
                 "appimage".to_owned(),
                 "tarball".to_owned(),
             ],

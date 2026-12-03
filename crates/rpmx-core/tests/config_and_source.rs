@@ -673,3 +673,22 @@ fn flatpak_update_records_previous_commit_and_rollback_reverts_commit() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn config_includes_v0_2_stretch_sources_in_priority() {
+    let mut cfg = RpmxConfig::default();
+    assert!(cfg.priority.iter().any(|s| s == "cargo-binstall"));
+    assert!(cfg.priority.iter().any(|s| s == "github-releases"));
+    assert!(!cfg.is_enabled("cargo-binstall"));
+    assert!(!cfg.is_enabled("github-releases"));
+
+    cfg.set(
+        "sources.enabled",
+        "native,flatpak,cargo-binstall,github-releases",
+    )
+    .expect("enable stretch providers");
+    assert!(cfg.is_enabled("cargo-binstall"));
+    assert!(cfg.is_enabled("github-releases"));
+    assert!(cfg.ordered_enabled_sources().contains(&"cargo-binstall"));
+    assert!(cfg.ordered_enabled_sources().contains(&"github-releases"));
+}

@@ -2,10 +2,14 @@
 
 #[cfg(feature = "provider-appimage")]
 mod appimage;
+#[cfg(feature = "provider-cargo-binstall")]
+mod cargo_binstall;
 #[cfg(feature = "provider-copr")]
 mod copr;
 #[cfg(feature = "provider-flatpak")]
 mod flatpak;
+#[cfg(feature = "provider-github-releases")]
+mod github_releases;
 #[cfg(feature = "provider-obs")]
 mod obs;
 #[cfg(feature = "provider-tarball")]
@@ -13,10 +17,14 @@ mod tarball;
 
 #[cfg(feature = "provider-appimage")]
 pub use appimage::{AppImagePaths, AppImageProvider};
+#[cfg(feature = "provider-cargo-binstall")]
+pub use cargo_binstall::{CargoBinstallPaths, CargoBinstallProvider, validate_crate_name};
 #[cfg(feature = "provider-copr")]
 pub use copr::{CoprProvider, normalize_copr_spec};
 #[cfg(feature = "provider-flatpak")]
 pub use flatpak::FlatpakProvider;
+#[cfg(feature = "provider-github-releases")]
+pub use github_releases::{GithubReleasePaths, GithubReleasesProvider, normalize_github_repo};
 #[cfg(feature = "provider-obs")]
 pub use obs::{ObsProvider, obs_distro_target};
 #[cfg(feature = "provider-tarball")]
@@ -134,7 +142,12 @@ impl SourceProvider for NativeSourceProvider<'_> {
     }
 }
 
-#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+#[cfg(any(
+    feature = "provider-copr",
+    feature = "provider-obs",
+    feature = "provider-cargo-binstall",
+    feature = "provider-github-releases"
+))]
 pub(crate) fn encode_query_component(raw: &str) -> String {
     use std::fmt::Write as _;
 

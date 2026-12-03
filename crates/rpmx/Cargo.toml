@@ -17,12 +17,16 @@ default = [
     "provider-obs",
     "provider-appimage",
     "provider-tarball",
+    "provider-cargo-binstall",
+    "provider-github-releases",
 ]
 provider-flatpak = ["rpmx-core/provider-flatpak"]
 provider-copr = ["rpmx-core/provider-copr"]
 provider-obs = ["rpmx-core/provider-obs"]
 provider-appimage = ["rpmx-core/provider-appimage"]
 provider-tarball = ["rpmx-core/provider-tarball"]
+provider-cargo-binstall = ["rpmx-core/provider-cargo-binstall"]
+provider-github-releases = ["rpmx-core/provider-github-releases"]
 
 [dependencies]
 clap.workspace = true

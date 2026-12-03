@@ -28,16 +28,20 @@ use rpmx_core::diagnostics::{
 use rpmx_core::distro::DistroFamily;
 #[cfg(feature = "provider-copr")]
 use rpmx_core::distro::PackageManager;
-#[cfg(feature = "provider-flatpak")]
+#[cfg(any(feature = "provider-flatpak", feature = "provider-cargo-binstall"))]
 use rpmx_core::distro::is_binary_available;
 use rpmx_core::distro::{DetectError, DistroInfo, detect_host};
 use rpmx_core::events::{Event, EventEnvelope, ExitCode};
 #[cfg(feature = "provider-appimage")]
 use rpmx_core::source::AppImageProvider;
+#[cfg(feature = "provider-cargo-binstall")]
+use rpmx_core::source::CargoBinstallProvider;
 #[cfg(feature = "provider-copr")]
 use rpmx_core::source::CoprProvider;
 #[cfg(feature = "provider-flatpak")]
 use rpmx_core::source::FlatpakProvider;
+#[cfg(feature = "provider-github-releases")]
+use rpmx_core::source::GithubReleasesProvider;
 #[cfg(feature = "provider-tarball")]
 use rpmx_core::source::TarballProvider;
 use rpmx_core::source::{NativeSourceProvider, SourceProvider};
@@ -590,6 +594,23 @@ fn build_registry<'a>(
         ),
         auto_usable: true,
     });
+    #[cfg(feature = "provider-cargo-binstall")]
+    entries.push(ProviderEntry {
+        provider: Box::new(CargoBinstallProvider::from_env(runner)),
+        auto_usable: is_binary_available("cargo-binstall"),
+    });
+    #[cfg(feature = "provider-github-releases")]
+    entries.push(ProviderEntry {
+        provider: Box::new(
+            GithubReleasesProvider::from_env(sha256.map(str::to_owned), runner)
+                .with_accelerator(config.downloads.accelerator, config.downloads.parallel)
+                .with_backup_policy(
+                    config.rollback.backup_on_overwrite,
+                    usize::try_from(config.rollback.max_backups).unwrap_or(usize::MAX),
+                ),
+        ),
+        auto_usable: true,
+    });
 
     entries
 }
@@ -1069,6 +1090,12 @@ fn resolve_mutating_provider<'a>(
         {
             return *tb;
         }
+        if !looks_like_tarball_target(target)
+            && target.starts_with("https://github.com/")
+            && let Some(gh) = providers.iter().find(|p| p.id() == "github-releases")
+        {
+            return *gh;
+        }
         if (ext.is_some_and(|e| e.eq_ignore_ascii_case("rpm"))
             || target.starts_with('/')
             || target.starts_with("./")
@@ -1145,12 +1172,12 @@ fn run_routed_mutation(
     if let Command::Install {
         sha256: Some(_), ..
     } = &ctx.cli.command
-        && provider.id() != "tarball"
+        && !matches!(provider.id(), "tarball" | "github-releases")
     {
         return fail_backend(
             ctx.cli.output,
             &BackendError::UnsupportedOp(format!(
-                "--sha256 checksum verification applies to tarball installs (resolved `{}`)",
+                "--sha256 checksum verification applies to tarball and github-releases installs (resolved `{}`)",
                 provider.id()
             )),
         );

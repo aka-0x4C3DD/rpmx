@@ -1395,6 +1395,22 @@ fn ui_theme_preferences_and_source_presentation_helpers_work() {
     assert_eq!(rpmx_gui::model::source_badge_label("obs"), "OBS");
     assert_eq!(rpmx_gui::model::source_badge_label("appimage"), "AppImage");
     assert_eq!(rpmx_gui::model::source_badge_label("tarball"), "Tarball");
+    assert_eq!(
+        rpmx_gui::model::source_badge_label("cargo-binstall"),
+        "Cargo"
+    );
+    assert_eq!(
+        rpmx_gui::model::source_badge_label("github-releases"),
+        "GitHub"
+    );
+    assert_eq!(
+        rpmx_gui::model::source_css_class("cargo-binstall"),
+        "rpmx-src-cargo-binstall"
+    );
+    assert_eq!(
+        rpmx_gui::model::source_css_class("github-releases"),
+        "rpmx-src-github-releases"
+    );
     assert_ne!(
         rpmx_gui::model::source_icon_name("flatpak"),
         rpmx_gui::model::source_icon_name("appimage")

@@ -17,12 +17,16 @@ default = [
     "provider-obs",
     "provider-appimage",
     "provider-tarball",
+    "provider-cargo-binstall",
+    "provider-github-releases",
 ]
 provider-flatpak = []
 provider-copr = []
 provider-obs = []
 provider-appimage = []
 provider-tarball = []
+provider-cargo-binstall = []
+provider-github-releases = ["provider-tarball", "provider-appimage"]
 
 [dependencies]
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
