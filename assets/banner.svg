@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="YAPA — Yet Another Package management Application">
+  <defs>
+    <linearGradient id="plate-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1526"/>
+      <stop offset="52%" stop-color="#090f1d"/>
+      <stop offset="100%" stop-color="#071318"/>
+    </linearGradient>
+    <radialGradient id="glow-cobalt" cx="0.18" cy="0.45" r="0.45">
+      <stop offset="0%" stop-color="#3584e4" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#3584e4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-emerald" cx="0.85" cy="0.55" r="0.45">
+      <stop offset="0%" stop-color="#2ec27e" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#2ec27e" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bezel-stroke" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="cube-top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#62a0ea"/>
+      <stop offset="100%" stop-color="#2ec27e"/>
+    </linearGradient>
+    <linearGradient id="cube-left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3584e4"/>
+      <stop offset="100%" stop-color="#1a5fb4"/>
+    </linearGradient>
+    <linearGradient id="cube-right" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2ec27e"/>
+      <stop offset="100%" stop-color="#1c7a4f"/>
+    </linearGradient>
+    <linearGradient id="icon-plate" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#223047"/>
+      <stop offset="100%" stop-color="#0d1526"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+    <filter id="soft-shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#020617" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Outer Double-Bezel Tray -->
+  <rect x="4" y="4" width="1192" height="352" rx="26" fill="#162033" stroke="#334155" stroke-width="1.5"/>
+  <!-- Inner Core Canvas -->
+  <rect x="12" y="12" width="1176" height="336" rx="20" fill="url(#plate-bg)"/>
+  <rect x="12" y="12" width="1176" height="336" rx="20" fill="url(#glow-cobalt)"/>
+  <rect x="12" y="12" width="1176" height="336" rx="20" fill="url(#glow-emerald)"/>
+  <rect x="12" y="12" width="1176" height="336" rx="20" fill="url(#grid)"/>
+  <rect x="12.75" y="12.75" width="1174.5" height="334.5" rx="19.25" fill="none" stroke="url(#bezel-stroke)" stroke-width="1.5"/>
+
+  <!-- Subtle corner registration marks -->
+  <g stroke="#64748b" stroke-opacity="0.45" stroke-width="1.2" fill="none">
+    <path d="M 34 44 L 34 32 L 46 32"/>
+    <path d="M 1166 44 L 1166 32 L 1154 32"/>
+    <path d="M 34 316 L 34 328 L 46 328"/>
+    <path d="M 1166 316 L 1166 328 L 1154 328"/>
+  </g>
+
+  <!-- Left Hero Emblem Squircle (Centered at 156, 180) -->
+  <g filter="url(#soft-shadow)">
+    <rect x="70" y="99" width="172" height="172" rx="38" fill="#060a12"/>
+    <rect x="70" y="92" width="172" height="172" rx="38" fill="url(#icon-plate)"/>
+    <rect x="71" y="93" width="170" height="170" rx="37" fill="none" stroke="url(#bezel-stroke)" stroke-width="2"/>
+
+    <!-- Isometric Cube -->
+    <polygon points="156,115 214,148.5 214,215.5 156,249 98,215.5 98,148.5" fill="#09111f"/>
+    <polygon points="156,117.5 211.5,149.5 156,181.5 100.5,149.5" fill="url(#cube-top)"/>
+    <polygon points="100.5,149.5 156,181.5 156,246 100.5,214" fill="url(#cube-left)"/>
+    <polygon points="211.5,149.5 156,181.5 156,246 211.5,214" fill="url(#cube-right)"/>
+
+    <polygon points="156,117.5 211.5,149.5 156,181.5 100.5,149.5" fill="none" stroke="#ffffff" stroke-opacity="0.32" stroke-width="1.6" stroke-linejoin="round"/>
+    <polygon points="156,117.5 211.5,149.5 211.5,214 156,246 100.5,214 100.5,149.5" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1.8" stroke-linejoin="round"/>
+
+    <!-- Signature Y-Seam + Top Chevron -->
+    <path d="M 117,159 L 156,181.5 L 195,159 M 156,181.5 L 156,231"
+          fill="none" stroke="#0f172a" stroke-opacity="0.38" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 117,159 L 156,181.5 L 195,159 M 156,181.5 L 156,231"
+          fill="none" stroke="#ffffff" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 142,150.5 L 156,138 L 170,150.5"
+          fill="none" stroke="#ffffff" stroke-opacity="0.92" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Right Editorial Typography -->
+  <g font-family="Cantarell, 'DejaVu Sans', system-ui, -apple-system, sans-serif">
+    <!-- Eyebrow Pill -->
+    <rect x="284" y="64" width="376" height="28" rx="14" fill="#132038" stroke="#3584e4" stroke-opacity="0.45" stroke-width="1"/>
+    <circle cx="302" cy="78" r="4" fill="#2ec27e"/>
+    <text x="315" y="82" fill="#93c5fd" font-size="11.5" font-weight="700" letter-spacing="1.7">FEDORA · OPENSUSE · ATOMIC · MULTI-SOURCE</text>
+
+    <!-- Main Wordmark -->
+    <text x="282" y="156" fill="#f8fafc" font-size="68" font-weight="800" letter-spacing="-1.5">YAPA</text>
+
+    <!-- Technical ID Badge beside Wordmark -->
+    <rect x="494" y="118" width="154" height="32" rx="8" fill="#111c2e" stroke="#334155" stroke-width="1"/>
+    <text x="571" y="139" text-anchor="middle" fill="#94a3b8" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="13" font-weight="600">rpmx · cli &amp; gtk4</text>
+
+    <!-- Value Proposition -->
+    <text x="284" y="194" fill="#e2e8f0" font-size="21" font-weight="700">Yet Another Package management Application</text>
+    <text x="284" y="224" fill="#94a3b8" font-size="15">Unified GTK4 / Libadwaita desktop &amp; headless v1 NDJSON CLI across mutable, immutable, and user-scoped sources.</text>
+
+    <!-- Bottom Capability Strip -->
+    <g transform="translate(284, 254)" font-size="12.5" font-weight="600">
+      <!-- Pill 1 -->
+      <rect x="0" y="0" width="146" height="34" rx="10" fill="#0f1b2e" stroke="#3584e4" stroke-opacity="0.42" stroke-width="1"/>
+      <circle cx="15" cy="17" r="4" fill="#3584e4"/>
+      <text x="26" y="21.5" fill="#dbeafe">dnf5 · dnf · zypper</text>
+
+      <!-- Pill 2 -->
+      <rect x="156" y="0" width="234" height="34" rx="10" fill="#0e1e2b" stroke="#22d3ee" stroke-opacity="0.4" stroke-width="1"/>
+      <circle cx="171" cy="17" r="4" fill="#22d3ee"/>
+      <text x="182" y="21.5" fill="#cffafe">rpm-ostree · transactional-update</text>
+
+      <!-- Pill 3 -->
+      <rect x="400" y="0" width="280" height="34" rx="10" fill="#0d211d" stroke="#2ec27e" stroke-opacity="0.42" stroke-width="1"/>
+      <circle cx="415" cy="17" r="4" fill="#2ec27e"/>
+      <text x="426" y="21.5" fill="#d1fae5">Flatpak · COPR · OBS · AppImage · Cargo</text>
+
+      <!-- Pill 4 -->
+      <rect x="690" y="0" width="178" height="34" rx="10" fill="#1f1a12" stroke="#f59e0b" stroke-opacity="0.42" stroke-width="1"/>
+      <circle cx="705" cy="17" r="4" fill="#f59e0b"/>
+      <text x="716" y="21.5" fill="#fef3c7">Rust 1.93 · Zero Unsafe</text>
+    </g>
+  </g>
+</svg>
