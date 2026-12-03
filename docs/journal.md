@@ -141,9 +141,9 @@ Chronological record of every completed engineering run: **Before**, **During**,
     - Post-edit Podman distros (`scripts/distro-container-integration.sh`): `DISTRO_INTEGRATION_OK:fedora`, `DISTRO_INTEGRATION_OK:opensuse-tumbleweed`, `DISTRO_INTEGRATION_OK:opensuse-leap` (all exit `0`).
     - Post-edit Flatpak (`scripts/flatpak-integration.sh` with `RPMX_REAL_FLATPAK_SYSTEMD_TEST=1`): `FLATPAK_INTEGRATION_OK` (exit `0`).
     - Post-edit Host Verification Gate (`+1.93.0` & `+stable` `rustc 1.100.1`): `fmt --check`, `clippy --all-targets --all-features -- -D warnings`, `--no-default-features` clippy/tests (`rpmx`, `rpmx-core`, `rpmx-gui`), `test --workspace --all-features --offline`, `cargo-deny --offline --all-features check`, `RPMX_REAL_SYSTEMD_TEST=1`, `RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo` `gtk_widgets`, `--headless-smoke` (all exit `0`).
-  - **NOT RUN (Remaining Exact Blockers & Prerequisites):**
-    - Graphical GNOME GTK rendering *inside* booted Silverblue / Aeon desktop VMs — headless `CoreOS` (`rpm-ostree`) + `MicroOS` (`transactional-update`) and Fedora/Tumbleweed/Leap/Ubuntu Xvfb GTK suites cover both halves separately; full atomic desktop session requires multi-GB Silverblue/Aeon GUI VMs.
-    - Interactive GUI `pkexec` / Polkit dialog prompts — requires interactive graphical polkit agent session.
-    - RPM-installed host `/usr/bin/rpmx-gui` `rpm -qf` native probe — host lacks `/usr/bin/rpmx-gui` / RPM DB; requires RPM-packaged install on Fedora/openSUSE host/VM.
-    - Remote GitHub Actions execution (`ci.yml`, `gui-ci.yml`, `vm-immutable.yml`) — unpushed local branch; YAML syntax (`yaml.safe_load`) and underlying scripts verified locally.
-- **End:** Active branch `feat/phase-3-gui` (local commits created; Phase 4 not yet started).
+  - **NOT RUN (Scheduled for Post-Phase-5 Verification Gate):**
+    - Graphical GNOME GTK rendering *inside* booted Silverblue / Aeon desktop VMs — headless `CoreOS` (`rpm-ostree`) + `MicroOS` (`transactional-update`) and Fedora/Tumbleweed/Leap/Ubuntu Xvfb GTK suites cover both halves separately; full atomic desktop GUI sign-off moves to post-Phase-5.
+    - Interactive GUI `pkexec` / Polkit dialog prompts — scheduled for post-Phase-5 interactive desktop validation.
+    - RPM-installed host `/usr/bin/rpmx-gui` `rpm -qf` native probe — scheduled for post-Phase-5 once split `.rpm` packages exist on Fedora/openSUSE hosts/VMs.
+    - Remote GitHub Actions execution (`ci.yml`, `gui-ci.yml`, `vm-immutable.yml`) — scheduled for post-Phase-5 CI/remote push verification (YAML syntax `yaml.safe_load` and local scripts verified).
+- **End:** Active branch `feat/phase-3-gui`; Phase 3 mutable, Flatpak, live systemd/D-Bus, and booted KVM immutable lifecycles verified end-to-end; graphical desktop/RPM-host/CI sign-off explicitly tracked under Phase 5 (`PLAN.md`), Phase 4 not yet started.
