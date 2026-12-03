@@ -16,7 +16,7 @@
 
 - Apply **`ponytail` (`full`)** on every coding turn: smallest complete change, no premature "for later" code, `shortcut: <limit>, <when to upgrade>` comments on temporary limits, and end coding replies with 1–2 lines noting anything skipped/not checked and any risk. *(Receipt: missed on `feat/phase-1-detect`, 2026-11-29.)*
 - Maintain a **Run Journal** in [docs/journal.md](docs/journal.md): after every run, append a concise entry recording **Before** (what existed), **During** (what was changed/verified), and **End** (final state, tests, and branch/commit). *(User rule, 2026-11-29.)*
-- **Commit when tests pass:** Whenever all verification tests pass on a non-`main` topic branch, commit the verified changes cleanly using Conventional Commits without waiting for a separate commit request (never commit directly to `main`; push/PR only on request). *(User rule, 2026-12-03.)*
+- **Commit when tests pass & push completed phases:** Whenever all verification tests pass on a non-`main` topic branch, commit cleanly using Conventional Commits without waiting for a request; upon completion of a phase, push the verified topic branch to `origin` (never commit or push directly to `main`; PRs only on request). *(User rule, 2026-12-03.)*
 
 ## Task Router
 
@@ -24,7 +24,7 @@
 |---|---|---|
 | Writing, fixing, refactoring, or choosing deps | Read touched code first; write the shortest complete diff; delete bloat | `ponytail` + `rust-pro` |
 | Adding or changing behavior | Strict TDD: write failing unit + `MOCK_BACKEND` test first, watch red, then implement | `test-driven-development` |
-| Starting a task or saving work in Git | Branch per milestone, Conventional Commits (never commit directly to `main`; push/PR only on request) | `create-branch` + `commit` |
-| Finishing any run (after tests pass) | Append **Before / During / End**, then commit verified work on the topic branch | `docs/journal.md` + `commit` |
+| Starting a task or saving work in Git | Branch per milestone, Conventional Commits (never commit/push directly to `main`; PRs only on request) | `create-branch` + `commit` |
+| Finishing a run or completing a phase | Append **Before / During / End**, commit verified work, and push completed phase branches to `origin` | `docs/journal.md` + `commit` + `git-pushing` |
 | Reviewing changes or a PR | Full plain-English quality & lean review with concrete failure cases | `ponytail-review` |
 | Editing CI/CD workflows | Keep all quality gates (`fmt`, `clippy`, `test`, `msrv`, `cargo-deny`) | `ci-cd-and-automation` |
