@@ -103,27 +103,57 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install GTK4 / Libadwaita development libraries
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: release-sources
+          path: /tmp/bin-sources
+      - name: Ensure Podman is installed
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc libgtk-4-dev libadwaita-1-dev pkg-config
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs
+          fi
 
-      - name: Build and archive binaries
+      - name: Build portable glibc-2.40 binaries & archives (${{ matrix.arch }})
         run: |
           TAG="${{ needs.verify-and-source.outputs.tag }}"
           ARCH="${{ matrix.arch }}"
-          mkdir -p /tmp/release-bins
-          cargo build --release --locked -p rpmx
-          mkdir -p "/tmp/pkg-cli"
-          cp target/release/rpmx dist/polkit/io.github.aka_0x4C3DD.rpmx.policy README.md LICENSE-MIT LICENSE-APACHE /tmp/pkg-cli/
+          IS_GUI="${{ needs.verify-and-source.outputs.is_gui }}"
+          mkdir -p /tmp/bin-out /tmp/release-bins
+          podman run --rm \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v /tmp/bin-sources:/sources:ro \
+            -v /tmp/bin-out:/out \
+            -e IS_GUI="$IS_GUI" \
+            registry.opensuse.org/opensuse/leap:16.0 sh -eu -c '
+              zypper --non-interactive refresh
+              if [ "$IS_GUI" = "true" ]; then
+                zypper --non-interactive install --no-recommends rust cargo gcc pkgconf gtk4-devel libadwaita-devel tar gzip xz
+              else
+                zypper --non-interactive install --no-recommends rust cargo gcc pkgconf tar gzip xz
+              fi
+              mkdir -p /tmp/src/.cargo
+              tar -C /work --exclude=target --exclude=.git -cf /tmp/work.tar .
+              tar -C /tmp/src -xf /tmp/work.tar
+              rm -f /tmp/work.tar
+              tar -C /tmp/src -xf /sources/rpmx-*-vendor.tar.xz
+              printf "[source.crates-io]\nreplace-with = \"vendored-sources\"\n[source.vendored-sources]\ndirectory = \"vendor\"\n" > /tmp/src/.cargo/config.toml
+              cd /tmp/src
+              export CARGO_TARGET_DIR=/tmp/target
+              cargo build --release --locked --offline -p rpmx
+              cp /tmp/target/release/rpmx /out/rpmx
+              if [ "$IS_GUI" = "true" ]; then
+                cargo build --release --locked --offline -p rpmx-gui --features gtk
+                cp /tmp/target/release/rpmx-gui /out/rpmx-gui
+              fi
+            '
+          mkdir -p /tmp/pkg-cli
+          cp /tmp/bin-out/rpmx dist/polkit/io.github.aka_0x4C3DD.rpmx.policy README.md LICENSE-MIT LICENSE-APACHE /tmp/pkg-cli/
           tar -C /tmp/pkg-cli -czf "/tmp/release-bins/rpmx-${TAG}-linux-${ARCH}.tar.gz" .
 
-          if [ "${{ needs.verify-and-source.outputs.is_gui }}" = "true" ]; then
-            cargo build --release --locked -p rpmx-gui --features gtk
+          if [ "$IS_GUI" = "true" ]; then
             mkdir -p /tmp/pkg-gui
-            cp target/release/rpmx target/release/rpmx-gui \
+            cp /tmp/bin-out/rpmx /tmp/bin-out/rpmx-gui \
                dist/applications/io.github.aka_0x4C3DD.rpmx.desktop \
                dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml \
                assets/icon.svg \
