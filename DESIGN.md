@@ -1,6 +1,6 @@
-# rpmX UI Design System (`DESIGN.md`)
+# YAPA UI Design System (`DESIGN.md`)
 
-`rpmX` (`io.github.aka_0x4C3DD.rpmx`) is a native **Relm4 `0.11` + GTK4 / Libadwaita (`gnome_48`)** desktop application acting solely as a visual control and monitoring shell over the headless `rpmx` CLI.
+**YAPA — Yet Another Package management Application** (`io.github.aka_0x4C3DD.rpmx`) is a native **Relm4 `0.11` + GTK4 / Libadwaita (`gnome_48`)** desktop application acting solely as a visual control and monitoring shell over the headless `rpmx` CLI, paired with a custom vector application icon ([`assets/icon.svg`](assets/icon.svg)).
 
 ---
 
@@ -18,14 +18,14 @@ Every screen and dialog exists for one mapped user job:
 | Track running/queued tasks & cancel safely | **Progress Pill -> Task Centre** | What is running right now and can it be cancelled safely? | **Cancel** (disabled cleanly during commit stages) |
 | Inspect operation history, revert changes, & export scrubbed diagnostics | **Activity & History** | What happened recently and which transactions can roll back or export safely? | **Roll Back** (two-phase confirmation) / **Export Diagnostics** |
 | Confirm scope/checksum/drift before any mutation commits | **Review Transaction Sheet** | Exactly what will change on my system before proceeding? | **Apply** (or **Cancel**) |
-| Configure sources, scopes, updates, appearance, parallel downloads & security | **Preferences Dialog** (`3 pages`) | How should `rpmX` behave across `config.toml` settings? | Instant-apply HIG controls (validated text **Apply**, **Export/Import**, in-page **Reset**) |
+| Configure sources, scopes, updates, appearance, parallel downloads & security | **Preferences Dialog** (`3 pages`) | How should YAPA behave across `config.toml` settings? | Instant-apply HIG controls (validated text **Apply**, **Export/Import**, in-page **Reset**) |
 | Send redacted bug report / feedback without silent telemetry | **Report Issue / Send Feedback** | What info gets shared when I open GitHub? | **Export Redacted Logs** / **Open on GitHub** |
 
 ---
 
 ## 2. Visual System & Tokens
 
-`rpmX` uses GNOME Libadwaita (`gnome_48`) semantic platform colors plus a two-layer token/kit stylesheet architecture ([crates/rpmx-gui/src/ui/themes.rs](crates/rpmx-gui/src/ui/themes.rs)). Raw color literals are forbidden inside screen builders (`pages.rs`, `dialogs.rs`, `mod.rs`); only `themes.rs` (`render_token_css`) computes `@define-color` tokens (`@rpmx_accent`, `@rpmx_hero_top`, `@rpmx_hero_bottom`, `@rpmx_hero_border`, `@rpmx_sidebar_bg`, `@rpmx_header_bg`, `@rpmx_card_tint`, `@rpmx_src_*`, `@rpmx_status_*`, `@rpmx_terminal_*`), adapting against `@card_bg_color`, `@window_bg_color`, `@view_bg_color`, and `@window_fg_color` so Light and Dark modes stay high-contrast even when host GTK themes customize base colors.
+YAPA uses GNOME Libadwaita (`gnome_48`) semantic platform colors plus a two-layer token/kit stylesheet architecture ([crates/rpmx-gui/src/ui/themes.rs](crates/rpmx-gui/src/ui/themes.rs)). Raw color literals are forbidden inside screen builders (`pages.rs`, `dialogs.rs`, `mod.rs`); only `themes.rs` (`render_token_css`) computes `@define-color` tokens (`@rpmx_accent`, `@rpmx_hero_top`, `@rpmx_hero_bottom`, `@rpmx_hero_border`, `@rpmx_sidebar_bg`, `@rpmx_header_bg`, `@rpmx_card_tint`, `@rpmx_src_*`, `@rpmx_status_*`, `@rpmx_terminal_*`), adapting against `@card_bg_color`, `@window_bg_color`, `@view_bg_color`, and `@window_fg_color` so Light and Dark modes stay high-contrast even when host GTK themes customize base colors.
 
 - **Configurable Themes & Surfaces (`[ui]`):**
   - `ui.theme`: `distro` (default: Fedora Cobalt / openSUSE Sage), `system`, `cobalt`, `sage`, `nord`, `catppuccin`, `sunset`, `graphite`.
@@ -37,7 +37,7 @@ Every screen and dialog exists for one mapped user job:
   - Terminal Log Inset (`.rpmx-terminal-card`): border-framed `@rpmx_terminal_bg` container for redacted activity logs.
 - **Geometry & Pill Law:**
   - Interactive controls (`.rpmx-btn`, `.rpmx-pill` progress bar button, `.rpmx-category-card`, `.rpmx-stat-cell`): `8px` corners (`border-radius: 8px`).
-  - Non-interactive metadata badges (`.rpmx-pill-tag`, `.rpmx-nav-badge`, `.rpmx-src-*`, `.rpmx-status-*`, `.rpmx-rank-pill`): compact `999px` pills with consistent `font-weight: 500` across states and distinct semantic source hues (`Native`, `Flatpak`, `COPR`, `OBS`, `AppImage`, `Tarball`).
+  - Non-interactive metadata badges (`.rpmx-pill-tag`, `.rpmx-nav-badge`, `.rpmx-src-*`, `.rpmx-status-*`, `.rpmx-rank-pill`): compact `999px` pills with consistent `font-weight: 500` across states and distinct semantic source hues (`Native`, `Flatpak`, `COPR`, `OBS`, `AppImage`, `Tarball`, `Cargo`, `GitHub`).
 - **Typography & Plain-English Copy:**
   - Use plain words for users (`Waiting for approval`, `Restart required`, `Matches in package files`); never expose internal enum variants (`AwaitingAuthorization`), raw SQLite row IDs (`h.id`), or CLI flags (`--provides`) as primary button labels.
   - Set `use_markup(false)` on all `adw::ActionRow`/`adw::ExpanderRow` titles/subtitles backed by untrusted package names, summaries, or paths so `&` / `<` characters render verbatim.

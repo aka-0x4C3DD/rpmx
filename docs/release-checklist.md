@@ -39,15 +39,17 @@ The following components are implemented in code and covered via `MOCK_BACKEND` 
 - [ ] **Live-network third-party & parallel download paths:** live `dnf5 provides` remote metadata sync, real COPR API v3 (`/api_3/project/search`, `/package/list`) + `dnf copr enable`, live OBS `zypper ar` repos, real `aria2c` / `dnf --setopt=max_parallel_downloads` network transfers, real `AppImageUpdate` binaries, and live Flathub `flatpak` installs.
 - [ ] **Tumbleweed `/usr/bin/ostree` local Flatpak repo check:** verified live on Fedora 45 and openSUSE Leap 15.6 (`flatpak build-finish` + `flatpak build-export`); Tumbleweed's `flatpak` package installs `libostree` without `/usr/bin/ostree` CLI unless added explicitly.
 
-## 6. Deferred Features Yet to Apply (`PLAN.md` Phases 3–5)
+## 6. Feature & Release Readiness Status (`PLAN.md` Phases 3–5)
 
-Not yet implemented in the current `cli-v0.1.0` milestone:
-
-- [ ] **Phase 3 (`rpmx-gui` & Flatpak bridge):** Relm4 + GTK4/libadwaita GUI behind `--features gtk`, `flatpak-spawn --host rpmx` inside `/.flatpak-info` Flatpak sandbox, missing host-CLI onboarding banner, searchable 3-page `adw::PreferencesDialog`, guided `"Enable Repo -> Install"` modal for COPR/OBS hits, `"Report Issue / Send Feedback"` dialog + exported log folder reveal, backpressure/cancel stress checks, UI-state/narrow-width matrix, and `.github/workflows/gui-ci.yml` (`xvfb`).
-- [ ] **Phase 4 (Rollback & Nightly Hardening):** split-SQLite transaction journaling + explicit backend rollback (`dnf history rollback`, `flatpak update --commit=<prev>`, backup blobs on tarball/AppImage overwrite or removal), `.github/workflows/nightly.yml`, `cargo-fuzz` parser harnesses, and `criterion` `25k`-pkg / GUI soak suites.
-- [ ] **Phase 5 (Packaging & Automated Releases):** split RPM specs (`rpmx` CLI + Polkit, `rpmx-gui`), `cargo vendor` release source tarballs, `.github/workflows/release.yml`, automated COPR/OBS publishing, Flathub Flatpak manifest (`io.github.aka_0x4C3DD.rpmx`), and `cli-v0.2.0` stretch providers (`cargo-binstall`, GitHub Releases binaries).
+- [x] **Phase 3 (`rpmx-gui` & Flatpak bridge):** Relm4 + GTK4/libadwaita GUI behind `--features gtk`, `flatpak-spawn --host rpmx` inside `/.flatpak-info` Flatpak sandbox, missing host-CLI onboarding banner, searchable 3-page `adw::PreferencesDialog`, guided `"Enable Repo -> Install"` modal for COPR/OBS hits, `"Report Issue / Send Feedback"` dialog + exported log folder reveal, backpressure/cancel stress checks, UI-state/narrow-width matrix, and `.github/workflows/gui-ci.yml` (`xvfb`).
+- [x] **Phase 4 (Rollback & Stress Hardening):** split-SQLite transaction journaling + explicit backend rollback (`snapper undochange`, `flatpak update --commit=<prev>`, backup blobs on tarball/AppImage overwrite or removal), `proptest` parser/event/redactor fuzzing + `25k`-package soak benchmarks across `stable` & `1.93.0`.
+- [x] **Phase 5 (Packaging & Automated Releases):** Public **YAPA** (*Yet Another Package management Application*) branding & custom SVG icon ([`assets/icon.svg`](../assets/icon.svg)), split RPM spec & vendor builder ([`dist/rpm/rpmx.spec`](../dist/rpm/rpmx.spec), [`dist/rpm/build-vendor-tarball.sh`](../dist/rpm/build-vendor-tarball.sh)), AppStream metainfo ([`io.github.aka_0x4C3DD.rpmx.metainfo.xml`](../dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml)), Flathub Flatpak manifest ([`dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`](../dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml)), `.github/workflows/release.yml`, and `cli-v0.2.0` stretch providers (`cargo-binstall`, `github-releases`).
 
 ## 7. Sign-Off Record
+
+Remaining interactive/remote sign-off items tied to release tagging:
+- Interactive graphical GNOME Silverblue / Aeon desktop session `pkexec` dialog confirmation/dismissal (non-interactive CLI & headless KVM immutable checks already pass).
+- Remote GitHub Actions `cli-v*` / `gui-v*` tag trigger with repository COPR/OBS secrets (`COPR_CONFIG`, `OBS_USER`/`OBS_PASSWORD`).
 
 - **Release tag:**
 - **Tester / Date:**

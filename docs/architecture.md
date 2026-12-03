@@ -1,10 +1,10 @@
-# rpmX Architecture
+# YAPA (`rpmx`) Architecture
 
 ## 1. Crate Boundaries
 
 1. **`rpmx-core`** (`crates/rpmx-core`): headless Rust library holding OS detection (`distro`), frozen `v1` NDJSON schema (`events`), layered config (`config`), embedded SQLite manifest/history persistence (`state`), redacted rotated logging & issue URL builder (`diagnostics`), resource-aware headless `ExecutionScheduler` (`scheduler`), native package-manager wrappers (`adapter`), and multi-source providers (`source`).
 2. **`rpmx`** (`crates/rpmx`): single CLI binary (`io.github.aka_0x4C3DD.rpmx`). Handles signal trapping (`ctrlc`), CLI parsing (`clap`), provider routing by `config.priority`/`enabled`, strict `ask` scope enforcement on `--yes`, two-phase confirmation (`ConfirmRequired` exit `10` -> `--yes`), safe commit-stage signal deferral, and single `pkexec` elevation.
-3. **`rpmx-gui`** (`crates/rpmx-gui`): Relm4 `0.11` + GTK4/libadwaita (`gnome_48`) frontend enabled via `--features gtk`. **Never links backend adapters directly** — it drives `rpmx --output json` (or `flatpak-spawn --host rpmx --output json` inside Flatpak) through `ExecutionScheduler` and renders `v1` NDJSON events.
+3. **`rpmx-gui`** (`crates/rpmx-gui`): Relm4 `0.11` + GTK4/libadwaita (`gnome_48`) desktop frontend branded publicly as **YAPA** (*Yet Another Package management Application*), enabled via `--features gtk`. **Never links backend adapters directly** — it drives `rpmx --output json` (or `flatpak-spawn --host rpmx --output json` inside Flatpak) through `ExecutionScheduler` and renders `v1` NDJSON events.
 
 ## 2. Two-Phase Execution & Privilege Model
 
@@ -12,7 +12,7 @@
 User / GUI ──▶ rpmx (unprivileged)
                  ├─ plan() / dry-run ──▶ exit 10 (confirm-required)
                  └─ --yes ──▶ apply()
-                               ├─ user scope (flatpak --user, appimage, tarball --user)
+                               ├─ user scope (flatpak --user, appimage, tarball --user, cargo-binstall, github-releases)
                                │    └─ runs directly without pkexec
                                ├─ system backend (dnf, zypper, rpm-ostree, transactional-update, flatpak --system)
                                │    └─ pkexec /usr/bin/<allowlisted-backend> ...
@@ -26,7 +26,7 @@ When running privileged operations via `pkexec`, Linux systems match either Polk
 
 | Property | Generic `org.freedesktop.policykit.exec` | App-Specific [`io.github.aka_0x4C3DD.rpmx.pkexec`](../dist/polkit/io.github.aka_0x4C3DD.rpmx.policy) |
 |---|---|---|
-| Prompt title & UX | Generic `"Authentication is required to run /usr/bin/... as super user"` | Clear app identity (`rpmX`: `"Run privileged rpmX package operations"`) |
+| Prompt title & UX | Generic `"Authentication is required to run /usr/bin/... as super user"` | Clear app identity (`YAPA`: `"Run privileged YAPA package operations"`) |
 | Default authorization | `auth_admin` (often prompts repeatedly per binary invocation) | `allow_any=no`, `allow_inactive=no`, `allow_active=auth_admin_keep` |
 | Binary restriction | Any binary allowed by local policy unless constrained | Strictly `/usr/bin/rpmx` via `org.freedesktop.policykit.exec.path` |
 | Argument boundary | Arbitrary CLI arguments forwarded to root | Restricted to `org.freedesktop.policykit.exec.argv1 = "--elevated-worker"` |

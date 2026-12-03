@@ -13,7 +13,7 @@ All package-manager integrations implement [`DistroAdapter`](../crates/rpmx-core
 
 ## 2. Optional Multi-Source Providers
 
-Each provider compiles behind an additive feature flag (`default` enables all five; `--no-default-features` keeps `native` only):
+Each provider compiles behind an additive feature flag (`default` enables all seven; `--no-default-features` keeps `native` only):
 
 | Provider ID | Feature Flag | Scope & Elevation | Highlights |
 |---|---|---|---|
@@ -22,6 +22,8 @@ Each provider compiles behind an additive feature flag (`default` enables all fi
 | `obs` | `provider-obs` | openSUSE only; `zypper ar` (`pkexec`) | Accepts `project:sub` shorthand, `.repo`/baseurl URLs, and `build.opensuse.org/project/show/...` web links. |
 | `appimage` | `provider-appimage` | User-scoped (no `pkexec`) | Stores executable `.AppImage` files in `$XDG_DATA_HOME/rpmx/appimages`, creates XDG `.desktop` launchers, integrates `AppImageUpdate` when present. |
 | `tarball` | `provider-tarball` | `user` (`~/.local`) / `system` (`pkexec --elevated-worker` -> `/usr/local`) | Prebuilt binary & FHS (`bin/`, `lib/`, `share/`) archives only; verifies optional `--sha256`, rejects hardlinks, special files, path traversal, and escaping symlinks (`validate_tar_listing_text` + pre-copy ancestor checks), batches `sha256sum` checks, and persists installed file manifests in SQLite for complete removal. |
+| `cargo-binstall` | `provider-cargo-binstall` | User-scoped (no `pkexec`, opt-in) | Queries crates.io JSON via `curl`, lists `$CARGO_HOME/.crates2.json`, plans with `--dry-run`, installs/updates via `cargo-binstall`, removes via `cargo uninstall`, and logs transactions to SQLite. |
+| `github-releases` | `provider-github-releases` | User-scoped (no `pkexec`, opt-in) | Normalizes `owner/repo` or `https://github.com/owner/repo`, selects host-arch Linux assets from `github.com`/`objects.githubusercontent.com`, enforces optional `--sha256`, and delegates `.tar.*`/`.AppImage` installs to verified handlers. |
 
 ## 3. Adding or Modifying an Adapter
 
