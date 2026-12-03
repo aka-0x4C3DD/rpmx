@@ -14,6 +14,7 @@ export XDG_STATE_HOME="$TMP_ROOT/xdg-state"
 export RPMX_USER_PREFIX="$TMP_ROOT/user-local"
 unset MOCK_BACKEND RPMX_OS_RELEASE RPMX_CONFIG RPMX_LOG_DIR || true
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$RPMX_USER_PREFIX"
+"$BIN" --output json config set behavior.offline true >/dev/null
 
 echo "==> 1. Real distro detect"
 "$BIN" --output json detect > "$TMP_ROOT/detect.ndjson"

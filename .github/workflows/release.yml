@@ -60,7 +60,7 @@ jobs:
       - name: Validate formatting, desktop entry, and AppStream metadata
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
+          sudo apt-get install -y --no-install-recommends desktop-file-utils appstream xz-utils
           cargo fmt --all -- --check
           desktop-file-validate dist/applications/io.github.aka_0x4C3DD.rpmx.desktop
           appstreamcli validate --no-net dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml
@@ -106,7 +106,7 @@ jobs:
       - name: Install GTK4 / Libadwaita development libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends gcc libgtk-4-dev libadwaita-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -170,10 +170,10 @@ jobs:
           podman run --rm -v /tmp/rpm-sources:/sources:ro -v /tmp/rpm-out:/out \
             "${{ matrix.image }}" sh -eu -c '
               if [ "${{ matrix.kind }}" = "fedora" ]; then
-                dnf install -y rpm-build rpmdevtools cargo rust gcc gtk4-devel libadwaita-devel desktop-file-utils systemd-rpm-macros
+                dnf install -y --setopt=install_weak_deps=False rpm-build rpmdevtools cargo rust gcc gtk4-devel libadwaita-devel desktop-file-utils systemd-rpm-macros tar gzip xz findutils
               else
                 zypper --non-interactive refresh
-                zypper --non-interactive install --no-recommends rpm-build cargo rust gcc gtk4-devel libadwaita-devel desktop-file-utils systemd
+                zypper --non-interactive install --no-recommends rpm-build cargo rust gcc gtk4-devel libadwaita-devel desktop-file-utils systemd tar gzip xz findutils
               fi
               TOP=/tmp/rpmbuild
               mkdir -p "$TOP/SOURCES" "$TOP/SPECS" "$TOP/RPMS" "$TOP/SRPMS"
@@ -248,7 +248,9 @@ jobs:
             --socket=wayland --socket=fallback-x11 --share=ipc --share=network \
             --talk-name=org.freedesktop.Flatpak --command=rpmx-gui
           flatpak build-export "$REPO_DIR" "$APP_DIR"
-          flatpak build-bundle "$REPO_DIR" "/tmp/fp-bundle/yapa-${{ needs.verify-and-source.outputs.tag }}.flatpak" io.github.aka_0x4C3DD.rpmx
+          flatpak build-bundle \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            "$REPO_DIR" "/tmp/fp-bundle/yapa-${{ needs.verify-and-source.outputs.tag }}.flatpak" io.github.aka_0x4C3DD.rpmx
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

@@ -1,8 +1,15 @@
-#!/usr/bin/env bash
+#!/usr/bin/env sh
 # Builds offline source and vendored-crate tarballs for RPM / COPR / OBS packaging.
-set -euo pipefail
+set -eu
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+ROOT_DIR="$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)"
+
+if [ ! -f "$ROOT_DIR/Cargo.toml" ] || [ ! -f "$ROOT_DIR/dist/rpm/rpmx.spec" ]; then
+  echo "Invalid repository root resolved at $ROOT_DIR" >&2
+  exit 1
+fi
+
 VERSION="${1:-$(sed -nE 's/^version = "([^"]+)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n1)}"
 OUT_DIR="${2:-/tmp/rpmx-rpm-out}"
 
@@ -18,6 +25,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(CDPATH='' cd -- "$OUT_DIR" && pwd)"
 SRC_STAGE="$WORK_DIR/rpmx-$VERSION"
 mkdir -p "$SRC_STAGE"
 
@@ -26,7 +34,9 @@ tar -C "$ROOT_DIR" \
   --exclude="target" \
   --exclude="dist/rpm/out" \
   --exclude="dist/flatpak/.flatpak-builder" \
-  -cf - . | tar -C "$SRC_STAGE" -xf -
+  -cf "$WORK_DIR/src.tar" .
+tar -C "$SRC_STAGE" -xf "$WORK_DIR/src.tar"
+rm -f "$WORK_DIR/src.tar"
 
 tar -C "$WORK_DIR" -czf "$OUT_DIR/rpmx-${VERSION}.tar.gz" "rpmx-${VERSION}"
 
