@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rpmx_core::adapter::{MutatingOp, PackageSummary};
-use rpmx_core::config::{RpmxConfig, ScopeSetting, StartupTab, UiColorScheme, UiDensity};
+use rpmx_core::config::{
+    RpmxConfig, ScopeSetting, StartupTab, UiColorScheme, UiDensity, UiSurfaceStyle, UiTheme,
+};
 use rpmx_core::diagnostics::IssueTemplate;
 use rpmx_core::events::PlannedChange;
 use rpmx_core::scheduler::{
@@ -1350,4 +1352,106 @@ fn catalog_metadata_descriptors_and_cache_helpers_work() {
     clear_local_caches_at(&cache_dir).expect("clear cache");
     assert_eq!(measure_cache_bytes_at(&cache_dir), 0);
     let _ = fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn phase4_preferences_and_reset_handle_network_and_rollback() {
+    for expected in ["network.timeout_secs", "rollback.auto_snapshot"] {
+        assert!(
+            !filter_preferences_entries(expected).is_empty(),
+            "missing searchable preference descriptor {expected}"
+        );
+    }
+
+    let mut cfg = RpmxConfig::default();
+    cfg.network.timeout_secs = 420;
+    cfg.rollback.auto_snapshot = false;
+    rpmx_gui::model::reset_preferences_page(&mut cfg, PreferencesPageId::Advanced);
+    assert_eq!(cfg.network.timeout_secs, 120);
+    assert!(cfg.rollback.auto_snapshot);
+}
+
+#[test]
+fn ui_theme_preferences_and_source_presentation_helpers_work() {
+    for expected in ["ui.theme", "ui.surface", "ui.accent_color"] {
+        assert!(
+            !filter_preferences_entries(expected).is_empty(),
+            "missing searchable theme preference descriptor {expected}"
+        );
+    }
+
+    let mut cfg = RpmxConfig::default();
+    cfg.ui.theme = UiTheme::Nord;
+    cfg.ui.surface = UiSurfaceStyle::Vivid;
+    cfg.ui.accent_color = Some("#1f883d".to_owned());
+    rpmx_gui::model::reset_preferences_page(&mut cfg, PreferencesPageId::UpdatesAndBehavior);
+    assert_eq!(cfg.ui.theme, UiTheme::Distro);
+    assert_eq!(cfg.ui.surface, UiSurfaceStyle::Subtle);
+    assert_eq!(cfg.ui.accent_color, None);
+
+    assert_eq!(rpmx_gui::model::source_badge_label("native"), "Native");
+    assert_eq!(rpmx_gui::model::source_badge_label("flatpak"), "Flatpak");
+    assert_eq!(rpmx_gui::model::source_badge_label("copr"), "COPR");
+    assert_eq!(rpmx_gui::model::source_badge_label("obs"), "OBS");
+    assert_eq!(rpmx_gui::model::source_badge_label("appimage"), "AppImage");
+    assert_eq!(rpmx_gui::model::source_badge_label("tarball"), "Tarball");
+    assert_ne!(
+        rpmx_gui::model::source_icon_name("flatpak"),
+        rpmx_gui::model::source_icon_name("appimage")
+    );
+    assert_ne!(
+        rpmx_gui::model::source_icon_name("native"),
+        rpmx_gui::model::source_icon_name("tarball")
+    );
+}
+
+#[test]
+fn soak_25000_package_gui_model_pagination_and_filter_stays_responsive() {
+    use std::time::{Duration, Instant};
+
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".into(),
+        },
+    );
+    let task_id = TaskId(77);
+    model.set_active_installed_task(Some(task_id));
+
+    let mut batch = Vec::with_capacity(25_002);
+    for i in 0..25_000 {
+        batch.push(SchedulerEvent::Item {
+            task_id,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: format!("pkg-{i:05}"),
+                version: Some("1.0".to_owned()),
+                source: "native".to_owned(),
+                installed: true,
+                summary: Some(format!("Tool {i}")),
+            })
+            .expect("pkg"),
+        });
+    }
+    batch.push(SchedulerEvent::Finished {
+        task_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: None,
+    });
+
+    let t0 = Instant::now();
+    model.ingest_events(&batch);
+    assert_eq!(model.installed_items().len(), 25_000);
+    model.set_installed_filter("pkg-2499");
+    let filtered = model.installed_visible_page();
+    assert_eq!(filtered.len(), 10);
+    let elapsed = t0.elapsed();
+    eprintln!("gui soak_25000 elapsed: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "25k GUI model soak exceeded budget: {elapsed:?}"
+    );
 }

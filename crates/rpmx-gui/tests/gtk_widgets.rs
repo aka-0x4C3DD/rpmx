@@ -92,9 +92,26 @@ fn flush_events(rounds: usize) {
     }
 }
 
+fn button_contains_label(root: &gtk::Widget, target: &str) -> bool {
+    if let Ok(lbl) = root.clone().downcast::<gtk::Label>()
+        && lbl.text() == target
+    {
+        return true;
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if button_contains_label(&c, target) {
+            return true;
+        }
+        child = c.next_sibling();
+    }
+    false
+}
+
 fn find_button_by_label(root: &gtk::Widget, target: &str) -> Option<gtk::Button> {
     if let Ok(btn) = root.clone().downcast::<gtk::Button>()
-        && btn.label().as_deref() == Some(target)
+        && (btn.label().as_deref() == Some(target)
+            || button_contains_label(btn.upcast_ref(), target))
     {
         return Some(btn);
     }
@@ -362,17 +379,34 @@ fn seed_demo_installed_sources_history(model: &mut GuiModel) {
     model.ingest_events(&src_events);
 
     model.set_active_history_task(Some(hist_id));
-    model.ingest_events(&[SchedulerEvent::Item {
-        task_id: hist_id,
-        kind: "history-entry".to_owned(),
-        data: serde_json::to_value(HistoryRecord {
-            id: "42".to_owned(),
-            timestamp: Some("2026-12-02 22:00".to_owned()),
-            command: "install ripgrep".to_owned(),
-            summary: Some("Installed ripgrep".to_owned()),
-        })
-        .expect("hist"),
-    }]);
+    model.ingest_events(&[
+        SchedulerEvent::Item {
+            task_id: hist_id,
+            kind: "history-entry".to_owned(),
+            data: serde_json::to_value(HistoryRecord {
+                id: "42".to_owned(),
+                timestamp: Some("2026-12-02 22:00".to_owned()),
+                command: "install ripgrep".to_owned(),
+                summary: Some("Installed ripgrep".to_owned()),
+                source: None,
+                rollback_id: None,
+            })
+            .expect("hist"),
+        },
+        SchedulerEvent::Item {
+            task_id: hist_id,
+            kind: "history-entry".to_owned(),
+            data: serde_json::to_value(HistoryRecord {
+                id: "7".to_owned(),
+                timestamp: Some("2026-12-03 01:00".to_owned()),
+                command: "update org.example.App".to_owned(),
+                summary: Some("previous: a1b2c3d4e5f6".to_owned()),
+                source: Some("flatpak".to_owned()),
+                rollback_id: Some("7".to_owned()),
+            })
+            .expect("hist rollback"),
+        },
+    ]);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -410,10 +444,30 @@ fn run_widget_checks() {
     // 1. Desktop (1280x800) checks + screenshots
     win.set_default_size(1280, 800);
     flush_events(12);
+    assert!(
+        controller.widgets().nav_updates_badge.is_visible(),
+        "sidebar Updates count pill must appear when updates are pending"
+    );
+    assert_eq!(controller.widgets().nav_updates_badge.text().as_str(), "3");
     if let Some(ref sd) = shots_dir {
         capture_png(
             win.upcast_ref(),
             &sd.join("dashboard-light-1280.png"),
+            1280,
+            800,
+        );
+    }
+
+    let inst_stat =
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Installed")
+            .expect("clickable Installed stat strip cell on Dashboard");
+    inst_stat.emit_clicked();
+    flush_events(10);
+    assert_eq!(controller.model().state().tab(), ViewTab::Installed);
+    if let Some(ref sd) = shots_dir {
+        capture_png(
+            win.upcast_ref(),
+            &sd.join("installed-light-1280.png"),
             1280,
             800,
         );
@@ -530,9 +584,25 @@ fn run_widget_checks() {
             .is_some(),
         "expected AppStream category suggestion button on Day-1 Browse page"
     );
+    if let Some(ref sd) = shots_dir {
+        capture_png(
+            win.upcast_ref(),
+            &sd.join("browse-empty-light-1280.png"),
+            1280,
+            800,
+        );
+    }
 
     controller.emit(AppMsg::SelectTab(ViewTab::Activity));
     flush_events(10);
+    if let Some(ref sd) = shots_dir {
+        capture_png(
+            win.upcast_ref(),
+            &sd.join("activity-light-1280.png"),
+            1280,
+            800,
+        );
+    }
     let mut act_labels = Vec::new();
     collect_all_labels(
         controller.widgets().content_box.upcast_ref(),
@@ -542,6 +612,18 @@ fn run_widget_checks() {
         !act_labels
             .iter()
             .any(|l| l.contains("AwaitingAuthorization"))
+    );
+    let rb_btn = find_button_by_label(controller.widgets().content_box.upcast_ref(), "Roll Back")
+        .expect("expected Roll Back button on eligible history row");
+    rb_btn.emit_clicked();
+    flush_events(12);
+    assert!(
+        scheduler
+            .snapshot()
+            .tasks
+            .iter()
+            .any(|t| t.label.contains("Rollback")),
+        "clicking Roll Back must submit a two-phase rollback task"
     );
 
     // Zero search results state vs empty initial prompt
@@ -688,6 +770,10 @@ fn run_widget_checks() {
             720,
         );
     }
+    if let Some(dlg) = win.visible_dialog() {
+        dlg.close();
+    }
+    flush_events(8);
     let prefs = dialogs::present_preferences_dialog(&win, &cfg_snap, |_| {});
     flush_events(12);
     assert!(
@@ -712,7 +798,16 @@ fn run_widget_checks() {
     );
     let mut pref_labels = Vec::new();
     collect_all_labels(prefs.upcast_ref(), &mut pref_labels);
-    for expected in ["Startup Tab", "Color Scheme", "Layout Density"] {
+    for expected in [
+        "Startup Tab",
+        "Color Scheme",
+        "Theme",
+        "Surface Style",
+        "Custom Accent Color",
+        "Layout Density",
+        "Command Timeout (seconds)",
+        "Automatic Snapshots",
+    ] {
         assert!(
             pref_labels.iter().any(|l| l == expected),
             "missing appearance preference label {expected}: {pref_labels:?}"
@@ -720,8 +815,38 @@ fn run_widget_checks() {
     }
     if let Some(ref sd) = shots_dir {
         capture_png(win.upcast_ref(), &sd.join("prefs-dark-1024.png"), 1024, 720);
+        prefs.set_visible_page_name("updates");
+        flush_events(10);
+        capture_png(
+            win.upcast_ref(),
+            &sd.join("prefs-appearance-dark-1024.png"),
+            1024,
+            720,
+        );
     }
     prefs.close();
+
+    // Verify Vivid Catppuccin theme live re-application
+    let mut themed_cfg = cfg_snap.clone();
+    themed_cfg.ui.theme = rpmx_core::config::UiTheme::Catppuccin;
+    themed_cfg.ui.surface = rpmx_core::config::UiSurfaceStyle::Vivid;
+    controller.emit(AppMsg::ApplySavedConfig(Box::new(themed_cfg)));
+    controller.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    win.set_default_size(1280, 800);
+    set_test_color_scheme(&win, true);
+    flush_events(14);
+    assert!(
+        win.has_css_class("rpmx-vivid"),
+        "Vivid surface style must attach .rpmx-vivid class to root window"
+    );
+    if let Some(ref sd) = shots_dir {
+        capture_png(
+            win.upcast_ref(),
+            &sd.join("dashboard-catppuccin-vivid-dark-1280.png"),
+            1280,
+            800,
+        );
+    }
     dialogs::present_task_centre_dialog(&win, &scheduler);
     flush_events(8);
     dialogs::present_feedback_dialog(&win, &cfg_snap);

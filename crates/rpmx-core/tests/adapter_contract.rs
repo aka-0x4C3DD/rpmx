@@ -1073,3 +1073,122 @@ fn adapters_propagate_offline_mode_to_dnf_and_zypper_queries() {
         1
     );
 }
+
+#[test]
+fn system_runner_enforces_command_timeout_outside_critical_commit() {
+    use rpmx_core::adapter::SystemRunner;
+    use std::time::{Duration, Instant};
+
+    let runner = SystemRunner {
+        timeout: Some(Duration::from_millis(80)),
+        ..SystemRunner::default()
+    };
+    let start = Instant::now();
+    let res = runner.run(&CommandRequest {
+        program: "/bin/sleep".to_owned(),
+        args: vec!["2".to_owned()],
+        elevate: false,
+    });
+    assert!(
+        matches!(res, Err(BackendError::CommandFailed { exit_code: 124, .. })),
+        "expected timeout exit 124, got {res:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "timeout took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn zypper_snapper_rollback_resolves_undochange_range_and_validates_missing_snapshot() {
+    use rpmx_core::adapter::{DistroAdapter, ZypperAdapter, resolve_elevated_backend_in};
+
+    let tmp = std::env::temp_dir().join(format!("rpmx-snapper-bin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let snapper_bin = tmp.join("snapper");
+    std::fs::write(&snapper_bin, "#!/bin/sh\n").expect("write snapper bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&snapper_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod snapper");
+    }
+    let resolved = resolve_elevated_backend_in("snapper", &[tmp.as_path()])
+        .expect("snapper must be allowlisted in fixed dirs");
+    assert_eq!(resolved, snapper_bin);
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let csv = "\
+number,type,pre-number,date,user,used-space,cleanup,description,userdata
+0,single,,,root,,,current,
+11,pre,,2026-12-01 10:00:00,root,1.0 MiB,number,zypp(zypper),
+12,post,11,2026-12-01 10:01:00,root,2.0 MiB,number,zypp(zypper),
+";
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["undochange", "11..12"],
+            expect_elevate: Some(true),
+            output: ok(""),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv),
+        },
+    ]);
+
+    let adapter = ZypperAdapter::new(UpgradeMode::Dup, &runner);
+    let history = adapter.history().expect("snapper history");
+    let post = history
+        .iter()
+        .find(|h| h.id == "12")
+        .expect("post snapshot 12");
+    assert_eq!(post.source.as_deref(), Some("zypper"));
+    assert_eq!(post.rollback_id.as_deref(), Some("11..12"));
+    assert_eq!(
+        history
+            .iter()
+            .find(|h| h.id == "0")
+            .and_then(|h| h.rollback_id.as_deref()),
+        None
+    );
+
+    let plan = adapter
+        .plan(&MutatingOp::Rollback { tx_id: None })
+        .expect("unprivileged snapper plan");
+    assert!(!plan.reboot_required);
+    assert!(plan.summary.contains("11..12"));
+
+    let outcome = adapter
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("snapper undochange apply");
+    assert!(!outcome.reboot_required);
+
+    let missing = adapter.apply(&MutatingOp::Rollback {
+        tx_id: Some("999".to_owned()),
+    });
+    assert!(matches!(missing, Err(BackendError::NotFound(_))));
+}

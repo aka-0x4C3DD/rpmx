@@ -219,12 +219,134 @@ impl UiColorScheme {
     }
 }
 
+/// Visual palette theme preset applied in `rpmx-gui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiTheme {
+    #[default]
+    Distro,
+    System,
+    Cobalt,
+    Sage,
+    Nord,
+    Catppuccin,
+    Sunset,
+    Graphite,
+}
+
+impl UiTheme {
+    /// Selectable theme presets in display order.
+    pub const ALL: [Self; 8] = [
+        Self::Distro,
+        Self::System,
+        Self::Cobalt,
+        Self::Sage,
+        Self::Nord,
+        Self::Catppuccin,
+        Self::Sunset,
+        Self::Graphite,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Distro => "distro",
+            Self::System => "system",
+            Self::Cobalt => "cobalt",
+            Self::Sage => "sage",
+            Self::Nord => "nord",
+            Self::Catppuccin => "catppuccin",
+            Self::Sunset => "sunset",
+            Self::Graphite => "graphite",
+        }
+    }
+
+    /// Parses a `ui.theme` preset identifier.
+    ///
+    /// # Errors
+    /// Returns an error if `raw` is not one of the supported presets.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "distro" => Ok(Self::Distro),
+            "system" => Ok(Self::System),
+            "cobalt" => Ok(Self::Cobalt),
+            "sage" => Ok(Self::Sage),
+            "nord" => Ok(Self::Nord),
+            "catppuccin" => Ok(Self::Catppuccin),
+            "sunset" => Ok(Self::Sunset),
+            "graphite" => Ok(Self::Graphite),
+            other => Err(format!(
+                "invalid ui.theme `{other}` (expected `distro`, `system`, `cobalt`, `sage`, `nord`, `catppuccin`, `sunset`, or `graphite`)"
+            )),
+        }
+    }
+}
+
+/// Visual surface richness for cards, hero panels, and sidebar tinting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiSurfaceStyle {
+    #[default]
+    Subtle,
+    Vivid,
+}
+
+impl UiSurfaceStyle {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Subtle => "subtle",
+            Self::Vivid => "vivid",
+        }
+    }
+
+    /// Parses a `ui.surface` value (`subtle` or `vivid`).
+    ///
+    /// # Errors
+    /// Returns an error if `raw` is not recognized.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "subtle" => Ok(Self::Subtle),
+            "vivid" => Ok(Self::Vivid),
+            other => Err(format!(
+                "invalid ui.surface `{other}` (expected `subtle` or `vivid`)"
+            )),
+        }
+    }
+}
+
+/// Validates and canonicalizes an optional `#RRGGBB` hex accent override.
+///
+/// Empty strings, `"none"`, or `"default"` clear the custom override (`Ok(None)`).
+///
+/// # Errors
+/// Returns an error if a non-empty value is not valid `#RRGGBB` hex.
+pub fn parse_accent_color(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return Ok(None);
+    }
+    if let Some(hex) = trimmed.strip_prefix('#')
+        && hex.len() == 6
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Ok(Some(format!("#{}", hex.to_ascii_lowercase())));
+    }
+    Err(format!(
+        "invalid ui.accent_color `{trimmed}` (expected `#RRGGBB` hex or empty)"
+    ))
+}
+
 /// Desktop appearance and Day-1 Browse discovery preferences.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiConfig {
     pub startup_tab: StartupTab,
     pub density: UiDensity,
     pub color_scheme: UiColorScheme,
+    pub theme: UiTheme,
+    pub surface: UiSurfaceStyle,
+    pub accent_color: Option<String>,
     pub browse_suggestions: bool,
 }
 
@@ -234,6 +356,9 @@ impl Default for UiConfig {
             startup_tab: StartupTab::Dashboard,
             density: UiDensity::Comfortable,
             color_scheme: UiColorScheme::System,
+            theme: UiTheme::Distro,
+            surface: UiSurfaceStyle::Subtle,
+            accent_color: None,
             browse_suggestions: true,
         }
     }
@@ -291,11 +416,12 @@ impl Default for SecurityConfig {
     }
 }
 
-/// Rollback backup retention defaults.
+/// Rollback backup retention and snapshot defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollbackConfig {
     pub backup_on_overwrite: bool,
     pub max_backups: u32,
+    pub auto_snapshot: bool,
 }
 
 impl Default for RollbackConfig {
@@ -303,7 +429,20 @@ impl Default for RollbackConfig {
         Self {
             backup_on_overwrite: true,
             max_backups: 10,
+            auto_snapshot: true,
         }
+    }
+}
+
+/// Network and subprocess execution timeout configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkConfig {
+    pub timeout_secs: u32,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self { timeout_secs: 120 }
     }
 }
 
@@ -337,6 +476,7 @@ pub struct RpmxConfig {
     pub downloads: DownloadsConfig,
     pub security: SecurityConfig,
     pub rollback: RollbackConfig,
+    pub network: NetworkConfig,
     pub cache_ttl_minutes: u32,
     pub logs: LogsConfig,
     pub ui: UiConfig,
@@ -368,6 +508,7 @@ impl Default for RpmxConfig {
             downloads: DownloadsConfig::default(),
             security: SecurityConfig::default(),
             rollback: RollbackConfig::default(),
+            network: NetworkConfig::default(),
             cache_ttl_minutes: 60,
             logs: LogsConfig::default(),
             ui: UiConfig::default(),
@@ -520,7 +661,11 @@ impl RpmxConfig {
             "backup_on_overwrite = {}",
             self.rollback.backup_on_overwrite
         );
-        let _ = writeln!(out, "max_backups = {}\n", self.rollback.max_backups);
+        let _ = writeln!(out, "max_backups = {}", self.rollback.max_backups);
+        let _ = writeln!(out, "auto_snapshot = {}\n", self.rollback.auto_snapshot);
+
+        let _ = writeln!(out, "[network]");
+        let _ = writeln!(out, "timeout_secs = {}\n", self.network.timeout_secs);
 
         let _ = writeln!(out, "[cache]\nttl_minutes = {}\n", self.cache_ttl_minutes);
 
@@ -532,6 +677,11 @@ impl RpmxConfig {
         let _ = writeln!(out, "startup_tab = \"{}\"", self.ui.startup_tab.as_str());
         let _ = writeln!(out, "density = \"{}\"", self.ui.density.as_str());
         let _ = writeln!(out, "color_scheme = \"{}\"", self.ui.color_scheme.as_str());
+        let _ = writeln!(out, "theme = \"{}\"", self.ui.theme.as_str());
+        let _ = writeln!(out, "surface = \"{}\"", self.ui.surface.as_str());
+        if let Some(ref accent) = self.ui.accent_color {
+            let _ = writeln!(out, "accent_color = \"{accent}\"");
+        }
         let _ = writeln!(out, "browse_suggestions = {}", self.ui.browse_suggestions);
         out
     }
@@ -632,12 +782,26 @@ impl RpmxConfig {
                 "rollback.max_backups",
                 self.rollback.max_backups.to_string(),
             ),
+            (
+                "rollback.auto_snapshot",
+                self.rollback.auto_snapshot.to_string(),
+            ),
+            (
+                "network.timeout_secs",
+                self.network.timeout_secs.to_string(),
+            ),
             ("cache.ttl_minutes", self.cache_ttl_minutes.to_string()),
             ("logs.retention", self.logs.retention.to_string()),
             ("logs.verbose", self.logs.verbose.to_string()),
             ("ui.startup_tab", self.ui.startup_tab.as_str().to_owned()),
             ("ui.density", self.ui.density.as_str().to_owned()),
             ("ui.color_scheme", self.ui.color_scheme.as_str().to_owned()),
+            ("ui.theme", self.ui.theme.as_str().to_owned()),
+            ("ui.surface", self.ui.surface.as_str().to_owned()),
+            (
+                "ui.accent_color",
+                self.ui.accent_color.clone().unwrap_or_default(),
+            ),
             (
                 "ui.browse_suggestions",
                 self.ui.browse_suggestions.to_string(),
@@ -776,6 +940,18 @@ impl RpmxConfig {
             ("rollback", "max_backups") => {
                 self.rollback.max_backups = parse_u32_value(val, "rollback.max_backups")?;
             }
+            ("rollback", "auto_snapshot") => {
+                self.rollback.auto_snapshot = parse_bool_value(val, "rollback.auto_snapshot")?;
+            }
+            ("network", "timeout_secs") => {
+                let parsed = parse_u32_value(val, "network.timeout_secs")?;
+                if !(5..=3600).contains(&parsed) {
+                    return Err(format!(
+                        "invalid network.timeout_secs `{parsed}` (expected integer 5..=3600)"
+                    ));
+                }
+                self.network.timeout_secs = parsed;
+            }
             ("cache", "ttl_minutes") => {
                 self.cache_ttl_minutes = parse_u32_value(val, "cache.ttl_minutes")?;
             }
@@ -809,6 +985,18 @@ impl RpmxConfig {
             ("ui", "color_scheme") => {
                 let raw = parse_str_value(val, toml_mode)?;
                 self.ui.color_scheme = UiColorScheme::parse(&raw)?;
+            }
+            ("ui", "theme") => {
+                let raw = parse_str_value(val, toml_mode)?;
+                self.ui.theme = UiTheme::parse(&raw)?;
+            }
+            ("ui", "surface") => {
+                let raw = parse_str_value(val, toml_mode)?;
+                self.ui.surface = UiSurfaceStyle::parse(&raw)?;
+            }
+            ("ui", "accent_color") => {
+                let raw = parse_str_value(val, toml_mode)?;
+                self.ui.accent_color = parse_accent_color(&raw)?;
             }
             ("ui", "browse_suggestions") | ("browse", "suggestions") => {
                 self.ui.browse_suggestions = parse_bool_value(val, "ui.browse_suggestions")?;

@@ -216,6 +216,8 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
                         "deployment".to_owned()
                     },
                     summary: Some(format!("OSTree version {version}")),
+                    source: Some("rpm-ostree".to_owned()),
+                    rollback_id: None,
                 })
             })
             .collect();

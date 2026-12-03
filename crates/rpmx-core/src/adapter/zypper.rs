@@ -12,6 +12,7 @@ use crate::adapter::{
     validate_op, validate_query,
 };
 use crate::distro::{PackageManager, UpgradeMode};
+use crate::events::PlannedChange;
 
 /// Adapter for openSUSE Leap/Tumbleweed `zypper`.
 pub struct ZypperAdapter<'r> {
@@ -220,6 +221,20 @@ impl DistroAdapter for ZypperAdapter<'_> {
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
+        if let MutatingOp::Rollback { tx_id } = op {
+            let range = resolve_snapper_undo_range(self.runner, tx_id.as_deref())?;
+            return Ok(ActionOutcome {
+                staged: false,
+                reboot_required: false,
+                summary: format!("Plan: snapper undochange {range}"),
+                changes: vec![PlannedChange {
+                    action: "rollback".to_owned(),
+                    name: format!("snapper:{range}"),
+                    version: Some(range),
+                    source: "native".to_owned(),
+                }],
+            });
+        }
         let args = self.build_mutating_args(op, true)?;
         match run_checked(self.runner, "zypper", &args, false) {
             Ok(_) => {}
@@ -245,6 +260,26 @@ impl DistroAdapter for ZypperAdapter<'_> {
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
+        if let MutatingOp::Rollback { tx_id } = op {
+            let range = resolve_snapper_undo_range(self.runner, tx_id.as_deref())?;
+            let _ = run_checked(
+                self.runner,
+                "snapper",
+                &["undochange".to_owned(), range.clone()],
+                true,
+            )?;
+            return Ok(ActionOutcome {
+                staged: false,
+                reboot_required: false,
+                summary: format!("Rolled back snapper snapshot range {range}"),
+                changes: vec![PlannedChange {
+                    action: "rollback".to_owned(),
+                    name: format!("snapper:{range}"),
+                    version: Some(range),
+                    source: "native".to_owned(),
+                }],
+            });
+        }
         let args = self.build_mutating_args(op, false)?;
         let _ = run_checked(self.runner, "zypper", &args, true)?;
         let (_action, base_summary, changes) = op_action_and_changes(op, "native");
@@ -424,6 +459,8 @@ fn parse_zypp_history(content: &str) -> Vec<HistoryRecord> {
                 timestamp: Some(timestamp),
                 command: cols[3].trim().to_owned(),
                 summary: None,
+                source: Some("zypper".to_owned()),
+                rollback_id: None,
             }),
             "install" | "remove" | "radd" | "rremove" => {
                 let pkg = cols[2].trim();
@@ -433,6 +470,8 @@ fn parse_zypp_history(content: &str) -> Vec<HistoryRecord> {
                     timestamp: Some(timestamp),
                     command: format!("{kind} {pkg}"),
                     summary: ver.map(str::to_owned),
+                    source: Some("zypper".to_owned()),
+                    rollback_id: None,
                 });
             }
             _ => {}
@@ -441,9 +480,15 @@ fn parse_zypp_history(content: &str) -> Vec<HistoryRecord> {
     records
 }
 
-pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
-    let mut records = Vec::new();
-    let (mut id_col, mut ts_col, mut sum_col, mut cmd_col) = (1_usize, 4_usize, 5_usize, 6_usize);
+struct SnapperCsvRow {
+    record: HistoryRecord,
+    pre_number: Option<String>,
+}
+
+fn parse_snapper_rows(csv: &str) -> Vec<SnapperCsvRow> {
+    let mut rows = Vec::new();
+    let (mut id_col, mut type_col, mut pre_col, mut ts_col, mut sum_col, mut cmd_col) =
+        (1_usize, 1_usize, 2_usize, 4_usize, 5_usize, 6_usize);
     for (idx, line) in csv.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -460,6 +505,8 @@ pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
                     .position(|c| names.iter().any(|n| c.trim().eq_ignore_ascii_case(n)))
             };
             id_col = find_col(&["number", "#"]).unwrap_or(1);
+            type_col = find_col(&["type"]).unwrap_or(usize::MAX);
+            pre_col = find_col(&["pre-number", "pre-#", "pre"]).unwrap_or(usize::MAX);
             ts_col = find_col(&["date", "pre-date"]).unwrap_or(4);
             sum_col = find_col(&["cleanup"]).unwrap_or(5);
             cmd_col = find_col(&["description"]).unwrap_or(6);
@@ -468,6 +515,17 @@ pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
         let Some(id) = cols.get(id_col).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             continue;
         };
+        let snap_type = cols.get(type_col).map_or("", |s| s.trim());
+        let pre_number = cols
+            .get(pre_col)
+            .map(|s| s.trim())
+            .filter(|s| {
+                !s.is_empty()
+                    && *s != "0"
+                    && s.bytes().all(|b| b.is_ascii_digit())
+                    && (type_col == usize::MAX || snap_type.eq_ignore_ascii_case("post"))
+            })
+            .map(str::to_owned);
         let command = cols.get(cmd_col).map_or("", |s| s.trim());
         let timestamp = cols
             .get(ts_col)
@@ -479,14 +537,99 @@ pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        records.push(HistoryRecord {
-            id: id.to_owned(),
-            timestamp,
-            command: command.to_owned(),
-            summary,
+        let rollback_id = (id != "0").then(|| {
+            pre_number
+                .as_deref()
+                .map_or_else(|| id.to_owned(), |pre| format!("{pre}..{id}"))
+        });
+        rows.push(SnapperCsvRow {
+            record: HistoryRecord {
+                id: id.to_owned(),
+                timestamp,
+                command: command.to_owned(),
+                summary,
+                source: Some("zypper".to_owned()),
+                rollback_id,
+            },
+            pre_number,
         });
     }
-    records
+    rows
+}
+
+pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
+    parse_snapper_rows(csv)
+        .into_iter()
+        .map(|row| row.record)
+        .collect()
+}
+
+fn is_ascii_digits(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn resolve_snapper_undo_range(
+    runner: &dyn CommandRunner,
+    tx_id: Option<&str>,
+) -> Result<String, BackendError> {
+    let out = run_checked(
+        runner,
+        "snapper",
+        &["--csvout".to_owned(), "list".to_owned()],
+        false,
+    )?;
+    let candidates: Vec<SnapperCsvRow> = parse_snapper_rows(&out.stdout)
+        .into_iter()
+        .filter(|row| row.record.id != "0")
+        .collect();
+    if candidates.is_empty() {
+        return Err(BackendError::NotFound(
+            "no snapper snapshots available for rollback".to_owned(),
+        ));
+    }
+
+    if let Some(raw_id) = tx_id {
+        let trimmed = raw_id.trim();
+        if let Some((start, end)) = trimmed.split_once("..") {
+            if !is_ascii_digits(start) || !is_ascii_digits(end) {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "invalid snapper snapshot range `{trimmed}`"
+                )));
+            }
+            if !candidates.iter().any(|r| r.record.id == start)
+                || !candidates.iter().any(|r| r.record.id == end)
+            {
+                return Err(BackendError::NotFound(format!(
+                    "snapper snapshot range `{trimmed}`"
+                )));
+            }
+            return Ok(format!("{start}..{end}"));
+        }
+        if !is_ascii_digits(trimmed) {
+            return Err(BackendError::UnsupportedOp(format!(
+                "invalid snapper snapshot ID `{trimmed}`"
+            )));
+        }
+        let row = candidates
+            .iter()
+            .find(|r| r.record.id == trimmed)
+            .ok_or_else(|| BackendError::NotFound(format!("snapper snapshot `{trimmed}`")))?;
+        return Ok(row.pre_number.as_deref().map_or_else(
+            || format!("{trimmed}..0"),
+            |pre| format!("{pre}..{trimmed}"),
+        ));
+    }
+
+    let latest = candidates
+        .iter()
+        .max_by_key(|row| row.record.id.parse::<u64>().unwrap_or(0))
+        .ok_or_else(|| {
+            BackendError::NotFound("no snapper snapshots available for rollback".to_owned())
+        })?;
+    Ok(latest.pre_number.as_deref().map_or_else(
+        || format!("{}..0", latest.record.id),
+        |pre| format!("{pre}..{}", latest.record.id),
+    ))
 }
 
 pub(crate) fn extract_xml_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {

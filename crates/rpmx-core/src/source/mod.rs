@@ -148,3 +148,133 @@ pub(crate) fn encode_query_component(raw: &str) -> String {
     }
     out
 }
+
+#[cfg(any(
+    feature = "provider-flatpak",
+    feature = "provider-appimage",
+    feature = "provider-tarball"
+))]
+pub(crate) fn parse_rollback_id(
+    tx_id: Option<&str>,
+    source: &str,
+) -> Result<Option<i64>, BackendError> {
+    let Some(raw) = tx_id else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    let id = trimmed.parse::<i64>().map_err(|_| {
+        BackendError::UnsupportedOp(format!(
+            "invalid {source} rollback transaction ID `{trimmed}`"
+        ))
+    })?;
+    if id <= 0 {
+        return Err(BackendError::UnsupportedOp(format!(
+            "invalid {source} rollback transaction ID `{trimmed}`"
+        )));
+    }
+    Ok(Some(id))
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn safe_single_component(name: &str, label: &str) -> Result<(), BackendError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(BackendError::UnsupportedOp(format!(
+            "invalid {label} `{name}`"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn copy_regular_file_no_symlinks(
+    src: &std::path::Path,
+    dest: &std::path::Path,
+    mode_override: Option<u32>,
+) -> Result<u32, BackendError> {
+    let src_meta = std::fs::symlink_metadata(src)
+        .map_err(|e| BackendError::Io(format!("failed inspecting {}: {e}", src.display())))?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing non-regular or symlink source `{}`",
+            src.display()
+        )));
+    }
+    if let Ok(dest_meta) = std::fs::symlink_metadata(dest)
+        && dest_meta.file_type().is_symlink()
+    {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing symlink destination `{}`",
+            dest.display()
+        )));
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| BackendError::Io(format!("failed creating {}: {e}", parent.display())))?;
+    }
+    std::fs::copy(src, dest).map_err(|e| {
+        BackendError::Io(format!(
+            "failed copying {} to {}: {e}",
+            src.display(),
+            dest.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let orig = src_meta.permissions().mode();
+        let target_mode = mode_override.unwrap_or(orig);
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(target_mode)).map_err(
+            |e| {
+                BackendError::Io(format!(
+                    "failed setting permissions on {}: {e}",
+                    dest.display()
+                ))
+            },
+        )?;
+        orig
+    };
+    #[cfg(not(unix))]
+    let mode = {
+        let _ = mode_override;
+        0o644
+    };
+    Ok(mode)
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn verified_backup_dir(
+    store: &crate::state::StateStore,
+    scope: crate::state::StateScope,
+    source: &str,
+    entry: &crate::state::JournalEntry,
+) -> Result<std::path::PathBuf, BackendError> {
+    let raw_dir = entry.backup_dir.as_deref().ok_or_else(|| {
+        BackendError::UnsupportedOp(format!(
+            "{source} transaction `{}` has no backup data",
+            entry.id
+        ))
+    })?;
+    let path = std::path::PathBuf::from(raw_dir);
+    let root = store.backup_root(scope, source);
+    if !path.starts_with(&root) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "backup path `{raw_dir}` escapes scoped backup root"
+        )));
+    }
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+        BackendError::Io(format!("backup directory {} missing: {e}", path.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing non-directory or symlink backup `{}`",
+            path.display()
+        )));
+    }
+    Ok(path)
+}

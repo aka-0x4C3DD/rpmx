@@ -560,11 +560,14 @@ fn parse_dnf_history(stdout: &str) -> Vec<HistoryRecord> {
         if line.contains('|') {
             let cols: Vec<&str> = line.split('|').map(str::trim).collect();
             if cols.len() >= 3 && cols[0].chars().all(|c| c.is_ascii_digit()) {
+                let tx_id = cols[0].to_owned();
                 entries.push(HistoryRecord {
-                    id: cols[0].to_owned(),
+                    id: tx_id.clone(),
                     command: cols[1].to_owned(),
                     timestamp: Some(cols[2].to_owned()),
                     summary: cols.get(4).map(|s| (*s).to_owned()),
+                    source: Some("dnf".to_owned()),
+                    rollback_id: Some(tx_id),
                 });
             }
             continue;
@@ -591,18 +594,22 @@ fn parse_dnf5_history_row(line: &str) -> Option<HistoryRecord> {
         let tail = &tokens[pos + 2..];
         let summary = (!tail.is_empty()).then(|| tail.join(" "));
         return Some(HistoryRecord {
-            id,
+            id: id.clone(),
             timestamp: Some(timestamp),
             command,
             summary,
+            source: Some("dnf".to_owned()),
+            rollback_id: Some(id),
         });
     }
 
     Some(HistoryRecord {
-        id,
+        id: id.clone(),
         timestamp: tokens.get(2).map(|s| (*s).to_owned()),
         command: tokens[1].to_owned(),
         summary: None,
+        source: Some("dnf".to_owned()),
+        rollback_id: Some(id),
     })
 }
 

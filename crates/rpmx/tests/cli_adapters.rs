@@ -1477,3 +1477,274 @@ exit 0
         "expected flatpak remote tagged with source=flatpak: {sources:?}"
     );
 }
+
+#[test]
+fn rollback_routes_through_zypper_snapper_with_dry_run_and_confirm() {
+    let suse = MockEnv::new("opensuse-tumbleweed");
+    suse.write_script("zypper", "exit 0");
+    let snapper_log = suse.dir.join("snapper.log");
+    suse.write_script(
+        "snapper",
+        &format!(
+            r#"
+echo "$@" >> "{}"
+if [ "$1" = "--csvout" ] && [ "$2" = "list" ]; then
+  echo "number,type,pre-number,date,user,used-space,cleanup,description,userdata"
+  echo "0,single,,,root,,,current,"
+  echo "20,pre,,2026-12-01 09:00:00,root,1 MiB,number,zypp(zypper),"
+  echo "21,post,20,2026-12-01 09:01:00,root,2 MiB,number,zypp(zypper),"
+  exit 0
+fi
+exit 0
+"#,
+            snapper_log.display()
+        ),
+    );
+    let pk_log = suse.dir.join("pkexec.log");
+    suse.write_script(
+        "pkexec",
+        &format!(
+            r#"
+echo "$@" >> "{}"
+exec "$@"
+"#,
+            pk_log.display()
+        ),
+    );
+    let suse_env = [("XDG_CONFIG_HOME", suse.dir.to_str().expect("utf8"))];
+    let suse_dry = run_rpmx(
+        &suse.dir,
+        &suse_env,
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "rollback",
+            "--from",
+            "native",
+        ],
+    );
+    assert_eq!(suse_dry.status.code(), Some(0));
+    assert!(!pk_log.exists(), "dry-run must not elevate");
+
+    let suse_confirm = run_rpmx(
+        &suse.dir,
+        &suse_env,
+        &["--output", "json", "rollback", "--from", "native"],
+    );
+    assert_eq!(suse_confirm.status.code(), Some(10));
+    let sc_events = parse_ndjson(&suse_confirm.stdout);
+    assert_eq!(sc_events[1]["type"], "confirm-required");
+    assert_eq!(sc_events[1]["requires_elevation"], true);
+
+    let suse_apply = run_rpmx(
+        &suse.dir,
+        &suse_env,
+        &["--output", "json", "--yes", "rollback", "--from", "native"],
+    );
+    assert_eq!(suse_apply.status.code(), Some(0));
+    let snap_lines = fs::read_to_string(&snapper_log).expect("snapper invoked");
+    assert!(snap_lines.contains("undochange 20..21"), "{snap_lines}");
+    let pk_lines = fs::read_to_string(&pk_log).expect("pkexec used");
+    assert!(pk_lines.contains("undochange 20..21"), "{pk_lines}");
+}
+
+#[test]
+fn rollback_routes_through_from_flatpak_with_confirm_and_commit() {
+    let fed = MockEnv::new("fedora-41-workstation");
+    fed.write_script("dnf5", "exit 0");
+    let fp_log = fed.dir.join("flatpak.log");
+    fed.write_script(
+        "flatpak",
+        &format!(
+            r#"
+echo "$@" >> "{}"
+case "$*" in
+  *" info --show-commit org.example.App"*)
+    echo "deadbeef1234567890abcdef1234567890abcdef"
+    ;;
+esac
+exit 0
+"#,
+            fp_log.display()
+        ),
+    );
+    let user_db = fed.dir.join("user.db");
+    let sys_db = fed.dir.join("sys.db");
+    let fed_env = [
+        ("XDG_CONFIG_HOME", fed.dir.to_str().expect("utf8")),
+        ("RPMX_USER_STATE_DB", user_db.to_str().expect("utf8")),
+        ("RPMX_SYSTEM_STATE_DB", sys_db.to_str().expect("utf8")),
+    ];
+    let upd = run_rpmx(
+        &fed.dir,
+        &fed_env,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "--user",
+            "update",
+            "--from",
+            "flatpak",
+            "org.example.App",
+        ],
+    );
+    assert_eq!(upd.status.code(), Some(0));
+
+    let rb_confirm = run_rpmx(
+        &fed.dir,
+        &fed_env,
+        &[
+            "--output", "json", "--user", "rollback", "--from", "flatpak",
+        ],
+    );
+    assert_eq!(rb_confirm.status.code(), Some(10));
+
+    let rb_apply = run_rpmx(
+        &fed.dir,
+        &fed_env,
+        &[
+            "--output", "json", "--user", "--yes", "rollback", "--from", "flatpak",
+        ],
+    );
+    assert_eq!(rb_apply.status.code(), Some(0));
+    let fp_calls = fs::read_to_string(&fp_log).expect("flatpak log");
+    assert!(
+        fp_calls.contains("--commit=deadbeef1234567890abcdef1234567890abcdef"),
+        "{fp_calls}"
+    );
+}
+
+fn build_versioned_mock_tarball(base: &Path, ver: &str, body: &str) -> PathBuf {
+    let stage = base.join(format!("st-{ver}/syspkg-{ver}/bin"));
+    let dl_dir = base.join(format!("dl-{ver}"));
+    fs::create_dir_all(&stage).expect("stage bin");
+    fs::create_dir_all(&dl_dir).expect("dl dir");
+    let bin = stage.join("syspkg");
+    fs::write(&bin, body).expect("write bin");
+    #[cfg(unix)]
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let tar_path = dl_dir.join("syspkg.tar.gz");
+    assert!(
+        Command::new("tar")
+            .args([
+                "-czf",
+                tar_path.to_str().expect("utf8"),
+                "-C",
+                base.join(format!("st-{ver}")).to_str().expect("utf8"),
+                &format!("syspkg-{ver}"),
+            ])
+            .status()
+            .expect("tar")
+            .success()
+    );
+    tar_path
+}
+
+#[test]
+fn tarball_system_rollback_elevates_single_pkexec_and_rejects_flag_injection() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    write_mock_tarball_tools(&mock);
+
+    let fake_home = mock.dir.join("home");
+    let sys_root = mock.dir.join("var-lib-rpmx");
+    fs::create_dir_all(&fake_home).expect("home");
+    fs::create_dir_all(&sys_root).expect("sys_root");
+    let sys_prefix = mock.dir.join("sys-prefix");
+    let user_db = fake_home.join(".local/share/rpmx/state.db");
+    let sys_db = sys_root.join("state.db");
+
+    let t1 = build_versioned_mock_tarball(&mock.dir, "1.0", "#!/bin/sh\necho v1\n");
+    let t2 = build_versioned_mock_tarball(&mock.dir, "2.0", "#!/bin/sh\necho v2\n");
+    let env_vars = [
+        ("HOME", fake_home.to_str().expect("utf8")),
+        ("XDG_CONFIG_HOME", mock.dir.to_str().expect("utf8")),
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("RPMX_SYSTEM_PREFIX", sys_prefix.to_str().expect("utf8")),
+        ("RPMX_USER_STATE_DB", user_db.to_str().expect("utf8")),
+        ("RPMX_SYSTEM_STATE_DB", sys_db.to_str().expect("utf8")),
+    ];
+
+    for t in [&t1, &t2] {
+        let out = run_rpmx(
+            &mock.dir,
+            &env_vars,
+            &[
+                "--output",
+                "json",
+                "--system",
+                "--yes",
+                "install",
+                t.to_str().expect("utf8"),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(0));
+    }
+    assert!(!fake_home.join(".local/share/rpmx/backups").exists());
+    assert!(sys_root.join("backups/system/tarball").exists());
+    let _ = fs::remove_file(mock.dir.join("pkexec.log"));
+
+    for (code, args) in [
+        (
+            0,
+            vec![
+                "--output",
+                "json",
+                "--dry-run",
+                "--system",
+                "rollback",
+                "--from",
+                "tarball",
+            ],
+        ),
+        (
+            10,
+            vec![
+                "--output", "json", "--system", "rollback", "--from", "tarball",
+            ],
+        ),
+    ] {
+        assert_eq!(
+            run_rpmx(&mock.dir, &env_vars, &args).status.code(),
+            Some(code)
+        );
+    }
+    assert!(!mock.dir.join("pkexec.log").exists());
+
+    let rb = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output", "json", "--system", "--yes", "rollback", "--from", "tarball",
+        ],
+    );
+    assert_eq!(rb.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(sys_prefix.join("bin/syspkg")).expect("restored syspkg"),
+        "#!/bin/sh\necho v1\n"
+    );
+    let pk_raw = fs::read_to_string(mock.dir.join("pkexec.log")).expect("pkexec log");
+    let pk_lines: Vec<_> = pk_raw.lines().collect();
+    assert_eq!(pk_lines.len(), 1);
+    let words: Vec<_> = pk_lines[0].split_whitespace().collect();
+    assert_eq!(words.get(1), Some(&"--elevated-worker"));
+
+    let bad_worker = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "--elevated-worker",
+            "--system",
+            "--yes",
+            "rollback",
+            "--from",
+            "tarball",
+            "--",
+            "-evil",
+        ],
+    );
+    assert_eq!(bad_worker.status.code(), Some(2));
+}

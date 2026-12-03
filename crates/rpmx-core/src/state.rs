@@ -40,6 +40,18 @@ CREATE TABLE IF NOT EXISTS history (\
   ts INTEGER NOT NULL,\
   command TEXT NOT NULL,\
   summary TEXT\
+);\
+CREATE TABLE IF NOT EXISTS tx_journal (\
+  id INTEGER PRIMARY KEY AUTOINCREMENT,\
+  scope TEXT NOT NULL,\
+  source TEXT NOT NULL,\
+  op TEXT NOT NULL,\
+  target TEXT NOT NULL,\
+  previous_ref TEXT,\
+  backup_dir TEXT,\
+  metadata_json TEXT,\
+  ts INTEGER NOT NULL,\
+  rolled_back INTEGER NOT NULL DEFAULT 0\
 );";
 
 /// Target scope for split `SQLite` state storage.
@@ -168,6 +180,33 @@ pub fn resolve_state_paths_with(
         .map_or_else(|| PathBuf::from("/var/lib/rpmx/state.db"), PathBuf::from);
 
     StatePaths { user_db, system_db }
+}
+
+/// Persisted rollbackable transaction journal entry in `SQLite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub id: i64,
+    pub scope: StateScope,
+    pub source: String,
+    pub op: String,
+    pub target: String,
+    pub previous_ref: Option<String>,
+    pub backup_dir: Option<String>,
+    pub metadata_json: Option<String>,
+    pub ts: u64,
+    pub rolled_back: bool,
+}
+
+/// Borrowed input payload for recording a new `tx_journal` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewJournalEntry<'a> {
+    pub source: &'a str,
+    pub op: &'a str,
+    pub target: &'a str,
+    pub previous_ref: Option<&'a str>,
+    pub backup_dir: Option<&'a str>,
+    pub metadata_json: Option<&'a str>,
+    pub ts: u64,
 }
 
 /// Embedded `SQLite` (`rusqlite`) split state store.
@@ -448,6 +487,8 @@ impl StateStore {
                 timestamp: Some(format_unix_secs_rfc3339(row.ts)),
                 command: row.command,
                 summary: row.summary,
+                source: Some(row.source),
+                rollback_id: None,
             })
             .collect())
     }
@@ -470,6 +511,8 @@ impl StateStore {
                 timestamp: Some(format_unix_secs_rfc3339(row.ts)),
                 command: row.command,
                 summary: row.summary,
+                source: Some(row.source),
+                rollback_id: None,
             })
             .collect())
     }
@@ -528,9 +571,9 @@ impl StateStore {
         Ok(Some((conn, db)))
     }
 
-    fn with_write_tx<F>(&self, scope: StateScope, f: F) -> Result<(), BackendError>
+    fn with_write_tx<T, F>(&self, scope: StateScope, f: F) -> Result<T, BackendError>
     where
-        F: FnOnce(&Transaction<'_>, &Path) -> Result<(), BackendError>,
+        F: FnOnce(&Transaction<'_>, &Path) -> Result<T, BackendError>,
     {
         if scope == StateScope::User
             && is_effective_root()
@@ -566,8 +609,9 @@ impl StateStore {
             .map_err(|e| map_sqlite_err(db, &e))?;
         tx.execute_batch(SCHEMA_SQL)
             .map_err(|e| map_sqlite_err(db, &e))?;
-        f(&tx, db)?;
-        tx.commit().map_err(|e| map_sqlite_err(db, &e))
+        let out = f(&tx, db)?;
+        tx.commit().map_err(|e| map_sqlite_err(db, &e))?;
+        Ok(out)
     }
 }
 
@@ -599,6 +643,337 @@ fn ensure_safe_db_path(db: &Path) -> Result<(), BackendError> {
         }
     }
     Ok(())
+}
+
+impl StateStore {
+    /// Returns the scope-isolated backup root directory for a source (`backups/<scope>/<source>`).
+    #[must_use]
+    pub fn backup_root(&self, scope: StateScope, source: &str) -> PathBuf {
+        let base = self
+            .db_path(scope)
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"));
+        base.join("backups")
+            .join(scope.as_str())
+            .join(safe_source_segment(source))
+    }
+
+    /// Returns the backup directory path for a specific journal row inside `scope`.
+    #[must_use]
+    pub fn backup_dir_for(&self, scope: StateScope, source: &str, id: i64) -> PathBuf {
+        self.backup_root(scope, source).join(id.to_string())
+    }
+
+    /// Records a rollbackable transaction entry into the scoped `tx_journal` table and returns its row ID.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if any field contains invalid bytes or `SQLite` fails.
+    pub fn record_journal(
+        &self,
+        scope: StateScope,
+        entry: &NewJournalEntry<'_>,
+    ) -> Result<i64, BackendError> {
+        check_no_nul(entry.source)?;
+        check_no_nul(entry.op)?;
+        check_no_nul(entry.target)?;
+        if let Some(prev) = entry.previous_ref {
+            check_no_nul(prev)?;
+        }
+        if let Some(backup) = entry.backup_dir {
+            check_no_nul(backup)?;
+        }
+        if let Some(meta) = entry.metadata_json {
+            check_no_nul(meta)?;
+        }
+        let ts = to_sqlite_i64(entry.ts)?;
+
+        self.with_write_tx(scope, |tx, db_path| {
+            tx.execute(
+                "INSERT INTO tx_journal (scope, source, op, target, previous_ref, backup_dir, metadata_json, ts, rolled_back) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+                params![
+                    scope.as_str(),
+                    entry.source,
+                    entry.op,
+                    entry.target,
+                    entry.previous_ref,
+                    entry.backup_dir,
+                    entry.metadata_json,
+                    ts
+                ],
+            )
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+            Ok(tx.last_insert_rowid())
+        })
+    }
+
+    /// Updates `backup_dir` and `metadata_json` on an existing `tx_journal` row.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if any field contains NUL bytes or `SQLite` fails.
+    pub fn update_journal_backup(
+        &self,
+        scope: StateScope,
+        id: i64,
+        backup_dir: Option<&str>,
+        metadata_json: Option<&str>,
+    ) -> Result<(), BackendError> {
+        if let Some(dir) = backup_dir {
+            check_no_nul(dir)?;
+        }
+        if let Some(meta) = metadata_json {
+            check_no_nul(meta)?;
+        }
+        self.with_write_tx(scope, |tx, db_path| {
+            tx.execute(
+                "UPDATE tx_journal SET backup_dir = ?1, metadata_json = ?2 WHERE scope = ?3 AND id = ?4",
+                params![backup_dir, metadata_json, scope.as_str(), id],
+            )
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+            Ok(())
+        })
+    }
+
+    /// Lists journal entries from one or both state DBs, newest first, optionally filtered by `source`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if an existing DB fails to open or parse.
+    pub fn list_journal(
+        &self,
+        scope: Option<StateScope>,
+        source: Option<&str>,
+    ) -> Result<Vec<JournalEntry>, BackendError> {
+        let scopes: &[StateScope] = match scope {
+            Some(StateScope::User) => &[StateScope::User],
+            Some(StateScope::System) => &[StateScope::System],
+            None => &[StateScope::User, StateScope::System],
+        };
+        let mut entries = Vec::new();
+        for sc in scopes {
+            entries.extend(self.list_journal_in_scope(*sc, source)?);
+        }
+        entries.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
+        Ok(entries)
+    }
+
+    fn list_journal_in_scope(
+        &self,
+        scope: StateScope,
+        source: Option<&str>,
+    ) -> Result<Vec<JournalEntry>, BackendError> {
+        let Some((conn, db_path)) = self.open_readonly(scope)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT id, source, op, target, previous_ref, backup_dir, metadata_json, ts, rolled_back \
+             FROM tx_journal WHERE scope = ?1 AND (?2 IS NULL OR lower(source) = lower(?2)) \
+             ORDER BY ts DESC, id DESC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) if is_missing_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(map_sqlite_err(db_path, &err)),
+        };
+
+        let rows = stmt
+            .query_map(params![scope.as_str(), source], |row| {
+                row_to_journal_entry(scope, row)
+            })
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| map_sqlite_err(db_path, &e))?);
+        }
+        Ok(out)
+    }
+
+    /// Finds an active (not rolled back) journal entry for `source` by `id` or latest when `id` is `None`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if an existing DB fails to open or parse.
+    pub fn find_journal(
+        &self,
+        scope: StateScope,
+        source: &str,
+        id: Option<i64>,
+    ) -> Result<Option<JournalEntry>, BackendError> {
+        let Some((conn, db_path)) = self.open_readonly(scope)? else {
+            return Ok(None);
+        };
+        let sql = "SELECT id, source, op, target, previous_ref, backup_dir, metadata_json, ts, rolled_back \
+             FROM tx_journal WHERE scope = ?1 AND lower(source) = lower(?2) AND (?3 IS NULL OR id = ?3) AND rolled_back = 0 \
+             ORDER BY id DESC LIMIT 1";
+        let mut stmt = match conn.prepare(sql) {
+            Ok(stmt) => stmt,
+            Err(err) if is_missing_table(&err) => return Ok(None),
+            Err(err) => return Err(map_sqlite_err(db_path, &err)),
+        };
+        let rows = stmt
+            .query_map(params![scope.as_str(), source, id], |row| {
+                row_to_journal_entry(scope, row)
+            })
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+
+        rows.into_iter()
+            .next()
+            .transpose()
+            .map_err(|e| map_sqlite_err(db_path, &e))
+    }
+
+    /// Marks a journal entry as rolled back so subsequent auto-rollbacks pick the prior entry.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if the write fails.
+    pub fn mark_journal_rolled_back(&self, scope: StateScope, id: i64) -> Result<(), BackendError> {
+        self.with_write_tx(scope, |tx, db_path| {
+            tx.execute(
+                "UPDATE tx_journal SET rolled_back = 1 WHERE scope = ?1 AND id = ?2",
+                params![scope.as_str(), id],
+            )
+            .map_err(|e| map_sqlite_err(db_path, &e))?;
+            Ok(())
+        })
+    }
+
+    /// Prunes older backup directories for `source` in `scope`, retaining up to `max_backups` active entries.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if DB queries or safe directory deletion fail.
+    pub fn prune_backup_dirs(
+        &self,
+        scope: StateScope,
+        source: &str,
+        max_backups: usize,
+    ) -> Result<usize, BackendError> {
+        if self.open_readonly(scope)?.is_none() {
+            return Ok(0);
+        }
+        let source_root = self.backup_root(scope, source);
+        let to_prune: Vec<(i64, String)> = self.with_write_tx(scope, |tx, db_path| {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, backup_dir, rolled_back FROM tx_journal \
+                     WHERE scope = ?1 AND lower(source) = lower(?2) AND backup_dir IS NOT NULL \
+                     ORDER BY id DESC",
+                )
+                .map_err(|e| map_sqlite_err(db_path, &e))?;
+            let rows = stmt
+                .query_map(params![scope.as_str(), source], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? != 0,
+                    ))
+                })
+                .map_err(|e| map_sqlite_err(db_path, &e))?;
+
+            let mut kept_active = 0usize;
+            let mut prune = Vec::new();
+            for row in rows {
+                let (id, dir, rolled_back) = row.map_err(|e| map_sqlite_err(db_path, &e))?;
+                if !rolled_back && kept_active < max_backups {
+                    kept_active += 1;
+                } else {
+                    prune.push((id, dir));
+                }
+            }
+            for (id, _) in &prune {
+                tx.execute(
+                    "UPDATE tx_journal SET backup_dir = NULL WHERE scope = ?1 AND id = ?2",
+                    params![scope.as_str(), id],
+                )
+                .map_err(|e| map_sqlite_err(db_path, &e))?;
+            }
+            Ok(prune)
+        })?;
+
+        let mut pruned = 0usize;
+        for (_, dir_str) in to_prune {
+            let dir_path = Path::new(&dir_str);
+            if !dir_path.starts_with(&source_root) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(dir_path)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                std::fs::remove_dir_all(dir_path).map_err(|e| {
+                    BackendError::Io(format!(
+                        "failed to prune backup dir {}: {e}",
+                        dir_path.display()
+                    ))
+                })?;
+                pruned += 1;
+            }
+        }
+        Ok(pruned)
+    }
+
+    /// Projects `tx_journal` entries into additive [`HistoryRecord`] items carrying `source` and `rollback_id`.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if reading the journal fails.
+    pub fn history_from_journal(
+        &self,
+        scope: Option<StateScope>,
+        source: Option<&str>,
+    ) -> Result<Vec<HistoryRecord>, BackendError> {
+        let entries = self.list_journal(scope, source)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| {
+                let has_rollback = !entry.rolled_back
+                    && (entry.previous_ref.is_some() || entry.backup_dir.is_some());
+                HistoryRecord {
+                    id: entry.id.to_string(),
+                    timestamp: Some(format_unix_secs_rfc3339(entry.ts)),
+                    command: format!("{} {}", entry.op, entry.target),
+                    summary: entry
+                        .previous_ref
+                        .as_ref()
+                        .map(|prev| format!("previous: {prev}")),
+                    source: Some(entry.source),
+                    rollback_id: has_rollback.then(|| entry.id.to_string()),
+                }
+            })
+            .collect())
+    }
+}
+
+fn row_to_journal_entry(
+    scope: StateScope,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<JournalEntry> {
+    Ok(JournalEntry {
+        id: row.get(0)?,
+        scope,
+        source: row.get(1)?,
+        op: row.get(2)?,
+        target: row.get(3)?,
+        previous_ref: row.get(4)?,
+        backup_dir: row.get(5)?,
+        metadata_json: row.get(6)?,
+        ts: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+        rolled_back: row.get::<_, i64>(8)? != 0,
+    })
+}
+
+fn safe_source_segment(source: &str) -> String {
+    let sanitized: String = source
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "unknown".to_owned()
+    } else {
+        sanitized
+    }
 }
 
 fn check_no_nul(raw: &str) -> Result<(), BackendError> {

@@ -371,3 +371,143 @@ fn refuses_to_open_db_when_unexpected_wal_sibling_or_symlink_exists() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn split_state_db_records_queries_and_marks_transaction_journal_entries() {
+    use rpmx_core::adapter::HistoryRecord;
+    use rpmx_core::state::{JournalEntry, NewJournalEntry};
+
+    let base = temp_dir("rpmx-state-journal");
+    let store = StateStore::with_paths(base.join("user.db"), base.join("system.db"));
+
+    // Read-only queries on empty split DB must return empty without creating files.
+    assert_eq!(
+        store.list_journal(None, None).expect("empty journal"),
+        Vec::new()
+    );
+    assert!(!base.join("user.db").exists());
+    assert!(!base.join("system.db").exists());
+
+    let user_id_1 = store
+        .record_journal(
+            StateScope::User,
+            &NewJournalEntry {
+                source: "flatpak",
+                op: "update",
+                target: "org.example.App",
+                previous_ref: Some("abc123"),
+                backup_dir: None,
+                metadata_json: Some("{\"branch\":\"stable\"}"),
+                ts: 100,
+            },
+        )
+        .expect("record user journal 1");
+    let sys_id_1 = store
+        .record_journal(
+            StateScope::System,
+            &NewJournalEntry {
+                source: "tarball",
+                op: "install",
+                target: "demo-cli",
+                previous_ref: Some("1.0"),
+                backup_dir: Some(
+                    store
+                        .backup_dir_for(StateScope::System, "tarball", 1)
+                        .to_string_lossy()
+                        .as_ref(),
+                ),
+                metadata_json: Some("{\"files\":[\"/opt/rpmx/bin/demo\"]}"),
+                ts: 200,
+            },
+        )
+        .expect("record system journal 1");
+
+    // Scope isolation: User query must not return System row.
+    let user_rows: Vec<JournalEntry> = store
+        .list_journal(Some(StateScope::User), None)
+        .expect("user journal rows");
+    assert_eq!(user_rows.len(), 1);
+    assert_eq!(user_rows[0].id, user_id_1);
+    assert_eq!(user_rows[0].previous_ref.as_deref(), Some("abc123"));
+    assert!(!user_rows[0].rolled_back);
+
+    let sys_latest = store
+        .find_journal(StateScope::System, "tarball", None)
+        .expect("find latest sys")
+        .expect("sys row exists");
+    assert_eq!(sys_latest.id, sys_id_1);
+
+    // HistoryRecord carries additive source + rollback_id metadata cleanly.
+    let hist: Vec<HistoryRecord> = store
+        .history_from_journal(Some(StateScope::User), Some("flatpak"))
+        .expect("journal history");
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].source.as_deref(), Some("flatpak"));
+    assert_eq!(hist[0].rollback_id.as_deref(), Some("1"));
+
+    // Mark rolled back -> find_journal excludes rolled-back rows.
+    store
+        .mark_journal_rolled_back(StateScope::User, user_id_1)
+        .expect("mark rolled back");
+    assert!(
+        store
+            .find_journal(StateScope::User, "flatpak", None)
+            .expect("find after rollback")
+            .is_none()
+    );
+    let after_hist = store
+        .history_from_journal(Some(StateScope::User), Some("flatpak"))
+        .expect("history after rollback");
+    assert_eq!(after_hist[0].rollback_id, None);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn split_state_db_prunes_old_backup_dirs_within_scope() {
+    use rpmx_core::state::NewJournalEntry;
+
+    let base = temp_dir("rpmx-state-backup-prune");
+    let store = StateStore::with_paths(base.join("user.db"), base.join("system.db"));
+    let b1 = store.backup_dir_for(StateScope::System, "tarball", 10);
+    let b2 = store.backup_dir_for(StateScope::System, "tarball", 11);
+    fs::create_dir_all(&b1).expect("b1");
+    fs::create_dir_all(&b2).expect("b2");
+    fs::write(b1.join("a"), b"1").expect("write b1");
+    fs::write(b2.join("b"), b"2").expect("write b2");
+    let _id2 = store
+        .record_journal(
+            StateScope::System,
+            &NewJournalEntry {
+                source: "tarball",
+                op: "install",
+                target: "demo-cli-2",
+                previous_ref: None,
+                backup_dir: Some(&b1.to_string_lossy()),
+                metadata_json: None,
+                ts: 210,
+            },
+        )
+        .expect("j2");
+    let _id3 = store
+        .record_journal(
+            StateScope::System,
+            &NewJournalEntry {
+                source: "tarball",
+                op: "install",
+                target: "demo-cli-3",
+                previous_ref: None,
+                backup_dir: Some(&b2.to_string_lossy()),
+                metadata_json: None,
+                ts: 220,
+            },
+        )
+        .expect("j3");
+    let pruned = store
+        .prune_backup_dirs(StateScope::System, "tarball", 1)
+        .expect("prune backups");
+    assert!(pruned >= 1);
+    assert!(!b1.exists());
+    assert!(b2.exists());
+
+    let _ = fs::remove_dir_all(&base);
+}

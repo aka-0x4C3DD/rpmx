@@ -16,7 +16,7 @@ Every screen and dialog exists for one mapped user job:
 | Review pending updates cleanly | **Updates** | What has updates waiting, and which should update now? | Inline filter/sort + **Update All** / **Update** (or **Ignore**) |
 | Inspect, add, toggle, remove & prioritize package sources | **Sources** | Which repositories/remotes are active and in what priority order? | **Add Source** (validated) / **Move Up** / **Move Down** / **Enable** / **Disable** / **Remove** |
 | Track running/queued tasks & cancel safely | **Progress Pill -> Task Centre** | What is running right now and can it be cancelled safely? | **Cancel** (disabled cleanly during commit stages) |
-| Inspect operation history & export scrubbed bug diagnostics | **Activity & History** | What happened recently and how do I report an issue safely? | **Export Diagnostics** |
+| Inspect operation history, revert changes, & export scrubbed diagnostics | **Activity & History** | What happened recently and which transactions can roll back or export safely? | **Roll Back** (two-phase confirmation) / **Export Diagnostics** |
 | Confirm scope/checksum/drift before any mutation commits | **Review Transaction Sheet** | Exactly what will change on my system before proceeding? | **Apply** (or **Cancel**) |
 | Configure sources, scopes, updates, appearance, parallel downloads & security | **Preferences Dialog** (`3 pages`) | How should `rpmX` behave across `config.toml` settings? | Instant-apply HIG controls (validated text **Apply**, **Export/Import**, in-page **Reset**) |
 | Send redacted bug report / feedback without silent telemetry | **Report Issue / Send Feedback** | What info gets shared when I open GitHub? | **Export Redacted Logs** / **Open on GitHub** |
@@ -25,19 +25,23 @@ Every screen and dialog exists for one mapped user job:
 
 ## 2. Visual System & Tokens
 
-`rpmX` uses GNOME Libadwaita (`gnome_48`) semantic platform colors so Light and Dark themes follow the user's desktop environment natively. Raw color literals are forbidden inside screen builders ([crates/rpmx-gui/src/ui/](crates/rpmx-gui/src/ui/)).
+`rpmX` uses GNOME Libadwaita (`gnome_48`) semantic platform colors plus a two-layer token/kit stylesheet architecture ([crates/rpmx-gui/src/ui/themes.rs](crates/rpmx-gui/src/ui/themes.rs)). Raw color literals are forbidden inside screen builders (`pages.rs`, `dialogs.rs`, `mod.rs`); only `themes.rs` (`render_token_css`) computes `@define-color` tokens (`@rpmx_accent`, `@rpmx_hero_top`, `@rpmx_hero_bottom`, `@rpmx_hero_border`, `@rpmx_sidebar_bg`, `@rpmx_header_bg`, `@rpmx_card_tint`, `@rpmx_src_*`, `@rpmx_status_*`, `@rpmx_terminal_*`), adapting against `@card_bg_color`, `@window_bg_color`, `@view_bg_color`, and `@window_fg_color` so Light and Dark modes stay high-contrast even when host GTK themes customize base colors.
 
-- **Surfaces & Borders (Libadwaita semantic tokens):**
-  - Window backdrop: `@window_bg_color` (`@window_fg_color` text)
-  - Card / PreferencesGroup / Pill surface: `@card_bg_color` with `1px solid @borders`
-  - Header / banner / destructive / suggested accents: standard `adw` semantic classes (`suggested-action`, `destructive-action`, `dim-label`, `error`, `warning`, `success`)
-- **Geometry & Corner Radius Law:**
-  - App buttons (`.rpmx-btn`) and bottom progress pill (`.rpmx-pill`): uniform `8px` border radius (`border-radius: 8px`).
-  - Tags stay compact rounded pills; buttons never use full-pill corners inside app forms.
+- **Configurable Themes & Surfaces (`[ui]`):**
+  - `ui.theme`: `distro` (default: Fedora Cobalt / openSUSE Sage), `system`, `cobalt`, `sage`, `nord`, `catppuccin`, `sunset`, `graphite`.
+  - `ui.surface`: `subtle` (default soft tonal wash) or `vivid` (richer tinted hero gradient, sidebar wash, and hairline card borders via `.rpmx-vivid`).
+  - `ui.accent_color`: optional `#RRGGBB` override with luminance-checked contrast foreground (`@rpmx_accent_fg`).
+- **Surfaces & Borders:**
+  - Dashboard Hero Card (`.rpmx-hero-card`): `14px` container with soft gradient wash, squircle distro emblem (`.rpmx-hero-emblem`), status badges, and wrapping CTA bar.
+  - Connected 4-Metric Stat Strip (`.rpmx-stat-strip`): single bordered panel of clickable `Installed` / `Updates` / `Sources` / `Rollbacks` cells with tabular `.numeric` counts.
+  - Terminal Log Inset (`.rpmx-terminal-card`): border-framed `@rpmx_terminal_bg` container for redacted activity logs.
+- **Geometry & Pill Law:**
+  - Interactive controls (`.rpmx-btn`, `.rpmx-pill` progress bar button, `.rpmx-category-card`, `.rpmx-stat-cell`): `8px` corners (`border-radius: 8px`).
+  - Non-interactive metadata badges (`.rpmx-pill-tag`, `.rpmx-nav-badge`, `.rpmx-src-*`, `.rpmx-status-*`, `.rpmx-rank-pill`): compact `999px` pills with consistent `font-weight: 500` across states and distinct semantic source hues (`Native`, `Flatpak`, `COPR`, `OBS`, `AppImage`, `Tarball`).
 - **Typography & Plain-English Copy:**
   - Use plain words for users (`Waiting for approval`, `Restart required`, `Matches in package files`); never expose internal enum variants (`AwaitingAuthorization`), raw SQLite row IDs (`h.id`), or CLI flags (`--provides`) as primary button labels.
-  - Set `use_markup(false)` on all `adw::ActionRow` titles/subtitles backed by untrusted package names, summaries, or paths so `&` / `<` characters render verbatim.
-  - Font weight never replaces status wording/icons; healthy idle screens use neutral styling, reserving accent/status colors strictly for active CTAs and real warnings/errors.
+  - Set `use_markup(false)` on all `adw::ActionRow`/`adw::ExpanderRow` titles/subtitles backed by untrusted package names, summaries, or paths so `&` / `<` characters render verbatim.
+  - Same `font-weight` across healthy and warning/error tags; distinct per-source GNOME symbolic fallback icons wrap cleanly inside `.rpmx-icon-frame`.
 
 ---
 
@@ -45,7 +49,7 @@ Every screen and dialog exists for one mapped user job:
 
 - **Reflow Floor (`320px` -> `1920px+`):**
   - Sidebar auto-collapses into a mobile drawer sheet below `720sp` via `adw::Breakpoint`.
-  - Multi-button horizontal groups (e.g., Dashboard Quick Actions) use wrapping layout (`gtk::FlowBox`) so controls never clip or force horizontal scrolling at `320px` width.
+  - Multi-button horizontal groups and tag clusters use `adw::WrapBox` / `gtk::FlowBox` so controls and pills never clip or force horizontal scrolling at `320px` width.
   - Main page lists sit inside `adw::PreferencesGroup` containers so content stays constrained and scannable on `1920px+` displays instead of stretching edge-to-edge.
 - **Keyboard & Assistive Technology (`ui-a11y`):**
   - Icon-only HeaderBar controls and the bottom Task Centre pill define explicit `AccessibleProperty::Label` metadata alongside tooltips.

@@ -1,7 +1,8 @@
 //! Flatpak [`SourceProvider`] implementation (`--user` unprivileged / `--system` elevated).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
@@ -9,18 +10,45 @@ use crate::adapter::{
     validate_non_flag, validate_op, validate_query,
 };
 use crate::config::FlatpakScope;
+use crate::events::PlannedChange;
 use crate::source::SourceProvider;
+use crate::state::{JournalEntry, NewJournalEntry, StateScope, StateStore};
 
 /// Flatpak CLI provider supporting `--user` and `--system` installations.
 pub struct FlatpakProvider<'r> {
     scope: FlatpakScope,
     runner: &'r dyn CommandRunner,
+    state_store: Option<StateStore>,
 }
 
 impl<'r> FlatpakProvider<'r> {
     #[must_use]
     pub const fn new(scope: FlatpakScope, runner: &'r dyn CommandRunner) -> Self {
-        Self { scope, runner }
+        Self {
+            scope,
+            runner,
+            state_store: None,
+        }
+    }
+
+    /// Overrides the split `SQLite` state store (useful for deterministic tests).
+    #[must_use]
+    pub fn with_state_store(mut self, store: StateStore) -> Self {
+        self.state_store = Some(store);
+        self
+    }
+
+    fn state_store(&self) -> StateStore {
+        self.state_store
+            .clone()
+            .unwrap_or_else(StateStore::from_env)
+    }
+
+    const fn state_scope(&self) -> StateScope {
+        match self.scope {
+            FlatpakScope::User => StateScope::User,
+            FlatpakScope::System => StateScope::System,
+        }
     }
 
     fn scoped_args(&self, extra: &[&str]) -> Vec<String> {
@@ -28,6 +56,61 @@ impl<'r> FlatpakProvider<'r> {
         args.push(self.scope.flag().to_owned());
         args.extend(extra.iter().map(|s| (*s).to_owned()));
         args
+    }
+
+    fn query_installed_commit(&self, app_id: &str) -> Option<String> {
+        let args = self.scoped_args(&["info", "--show-commit", app_id]);
+        let out = run_checked(self.runner, "flatpak", &args, false).ok()?;
+        let commit = out.stdout.trim();
+        is_valid_commit_ref(commit).then(|| commit.to_owned())
+    }
+
+    fn query_installed_commits_map(&self) -> HashMap<String, String> {
+        let args = self.scoped_args(&["list", "--app", "--columns=application:f,commit:f"]);
+        let Ok(out) = run_checked(self.runner, "flatpak", &args, false) else {
+            return HashMap::new();
+        };
+        out.stdout
+            .lines()
+            .filter_map(|line| {
+                let (app, commit) = line.trim().split_once('\t')?;
+                let app = app.trim();
+                let commit = commit.trim();
+                if app.is_empty() || !is_valid_commit_ref(commit) {
+                    return None;
+                }
+                Some((app.to_owned(), commit.to_owned()))
+            })
+            .collect()
+    }
+
+    fn resolve_rollback(
+        &self,
+        tx_id: Option<&str>,
+    ) -> Result<(StateStore, JournalEntry, String), BackendError> {
+        let parsed_id = crate::source::parse_rollback_id(tx_id, "flatpak")?;
+        let store = self.state_store();
+        let entry = store
+            .find_journal(self.state_scope(), "flatpak", parsed_id)?
+            .ok_or_else(|| {
+                BackendError::NotFound(match parsed_id {
+                    Some(id) => format!("flatpak rollback transaction `{id}`"),
+                    None => "no rollbackable flatpak update recorded".to_owned(),
+                })
+            })?;
+        validate_non_flag(&entry.target, "flatpak app ID")?;
+        let prev_commit = entry
+            .previous_ref
+            .as_deref()
+            .filter(|c| is_valid_commit_ref(c))
+            .ok_or_else(|| {
+                BackendError::UnsupportedOp(format!(
+                    "flatpak transaction `{}` lacks a valid previous commit reference",
+                    entry.id
+                ))
+            })?
+            .to_owned();
+        Ok((store, entry, prev_commit))
     }
 }
 
@@ -134,13 +217,20 @@ impl SourceProvider for FlatpakProvider<'_> {
     }
 
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
+        let mut records = self
+            .state_store()
+            .history_from_journal(Some(self.state_scope()), Some("flatpak"))?;
         let args = self.scoped_args(&[
             "history",
             "--reverse",
             "--columns=time:f,change:f,application:f,remote:f",
         ]);
-        let out = run_checked(self.runner, "flatpak", &args, false)?;
-        Ok(parse_flatpak_history(&out.stdout))
+        match run_checked(self.runner, "flatpak", &args, false) {
+            Ok(out) => records.extend(parse_flatpak_history(&out.stdout)),
+            Err(_) if !records.is_empty() => {}
+            Err(err) => return Err(err),
+        }
+        Ok(records)
     }
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
@@ -175,9 +265,13 @@ impl SourceProvider for FlatpakProvider<'_> {
                     "adding a flatpak remote requires a repository URL".to_owned(),
                 ));
             }
-            MutatingOp::Rollback { .. } => {
-                return Err(BackendError::UnsupportedOp(
-                    "flatpak commit rollback arrives in Phase 4".to_owned(),
+            MutatingOp::Rollback { tx_id } => {
+                let (_store, entry, prev_commit) = self.resolve_rollback(tx_id.as_deref())?;
+                return Ok(rollback_outcome(
+                    self.scope,
+                    entry.target,
+                    prev_commit,
+                    "Rollback",
                 ));
             }
         }
@@ -193,6 +287,21 @@ impl SourceProvider for FlatpakProvider<'_> {
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         let elevate = self.requires_elevation_for(op);
+        if let MutatingOp::Rollback { tx_id } = op {
+            return self.apply_rollback(tx_id.as_deref(), elevate);
+        }
+        let pre_single = match op {
+            MutatingOp::Update { pkg: Some(target) } => self
+                .query_installed_commit(target)
+                .map(|c| (target.as_str(), c)),
+            _ => None,
+        };
+        let pre_all = match op {
+            MutatingOp::Update { pkg: None } | MutatingOp::Upgrade => {
+                self.query_installed_commits_map()
+            }
+            _ => HashMap::new(),
+        };
         let mut args = vec![self.scope.flag().to_owned()];
         match op {
             MutatingOp::Install { target } => {
@@ -260,13 +369,10 @@ impl SourceProvider for FlatpakProvider<'_> {
                     name.clone(),
                 ]);
             }
-            MutatingOp::Rollback { .. } => {
-                return Err(BackendError::UnsupportedOp(
-                    "flatpak commit rollback arrives in Phase 4".to_owned(),
-                ));
-            }
+            MutatingOp::Rollback { .. } => unreachable!("handled above"),
         }
         let _ = run_checked(self.runner, "flatpak", &args, elevate)?;
+        self.record_update_journal(pre_single, pre_all)?;
         let (_action, base_summary, changes) = op_action_and_changes(op, "flatpak");
         Ok(ActionOutcome {
             staged: false,
@@ -275,6 +381,110 @@ impl SourceProvider for FlatpakProvider<'_> {
             changes,
         })
     }
+}
+
+impl FlatpakProvider<'_> {
+    fn apply_rollback(
+        &self,
+        tx_id: Option<&str>,
+        elevate: bool,
+    ) -> Result<ActionOutcome, BackendError> {
+        let (store, entry, prev_commit) = self.resolve_rollback(tx_id)?;
+        let args = self.scoped_args(&[
+            "update",
+            "--noninteractive",
+            "-y",
+            &format!("--commit={prev_commit}"),
+            &entry.target,
+        ]);
+        let _ = run_checked(self.runner, "flatpak", &args, elevate)?;
+        store.mark_journal_rolled_back(self.state_scope(), entry.id)?;
+        Ok(rollback_outcome(
+            self.scope,
+            entry.target,
+            prev_commit,
+            "Rolled back",
+        ))
+    }
+
+    fn record_update_journal(
+        &self,
+        pre_single: Option<(&str, String)>,
+        pre_all: HashMap<String, String>,
+    ) -> Result<(), BackendError> {
+        let ts = now_unix_secs();
+        if let Some((target, prev_commit)) = pre_single {
+            let _ = self.state_store().record_journal(
+                self.state_scope(),
+                &NewJournalEntry {
+                    source: "flatpak",
+                    op: "update",
+                    target,
+                    previous_ref: Some(&prev_commit),
+                    backup_dir: None,
+                    metadata_json: None,
+                    ts,
+                },
+            )?;
+            return Ok(());
+        }
+        if !pre_all.is_empty() {
+            let post_all = self.query_installed_commits_map();
+            let store = self.state_store();
+            for (app, prev_commit) in pre_all {
+                if post_all.get(&app).is_some_and(|cur| cur != &prev_commit) {
+                    let _ = store.record_journal(
+                        self.state_scope(),
+                        &NewJournalEntry {
+                            source: "flatpak",
+                            op: "update",
+                            target: &app,
+                            previous_ref: Some(&prev_commit),
+                            backup_dir: None,
+                            metadata_json: None,
+                            ts,
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn rollback_outcome(
+    scope: FlatpakScope,
+    target: String,
+    prev_commit: String,
+    verb: &str,
+) -> ActionOutcome {
+    ActionOutcome {
+        staged: false,
+        reboot_required: false,
+        summary: format!(
+            "{verb} flatpak `{target}` to commit {} ({})",
+            &prev_commit[..prev_commit.len().min(12)],
+            scope.as_str()
+        ),
+        changes: vec![PlannedChange {
+            action: "rollback".to_owned(),
+            name: target,
+            version: Some(prev_commit),
+            source: "flatpak".to_owned(),
+        }],
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn is_valid_commit_ref(commit: &str) -> bool {
+    let trimmed = commit.trim();
+    (4..=128).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn looks_like_flatpak_file(target: &str) -> bool {
@@ -426,6 +636,8 @@ fn parse_flatpak_history(stdout: &str) -> Vec<HistoryRecord> {
             timestamp: ts,
             command: format!("{change} {app}").trim().to_owned(),
             summary: remote,
+            source: Some("flatpak".to_owned()),
+            rollback_id: None,
         });
     }
     records

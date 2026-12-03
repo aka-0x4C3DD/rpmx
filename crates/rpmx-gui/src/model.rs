@@ -428,6 +428,24 @@ pub const PREFERENCE_DESCRIPTORS: &[PreferenceDescriptor] = &[
         page: PreferencesPageId::UpdatesAndBehavior,
     },
     PreferenceDescriptor {
+        key: "ui.theme",
+        title: "Theme",
+        subtitle: "Built-in palette preset (Distro Auto, System, Cobalt, Sage, Nord, Catppuccin, Sunset, Graphite)",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "ui.surface",
+        title: "Surface Style",
+        subtitle: "Subtle tonal washes or richer vivid glass/surface tinting",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "ui.accent_color",
+        title: "Custom Accent Color",
+        subtitle: "Optional #RRGGBB accent color override across buttons and highlights",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
         key: "ui.density",
         title: "Layout Density",
         subtitle: "Comfortable Libadwaita rhythm or compact rows",
@@ -476,6 +494,12 @@ pub const PREFERENCE_DESCRIPTORS: &[PreferenceDescriptor] = &[
         page: PreferencesPageId::Advanced,
     },
     PreferenceDescriptor {
+        key: "rollback.auto_snapshot",
+        title: "Automatic Snapshots",
+        subtitle: "Enable automatic pre-change snapshot/backup capture where supported",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
         key: "rollback.backup_on_overwrite",
         title: "Backup on Overwrite",
         subtitle: "Preserve previous tarball/AppImage files before overwrite/remove",
@@ -485,6 +509,12 @@ pub const PREFERENCE_DESCRIPTORS: &[PreferenceDescriptor] = &[
         key: "rollback.max_backups",
         title: "Max Rollback Backups",
         subtitle: "Retention count for local rollback backups",
+        page: PreferencesPageId::Advanced,
+    },
+    PreferenceDescriptor {
+        key: "network.timeout_secs",
+        title: "Command Timeout (seconds)",
+        subtitle: "Abort hung package subprocesses outside active commit stages",
         page: PreferencesPageId::Advanced,
     },
     PreferenceDescriptor {
@@ -541,6 +571,7 @@ pub fn reset_preferences_page(cfg: &mut RpmxConfig, page: PreferencesPageId) {
         PreferencesPageId::Advanced => {
             cfg.offline = defaults.offline;
             cfg.downloads = defaults.downloads;
+            cfg.network = defaults.network;
             cfg.security = defaults.security;
             cfg.rollback = defaults.rollback;
             cfg.cache_ttl_minutes = defaults.cache_ttl_minutes;
@@ -794,6 +825,48 @@ pub fn source_supports_toggle(src: &RepoSource) -> bool {
         source_provider_id(src),
         "native" | "flatpak" | "copr" | "obs"
     )
+}
+
+/// Human-friendly badge label for a package/source provider ID.
+#[must_use]
+pub fn source_badge_label(source: &str) -> &'static str {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "native" | "dnf" | "dnf5" | "rpm-ostree" | "zypper" | "transactional-update" => "Native",
+        "flatpak" => "Flatpak",
+        "copr" => "COPR",
+        "obs" => "OBS",
+        "appimage" => "AppImage",
+        "tarball" => "Tarball",
+        _ => "Source",
+    }
+}
+
+/// Normalized CSS class suffix (`rpmx-src-*`) for non-clickable source pills.
+#[must_use]
+pub fn source_css_class(source: &str) -> &'static str {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "native" | "dnf" | "dnf5" | "rpm-ostree" | "zypper" | "transactional-update" => {
+            "rpmx-src-native"
+        }
+        "flatpak" => "rpmx-src-flatpak",
+        "copr" => "rpmx-src-copr",
+        "obs" => "rpmx-src-obs",
+        "appimage" => "rpmx-src-appimage",
+        _ => "rpmx-src-tarball",
+    }
+}
+
+/// Distinct GNOME symbolic icon name used when a package or source has no `AppStream` icon.
+#[must_use]
+pub fn source_icon_name(source: &str) -> &'static str {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "flatpak" => "application-x-addon-symbolic",
+        "copr" => "software-install-symbolic",
+        "obs" => "network-server-symbolic",
+        "appimage" => "application-x-executable-symbolic",
+        "tarball" => "package-x-generic-symbolic",
+        _ => "system-software-install-symbolic",
+    }
 }
 
 /// Appends `package` to `updates.ignored` case-insensitively, returning `true` if newly added.
@@ -1504,87 +1577,107 @@ impl GuiModel {
             }
         }
 
+        let mut dirty_installed = false;
+        let mut dirty_updates = false;
         for ev in events {
-            match ev {
-                SchedulerEvent::TaskSubmitted { task_id, label } => {
-                    self.push_log(format!("[task {}] queued: {label}", task_id.0));
-                }
-                SchedulerEvent::StateChanged { task_id, from, to } => {
-                    self.push_log(format!(
-                        "[task {}] {} -> {}",
-                        task_id.0,
-                        format_task_state_label(*from),
-                        format_task_state_label(*to)
-                    ));
-                }
-                SchedulerEvent::PlanReady {
-                    task_id,
-                    plan,
-                    delta,
-                } => {
-                    self.push_log(format!("[task {}] plan ready: {}", task_id.0, plan.summary));
-                    self.pending_confirmation = Some(ConfirmationDraft::from_plan(
-                        *task_id,
-                        plan.clone(),
-                        delta.clone(),
-                        &self.config,
-                    ));
-                }
-                SchedulerEvent::Progress {
-                    task_id,
-                    stage,
-                    message,
-                    ..
-                } => {
-                    // Coalesce burst progress lines in Activity logs by checking if latest matches.
-                    let is_latest = self
-                        .latest_progress
-                        .get(task_id)
-                        .is_some_and(|(m, _, _)| m == message);
-                    if is_latest {
-                        self.push_log(format!("[task {}] [{stage}] {message}", task_id.0));
-                    }
-                }
-                SchedulerEvent::Item {
-                    task_id,
-                    kind,
-                    data,
-                } => self.ingest_item(*task_id, kind, data),
-                SchedulerEvent::Warning {
-                    task_id,
-                    code,
-                    message,
-                } => {
-                    self.push_log(format!("[task {}] warning ({code}): {message}", task_id.0));
-                }
-                SchedulerEvent::Error {
-                    task_id,
-                    code,
-                    message,
-                    hint,
-                } => {
-                    self.push_log(format!("[task {}] error ({code}): {message}", task_id.0));
-                    self.banner = UiBanner::Error {
-                        code: code.clone(),
-                        message: message.clone(),
-                        hint: hint.clone(),
-                    };
-                }
-                SchedulerEvent::Finished {
-                    task_id,
-                    state,
-                    exit_code,
-                    reboot_required,
-                    summary,
-                    ..
-                } => self.handle_finished_event(
-                    *task_id,
-                    *state,
-                    *exit_code,
-                    *reboot_required,
-                    summary.as_deref(),
-                ),
+            self.ingest_single_event(ev, &mut dirty_installed, &mut dirty_updates);
+        }
+        if dirty_installed {
+            self.rebuild_installed_view();
+        }
+        if dirty_updates {
+            self.rebuild_updates_view();
+        }
+    }
+
+    fn ingest_single_event(
+        &mut self,
+        ev: &SchedulerEvent,
+        dirty_installed: &mut bool,
+        dirty_updates: &mut bool,
+    ) {
+        match ev {
+            SchedulerEvent::TaskSubmitted { task_id, label } => {
+                self.push_log(format!("[task {}] queued: {label}", task_id.0));
             }
+            SchedulerEvent::StateChanged { task_id, from, to } => {
+                self.push_log(format!(
+                    "[task {}] {} -> {}",
+                    task_id.0,
+                    format_task_state_label(*from),
+                    format_task_state_label(*to)
+                ));
+            }
+            SchedulerEvent::PlanReady {
+                task_id,
+                plan,
+                delta,
+            } => {
+                self.push_log(format!("[task {}] plan ready: {}", task_id.0, plan.summary));
+                self.pending_confirmation = Some(ConfirmationDraft::from_plan(
+                    *task_id,
+                    plan.clone(),
+                    delta.clone(),
+                    &self.config,
+                ));
+            }
+            SchedulerEvent::Progress {
+                task_id,
+                stage,
+                message,
+                ..
+            } => {
+                let is_latest = self
+                    .latest_progress
+                    .get(task_id)
+                    .is_some_and(|(m, _, _)| m == message);
+                if is_latest {
+                    self.push_log(format!("[task {}] [{stage}] {message}", task_id.0));
+                }
+            }
+            SchedulerEvent::Item {
+                task_id,
+                kind,
+                data,
+            } => {
+                let (inst, upd) = self.ingest_item(*task_id, kind, data);
+                *dirty_installed |= inst;
+                *dirty_updates |= upd;
+            }
+            SchedulerEvent::Warning {
+                task_id,
+                code,
+                message,
+            } => {
+                self.push_log(format!("[task {}] warning ({code}): {message}", task_id.0));
+            }
+            SchedulerEvent::Error {
+                task_id,
+                code,
+                message,
+                hint,
+            } => {
+                self.push_log(format!("[task {}] error ({code}): {message}", task_id.0));
+                self.banner = UiBanner::Error {
+                    code: code.clone(),
+                    message: message.clone(),
+                    hint: hint.clone(),
+                };
+            }
+            SchedulerEvent::Finished {
+                task_id,
+                state,
+                exit_code,
+                reboot_required,
+                summary,
+                ..
+            } => self.handle_finished_event(
+                *task_id,
+                *state,
+                *exit_code,
+                *reboot_required,
+                summary.as_deref(),
+            ),
         }
     }
 
@@ -1675,7 +1768,12 @@ impl GuiModel {
             || matches!(self.active_detect_task, Some(id) if id.0 == task_id.0)
     }
 
-    fn ingest_item(&mut self, task_id: TaskId, kind: &str, data: &serde_json::Value) {
+    fn ingest_item(
+        &mut self,
+        task_id: TaskId,
+        kind: &str,
+        data: &serde_json::Value,
+    ) -> (bool, bool) {
         match kind {
             "distro" => {
                 if let Ok(info) = serde_json::from_value::<DistroInfo>(data.clone()) {
@@ -1688,10 +1786,10 @@ impl GuiModel {
                         self.browse_items.push(pkg);
                     } else if self.active_installed_task == Some(task_id) {
                         self.raw_installed_items.push(pkg);
-                        self.rebuild_installed_view();
+                        return (true, false);
                     } else if self.active_updates_task == Some(task_id) {
                         self.raw_updates_items.push(pkg);
-                        self.rebuild_updates_view();
+                        return (false, true);
                     }
                 }
             }
@@ -1711,5 +1809,6 @@ impl GuiModel {
             }
             _ => {}
         }
+        (false, false)
     }
 }

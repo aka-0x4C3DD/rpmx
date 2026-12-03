@@ -16,10 +16,14 @@ use crate::adapter::{
 };
 use crate::config::DownloadAccelerator;
 use crate::distro::is_binary_available;
-use crate::events::unix_now_secs;
-use crate::source::SourceProvider;
+use crate::events::{PlannedChange, unix_now_secs};
+use crate::source::{
+    SourceProvider, copy_regular_file_no_symlinks, parse_rollback_id, safe_single_component,
+    verified_backup_dir,
+};
 use crate::state::{
-    InstalledFileEntry, InstalledTarball, StatePaths, StateScope, StateStore, resolve_state_paths,
+    InstalledFileEntry, InstalledTarball, NewJournalEntry, StatePaths, StateScope, StateStore,
+    resolve_state_paths,
 };
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -76,6 +80,8 @@ pub struct TarballProvider<'r> {
     expected_sha256: Option<String>,
     accelerator: DownloadAccelerator,
     parallel_downloads: u8,
+    backup_on_overwrite: bool,
+    max_backups: usize,
     runner: &'r dyn CommandRunner,
 }
 
@@ -92,6 +98,8 @@ impl<'r> TarballProvider<'r> {
             expected_sha256,
             accelerator: DownloadAccelerator::Auto,
             parallel_downloads: 5,
+            backup_on_overwrite: true,
+            max_backups: 5,
             runner,
         }
     }
@@ -109,8 +117,22 @@ impl<'r> TarballProvider<'r> {
             expected_sha256,
             accelerator: DownloadAccelerator::Auto,
             parallel_downloads: 5,
+            backup_on_overwrite: true,
+            max_backups: 5,
             runner,
         }
+    }
+
+    /// Configures backup retention when overwriting or removing existing tarball packages.
+    #[must_use]
+    pub const fn with_backup_policy(
+        mut self,
+        backup_on_overwrite: bool,
+        max_backups: usize,
+    ) -> Self {
+        self.backup_on_overwrite = backup_on_overwrite;
+        self.max_backups = max_backups;
+        self
     }
 
     /// Configures optional archive download backend (`auto`, `curl`, `aria2c`) and connection count.
@@ -307,7 +329,10 @@ impl SourceProvider for TarballProvider<'_> {
     }
 
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
-        self.state_store().read_source_history("tarball")
+        let store = self.state_store();
+        let mut records = store.history_from_journal(Some(self.scope), Some("tarball"))?;
+        records.extend(store.read_source_history("tarball")?);
+        Ok(records)
     }
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
@@ -361,8 +386,27 @@ impl SourceProvider for TarballProvider<'_> {
                     changes,
                 })
             }
+            MutatingOp::Rollback { tx_id } => {
+                let (_store, entry, meta, _dir) = self.resolve_rollback(tx_id.as_deref())?;
+                Ok(ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: format!(
+                        "Rollback tarball {} to version {} ({})",
+                        meta.name,
+                        meta.version,
+                        self.scope.as_str()
+                    ),
+                    changes: vec![PlannedChange {
+                        action: "rollback".to_owned(),
+                        name: meta.name,
+                        version: entry.previous_ref,
+                        source: "tarball".to_owned(),
+                    }],
+                })
+            }
             _ => Err(BackendError::UnsupportedOp(
-                "tarball provider supports install and remove of prebuilt binary/FHS archives"
+                "tarball provider supports install, remove, and rollback of prebuilt binary/FHS archives"
                     .to_owned(),
             )),
         }
@@ -373,8 +417,9 @@ impl SourceProvider for TarballProvider<'_> {
         match op {
             MutatingOp::Install { target } => self.apply_install(target, op),
             MutatingOp::Remove { pkg } => self.apply_remove(pkg, op),
+            MutatingOp::Rollback { tx_id } => self.apply_rollback(tx_id.as_deref()),
             _ => Err(BackendError::UnsupportedOp(
-                "tarball provider supports install and remove of prebuilt binary/FHS archives"
+                "tarball provider supports install, remove, and rollback of prebuilt binary/FHS archives"
                     .to_owned(),
             )),
         }
@@ -508,6 +553,7 @@ impl TarballProvider<'_> {
         let inspected = self.verify_and_inspect_archive(&archive_path)?;
 
         let store = self.state_store();
+        let previous = store.find_tarball(self.scope, &name)?;
         check_destination_conflicts(
             &store,
             self.scope,
@@ -515,6 +561,9 @@ impl TarballProvider<'_> {
             &self.paths.prefix,
             &inspected.mappings,
         )?;
+        if let Some((ref prev_row, ref prev_files)) = previous {
+            self.save_tarball_backup(&store, prev_row, prev_files, "install")?;
+        }
 
         self.runner.emit_progress(
             "tarball-commit",
@@ -570,26 +619,10 @@ impl TarballProvider<'_> {
         let Some((row, files)) = store.find_tarball(self.scope, pkg)? else {
             return Err(BackendError::NotFound(pkg.to_owned()));
         };
+        self.save_tarball_backup(&store, &row, &files, "remove")?;
 
         let prefix = Path::new(&row.prefix);
-        let mut sorted_files = files;
-        sorted_files.sort_by(|a, b| {
-            b.path
-                .len()
-                .cmp(&a.path.len())
-                .then_with(|| b.path.cmp(&a.path))
-        });
-
-        for entry in &sorted_files {
-            let p = Path::new(&entry.path);
-            if p.starts_with(prefix) && (p.is_file() || fs::symlink_metadata(p).is_ok()) {
-                ensure_safe_destination_ancestors(prefix, p)?;
-                fs::remove_file(p).map_err(|e| {
-                    BackendError::Io(format!("failed removing {}: {e}", p.display()))
-                })?;
-                prune_empty_parents(p.parent(), prefix);
-            }
-        }
+        remove_managed_files(prefix, &files)?;
 
         store.remove_tarball(self.scope, &row.name)?;
         let _ = store.record_history(
@@ -597,21 +630,273 @@ impl TarballProvider<'_> {
             "tarball",
             unix_now_secs(),
             &format!("remove {}", row.name),
-            Some(&format!("Removed {} file(s)", sorted_files.len())),
+            Some(&format!("Removed {} file(s)", files.len())),
         );
 
         let (_action, _, changes) = op_action_and_changes(op, "tarball");
         Ok(ActionOutcome {
             staged: false,
             reboot_required: false,
-            summary: format!(
-                "Removed tarball {} ({} file(s))",
-                row.name,
-                sorted_files.len()
-            ),
+            summary: format!("Removed tarball {} ({} file(s))", row.name, files.len()),
             changes,
         })
     }
+
+    fn save_tarball_backup(
+        &self,
+        store: &StateStore,
+        row: &InstalledTarball,
+        files: &[InstalledFileEntry],
+        op: &str,
+    ) -> Result<(), BackendError> {
+        if !self.backup_on_overwrite || self.max_backups == 0 {
+            return Ok(());
+        }
+        let ts = unix_now_secs();
+        let jid = store.record_journal(
+            self.scope,
+            &NewJournalEntry {
+                source: "tarball",
+                op,
+                target: &row.name,
+                previous_ref: Some(&row.version),
+                backup_dir: None,
+                metadata_json: None,
+                ts,
+            },
+        )?;
+        let dir = store.backup_dir_for(self.scope, "tarball", jid);
+        let prefix = Path::new(&row.prefix);
+        let meta_res = (|| -> Result<TarballBackupMeta, BackendError> {
+            let mut backup_files = Vec::new();
+            for (idx, file) in files.iter().enumerate() {
+                let p = Path::new(&file.path);
+                let rel = p.strip_prefix(prefix).map_err(|_| {
+                    BackendError::UnsupportedOp(format!(
+                        "installed path `{}` escapes prefix `{}`",
+                        p.display(),
+                        prefix.display()
+                    ))
+                })?;
+                validate_relative_normal_path(rel)?;
+                ensure_safe_destination_ancestors(prefix, p)?;
+                if fs::symlink_metadata(p).is_err() {
+                    continue;
+                }
+                let blob = format!("{idx}.blob");
+                let mode = copy_regular_file_no_symlinks(p, &dir.join(&blob), None)?;
+                backup_files.push(TarballBackupFile {
+                    rel_path: rel.to_string_lossy().into_owned(),
+                    blob,
+                    sha256: file.sha256.clone(),
+                    mode,
+                });
+            }
+            Ok(TarballBackupMeta {
+                name: row.name.clone(),
+                version: row.version.clone(),
+                prefix: row.prefix.clone(),
+                sha256: row.sha256.clone(),
+                uri: row.uri.clone(),
+                installed_at: row.installed_at,
+                files: backup_files,
+            })
+        })();
+        let meta = match meta_res {
+            Ok(m) => m,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dir);
+                let _ = store.mark_journal_rolled_back(self.scope, jid);
+                return Err(err);
+            }
+        };
+        let meta_json = serde_json::to_string(&meta)
+            .map_err(|e| BackendError::Io(format!("failed serializing backup metadata: {e}")))?;
+        store.update_journal_backup(
+            self.scope,
+            jid,
+            Some(&dir.to_string_lossy()),
+            Some(&meta_json),
+        )?;
+        let _ = store.prune_backup_dirs(self.scope, "tarball", self.max_backups)?;
+        Ok(())
+    }
+
+    fn resolve_rollback(
+        &self,
+        tx_id: Option<&str>,
+    ) -> Result<
+        (
+            StateStore,
+            crate::state::JournalEntry,
+            TarballBackupMeta,
+            PathBuf,
+        ),
+        BackendError,
+    > {
+        let parsed_id = parse_rollback_id(tx_id, "tarball")?;
+        let store = self.state_store();
+        let entry = store
+            .find_journal(self.scope, "tarball", parsed_id)?
+            .ok_or_else(|| {
+                BackendError::NotFound(match parsed_id {
+                    Some(id) => format!("tarball rollback transaction `{id}`"),
+                    None => "no rollbackable tarball transaction recorded".to_owned(),
+                })
+            })?;
+        let dir = verified_backup_dir(&store, self.scope, "tarball", &entry)?;
+        let meta_raw = entry.metadata_json.as_deref().ok_or_else(|| {
+            BackendError::UnsupportedOp("tarball backup metadata missing".to_owned())
+        })?;
+        let meta: TarballBackupMeta = serde_json::from_str(meta_raw)
+            .map_err(|e| BackendError::Io(format!("invalid tarball backup metadata: {e}")))?;
+        for f in &meta.files {
+            safe_single_component(&f.blob, "tarball backup blob")?;
+            validate_relative_normal_path(Path::new(&f.rel_path))?;
+            validate_sha256_hex(&f.sha256)?;
+        }
+        Ok((store, entry, meta, dir))
+    }
+
+    fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
+        let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
+        let restore_prefix = Path::new(&meta.prefix);
+
+        let mut blob_paths = Vec::with_capacity(meta.files.len());
+        for f in &meta.files {
+            let blob = dir.join(&f.blob);
+            let b_meta = fs::symlink_metadata(&blob).map_err(|e| {
+                BackendError::Io(format!("missing backup blob {}: {e}", blob.display()))
+            })?;
+            if b_meta.file_type().is_symlink() || !b_meta.is_file() {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "refusing symlink or non-regular backup blob `{}`",
+                    blob.display()
+                )));
+            }
+            blob_paths.push(blob);
+        }
+        if !blob_paths.is_empty() {
+            let digests = self.compute_sha256_batch(&blob_paths)?;
+            for (file_meta, actual_sha) in meta.files.iter().zip(digests) {
+                if !actual_sha.eq_ignore_ascii_case(&file_meta.sha256) {
+                    return Err(BackendError::Io(format!(
+                        "backup SHA256 mismatch for {}: expected {}, got {}",
+                        file_meta.rel_path, file_meta.sha256, actual_sha
+                    )));
+                }
+            }
+        }
+
+        if let Some((cur_row, cur_files)) = store.find_tarball(self.scope, &meta.name)? {
+            remove_managed_files(Path::new(&cur_row.prefix), &cur_files)?;
+        }
+
+        let mut restored_entries = Vec::with_capacity(meta.files.len());
+        let mut copied_dests = Vec::with_capacity(meta.files.len());
+        for (file_meta, blob) in meta.files.iter().zip(blob_paths) {
+            let dest = restore_prefix.join(&file_meta.rel_path);
+            if let Err(err) = ensure_safe_destination_ancestors(restore_prefix, &dest) {
+                cleanup_copied(&copied_dests, restore_prefix);
+                return Err(err);
+            }
+            if let Err(err) = copy_regular_file_no_symlinks(&blob, &dest, Some(file_meta.mode)) {
+                cleanup_copied(&copied_dests, restore_prefix);
+                return Err(err);
+            }
+            copied_dests.push(dest.clone());
+            restored_entries.push(InstalledFileEntry {
+                path: dest.to_string_lossy().into_owned(),
+                sha256: file_meta.sha256.clone(),
+            });
+        }
+
+        let pkg_row = InstalledTarball {
+            scope: self.scope,
+            source: "tarball".to_owned(),
+            name: meta.name.clone(),
+            version: meta.version.clone(),
+            prefix: meta.prefix.clone(),
+            sha256: meta.sha256.clone(),
+            uri: meta.uri.clone(),
+            installed_at: meta.installed_at,
+        };
+        if let Err(err) = store.record_tarball(&pkg_row, &restored_entries) {
+            cleanup_copied(&copied_dests, restore_prefix);
+            return Err(err);
+        }
+        store.mark_journal_rolled_back(self.scope, entry.id)?;
+
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!(
+                "Rolled back tarball {} to version {} ({})",
+                meta.name,
+                meta.version,
+                self.scope.as_str()
+            ),
+            changes: vec![PlannedChange {
+                action: "rollback".to_owned(),
+                name: meta.name,
+                version: Some(meta.version),
+                source: "tarball".to_owned(),
+            }],
+        })
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TarballBackupMeta {
+    name: String,
+    version: String,
+    prefix: String,
+    sha256: Option<String>,
+    uri: Option<String>,
+    installed_at: u64,
+    files: Vec<TarballBackupFile>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TarballBackupFile {
+    rel_path: String,
+    blob: String,
+    sha256: String,
+    mode: u32,
+}
+
+fn remove_managed_files(prefix: &Path, files: &[InstalledFileEntry]) -> Result<(), BackendError> {
+    let mut sorted_files = files.to_vec();
+    sorted_files.sort_by(|a, b| {
+        b.path
+            .len()
+            .cmp(&a.path.len())
+            .then_with(|| b.path.cmp(&a.path))
+    });
+    for entry in &sorted_files {
+        let p = Path::new(&entry.path);
+        if p.starts_with(prefix) && (p.is_file() || fs::symlink_metadata(p).is_ok()) {
+            ensure_safe_destination_ancestors(prefix, p)?;
+            fs::remove_file(p)
+                .map_err(|e| BackendError::Io(format!("failed removing {}: {e}", p.display())))?;
+            prune_empty_parents(p.parent(), prefix);
+        }
+    }
+    Ok(())
+}
+
+fn validate_relative_normal_path(rel: &Path) -> Result<(), BackendError> {
+    if rel.as_os_str().is_empty()
+        || !rel
+            .components()
+            .all(|comp| matches!(comp, Component::Normal(_)))
+    {
+        return Err(BackendError::UnsupportedOp(format!(
+            "invalid relative backup path `{}`",
+            rel.display()
+        )));
+    }
+    Ok(())
 }
 
 struct TempDirGuard {

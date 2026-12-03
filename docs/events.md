@@ -61,7 +61,7 @@ Emitted zero or more times by query and listing commands (`detect`, `search`, `l
 }
 ```
 
-Standard `kind` values: `"distro"`, `"package"`, `"package-info"`, `"source"` (each `source` entry carries optional `"source"` owning provider ID), `"history-entry"`.
+Standard `kind` values: `"distro"`, `"package"`, `"package-info"`, `"source"` (each `source` entry carries optional `"source"` owning provider ID), `"history-entry"` (carries optional additive `"source"` and `"rollback_id"` for explicit transaction rollback), and `"config-entry"`.
 
 ### `progress`
 Emitted during multi-step or long-running backend execution.

@@ -11,8 +11,9 @@ use rpmx_core::scheduler::{ResourceLock, SchedulerSnapshot};
 use crate::bridge::infer_locks_for_action;
 use crate::catalog::{AppStreamComponent, IconResolution, resolve_cached_or_policy};
 use crate::model::{
-    ActionAvailability, GuiModel, PackageSortOrder, action_availability_for_locks,
-    source_provider_id, source_supports_toggle,
+    ActionAvailability, GuiModel, PackageSortOrder, ViewTab, action_availability_for_locks,
+    source_badge_label, source_css_class, source_icon_name, source_provider_id,
+    source_supports_toggle,
 };
 
 /// UI callbacks emitted from content pages back into the main Relm4 controller.
@@ -22,7 +23,7 @@ pub trait PageCallbacks: Clone + 'static {
     fn on_open_local_file(&self);
     fn on_open_task_centre(&self);
     fn on_open_preferences(&self);
-    fn on_browse_tab(&self);
+    fn on_select_tab(&self, tab: ViewTab);
     fn on_refresh_installed(&self);
     fn on_refresh_history(&self);
     fn on_search(&self, query: String, provides: bool, source: Option<String>);
@@ -44,10 +45,11 @@ pub trait PageCallbacks: Clone + 'static {
     fn on_source_enable(&self, from: String, id: String);
     fn on_source_toggle(&self, from: String, id: String, remove: bool);
     fn on_move_priority(&self, index: usize, delta: isize);
+    fn on_rollback(&self, source: String, tx_id: String);
     fn on_export_diagnostics(&self);
 }
 
-/// Rebuilds the Dashboard view with system status, mirror governance, and wrapping quick actions.
+/// Rebuilds the Dashboard view with system hero banner, clickable 4-metric strip, and active sources.
 pub fn populate_dashboard<C: PageCallbacks>(
     container: &gtk::Box,
     model: &GuiModel,
@@ -56,49 +58,130 @@ pub fn populate_dashboard<C: PageCallbacks>(
 ) {
     clear_children(container);
 
-    let sys_group = adw::PreferencesGroup::builder()
-        .title("System Overview")
-        .description("Detected host OS, immutability, and mirror control")
-        .build();
-    if let Some(info) = model.distro() {
-        let sub = format!(
-            "Backend: {} • Upgrade: {} • Immutable: {}",
-            info.package_manager.as_str(),
-            info.upgrade_mode.as_str(),
-            if info.is_immutable { "Yes" } else { "No" }
-        );
-        sys_group.add(&plain_row(&info.pretty_name, Some(&sub)));
-    } else {
-        sys_group.add(&plain_row(
-            "Detecting Host System…",
-            Some("Checking OS and available package backends"),
-        ));
-    }
-    sys_group.add(&plain_row(
-        "Mirror Policy",
-        Some("System-controlled (dnf and zypper mirror rankings preserved)"),
-    ));
-    let upd_sub = format!("{} package update(s) ready", model.updates_items().len());
-    sys_group.add(&plain_row("Updates Available", Some(&upd_sub)));
-    container.append(&sys_group);
+    container.append(&build_dashboard_hero(model, snap, cb));
+    container.append(&build_dashboard_stat_strip(model, cb));
+    container.append(&build_dashboard_sources_and_actions(model, cb));
+}
 
-    let act_group = adw::PreferencesGroup::builder()
-        .title("Quick Actions")
+fn build_dashboard_hero<C: PageCallbacks>(
+    model: &GuiModel,
+    snap: &SchedulerSnapshot,
+    cb: &C,
+) -> gtk::Box {
+    let hero = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(14)
+        .css_classes(["rpmx-hero-card"])
         .build();
-    let flow = gtk::FlowBox::builder()
+
+    let top = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(14)
+        .build();
+    let emblem = gtk::Box::builder()
+        .css_classes(["rpmx-hero-emblem"])
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Start)
+        .build();
+    emblem.append(
+        &gtk::Image::builder()
+            .icon_name("computer-symbolic")
+            .pixel_size(28)
+            .build(),
+    );
+
+    let info_col = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .hexpand(true)
+        .build();
+    let (title_str, subtitle_str, immutable_text, immutable_cls) = match model.distro() {
+        Some(info) => (
+            info.pretty_name.as_str(),
+            format!(
+                "Backend: {} • Upgrade mode: {} • {}",
+                info.package_manager.as_str(),
+                info.upgrade_mode.as_str(),
+                if info.supports_rollback {
+                    "Rollback supported"
+                } else {
+                    "Standard rollback"
+                }
+            ),
+            if info.is_immutable {
+                "Immutable Root"
+            } else {
+                "Mutable Root"
+            },
+            if info.is_immutable {
+                "rpmx-status-ok"
+            } else {
+                "rpmx-status-muted"
+            },
+        ),
+        None => (
+            "Detecting Host System…",
+            "Checking OS and available package backends".to_owned(),
+            "Probing Host",
+            "rpmx-status-muted",
+        ),
+    };
+    let title_lbl = gtk::Label::builder()
+        .label(title_str)
+        .css_classes(["rpmx-hero-title"])
+        .xalign(0.0)
+        .wrap(true)
+        .use_markup(false)
+        .build();
+    let sub_lbl = gtk::Label::builder()
+        .label(&subtitle_str)
+        .css_classes(["dim-label"])
+        .xalign(0.0)
+        .wrap(true)
+        .use_markup(false)
+        .build();
+
+    let badges = build_hero_status_badges(model, immutable_text, immutable_cls);
+    info_col.append(&title_lbl);
+    info_col.append(&sub_lbl);
+    info_col.append(&badges);
+    top.append(&emblem);
+    top.append(&info_col);
+    hero.append(&top);
+    hero.append(&build_hero_cta_bar(snap, cb));
+    hero
+}
+
+fn build_hero_status_badges(
+    model: &GuiModel,
+    immutable_text: &str,
+    immutable_cls: &str,
+) -> adw::WrapBox {
+    let badges = adw::WrapBox::builder()
+        .child_spacing(6)
+        .line_spacing(6)
+        .build();
+    badges.append(&pill_tag(immutable_text, immutable_cls));
+    badges.append(&pill_tag("System Mirrors", "rpmx-status-ok"));
+    let upd_count = model.updates_items().len();
+    let (upd_badge_txt, upd_badge_cls) = if upd_count == 0 {
+        ("Up to Date".to_owned(), "rpmx-status-ok")
+    } else {
+        (format!("{upd_count} Update(s) Ready"), "rpmx-status-warn")
+    };
+    badges.append(&pill_tag(&upd_badge_txt, upd_badge_cls));
+    badges
+}
+
+fn build_hero_cta_bar<C: PageCallbacks>(snap: &SchedulerSnapshot, cb: &C) -> gtk::FlowBox {
+    let cta_flow = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .row_spacing(8)
         .column_spacing(8)
         .min_children_per_line(1)
-        .max_children_per_line(4)
+        .max_children_per_line(3)
         .homogeneous(false)
         .build();
-
-    let refresh_btn = styled_button("Check Updates");
-    {
-        let c = cb.clone();
-        refresh_btn.connect_clicked(move |_| c.on_check_updates());
-    }
 
     let upg_btn = styled_button("System Upgrade");
     upg_btn.add_css_class("suggested-action");
@@ -110,25 +193,149 @@ pub fn populate_dashboard<C: PageCallbacks>(
         let c = cb.clone();
         upg_btn.connect_clicked(move |_| c.on_upgrade());
     }
+    let refresh_btn = styled_button("Check Updates");
+    {
+        let c = cb.clone();
+        refresh_btn.connect_clicked(move |_| c.on_check_updates());
+    }
+    let browse_btn = styled_button("Browse Software");
+    {
+        let c = cb.clone();
+        browse_btn.connect_clicked(move |_| c.on_select_tab(ViewTab::Browse));
+    }
+
+    cta_flow.insert(&upg_btn, -1);
+    cta_flow.insert(&refresh_btn, -1);
+    cta_flow.insert(&browse_btn, -1);
+    cta_flow
+}
+
+fn build_dashboard_stat_strip<C: PageCallbacks>(model: &GuiModel, cb: &C) -> gtk::FlowBox {
+    let strip = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .row_spacing(4)
+        .column_spacing(4)
+        .min_children_per_line(2)
+        .max_children_per_line(4)
+        .homogeneous(true)
+        .css_classes(["rpmx-stat-strip"])
+        .build();
+
+    let installed_n = model.installed_items().len();
+    let updates_n = model.updates_items().len();
+    let enabled_n = model.sources_items().iter().filter(|s| s.enabled).count();
+    let rollback_n = model
+        .history_items()
+        .iter()
+        .filter(|h| h.rollback_id.is_some())
+        .count();
+
+    let cells = [
+        (installed_n, "Installed", false, ViewTab::Installed),
+        (updates_n, "Updates", updates_n > 0, ViewTab::Updates),
+        (enabled_n, "Sources", false, ViewTab::Sources),
+        (rollback_n, "Rollbacks", false, ViewTab::Activity),
+    ];
+    for (count, label, emphasize, tab) in cells {
+        let val_classes: Vec<&str> = if emphasize {
+            vec!["rpmx-stat-value", "rpmx-stat-value-accent", "numeric"]
+        } else {
+            vec!["rpmx-stat-value", "numeric"]
+        };
+        let vbox = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .halign(gtk::Align::Center)
+            .build();
+        vbox.append(
+            &gtk::Label::builder()
+                .label(count.to_string())
+                .css_classes(val_classes)
+                .build(),
+        );
+        vbox.append(
+            &gtk::Label::builder()
+                .label(label)
+                .css_classes(["rpmx-stat-label"])
+                .build(),
+        );
+        let btn = gtk::Button::builder()
+            .css_classes(["rpmx-stat-cell"])
+            .child(&vbox)
+            .build();
+        btn.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Open {label} ({count})"
+        ))]);
+        let c = cb.clone();
+        btn.connect_clicked(move |_| c.on_select_tab(tab));
+        strip.insert(&btn, -1);
+    }
+    strip
+}
+
+fn build_dashboard_sources_and_actions<C: PageCallbacks>(
+    model: &GuiModel,
+    cb: &C,
+) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder()
+        .title("Active Sources and Tools")
+        .description("System mirror rankings remain untouched; priority order drives resolution")
+        .build();
+
+    let manage_btn = styled_button("Manage Sources");
+    manage_btn.set_valign(gtk::Align::Center);
+    {
+        let c = cb.clone();
+        manage_btn.connect_clicked(move |_| c.on_select_tab(ViewTab::Sources));
+    }
+    let mirror_row = plain_row(
+        "Mirror Policy & Resolution Order",
+        Some("System-controlled (dnf and zypper mirror rankings preserved)"),
+    );
+    mirror_row.add_suffix(&manage_btn);
+    group.add(&mirror_row);
+
+    let src_flow = adw::WrapBox::builder()
+        .child_spacing(6)
+        .line_spacing(6)
+        .margin_top(8)
+        .build();
+    for src in model.config().ordered_enabled_sources() {
+        src_flow.append(&source_pill(src));
+    }
+    group.add(&src_flow);
+
+    let tool_flow = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .row_spacing(8)
+        .column_spacing(8)
+        .min_children_per_line(1)
+        .max_children_per_line(3)
+        .margin_top(6)
+        .homogeneous(false)
+        .build();
 
     let open_btn = styled_button("Install Local File…");
     {
         let c = cb.clone();
         open_btn.connect_clicked(move |_| c.on_open_local_file());
     }
-
     let tasks_btn = styled_button("Task Centre");
     {
         let c = cb.clone();
         tasks_btn.connect_clicked(move |_| c.on_open_task_centre());
     }
+    let prefs_btn = styled_button("Preferences");
+    {
+        let c = cb.clone();
+        prefs_btn.connect_clicked(move |_| c.on_open_preferences());
+    }
 
-    flow.insert(&refresh_btn, -1);
-    flow.insert(&upg_btn, -1);
-    flow.insert(&open_btn, -1);
-    flow.insert(&tasks_btn, -1);
-    act_group.add(&flow);
-    container.append(&act_group);
+    tool_flow.insert(&open_btn, -1);
+    tool_flow.insert(&tasks_btn, -1);
+    tool_flow.insert(&prefs_btn, -1);
+    group.add(&tool_flow);
+    group
 }
 
 /// Rebuilds the paginated Browse & Search list (`--provides`, `AppStream` icons, Day-1 suggestions, lock checks).
@@ -167,12 +374,7 @@ pub fn populate_browse<C: PageCallbacks>(
             &pkg.name,
         );
         let suffix: gtk::Widget = if pkg.installed {
-            gtk::Label::builder()
-                .label("Installed")
-                .css_classes(["rpmx-installed-badge"])
-                .valign(gtk::Align::Center)
-                .build()
-                .upcast()
+            pill_tag("Installed", "rpmx-status-ok").upcast()
         } else {
             let btn = styled_button("Install");
             btn.add_css_class("suggested-action");
@@ -250,7 +452,7 @@ pub fn populate_installed<C: PageCallbacks>(
         }
         {
             let c = cb.clone();
-            browse_btn.connect_clicked(move |_| c.on_browse_tab());
+            browse_btn.connect_clicked(move |_| c.on_select_tab(ViewTab::Browse));
         }
         actions.append(&refresh_btn);
         actions.append(&browse_btn);
@@ -401,11 +603,46 @@ fn build_browse_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::S
             .selection_mode(gtk::SelectionMode::None)
             .row_spacing(8)
             .column_spacing(8)
+            .min_children_per_line(1)
             .max_children_per_line(4)
             .halign(gtk::Align::Center)
             .build();
         for (cat, count) in chips.into_iter().take(8) {
-            let chip = styled_button(&cat);
+            let card_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(4)
+                .build();
+            let top = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(8)
+                .build();
+            top.append(
+                &gtk::Image::builder()
+                    .icon_name(browse_category_icon(&cat))
+                    .pixel_size(18)
+                    .valign(gtk::Align::Center)
+                    .build(),
+            );
+            top.append(
+                &gtk::Label::builder()
+                    .label(&cat)
+                    .css_classes(["heading"])
+                    .xalign(0.0)
+                    .build(),
+            );
+            let sub = gtk::Label::builder()
+                .label(format!("{count} package(s)"))
+                .css_classes(["dim-label", "caption"])
+                .xalign(0.0)
+                .build();
+            card_box.append(&top);
+            card_box.append(&sub);
+
+            let chip = gtk::Button::builder()
+                .css_classes(["rpmx-btn", "rpmx-category-card"])
+                .child(&card_box)
+                .build();
+            chip.update_property(&[gtk::accessible::Property::Label(&cat)]);
             chip.set_tooltip_text(Some(&format!(
                 "Browse {count} local AppStream package(s) in {cat}"
             )));
@@ -577,12 +814,14 @@ fn build_priority_group<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::Pref
     let prio_len = model.config().priority.len();
     for (idx, src_id) in model.config().priority.iter().enumerate() {
         let rank_sub = format!("Priority position {}", idx + 1);
-        let row = plain_row(src_id, Some(&rank_sub));
+        let row = plain_row(source_badge_label(src_id), Some(&rank_sub));
+        row.add_prefix(&pill_tag(&format!("{}", idx + 1), "rpmx-rank-pill"));
         let ctrl_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(4)
+            .spacing(6)
             .valign(gtk::Align::Center)
             .build();
+        ctrl_box.append(&source_pill(src_id));
         let up_btn = gtk::Button::from_icon_name("go-up-symbolic");
         up_btn.add_css_class("rpmx-btn");
         up_btn.set_valign(gtk::Align::Center);
@@ -697,12 +936,20 @@ fn build_configured_sources_group<C: PageCallbacks>(
         .build();
     for src in model.sources_items() {
         let provider = source_provider_id(src);
-        let state_word = if src.enabled { "Enabled" } else { "Disabled" };
-        let sub = format!(
-            "{provider} • {state_word} • {}",
-            src.uri.as_deref().unwrap_or(&src.id)
-        );
-        let row = plain_row(&src.name, Some(&sub));
+        let sub = src.uri.as_deref().unwrap_or(&src.id);
+        let row = plain_row(&src.name, Some(sub));
+        let icon = gtk::Image::builder()
+            .icon_name(source_icon_name(provider))
+            .pixel_size(20)
+            .build();
+        row.add_prefix(&icon_frame(&icon));
+        row.add_suffix(&source_pill(provider));
+        let status_pill = if src.enabled {
+            pill_tag("Enabled", "rpmx-status-ok")
+        } else {
+            pill_tag("Disabled", "rpmx-status-muted")
+        };
+        row.add_suffix(&status_pill);
         if source_supports_toggle(src) {
             let act_box = gtk::Box::builder()
                 .orientation(gtk::Orientation::Horizontal)
@@ -785,6 +1032,7 @@ pub fn populate_activity<C: PageCallbacks>(container: &gtk::Box, model: &GuiMode
         .editable(false)
         .monospace(true)
         .wrap_mode(gtk::WrapMode::WordChar)
+        .css_classes(["rpmx-terminal-text"])
         .build();
     tv.update_property(&[gtk::accessible::Property::Label("Recent activity log")]);
     let combined: String = model
@@ -798,7 +1046,12 @@ pub fn populate_activity<C: PageCallbacks>(container: &gtk::Box, model: &GuiMode
         .min_content_height(200)
         .child(&tv)
         .build();
-    logs_group.add(&sw);
+    let term_card = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .css_classes(["rpmx-terminal-card"])
+        .build();
+    term_card.append(&sw);
+    logs_group.add(&term_card);
     container.append(&logs_group);
 
     if model.is_history_loading() && model.history_items().is_empty() {
@@ -826,7 +1079,31 @@ pub fn populate_activity<C: PageCallbacks>(container: &gtk::Box, model: &GuiMode
                     .as_deref()
                     .map_or_else(String::new, |s| format!(" • {s}"))
             );
-            hist_group.add(&plain_row(&h.command, Some(&sub)));
+            let row = plain_row(&h.command, Some(&sub));
+            let hist_icon = gtk::Image::builder()
+                .icon_name(if h.rollback_id.is_some() {
+                    "view-refresh-symbolic"
+                } else {
+                    "document-open-recent-symbolic"
+                })
+                .pixel_size(18)
+                .build();
+            row.add_prefix(&icon_frame(&hist_icon));
+            if let Some(ref src) = h.source {
+                row.add_suffix(&source_pill(src));
+            }
+            if let Some(rb_id) = h.rollback_id.as_deref() {
+                row.add_suffix(&pill_tag("Rollback ready", "rpmx-status-ok"));
+                let btn = styled_button("Roll Back");
+                btn.set_valign(gtk::Align::Center);
+                btn.set_tooltip_text(Some("Roll back this transaction"));
+                let c = cb.clone();
+                let source = h.source.as_deref().unwrap_or("native").to_owned();
+                let id_owned = rb_id.to_owned();
+                btn.connect_clicked(move |_| c.on_rollback(source.clone(), id_owned.clone()));
+                row.add_suffix(&btn);
+            }
+            hist_group.add(&row);
         }
     }
     container.append(&hist_group);
@@ -858,8 +1135,7 @@ fn build_package_expander_row(
         .or_else(|| comp.and_then(|c| c.summary.as_deref()))
         .unwrap_or("No summary available");
     let subtitle = format!(
-        "{} • {} • {}",
-        pkg.source,
+        "{} • {}",
         pkg.version.as_deref().unwrap_or("latest"),
         desc_text
     );
@@ -869,7 +1145,9 @@ fn build_package_expander_row(
         .build();
     row.set_title(display_name);
     row.set_subtitle(&subtitle);
-    row.add_prefix(&package_icon_widget(comp, icon_dirs, model));
+    let icon = package_icon_widget(comp, &pkg.source, icon_dirs, model);
+    row.add_prefix(&icon_frame(&icon));
+    row.add_suffix(&source_pill(&pkg.source));
     row.add_suffix(suffix);
 
     row.add_row(&plain_row(
@@ -899,19 +1177,21 @@ fn build_package_expander_row(
 
 fn package_icon_widget(
     comp: Option<&crate::catalog::AppStreamComponent>,
+    source: &str,
     icon_dirs: &[PathBuf],
     model: &GuiModel,
 ) -> gtk::Image {
+    let fallback = source_icon_name(source);
     let resolved = comp.map_or_else(
-        || IconResolution::FallbackIcon("package-x-generic".to_owned()),
+        || IconResolution::FallbackIcon(fallback.to_owned()),
         |c| resolve_cached_or_policy(c, icon_dirs, model.config()),
     );
     let img = match resolved {
         IconResolution::CachedFile(path) => gtk::Image::from_file(path),
-        IconResolution::ThemeIcon(name) | IconResolution::FallbackIcon(name) => {
-            gtk::Image::from_icon_name(&name)
+        IconResolution::ThemeIcon(name) => gtk::Image::from_icon_name(&name),
+        IconResolution::FallbackIcon(_) | IconResolution::RemoteDownload(_) => {
+            gtk::Image::from_icon_name(fallback)
         }
-        IconResolution::RemoteDownload(_) => gtk::Image::from_icon_name("package-x-generic"),
     };
     img.set_pixel_size(32);
     img.set_valign(gtk::Align::Center);
@@ -953,6 +1233,42 @@ fn styled_button(label: &str) -> gtk::Button {
     let btn = gtk::Button::with_label(label);
     btn.add_css_class("rpmx-btn");
     btn
+}
+
+fn pill_tag(text: &str, css_class: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .css_classes(["rpmx-pill-tag", css_class])
+        .valign(gtk::Align::Center)
+        .use_markup(false)
+        .build()
+}
+
+fn source_pill(source: &str) -> gtk::Label {
+    pill_tag(source_badge_label(source), source_css_class(source))
+}
+
+fn icon_frame(img: &gtk::Image) -> gtk::Box {
+    let frame = gtk::Box::builder()
+        .css_classes(["rpmx-icon-frame"])
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    frame.append(img);
+    frame
+}
+
+fn browse_category_icon(category: &str) -> &'static str {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "development" => "utilities-terminal-symbolic",
+        "utility" | "utilities" => "applications-utilities-symbolic",
+        "internet" | "network" => "network-workgroup-symbolic",
+        "graphics" => "applications-graphics-symbolic",
+        "audiovideo" | "audio" | "video" | "multimedia" => "applications-multimedia-symbolic",
+        "game" | "games" => "applications-games-symbolic",
+        "system" => "applications-system-symbolic",
+        _ => "application-x-executable-symbolic",
+    }
 }
 
 fn plain_row(title: &str, subtitle: Option<&str>) -> adw::ActionRow {

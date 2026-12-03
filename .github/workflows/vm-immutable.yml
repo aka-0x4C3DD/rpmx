@@ -22,8 +22,6 @@ on:
       - "scripts/offline-container-smoke.sh"
       - "scripts/vm-immutable-integration.sh"
       - ".github/workflows/vm-immutable.yml"
-  schedule:
-    - cron: "30 3 * * *"
   workflow_dispatch:
 
 permissions:

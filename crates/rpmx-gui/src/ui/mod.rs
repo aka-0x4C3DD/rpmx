@@ -2,6 +2,7 @@
 
 pub mod dialogs;
 pub mod pages;
+pub mod themes;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use relm4::gtk::{gdk, gio, glib};
 use relm4::{Component, ComponentParts, ComponentSender, RelmApp, Sender, gtk};
 use rpmx_core::APP_ID;
 use rpmx_core::adapter::MutatingOp;
-use rpmx_core::config::{RpmxConfig, UiColorScheme, UiDensity};
+use rpmx_core::config::RpmxConfig;
 use rpmx_core::events::unix_now_secs;
 use rpmx_core::scheduler::{
     ExecutionScheduler, ResourceLock, SchedulerConfig, SchedulerEvent, SubprocessExecutor, TaskId,
@@ -34,42 +35,25 @@ use crate::model::{
     should_refresh_updates_cache,
 };
 
-const APP_CSS: &str = "
-.rpmx-btn {
-  border-radius: 8px;
-}
-button.rpmx-btn:disabled {
-  background-color: alpha(@window_fg_color, 0.06);
-  color: alpha(@window_fg_color, 0.72);
-}
-.rpmx-installed-badge {
-  border-radius: 8px;
-  padding: 4px 10px;
-  border: 1px solid @borders;
-  color: alpha(@window_fg_color, 0.78);
-  background-color: alpha(@window_fg_color, 0.06);
-  font-size: 0.9em;
-}
-.rpmx-pill {
-  border-radius: 8px;
-  background-color: @card_bg_color;
-  border: 1px solid @borders;
-  padding: 8px 12px;
-}
-.rpmx-compact row {
-  min-height: 40px;
-  padding-top: 2px;
-  padding-bottom: 2px;
-}
-";
-
-const TABS: [(&str, ViewTab); 6] = [
-    ("Dashboard", ViewTab::Dashboard),
-    ("Browse", ViewTab::Browse),
-    ("Installed", ViewTab::Installed),
-    ("Updates", ViewTab::Updates),
-    ("Sources", ViewTab::Sources),
-    ("Activity", ViewTab::Activity),
+const TABS: [(&str, &str, ViewTab); 6] = [
+    ("Dashboard", "user-home-symbolic", ViewTab::Dashboard),
+    ("Browse", "system-search-symbolic", ViewTab::Browse),
+    (
+        "Installed",
+        "application-x-executable-symbolic",
+        ViewTab::Installed,
+    ),
+    (
+        "Updates",
+        "software-update-available-symbolic",
+        ViewTab::Updates,
+    ),
+    ("Sources", "network-server-symbolic", ViewTab::Sources),
+    (
+        "Activity",
+        "document-open-recent-symbolic",
+        ViewTab::Activity,
+    ),
 ];
 
 /// Initialization payload for [`AppModel`].
@@ -153,7 +137,12 @@ pub enum AppMsg {
         index: usize,
         delta: isize,
     },
+    Rollback {
+        source: String,
+        tx_id: String,
+    },
     ApplySavedConfig(Box<RpmxConfig>),
+    ThemeAppearanceChanged,
     RefreshAfterConfirm,
     FocusSearch,
     QuitApp,
@@ -172,6 +161,7 @@ pub struct AppModel {
     model: GuiModel,
     scheduler: Arc<ExecutionScheduler>,
     icon_cache_dirs: Vec<PathBuf>,
+    theme_css: themes::ThemeCssController,
     content_dirty: bool,
     toast_queue: Vec<String>,
     sender: ComponentSender<Self>,
@@ -183,6 +173,8 @@ pub struct AppWidgets {
     pub split_view: adw::NavigationSplitView,
     pub content_page: adw::NavigationPage,
     pub nav_list: gtk::ListBox,
+    pub nav_updates_badge: gtk::Label,
+    pub nav_activity_badge: gtk::Label,
     pub search_bar: gtk::SearchBar,
     pub search_entry: gtk::SearchEntry,
     pub provides_toggle: gtk::ToggleButton,
@@ -233,8 +225,8 @@ impl pages::PageCallbacks for UiCallbacks {
         let _ = self.0.send(AppMsg::OpenPreferences);
     }
 
-    fn on_browse_tab(&self) {
-        let _ = self.0.send(AppMsg::SelectTab(ViewTab::Browse));
+    fn on_select_tab(&self, tab: ViewTab) {
+        let _ = self.0.send(AppMsg::SelectTab(tab));
     }
 
     fn on_refresh_installed(&self) {
@@ -325,6 +317,10 @@ impl pages::PageCallbacks for UiCallbacks {
         let _ = self.0.send(AppMsg::MoveSourcePriority { index, delta });
     }
 
+    fn on_rollback(&self, source: String, tx_id: String) {
+        let _ = self.0.send(AppMsg::Rollback { source, tx_id });
+    }
+
     fn on_export_diagnostics(&self) {
         let _ = self.0.send(AppMsg::OpenFeedback);
     }
@@ -352,7 +348,6 @@ pub fn launch_gtk_with(opts: GuiLaunchOptions) -> i32 {
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
-    relm4::set_global_css(APP_CSS);
 
     let relm_app = RelmApp::from_app(adw_app).with_args(Vec::new());
     relm_app.run::<AppModel>(AppInit {
@@ -387,7 +382,12 @@ impl Component for AppModel {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        relm4::set_global_css(APP_CSS);
+        let theme_css =
+            themes::ThemeCssController::install(&gtk::prelude::WidgetExt::display(&root));
+        let dark_tx = sender.input_sender().clone();
+        adw::StyleManager::default().connect_dark_notify(move |_| {
+            let _ = dark_tx.send(AppMsg::ThemeAppearanceChanged);
+        });
 
         let model = init.model.unwrap_or_else(|| {
             GuiModel::new_with_startup(
@@ -428,6 +428,7 @@ impl Component for AppModel {
             model,
             scheduler,
             icon_cache_dirs,
+            theme_css,
             content_dirty: true,
             toast_queue: Vec::new(),
             sender: sender.clone(),
@@ -458,7 +459,8 @@ impl Component for AppModel {
             }
         }
 
-        apply_visual_preferences(&root, app.model.config());
+        app.theme_css
+            .apply(&root, app.model.config(), app.model.distro(), true);
 
         if init.headless_smoke {
             let win_close = root.clone();
@@ -506,6 +508,12 @@ impl Component for AppModel {
             &widgets.pill_progress,
             &snap,
         );
+        sync_nav_badges(
+            &widgets.nav_updates_badge,
+            &widgets.nav_activity_badge,
+            &self.model,
+            &snap,
+        );
         let is_browse = self.model.tab() == ViewTab::Browse;
         let show_list_filter = matches!(self.model.tab(), ViewTab::Installed | ViewTab::Updates);
         widgets.split_view.set_show_content(true);
@@ -533,7 +541,7 @@ impl Component for AppModel {
         }
         sync_banner(&widgets.banner, self.model.banner());
 
-        if let Some(idx) = TABS.iter().position(|(_, t)| *t == self.model.tab())
+        if let Some(idx) = TABS.iter().position(|(_, _, t)| *t == self.model.tab())
             && let Some(row) = widgets
                 .nav_list
                 .row_at_index(i32::try_from(idx).unwrap_or(0))
@@ -604,6 +612,12 @@ impl Component for AppModel {
                 &widgets.pill_progress,
                 &snap,
             );
+            sync_nav_badges(
+                &widgets.nav_updates_badge,
+                &widgets.nav_activity_badge,
+                &self.model,
+                &snap,
+            );
             sync_banner(&widgets.banner, self.model.banner());
         }
     }
@@ -628,6 +642,12 @@ impl Component for AppModel {
                 &widgets.pill_progress,
                 &snap,
             );
+            sync_nav_badges(
+                &widgets.nav_updates_badge,
+                &widgets.nav_activity_badge,
+                &self.model,
+                &snap,
+            );
             sync_banner(&widgets.banner, self.model.banner());
         }
     }
@@ -639,6 +659,8 @@ fn widgets_clone_ref(w: &AppWidgets) -> AppWidgets {
         split_view: w.split_view.clone(),
         content_page: w.content_page.clone(),
         nav_list: w.nav_list.clone(),
+        nav_updates_badge: w.nav_updates_badge.clone(),
+        nav_activity_badge: w.nav_activity_badge.clone(),
         search_bar: w.search_bar.clone(),
         search_entry: w.search_entry.clone(),
         provides_toggle: w.provides_toggle.clone(),
@@ -792,14 +814,20 @@ impl AppModel {
         let mut mutation_toast: Option<String> = None;
         let mut finished_browse = false;
         let mut saw_structural_change = false;
+        let mut saw_distro = false;
 
         for ev in batch {
             match ev {
                 SchedulerEvent::StateChanged { .. }
                 | SchedulerEvent::TaskSubmitted { .. }
                 | SchedulerEvent::PlanReady { .. }
-                | SchedulerEvent::Error { .. }
-                | SchedulerEvent::Item { .. } => {
+                | SchedulerEvent::Error { .. } => {
+                    saw_structural_change = true;
+                }
+                SchedulerEvent::Item { kind, .. } => {
+                    if kind == "distro" {
+                        saw_distro = true;
+                    }
                     saw_structural_change = true;
                 }
                 SchedulerEvent::Finished {
@@ -827,6 +855,10 @@ impl AppModel {
         }
 
         self.model.ingest_events(batch);
+        if saw_distro {
+            self.theme_css
+                .apply(root, self.model.config(), self.model.distro(), false);
+        }
         if saw_structural_change {
             self.content_dirty = true;
         }
@@ -1241,10 +1273,16 @@ impl AppModel {
                     self.content_dirty = true;
                 }
             }
+            AppMsg::Rollback { source, tx_id } => self.handle_rollback(&source, &tx_id),
             AppMsg::ApplySavedConfig(cfg) => {
                 self.model.apply_config(*cfg);
-                apply_visual_preferences(root, self.model.config());
+                self.theme_css
+                    .apply(root, self.model.config(), self.model.distro(), true);
                 self.content_dirty = true;
+            }
+            AppMsg::ThemeAppearanceChanged => {
+                self.theme_css
+                    .apply(root, self.model.config(), self.model.distro(), false);
             }
             AppMsg::RefreshAfterConfirm => self.content_dirty = true,
             AppMsg::FocusSearch => {
@@ -1321,6 +1359,40 @@ impl AppModel {
         );
     }
 
+    fn handle_rollback(&mut self, source: &str, tx_id: &str) {
+        let provider_from = match source {
+            "dnf" | "dnf5" | "zypper" | "rpm-ostree" | "transactional-update" => "native",
+            other => other,
+        };
+        let cfg = self.model.config();
+        let locks = infer_locks_for_action(
+            provider_from,
+            cfg.flatpak_scope_setting,
+            cfg.tarball_scope_setting,
+            tx_id,
+        );
+        let mut plan = vec!["rollback".into(), "--from".into(), provider_from.to_owned()];
+        match provider_from {
+            "flatpak" => plan.push(cfg.effective_flatpak_scope().flag().to_owned()),
+            "tarball" => plan.push(match cfg.tarball_scope_setting {
+                rpmx_core::config::ScopeSetting::System => "--system".into(),
+                rpmx_core::config::ScopeSetting::User | rpmx_core::config::ScopeSetting::Ask => {
+                    "--user".into()
+                }
+            }),
+            _ => {}
+        }
+        plan.push(tx_id.to_owned());
+        let mut apply = vec!["--yes".into()];
+        apply.extend(plan.iter().cloned());
+        self.dispatch_two_phase(
+            &format!("Rollback {provider_from} #{tx_id}"),
+            &plan,
+            &apply,
+            locks,
+        );
+    }
+
     fn handle_update_all(&mut self) {
         let updates = self.model.updates_items().to_vec();
         if updates.is_empty() {
@@ -1390,6 +1462,7 @@ impl AppModel {
 
 fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::HeaderBar {
     let header_bar = adw::HeaderBar::new();
+    header_bar.add_css_class("rpmx-content-header");
     let menu_model = gio::Menu::new();
     menu_model.append(Some("Task Centre"), Some("win.tasks"));
     menu_model.append(Some("Preferences"), Some("win.preferences"));
@@ -1490,32 +1563,91 @@ fn build_search_widgets() -> (
     )
 }
 
-fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox) {
+fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox, gtk::Label, gtk::Label) {
     let nav_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .build();
     nav_list.add_css_class("navigation-sidebar");
+    nav_list.add_css_class("rpmx-sidebar-list");
     nav_list.update_property(&[gtk::accessible::Property::Label("Primary sections")]);
-    for (title, _) in TABS {
-        nav_list.append(
-            &gtk::Label::builder()
-                .label(title)
-                .xalign(0.0)
-                .margin_top(8)
-                .margin_bottom(8)
-                .margin_start(12)
-                .margin_end(12)
-                .build(),
-        );
+
+    let nav_updates_badge = gtk::Label::builder()
+        .css_classes(["rpmx-nav-badge", "rpmx-nav-badge-accent", "numeric"])
+        .valign(gtk::Align::Center)
+        .visible(false)
+        .build();
+    let nav_activity_badge = gtk::Label::builder()
+        .css_classes(["rpmx-nav-badge", "rpmx-nav-badge-muted", "numeric"])
+        .valign(gtk::Align::Center)
+        .visible(false)
+        .build();
+
+    for (title, icon_name, tab) in TABS {
+        let row_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(10)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(8)
+            .margin_end(8)
+            .build();
+        let icon = gtk::Image::builder()
+            .icon_name(icon_name)
+            .pixel_size(16)
+            .valign(gtk::Align::Center)
+            .build();
+        let lbl = gtk::Label::builder()
+            .label(title)
+            .xalign(0.0)
+            .hexpand(true)
+            .build();
+        row_box.append(&icon);
+        row_box.append(&lbl);
+        if tab == ViewTab::Updates {
+            row_box.append(&nav_updates_badge);
+        } else if tab == ViewTab::Activity {
+            row_box.append(&nav_activity_badge);
+        }
+        nav_list.append(&row_box);
     }
+
+    let brand_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .valign(gtk::Align::Center)
+        .build();
+    let emblem = gtk::Box::builder()
+        .css_classes(["rpmx-brand-badge"])
+        .valign(gtk::Align::Center)
+        .build();
+    emblem.append(
+        &gtk::Image::builder()
+            .icon_name("package-x-generic-symbolic")
+            .pixel_size(14)
+            .build(),
+    );
+    let brand_lbl = gtk::Label::builder()
+        .label("rpmX")
+        .css_classes(["heading"])
+        .build();
+    brand_box.append(&emblem);
+    brand_box.append(&brand_lbl);
+    let side_hb = adw::HeaderBar::builder().title_widget(&brand_box).build();
+    side_hb.add_css_class("rpmx-sidebar-bar");
+
     let sidebar_toolbar = adw::ToolbarView::new();
-    sidebar_toolbar.add_top_bar(&adw::HeaderBar::new());
+    sidebar_toolbar.add_top_bar(&side_hb);
     sidebar_toolbar.set_content(Some(&nav_list));
     let sidebar_page = adw::NavigationPage::builder()
         .title("rpmX")
         .child(&sidebar_toolbar)
         .build();
-    (sidebar_page, nav_list)
+    (
+        sidebar_page,
+        nav_list,
+        nav_updates_badge,
+        nav_activity_badge,
+    )
 }
 
 fn build_list_filter_bar() -> (gtk::Box, gtk::SearchEntry, gtk::DropDown) {
@@ -1556,7 +1688,7 @@ fn build_shell_widgets(
     breakpoint.add_setter(&split_view, "collapsed", Some(&true.to_value()));
     root.add_breakpoint(breakpoint);
 
-    let (sidebar_page, nav_list) = build_sidebar_page();
+    let (sidebar_page, nav_list, nav_updates_badge, nav_activity_badge) = build_sidebar_page();
 
     let content_toolbar = adw::ToolbarView::new();
     let header_bar = build_header_bar(root, sender.input_sender());
@@ -1637,6 +1769,8 @@ fn build_shell_widgets(
         split_view,
         content_page,
         nav_list,
+        nav_updates_badge,
+        nav_activity_badge,
         search_bar,
         search_entry,
         provides_toggle,
@@ -1698,7 +1832,7 @@ fn wire_shell_events(
     nav_list.connect_row_selected(move |_, row| {
         if let Some(r) = row
             && let Ok(idx) = usize::try_from(r.index())
-            && let Some((_, tab)) = TABS.get(idx)
+            && let Some((_, _, tab)) = TABS.get(idx)
         {
             let _ = nav_tx.send(AppMsg::SelectTab(*tab));
         }
@@ -1807,16 +1941,22 @@ const fn tab_title(tab: ViewTab) -> &'static str {
     }
 }
 
-fn apply_visual_preferences(root: &adw::ApplicationWindow, cfg: &RpmxConfig) {
-    let mgr = adw::StyleManager::default();
-    mgr.set_color_scheme(match cfg.ui.color_scheme {
-        UiColorScheme::System => adw::ColorScheme::Default,
-        UiColorScheme::Light => adw::ColorScheme::ForceLight,
-        UiColorScheme::Dark => adw::ColorScheme::ForceDark,
-    });
-    match cfg.ui.density {
-        UiDensity::Comfortable => root.remove_css_class("rpmx-compact"),
-        UiDensity::Compact => root.add_css_class("rpmx-compact"),
+fn sync_nav_badges(
+    updates_badge: &gtk::Label,
+    activity_badge: &gtk::Label,
+    model: &GuiModel,
+    snap: &rpmx_core::scheduler::SchedulerSnapshot,
+) {
+    let upd_count = model.updates_items().len();
+    updates_badge.set_visible(upd_count > 0);
+    if upd_count > 0 {
+        updates_badge.set_text(&upd_count.to_string());
+    }
+
+    let active_tasks = snap.tasks.iter().filter(|t| !t.state.is_terminal()).count();
+    activity_badge.set_visible(active_tasks > 0);
+    if active_tasks > 0 {
+        activity_badge.set_text(&active_tasks.to_string());
     }
 }
 

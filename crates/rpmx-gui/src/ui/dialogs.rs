@@ -8,15 +8,17 @@ use std::sync::Arc;
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk;
-use relm4::gtk::{gio, glib};
+use relm4::gtk::{gdk, gio, glib};
 use rpmx_core::APP_ID;
 use rpmx_core::config::{
     DownloadAccelerator, RpmxConfig, ScopeSetting, StartupTab, UiColorScheme, UiDensity,
+    UiSurfaceStyle, UiTheme,
 };
 use rpmx_core::diagnostics::IssueTemplate;
 use rpmx_core::events::unix_now_secs;
 use rpmx_core::scheduler::{ExecutionScheduler, PlanDelta, ScopeChoice, TaskState};
 
+use super::themes::preview_accent_rgb;
 use crate::model::{
     ConfirmationDraft, FeedbackDraft, PreferencesPageId, clear_local_caches, format_bytes_human,
     format_task_state_label, ignore_update_package, measure_local_cache_bytes,
@@ -439,6 +441,10 @@ struct PrefControls {
     tb_scope: adw::ComboRow,
     startup_tab: adw::ComboRow,
     color_scheme: adw::ComboRow,
+    theme: adw::ComboRow,
+    surface: adw::ComboRow,
+    accent_row: adw::ActionRow,
+    accent_btn: gtk::ColorDialogButton,
     density: adw::ComboRow,
     browse_suggestions: adw::SwitchRow,
     ai_dir_row: adw::ActionRow,
@@ -455,8 +461,10 @@ struct PrefControls {
     accel: adw::ComboRow,
     icons: adw::SwitchRow,
     ttl: adw::SpinRow,
+    timeout_secs: adw::SpinRow,
     req_sha: adw::SwitchRow,
     trust_repos: adw::SwitchRow,
+    auto_snap: adw::SwitchRow,
     backup: adw::SwitchRow,
     max_bk: adw::SpinRow,
     log_ret: adw::SpinRow,
@@ -478,6 +486,9 @@ impl PrefControls {
             .set_selected(startup_to_index(cfg.ui.startup_tab));
         self.color_scheme
             .set_selected(scheme_to_index(cfg.ui.color_scheme));
+        self.theme.set_selected(theme_to_index(cfg.ui.theme));
+        self.surface.set_selected(surface_to_index(cfg.ui.surface));
+        sync_accent_controls(&self.accent_row, &self.accent_btn, cfg);
         self.density.set_selected(density_to_index(cfg.ui.density));
         self.browse_suggestions
             .set_active(cfg.ui.browse_suggestions);
@@ -500,9 +511,12 @@ impl PrefControls {
         });
         self.icons.set_active(cfg.downloads.icons);
         self.ttl.set_value(f64::from(cfg.cache_ttl_minutes));
+        self.timeout_secs
+            .set_value(f64::from(cfg.network.timeout_secs));
         self.req_sha.set_active(cfg.security.require_sha256);
         self.trust_repos
             .set_active(cfg.security.confirm_third_party_repos);
+        self.auto_snap.set_active(cfg.rollback.auto_snapshot);
         self.backup.set_active(cfg.rollback.backup_on_overwrite);
         self.max_bk.set_value(f64::from(cfg.rollback.max_backups));
         self.log_ret.set_value(f64::from(cfg.logs.retention));
@@ -553,6 +567,10 @@ where
         tb_scope: upd_parts.widgets.tb_scope,
         startup_tab: upd_parts.widgets.startup_tab,
         color_scheme: upd_parts.widgets.color_scheme,
+        theme: upd_parts.widgets.theme,
+        surface: upd_parts.widgets.surface,
+        accent_row: upd_parts.widgets.accent_row,
+        accent_btn: upd_parts.widgets.accent_btn,
         density: upd_parts.widgets.density,
         browse_suggestions: upd_parts.widgets.browse_suggestions,
         ai_dir_row: upd_parts.widgets.ai_dir_row,
@@ -569,8 +587,10 @@ where
         accel: adv_parts.widgets.accel,
         icons: adv_parts.widgets.icons,
         ttl: adv_parts.widgets.ttl,
+        timeout_secs: adv_parts.widgets.timeout_secs,
         req_sha: adv_parts.widgets.req_sha,
         trust_repos: adv_parts.widgets.trust_repos,
+        auto_snap: adv_parts.widgets.auto_snap,
         backup: adv_parts.widgets.backup,
         max_bk: adv_parts.widgets.max_bk,
         log_ret: adv_parts.widgets.log_ret,
@@ -578,6 +598,12 @@ where
     };
 
     wire_instant_apply(&controls, &state);
+    wire_accent_buttons(
+        &controls.accent_btn,
+        &upd_parts.widgets.accent_reset_btn,
+        &controls.accent_row,
+        &state,
+    );
     wire_appimage_folder_buttons(
         &dialog,
         &upd_parts.widgets.ai_choose_btn,
@@ -599,24 +625,13 @@ where
         &controls,
         &state,
     );
-    wire_section_reset(
-        &src_parts.reset_btn,
-        &state,
-        &controls,
-        PreferencesPageId::Sources,
-    );
-    wire_section_reset(
-        &upd_parts.reset_btn,
-        &state,
-        &controls,
-        PreferencesPageId::UpdatesAndBehavior,
-    );
-    wire_section_reset(
-        &adv_parts.reset_btn,
-        &state,
-        &controls,
-        PreferencesPageId::Advanced,
-    );
+    for (btn, page) in [
+        (&src_parts.reset_btn, PreferencesPageId::Sources),
+        (&upd_parts.reset_btn, PreferencesPageId::UpdatesAndBehavior),
+        (&adv_parts.reset_btn, PreferencesPageId::Advanced),
+    ] {
+        wire_section_reset(btn, &state, &controls, page);
+    }
     controls.sync_from_config(initial_config, &state);
 
     dialog.add(&src_parts.page);
@@ -763,6 +778,11 @@ struct UpdatesWidgets {
     tb_scope: adw::ComboRow,
     startup_tab: adw::ComboRow,
     color_scheme: adw::ComboRow,
+    theme: adw::ComboRow,
+    surface: adw::ComboRow,
+    accent_row: adw::ActionRow,
+    accent_btn: gtk::ColorDialogButton,
+    accent_reset_btn: gtk::Button,
     density: adw::ComboRow,
     browse_suggestions: adw::SwitchRow,
     ai_dir_row: adw::ActionRow,
@@ -792,13 +812,13 @@ fn build_updates_page(
     banner: &(adw::Banner, adw::PreferencesGroup),
 ) -> UpdatesPageParts {
     let page = adw::PreferencesPage::builder()
+        .name("updates")
         .title("Updates")
         .icon_name("software-update-available-symbolic")
         .build();
     page.add(&banner.1);
 
-    let (appear_group, startup_tab, color_scheme, density, browse_suggestions) =
-        build_appearance_group(cfg);
+    let appear = build_appearance_group(cfg);
     let (
         scope_group,
         fp_scope,
@@ -822,7 +842,7 @@ fn build_updates_page(
     let reset_group = adw::PreferencesGroup::new();
     reset_group.add(&reset_row);
 
-    page.add(&appear_group);
+    page.add(&appear.group);
     page.add(&scope_group);
     page.add(&upd_group);
     page.add(&ignored_group);
@@ -833,10 +853,15 @@ fn build_updates_page(
         widgets: UpdatesWidgets {
             fp_scope,
             tb_scope,
-            startup_tab,
-            color_scheme,
-            density,
-            browse_suggestions,
+            startup_tab: appear.startup_tab,
+            color_scheme: appear.color_scheme,
+            theme: appear.theme,
+            surface: appear.surface,
+            accent_row: appear.accent_row,
+            accent_btn: appear.accent_btn,
+            accent_reset_btn: appear.accent_reset_btn,
+            density: appear.density,
+            browse_suggestions: appear.browse_suggestions,
             ai_dir_row,
             ai_choose_btn,
             ai_reset_btn,
@@ -856,16 +881,21 @@ fn build_updates_page(
     }
 }
 
-fn build_appearance_group(
-    cfg: &RpmxConfig,
-) -> (
-    adw::PreferencesGroup,
-    adw::ComboRow,
-    adw::ComboRow,
-    adw::ComboRow,
-    adw::SwitchRow,
-) {
-    let appear_group = adw::PreferencesGroup::builder()
+struct AppearanceGroupParts {
+    group: adw::PreferencesGroup,
+    startup_tab: adw::ComboRow,
+    color_scheme: adw::ComboRow,
+    theme: adw::ComboRow,
+    surface: adw::ComboRow,
+    accent_row: adw::ActionRow,
+    accent_btn: gtk::ColorDialogButton,
+    accent_reset_btn: gtk::Button,
+    density: adw::ComboRow,
+    browse_suggestions: adw::SwitchRow,
+}
+
+fn build_appearance_group(cfg: &RpmxConfig) -> AppearanceGroupParts {
+    let group = adw::PreferencesGroup::builder()
         .title("Appearance and Startup")
         .build();
     let startup_tab = adw::ComboRow::builder()
@@ -883,6 +913,52 @@ fn build_appearance_group(
         .model(&gtk::StringList::new(&["System", "Light", "Dark"]))
         .selected(scheme_to_index(cfg.ui.color_scheme))
         .build();
+    let theme = adw::ComboRow::builder()
+        .title("Theme")
+        .subtitle("Built-in color palette preset (distro-adaptive by default)")
+        .model(&gtk::StringList::new(&[
+            "Distro Auto",
+            "System Adwaita",
+            "Cobalt Blue",
+            "openSUSE Sage",
+            "Nord Frost",
+            "Catppuccin Mauve",
+            "Sunset Amber",
+            "Graphite Mono",
+        ]))
+        .selected(theme_to_index(cfg.ui.theme))
+        .build();
+    let surface = adw::ComboRow::builder()
+        .title("Surface Style")
+        .subtitle("Subtle tonal washes or vivid tinted surfaces across sidebars and cards")
+        .model(&gtk::StringList::new(&["Subtle Tonal", "Vivid Tinted"]))
+        .selected(surface_to_index(cfg.ui.surface))
+        .build();
+
+    let color_dlg = gtk::ColorDialog::builder()
+        .title("Custom Accent Color")
+        .with_alpha(false)
+        .build();
+    let accent_btn = gtk::ColorDialogButton::new(Some(color_dlg));
+    accent_btn.set_valign(gtk::Align::Center);
+    accent_btn.update_property(&[gtk::accessible::Property::Label("Pick custom accent color")]);
+    let accent_reset_btn = gtk::Button::with_label("Default");
+    accent_reset_btn.add_css_class("rpmx-btn");
+    accent_reset_btn.set_valign(gtk::Align::Center);
+    let accent_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    accent_box.append(&accent_btn);
+    accent_box.append(&accent_reset_btn);
+    let accent_row = adw::ActionRow::builder()
+        .title("Custom Accent Color")
+        .use_markup(false)
+        .build();
+    accent_row.add_suffix(&accent_box);
+    sync_accent_controls(&accent_row, &accent_btn, cfg);
+
     let density = adw::ComboRow::builder()
         .title("Layout Density")
         .model(&gtk::StringList::new(&["Comfortable", "Compact"]))
@@ -893,17 +969,25 @@ fn build_appearance_group(
         .subtitle("Show local AppStream category chips on Browse before searching")
         .active(cfg.ui.browse_suggestions)
         .build();
-    appear_group.add(&startup_tab);
-    appear_group.add(&color_scheme);
-    appear_group.add(&density);
-    appear_group.add(&browse_suggestions);
-    (
-        appear_group,
+    group.add(&startup_tab);
+    group.add(&color_scheme);
+    group.add(&theme);
+    group.add(&surface);
+    group.add(&accent_row);
+    group.add(&density);
+    group.add(&browse_suggestions);
+    AppearanceGroupParts {
+        group,
         startup_tab,
         color_scheme,
+        theme,
+        surface,
+        accent_row,
+        accent_btn,
+        accent_reset_btn,
         density,
         browse_suggestions,
-    )
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -1225,8 +1309,21 @@ struct AdvWidgets {
     accel: adw::ComboRow,
     icons: adw::SwitchRow,
     ttl: adw::SpinRow,
+    timeout_secs: adw::SpinRow,
     req_sha: adw::SwitchRow,
     trust_repos: adw::SwitchRow,
+    auto_snap: adw::SwitchRow,
+    backup: adw::SwitchRow,
+    max_bk: adw::SpinRow,
+    log_ret: adw::SpinRow,
+    log_verb: adw::SwitchRow,
+}
+
+struct SecurityExpanderWidgets {
+    expander: adw::ExpanderRow,
+    req_sha: adw::SwitchRow,
+    trust_repos: adw::SwitchRow,
+    auto_snap: adw::SwitchRow,
     backup: adw::SwitchRow,
     max_bk: adw::SpinRow,
     log_ret: adw::SpinRow,
@@ -1279,8 +1376,11 @@ fn build_advanced_page(
     ttl.set_title("Metadata Cache TTL (minutes)");
     ttl.set_value(f64::from(cfg.cache_ttl_minutes));
 
-    let (exp, req_sha, trust_repos, backup, max_bk, log_ret, log_verb) =
-        build_security_expander(cfg);
+    let timeout_secs = adw::SpinRow::with_range(5.0, 3600.0, 5.0);
+    timeout_secs.set_title("Command Timeout (seconds)");
+    timeout_secs.set_value(f64::from(cfg.network.timeout_secs));
+
+    let sec = build_security_expander(cfg);
 
     let cache_row = adw::ActionRow::builder()
         .title("Local Metadata & Icon Cache")
@@ -1308,7 +1408,8 @@ fn build_advanced_page(
     group.add(&accel);
     group.add(&icons);
     group.add(&ttl);
-    group.add(&exp);
+    group.add(&timeout_secs);
+    group.add(&sec.expander);
     group.add(&cache_row);
     page.add(&group);
 
@@ -1323,12 +1424,14 @@ fn build_advanced_page(
             accel,
             icons,
             ttl,
-            req_sha,
-            trust_repos,
-            backup,
-            max_bk,
-            log_ret,
-            log_verb,
+            timeout_secs,
+            req_sha: sec.req_sha,
+            trust_repos: sec.trust_repos,
+            auto_snap: sec.auto_snap,
+            backup: sec.backup,
+            max_bk: sec.max_bk,
+            log_ret: sec.log_ret,
+            log_verb: sec.log_verb,
         },
         reset_btn,
         export_btn,
@@ -1369,17 +1472,7 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
     (profile_group, export_btn, import_btn, reset)
 }
 
-fn build_security_expander(
-    cfg: &RpmxConfig,
-) -> (
-    adw::ExpanderRow,
-    adw::SwitchRow,
-    adw::SwitchRow,
-    adw::SwitchRow,
-    adw::SpinRow,
-    adw::SpinRow,
-    adw::SwitchRow,
-) {
+fn build_security_expander(cfg: &RpmxConfig) -> SecurityExpanderWidgets {
     let exp = adw::ExpanderRow::builder()
         .title("Security, Rollback, and Diagnostics")
         .subtitle("Trust prompts, SHA256 policy, backup retention, and redacted logs")
@@ -1391,6 +1484,10 @@ fn build_security_expander(
     let trust_repos = adw::SwitchRow::builder()
         .title("Confirm Third-Party Repos (COPR / OBS)")
         .active(cfg.security.confirm_third_party_repos)
+        .build();
+    let auto_snap = adw::SwitchRow::builder()
+        .title("Automatic Snapshots")
+        .active(cfg.rollback.auto_snapshot)
         .build();
     let backup = adw::SwitchRow::builder()
         .title("Backup on Overwrite")
@@ -1408,11 +1505,21 @@ fn build_security_expander(
         .build();
     exp.add_row(&req_sha);
     exp.add_row(&trust_repos);
+    exp.add_row(&auto_snap);
     exp.add_row(&backup);
     exp.add_row(&max_bk);
     exp.add_row(&log_ret);
     exp.add_row(&log_verb);
-    (exp, req_sha, trust_repos, backup, max_bk, log_ret, log_verb)
+    SecurityExpanderWidgets {
+        expander: exp,
+        req_sha,
+        trust_repos,
+        auto_snap,
+        backup,
+        max_bk,
+        log_ret,
+        log_verb,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1531,6 +1638,28 @@ fn wire_instant_apply(c: &PrefControls, st: &Rc<RefCell<PrefState>>) {
     wire_combo(&c.color_scheme, st, |cfg, idx| {
         cfg.ui.color_scheme = index_to_scheme(idx);
     });
+    {
+        let st_t = Rc::clone(st);
+        let row_t = c.accent_row.clone();
+        let btn_t = c.accent_btn.clone();
+        c.theme.connect_selected_notify(move |cb| {
+            let idx = cb.selected();
+            let mut guard = st_t.borrow_mut();
+            if guard.syncing {
+                return;
+            }
+            guard.commit(|cfg| {
+                cfg.ui.theme = index_to_theme(idx);
+                true
+            });
+            guard.syncing = true;
+            sync_accent_controls(&row_t, &btn_t, &guard.cfg);
+            guard.syncing = false;
+        });
+    }
+    wire_combo(&c.surface, st, |cfg, idx| {
+        cfg.ui.surface = index_to_surface(idx);
+    });
     wire_combo(&c.density, st, |cfg, idx| {
         cfg.ui.density = index_to_density(idx);
     });
@@ -1552,6 +1681,9 @@ fn wire_instant_apply(c: &PrefControls, st: &Rc<RefCell<PrefState>>) {
         });
         wire_spin(&c.ttl, st, |cfg, v| {
             cfg.cache_ttl_minutes = v.max(0.0) as u32;
+        });
+        wire_spin(&c.timeout_secs, st, |cfg, v| {
+            cfg.network.timeout_secs = (v as u32).clamp(5, 3600);
         });
         wire_spin(&c.max_bk, st, |cfg, v| {
             cfg.rollback.max_backups = v.max(0.0) as u32;
@@ -1575,8 +1707,49 @@ fn wire_instant_apply(c: &PrefControls, st: &Rc<RefCell<PrefState>>) {
     wire_switch(&c.trust_repos, st, |cfg, v| {
         cfg.security.confirm_third_party_repos = v;
     });
+    wire_switch(&c.auto_snap, st, |cfg, v| cfg.rollback.auto_snapshot = v);
     wire_switch(&c.backup, st, |cfg, v| cfg.rollback.backup_on_overwrite = v);
     wire_switch(&c.log_verb, st, |cfg, v| cfg.logs.verbose = v);
+}
+
+fn wire_accent_buttons(
+    accent_btn: &gtk::ColorDialogButton,
+    reset_btn: &gtk::Button,
+    accent_row: &adw::ActionRow,
+    state: &Rc<RefCell<PrefState>>,
+) {
+    let st_pick = Rc::clone(state);
+    let row_pick = accent_row.clone();
+    accent_btn.connect_rgba_notify(move |btn| {
+        let mut guard = st_pick.borrow_mut();
+        if guard.syncing {
+            return;
+        }
+        let hex = rgba_to_hex(&btn.rgba());
+        guard.commit(|cfg| {
+            cfg.ui.accent_color = Some(hex.clone());
+            true
+        });
+        row_pick.set_subtitle(&format!("Custom override: {hex}"));
+    });
+
+    let st_rst = Rc::clone(state);
+    let btn_rst = accent_btn.clone();
+    let row_rst = accent_row.clone();
+    reset_btn.connect_clicked(move |_| {
+        let mut guard = st_rst.borrow_mut();
+        guard.commit(|cfg| {
+            if cfg.ui.accent_color.is_some() {
+                cfg.ui.accent_color = None;
+                true
+            } else {
+                false
+            }
+        });
+        guard.syncing = true;
+        sync_accent_controls(&row_rst, &btn_rst, &guard.cfg);
+        guard.syncing = false;
+    });
 }
 
 fn wire_appimage_folder_buttons(
@@ -2025,4 +2198,60 @@ const fn index_to_density(idx: u32) -> UiDensity {
         1 => UiDensity::Compact,
         _ => UiDensity::Comfortable,
     }
+}
+
+fn theme_to_index(t: UiTheme) -> u32 {
+    UiTheme::ALL
+        .iter()
+        .position(|x| *x == t)
+        .and_then(|i| u32::try_from(i).ok())
+        .unwrap_or(0)
+}
+
+fn index_to_theme(idx: u32) -> UiTheme {
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| UiTheme::ALL.get(i).copied())
+        .unwrap_or(UiTheme::Distro)
+}
+
+const fn surface_to_index(s: UiSurfaceStyle) -> u32 {
+    match s {
+        UiSurfaceStyle::Subtle => 0,
+        UiSurfaceStyle::Vivid => 1,
+    }
+}
+
+const fn index_to_surface(idx: u32) -> UiSurfaceStyle {
+    match idx {
+        1 => UiSurfaceStyle::Vivid,
+        _ => UiSurfaceStyle::Subtle,
+    }
+}
+
+fn sync_accent_controls(row: &adw::ActionRow, btn: &gtk::ColorDialogButton, cfg: &RpmxConfig) {
+    let dark = adw::StyleManager::default().is_dark();
+    let (r, g, b) = preview_accent_rgb(cfg.ui.theme, None, cfg.ui.accent_color.as_deref(), dark);
+    btn.set_rgba(&gdk::RGBA::new(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        1.0,
+    ));
+    if let Some(ref hex) = cfg.ui.accent_color {
+        row.set_subtitle(&format!("Custom override: {hex}"));
+    } else {
+        row.set_subtitle("Theme default (click swatch to override)");
+    }
+}
+
+fn rgba_to_hex(rgba: &gdk::RGBA) -> String {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let chan = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        chan(rgba.red()),
+        chan(rgba.green()),
+        chan(rgba.blue())
+    )
 }

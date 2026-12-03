@@ -439,3 +439,186 @@ fn tarball_rejects_hardlinks_special_files_and_symlink_parent_escapes() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_backups_only_on_overwrite_or_remove_and_restores_on_rollback() {
+    let base = temp_dir("rpmx-ai-backup");
+    let app_dir = base.join("apps");
+    let apps_desktop = base.join("desktop");
+    let paths = AppImagePaths {
+        appimages_dir: app_dir.clone(),
+        applications_dir: apps_desktop.clone(),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &runner);
+
+    let stage = base.join("stage");
+    fs::create_dir_all(&stage).expect("stage");
+    let app_file = stage.join("ToolX.AppImage");
+    fs::write(&app_file, b"\x7fELF-appimage-v1").expect("write v1");
+
+    // Fresh install -> zero backups created
+    provider
+        .apply(&MutatingOp::Install {
+            target: app_file.to_string_lossy().into_owned(),
+        })
+        .expect("fresh install");
+    assert!(
+        !base.join("backups").exists(),
+        "fresh install must not create backups"
+    );
+
+    // Overwrite -> captures backup, restores exact v1 bytes on Rollback
+    fs::write(&app_file, b"\x7fELF-appimage-v2").expect("write v2");
+    provider
+        .apply(&MutatingOp::Install {
+            target: app_file.to_string_lossy().into_owned(),
+        })
+        .expect("overwrite install");
+    assert!(
+        base.join("backups/user/appimage").exists(),
+        "overwrite must save backup"
+    );
+    assert_eq!(
+        fs::read(app_dir.join("ToolX.AppImage")).expect("read v2"),
+        b"\x7fELF-appimage-v2"
+    );
+
+    let plan = provider
+        .plan(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback plan");
+    assert_eq!(plan.changes[0].name, "ToolX");
+
+    provider
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback overwrite");
+    assert_eq!(
+        fs::read(app_dir.join("ToolX.AppImage")).expect("restored v1"),
+        b"\x7fELF-appimage-v1"
+    );
+
+    // Disable backup_on_overwrite -> overwrite creates no backup
+    let no_backup =
+        AppImageProvider::with_paths(paths, false, &runner).with_backup_policy(false, 5);
+    fs::write(&app_file, b"\x7fELF-appimage-v3").expect("write v3");
+    no_backup
+        .apply(&MutatingOp::Install {
+            target: app_file.to_string_lossy().into_owned(),
+        })
+        .expect("no-backup overwrite");
+    assert!(matches!(
+        no_backup.plan(&MutatingOp::Rollback { tx_id: None }),
+        Err(BackendError::NotFound(_))
+    ));
+
+    // Remove with backup enabled -> saves backup and Rollback restores removed AppImage
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "ToolX".to_owned(),
+        })
+        .expect("remove appimage");
+    assert!(!app_dir.join("ToolX.AppImage").exists());
+    provider
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback removal");
+    assert_eq!(
+        fs::read(app_dir.join("ToolX.AppImage")).expect("restored after remove"),
+        b"\x7fELF-appimage-v3"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_backups_only_on_overwrite_or_remove_and_restores_manifest() {
+    let base = temp_dir("rpmx-tar-backup");
+    let paths = TarballPaths {
+        prefix: base.join("prefix"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let provider = TarballProvider::with_paths(StateScope::User, paths.clone(), None, &runner);
+
+    let tar_dir_1 = base.join("dl-v1");
+    let tar_dir_2 = base.join("dl-v2");
+    fs::create_dir_all(&tar_dir_1).expect("dl1");
+    fs::create_dir_all(&tar_dir_2).expect("dl2");
+    let st1 = base.join("st1/demo-1.0");
+    fs::create_dir_all(st1.join("bin")).expect("bin1");
+    fs::create_dir_all(st1.join("share/doc/demo")).expect("doc1");
+    fs::write(st1.join("bin/demo"), "#!/bin/sh\necho v1\n").expect("b1");
+    #[cfg(unix)]
+    fs::set_permissions(st1.join("bin/demo"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    fs::write(st1.join("share/doc/demo/v1.txt"), "one").expect("doc1");
+    let tar1 = tar_dir_1.join("demo.tar.gz");
+    let _ = build_tar_gz(&base.join("st1"), &tar1);
+
+    let st2 = base.join("st2/demo-2.0");
+    fs::create_dir_all(st2.join("bin")).expect("bin2");
+    fs::create_dir_all(st2.join("share/doc/demo")).expect("doc2");
+    fs::write(st2.join("bin/demo"), "#!/bin/sh\necho v2\n").expect("b2");
+    #[cfg(unix)]
+    fs::set_permissions(st2.join("bin/demo"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    fs::write(st2.join("share/doc/demo/v2.txt"), "two").expect("doc2");
+    let tar2 = tar_dir_2.join("demo.tar.gz");
+    let _ = build_tar_gz(&base.join("st2"), &tar2);
+
+    // Fresh install -> zero backups
+    provider
+        .apply(&MutatingOp::Install {
+            target: tar1.to_string_lossy().into_owned(),
+        })
+        .expect("install v1");
+    assert!(
+        !base.join("backups").exists(),
+        "fresh tarball install creates zero backups"
+    );
+
+    // Overwrite install -> creates backup and Rollback restores v1 files & SQLite manifest
+    provider
+        .apply(&MutatingOp::Install {
+            target: tar2.to_string_lossy().into_owned(),
+        })
+        .expect("overwrite v2");
+    assert!(base.join("backups/user/tarball").exists());
+    assert!(paths.prefix.join("share/doc/demo/v2.txt").is_file());
+
+    provider
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback v2 -> v1");
+    assert!(
+        !paths.prefix.join("share/doc/demo/v2.txt").exists(),
+        "v2-only file must be removed"
+    );
+    assert_eq!(
+        fs::read_to_string(paths.prefix.join("bin/demo")).expect("restored bin"),
+        "#!/bin/sh\necho v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(paths.prefix.join("share/doc/demo/v1.txt")).expect("restored v1.txt"),
+        "one"
+    );
+
+    // Remove -> creates backup and Rollback restores removed tarball cleanly
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "demo".to_owned(),
+        })
+        .expect("remove demo");
+    assert!(!paths.prefix.join("bin/demo").exists());
+    provider
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback remove");
+    assert!(paths.prefix.join("bin/demo").is_file());
+
+    let _ = fs::remove_dir_all(&base);
+}

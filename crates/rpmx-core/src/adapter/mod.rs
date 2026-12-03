@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +78,7 @@ pub trait CommandRunner {
 pub struct SystemRunner {
     pub verbose: bool,
     pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub timeout: Option<Duration>,
     pub progress_sink: Option<ProgressSink>,
     pub raw_v1_sink: Option<RawLineSink>,
     pub log_sink: Option<LogSink>,
@@ -150,6 +151,7 @@ impl CommandRunner for SystemRunner {
             req.program.clone(),
             via_pkexec,
             self.cancel_flag.as_ref(),
+            self.timeout,
             self.progress_sink.as_ref(),
             self.raw_v1_sink.as_ref(),
         )?;
@@ -274,13 +276,14 @@ fn collect_child_output(
     stage: String,
     via_pkexec: bool,
     cancel_flag: Option<&Arc<AtomicBool>>,
+    timeout: Option<Duration>,
     progress_sink: Option<&ProgressSink>,
     raw_v1_sink: Option<&RawLineSink>,
 ) -> Result<CommandOutput, BackendError> {
     let in_critical_commit = Arc::new(AtomicBool::new(false));
     let out_handle = spawn_stdout_reader(
         child.stdout.take(),
-        stage,
+        stage.clone(),
         cancel_flag.cloned(),
         Arc::clone(&in_critical_commit),
         progress_sink.cloned(),
@@ -288,15 +291,24 @@ fn collect_child_output(
     );
     let err_handle = spawn_stderr_reader(child.stderr.take());
 
+    let started = Instant::now();
     let mut was_cancelled = false;
+    let mut timed_out_limit: Option<Duration> = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if !in_critical_commit.load(Ordering::SeqCst)
-                    && cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
-                {
+                let locked = in_critical_commit.load(Ordering::SeqCst);
+                if !locked && cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     was_cancelled = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                if !locked
+                    && let Some(limit) = timeout
+                    && started.elapsed() >= limit
+                {
+                    timed_out_limit = Some(limit);
                     let _ = child.kill();
                     break child.wait().ok();
                 }
@@ -308,6 +320,15 @@ fn collect_child_output(
             }
         }
     };
+
+    if let Some(limit) = timed_out_limit {
+        drop((out_handle, err_handle));
+        return Err(BackendError::CommandFailed {
+            program: stage,
+            exit_code: 124,
+            stderr: format!("operation timed out after {}s", limit.as_secs()),
+        });
+    }
 
     if was_cancelled
         || (!in_critical_commit.load(Ordering::SeqCst)
@@ -385,7 +406,7 @@ pub struct RepoSource {
 }
 
 /// Transaction/deployment history entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryRecord {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -393,6 +414,10 @@ pub struct HistoryRecord {
     pub command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_id: Option<String>,
 }
 
 /// Filter for `rpmx list`.
@@ -596,6 +621,7 @@ const ELEVATED_BACKENDS: &[&str] = &[
     "dnf",
     "dnf5",
     "zypper",
+    "snapper",
     "rpm-ostree",
     "transactional-update",
     "flatpak",

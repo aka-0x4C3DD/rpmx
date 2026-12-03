@@ -9,12 +9,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
-    PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
+    PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked, validate_op,
 };
 use crate::distro::is_binary_available;
-use crate::events::unix_now_secs;
-use crate::source::SourceProvider;
-use crate::state::{StatePaths, StateScope, StateStore, resolve_state_paths};
+use crate::events::{PlannedChange, unix_now_secs};
+use crate::source::{
+    SourceProvider, copy_regular_file_no_symlinks, parse_rollback_id, safe_single_component,
+    verified_backup_dir,
+};
+use crate::state::{
+    JournalEntry, NewJournalEntry, StatePaths, StateScope, StateStore, resolve_state_paths,
+};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -57,6 +62,8 @@ pub fn resolve_appimage_paths() -> AppImagePaths {
 pub struct AppImageProvider<'r> {
     paths: AppImagePaths,
     has_updater: bool,
+    backup_on_overwrite: bool,
+    max_backups: usize,
     runner: &'r dyn CommandRunner,
 }
 
@@ -66,6 +73,8 @@ impl<'r> AppImageProvider<'r> {
         Self {
             paths: resolve_appimage_paths(),
             has_updater: is_binary_available("AppImageUpdate"),
+            backup_on_overwrite: true,
+            max_backups: 5,
             runner,
         }
     }
@@ -79,8 +88,22 @@ impl<'r> AppImageProvider<'r> {
         Self {
             paths,
             has_updater,
+            backup_on_overwrite: true,
+            max_backups: 5,
             runner,
         }
+    }
+
+    /// Configures backup retention when overwriting or removing existing `AppImage` files.
+    #[must_use]
+    pub const fn with_backup_policy(
+        mut self,
+        backup_on_overwrite: bool,
+        max_backups: usize,
+    ) -> Self {
+        self.backup_on_overwrite = backup_on_overwrite;
+        self.max_backups = max_backups;
+        self
     }
 
     fn state_store(&self) -> StateStore {
@@ -216,10 +239,14 @@ impl SourceProvider for AppImageProvider<'_> {
     }
 
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
-        self.state_store().read_source_history("appimage")
+        let store = self.state_store();
+        let mut records = store.history_from_journal(Some(StateScope::User), Some("appimage"))?;
+        records.extend(store.read_source_history("appimage")?);
+        Ok(records)
     }
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        validate_op(op)?;
         match op {
             MutatingOp::Install { target } => {
                 let id = derive_app_id(target)?;
@@ -275,25 +302,176 @@ impl SourceProvider for AppImageProvider<'_> {
                     changes,
                 })
             }
+            MutatingOp::Rollback { tx_id } => {
+                let (_store, entry, meta, _dir) = self.resolve_rollback(tx_id.as_deref())?;
+                Ok(ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: format!("Rollback AppImage {} from backup", meta.id),
+                    changes: vec![PlannedChange {
+                        action: "rollback".to_owned(),
+                        name: meta.id,
+                        version: entry.previous_ref,
+                        source: "appimage".to_owned(),
+                    }],
+                })
+            }
             _ => Err(BackendError::UnsupportedOp(
-                "AppImage provider supports install, remove, and update".to_owned(),
+                "AppImage provider supports install, remove, update, and rollback".to_owned(),
             )),
         }
     }
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        validate_op(op)?;
         match op {
             MutatingOp::Install { target } => self.apply_install(target, op),
             MutatingOp::Remove { pkg } => self.apply_remove(pkg, op),
             MutatingOp::Update { pkg } => self.apply_update(pkg.as_deref(), op),
+            MutatingOp::Rollback { tx_id } => self.apply_rollback(tx_id.as_deref()),
             _ => Err(BackendError::UnsupportedOp(
-                "AppImage provider supports install, remove, and update".to_owned(),
+                "AppImage provider supports install, remove, update, and rollback".to_owned(),
             )),
         }
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AppImageBackupMeta {
+    id: String,
+    bin_blob: String,
+    desktop_blob: Option<String>,
+    mode: u32,
+}
+
 impl AppImageProvider<'_> {
+    fn resolve_rollback(
+        &self,
+        tx_id: Option<&str>,
+    ) -> Result<(StateStore, JournalEntry, AppImageBackupMeta, PathBuf), BackendError> {
+        let parsed_id = parse_rollback_id(tx_id, "appimage")?;
+        let store = self.state_store();
+        let entry = store
+            .find_journal(StateScope::User, "appimage", parsed_id)?
+            .ok_or_else(|| {
+                BackendError::NotFound(match parsed_id {
+                    Some(id) => format!("appimage rollback transaction `{id}`"),
+                    None => "no rollbackable AppImage transaction recorded".to_owned(),
+                })
+            })?;
+        let dir = verified_backup_dir(&store, StateScope::User, "appimage", &entry)?;
+        let meta_raw = entry.metadata_json.as_deref().ok_or_else(|| {
+            BackendError::UnsupportedOp("AppImage backup metadata missing".to_owned())
+        })?;
+        let meta: AppImageBackupMeta = serde_json::from_str(meta_raw)
+            .map_err(|e| BackendError::Io(format!("invalid AppImage backup metadata: {e}")))?;
+        safe_single_component(&meta.id, "AppImage ID")?;
+        safe_single_component(&meta.bin_blob, "AppImage backup blob")?;
+        if let Some(ref desk) = meta.desktop_blob {
+            safe_single_component(desk, "AppImage desktop backup")?;
+        }
+        Ok((store, entry, meta, dir))
+    }
+
+    fn save_backup(
+        &self,
+        id: &str,
+        bin_path: &Path,
+        op: &str,
+        origin_hint: Option<&str>,
+    ) -> Result<(), BackendError> {
+        if !self.backup_on_overwrite
+            || self.max_backups == 0
+            || fs::symlink_metadata(bin_path).is_err()
+        {
+            return Ok(());
+        }
+        safe_single_component(id, "AppImage ID")?;
+        let store = self.state_store();
+        let ts = unix_now_secs();
+        let jid = store.record_journal(
+            StateScope::User,
+            &NewJournalEntry {
+                source: "appimage",
+                op,
+                target: id,
+                previous_ref: origin_hint,
+                backup_dir: None,
+                metadata_json: None,
+                ts,
+            },
+        )?;
+        let dir = store.backup_dir_for(StateScope::User, "appimage", jid);
+        let bin_blob = "app.AppImage".to_owned();
+        let desktop_path = self.desktop_path(id);
+        let backup_res = (|| -> Result<AppImageBackupMeta, BackendError> {
+            let mode = copy_regular_file_no_symlinks(bin_path, &dir.join(&bin_blob), None)?;
+            let desktop_blob = if fs::symlink_metadata(&desktop_path).is_ok() {
+                let dname = "app.desktop".to_owned();
+                let _ = copy_regular_file_no_symlinks(&desktop_path, &dir.join(&dname), None)?;
+                Some(dname)
+            } else {
+                None
+            };
+            Ok(AppImageBackupMeta {
+                id: id.to_owned(),
+                bin_blob,
+                desktop_blob,
+                mode,
+            })
+        })();
+        let meta = match backup_res {
+            Ok(m) => m,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dir);
+                let _ = store.mark_journal_rolled_back(StateScope::User, jid);
+                return Err(err);
+            }
+        };
+        let meta_json = serde_json::to_string(&meta)
+            .map_err(|e| BackendError::Io(format!("failed serializing backup metadata: {e}")))?;
+        store.update_journal_backup(
+            StateScope::User,
+            jid,
+            Some(&dir.to_string_lossy()),
+            Some(&meta_json),
+        )?;
+        let _ = store.prune_backup_dirs(StateScope::User, "appimage", self.max_backups)?;
+        Ok(())
+    }
+
+    fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
+        let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
+        let dest_bin = self
+            .paths
+            .appimages_dir
+            .join(format!("{}.AppImage", meta.id));
+        #[cfg(unix)]
+        let restore_mode = Some(meta.mode | 0o755);
+        #[cfg(not(unix))]
+        let restore_mode = Some(meta.mode);
+        let _ = copy_regular_file_no_symlinks(&dir.join(&meta.bin_blob), &dest_bin, restore_mode)?;
+        if let Some(ref desk_blob) = meta.desktop_blob {
+            let _ = copy_regular_file_no_symlinks(
+                &dir.join(desk_blob),
+                &self.desktop_path(&meta.id),
+                None,
+            )?;
+        }
+        store.mark_journal_rolled_back(StateScope::User, entry.id)?;
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!("Restored AppImage {} from backup", meta.id),
+            changes: vec![PlannedChange {
+                action: "rollback".to_owned(),
+                name: meta.id,
+                version: entry.previous_ref,
+                source: "appimage".to_owned(),
+            }],
+        })
+    }
+
     fn desktop_path(&self, id: &str) -> PathBuf {
         self.paths
             .applications_dir
@@ -342,12 +520,15 @@ impl AppImageProvider<'_> {
             .as_deref()
             .unwrap_or_else(|| Path::new(target));
         let copy_res = validate_appimage_payload(source_file).and_then(|()| {
-            fs::copy(source_file, &dest_bin).map_err(|e| {
-                BackendError::Io(format!(
-                    "failed installing AppImage to {}: {e}",
-                    dest_bin.display()
-                ))
-            })
+            let prev_origin = read_desktop_field(&self.desktop_path(&id), "X-Rpmx-Origin");
+            self.save_backup(
+                &id,
+                &dest_bin,
+                "install",
+                prev_origin.as_deref().or(Some("overwritten")),
+            )?;
+            let _ = copy_regular_file_no_symlinks(source_file, &dest_bin, Some(0o755))?;
+            Ok(())
         });
         if let Some(tmp) = downloaded_tmp {
             let _ = fs::remove_file(tmp);
@@ -380,10 +561,17 @@ impl AppImageProvider<'_> {
         let (id, bin_path) = self
             .find_installed(pkg)
             .ok_or_else(|| BackendError::NotFound(pkg.to_owned()))?;
+        let desktop = self.desktop_path(&id);
+        let prev_origin = read_desktop_field(&desktop, "X-Rpmx-Origin");
+        self.save_backup(
+            &id,
+            &bin_path,
+            "remove",
+            prev_origin.as_deref().or(Some("installed")),
+        )?;
         fs::remove_file(&bin_path).map_err(|e| {
             BackendError::Io(format!("failed removing {}: {e}", bin_path.display()))
         })?;
-        let desktop = self.desktop_path(&id);
         if desktop.is_file() {
             let _ = fs::remove_file(desktop);
         }

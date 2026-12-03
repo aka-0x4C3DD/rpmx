@@ -193,6 +193,41 @@ proptest! {
         prop_assert!(!redacted.contains("/home/testuser99"));
         prop_assert!(!redacted.contains("ghp_"));
     }
+
+    #[test]
+    fn fuzz_v1_event_envelope_and_history_never_panic(
+        raw in "\\PC{0,512}",
+        id in "[a-zA-Z0-9._:-]{1,24}",
+        source in prop::option::of("[a-z0-9-]{1,16}"),
+        rollback_id in prop::option::of("[0-9.]{1,16}"),
+    ) {
+        use rpmx_core::adapter::HistoryRecord;
+        use rpmx_core::events::{Event, EventEnvelope};
+
+        if let Ok(env) = serde_json::from_str::<EventEnvelope>(&raw) {
+            let encoded = serde_json::to_string(&env).expect("re-serialize v1 envelope");
+            prop_assert!(encoded.contains("\"event\""));
+        }
+        if let Ok(rec) = serde_json::from_str::<HistoryRecord>(&raw) {
+            let _ = serde_json::to_string(&rec);
+        }
+
+        let record = HistoryRecord {
+            id,
+            timestamp: Some("2026-12-03T00:00:00Z".to_owned()),
+            command: raw.clone(),
+            summary: Some(raw),
+            source,
+            rollback_id,
+        };
+        let wrapped = EventEnvelope::now(Event::Item {
+            kind: "history-entry".to_owned(),
+            data: serde_json::to_value(&record).expect("history json"),
+        });
+        let wire = serde_json::to_string(&wrapped).expect("wire json");
+        let parsed: EventEnvelope = serde_json::from_str(&wire).expect("parse wire json");
+        prop_assert_eq!(parsed.event, "v1");
+    }
 }
 
 struct StressTemp {
@@ -413,4 +448,85 @@ fn stress_concurrent_sqlite_and_rotated_logs_do_not_deadlock_or_corrupt() {
         assert!(!line.contains("stressuser"));
         assert!(!line.contains("tok_"));
     }
+}
+
+#[test]
+fn soak_25000_package_parsers_events_and_sqlite_journal_throughput() {
+    use std::fmt::Write as _;
+    use std::time::{Duration, Instant};
+
+    use rpmx_core::events::{Event, EventEnvelope, PlannedChange};
+    use rpmx_core::state::NewJournalEntry;
+
+    let mut dnf_buf = String::with_capacity(25_000 * 32);
+    let mut zyp_buf = String::with_capacity(25_000 * 64);
+    zyp_buf.push_str("<stream><search-result><solvable-list>");
+    for i in 0..25_000 {
+        let _ = writeln!(dnf_buf, "pkg-{i:05}.x86_64 : Soak test tool {i}");
+        let _ = write!(
+            zyp_buf,
+            "<solvable status=\"available\" name=\"zpkg-{i:05}\" edition=\"1.0-{i}\" summary=\"Soak {i}\"/>"
+        );
+    }
+    zyp_buf.push_str("</solvable-list></search-result></stream>");
+
+    let t0 = Instant::now();
+    let dnf_hits = DnfAdapter::new(false, &SequenceRunner::single(dnf_buf))
+        .search("pkg")
+        .expect("25k dnf parse");
+    assert_eq!(dnf_hits.len(), 25_000);
+
+    let zyp_hits = ZypperAdapter::new(UpgradeMode::Dup, &SequenceRunner::single(zyp_buf))
+        .search("zpkg")
+        .expect("25k zypper xml parse");
+    assert_eq!(zyp_hits.len(), 25_000);
+
+    for i in 0..25_000_u32 {
+        let env = EventEnvelope::now(Event::Item {
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PlannedChange {
+                action: "list".to_owned(),
+                name: format!("pkg-{i:05}"),
+                version: Some("1.0".to_owned()),
+                source: "native".to_owned(),
+            })
+            .expect("json"),
+        });
+        let raw = serde_json::to_string(&env).expect("ser");
+        let parsed: EventEnvelope = serde_json::from_str(&raw).expect("de");
+        assert_eq!(parsed.event, "v1");
+    }
+
+    let tmp = StressTemp::new("25k-journal");
+    let store = StateStore::with_paths(tmp.dir.join("u.db"), tmp.dir.join("s.db"));
+    for i in 0..250 {
+        let _ = store
+            .record_journal(
+                StateScope::User,
+                &NewJournalEntry {
+                    source: "flatpak",
+                    op: "update",
+                    target: &format!("org.example.App{i}"),
+                    previous_ref: Some("deadbeef1234"),
+                    backup_dir: None,
+                    metadata_json: None,
+                    ts: 1_700_000_000 + i,
+                },
+            )
+            .expect("journal insert");
+    }
+    assert_eq!(
+        store
+            .list_journal(Some(StateScope::User), Some("flatpak"))
+            .expect("list journal")
+            .len(),
+        250
+    );
+
+    let elapsed = t0.elapsed();
+    eprintln!("soak_25000 elapsed: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "25k parser/event soak exceeded budget: {elapsed:?}"
+    );
 }

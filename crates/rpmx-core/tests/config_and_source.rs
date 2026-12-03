@@ -12,7 +12,7 @@ use rpmx_core::adapter::{
 };
 use rpmx_core::config::{
     DownloadAccelerator, FlatpakScope, RpmxConfig, ScopeSetting, StartupTab, UiColorScheme,
-    UiDensity, parse_zypp_max_concurrent_connections,
+    UiDensity, UiSurfaceStyle, UiTheme, parse_zypp_max_concurrent_connections,
 };
 #[cfg(feature = "provider-flatpak")]
 use rpmx_core::source::{FlatpakProvider, SourceProvider};
@@ -496,4 +496,180 @@ browse_suggestions = false
 
     cfg.reset(Some("ui.density")).expect("reset density");
     assert_eq!(cfg.ui.density, UiDensity::Comfortable);
+}
+
+#[test]
+fn config_supports_ui_theme_surface_and_accent_color() {
+    let defaults = RpmxConfig::default();
+    assert_eq!(defaults.ui.theme, UiTheme::Distro);
+    assert_eq!(defaults.ui.surface, UiSurfaceStyle::Subtle);
+    assert_eq!(defaults.ui.accent_color, None);
+
+    let raw = r##"
+[ui]
+theme = "catppuccin"
+surface = "vivid"
+accent_color = "#3584E4"
+"##;
+    let mut cfg = RpmxConfig::parse(raw).expect("parse theme preferences");
+    assert_eq!(cfg.ui.theme, UiTheme::Catppuccin);
+    assert_eq!(cfg.ui.surface, UiSurfaceStyle::Vivid);
+    assert_eq!(cfg.ui.accent_color.as_deref(), Some("#3584e4"));
+
+    for preset in [
+        ("distro", UiTheme::Distro),
+        ("system", UiTheme::System),
+        ("cobalt", UiTheme::Cobalt),
+        ("sage", UiTheme::Sage),
+        ("nord", UiTheme::Nord),
+        ("catppuccin", UiTheme::Catppuccin),
+        ("sunset", UiTheme::Sunset),
+        ("graphite", UiTheme::Graphite),
+    ] {
+        cfg.set("ui.theme", preset.0).expect("set theme preset");
+        assert_eq!(cfg.ui.theme, preset.1);
+        assert_eq!(cfg.get("ui.theme").expect("get theme"), preset.0);
+    }
+
+    assert!(cfg.set("ui.theme", "ultraviolet").is_err());
+    assert!(cfg.set("ui.surface", "glossy").is_err());
+    assert!(cfg.set("ui.accent_color", "not-a-color").is_err());
+    assert!(cfg.set("ui.accent_color", "#12345").is_err());
+    assert!(cfg.set("ui.accent_color", "#GGGGGG").is_err());
+
+    let serialized = cfg.to_toml();
+    let reparsed = RpmxConfig::parse(&serialized).expect("reparse theme config");
+    assert_eq!(reparsed, cfg);
+
+    cfg.reset(Some("ui.theme")).expect("reset theme");
+    cfg.reset(Some("ui.surface")).expect("reset surface");
+    cfg.reset(Some("ui.accent_color")).expect("reset accent");
+    assert_eq!(cfg.ui.theme, UiTheme::Distro);
+    assert_eq!(cfg.ui.surface, UiSurfaceStyle::Subtle);
+    assert_eq!(cfg.ui.accent_color, None);
+}
+
+#[test]
+fn config_supports_rollback_auto_snapshot_and_network_timeout() {
+    let defaults = RpmxConfig::default();
+    assert!(defaults.rollback.auto_snapshot);
+    assert_eq!(defaults.network.timeout_secs, 120);
+
+    let raw = r"
+[rollback]
+auto_snapshot = false
+
+[network]
+timeout_secs = 45
+";
+    let mut cfg = RpmxConfig::parse(raw).expect("parse network/rollback");
+    assert!(!cfg.rollback.auto_snapshot);
+    assert_eq!(cfg.network.timeout_secs, 45);
+    assert_eq!(cfg.get("network.timeout_secs").expect("get"), "45");
+    assert_eq!(cfg.get("rollback.auto_snapshot").expect("get"), "false");
+
+    assert!(cfg.set("network.timeout_secs", "2").is_err());
+    assert!(cfg.set("network.timeout_secs", "9999").is_err());
+    cfg.reset(Some("network.timeout_secs"))
+        .expect("reset timeout");
+    assert_eq!(cfg.network.timeout_secs, 120);
+
+    let reparsed = RpmxConfig::parse(&cfg.to_toml()).expect("roundtrip");
+    assert_eq!(reparsed, cfg);
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_update_records_previous_commit_and_rollback_reverts_commit() {
+    use rpmx_core::adapter::{CommandOutput, CommandRequest, CommandRunner, MutatingOp};
+    use rpmx_core::state::StateStore;
+
+    struct RollbackMock {
+        calls: std::sync::Mutex<Vec<(&'static str, Vec<String>, bool)>>,
+        responses: std::sync::Mutex<std::collections::VecDeque<CommandOutput>>,
+    }
+
+    impl CommandRunner for RollbackMock {
+        fn run(
+            &self,
+            req: &CommandRequest,
+        ) -> Result<CommandOutput, rpmx_core::adapter::BackendError> {
+            self.calls.lock().expect("lock").push((
+                if req.program == "flatpak" {
+                    "flatpak"
+                } else {
+                    "other"
+                },
+                req.args.clone(),
+                req.elevate,
+            ));
+            Ok(self
+                .responses
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("expected flatpak mock response"))
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!("rpmx-fp-rollback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("mkdir");
+    let store = StateStore::with_paths(base.join("user.db"), base.join("system.db"));
+
+    let ok_out = |s: &str| CommandOutput {
+        exit_code: 0,
+        stdout: s.to_owned(),
+        stderr: String::new(),
+    };
+    let prev_commit = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+    let runner = RollbackMock {
+        calls: std::sync::Mutex::new(Vec::new()),
+        responses: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+            ok_out(prev_commit),
+            ok_out(""),
+            ok_out("Dec 02 22:00:00\tdeploy update\torg.example.App\tflathub\n"),
+            ok_out(""),
+        ])),
+    };
+
+    let provider =
+        FlatpakProvider::new(FlatpakScope::User, &runner).with_state_store(store.clone());
+    provider
+        .apply(&MutatingOp::Update {
+            pkg: Some("org.example.App".to_owned()),
+        })
+        .expect("flatpak update records previous commit");
+
+    let hist = provider.history().expect("flatpak history");
+    assert!(
+        hist.iter().any(
+            |h| h.source.as_deref() == Some("flatpak") && h.rollback_id.as_deref() == Some("1")
+        ),
+        "expected rollback_id in flatpak history: {hist:?}"
+    );
+
+    let plan = provider
+        .plan(&MutatingOp::Rollback { tx_id: None })
+        .expect("flatpak rollback plan");
+    assert_eq!(plan.changes[0].version.as_deref(), Some(prev_commit));
+
+    provider
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("flatpak rollback applies --commit");
+
+    let calls = runner.calls.lock().expect("lock").clone();
+    let rollback_call = calls.last().expect("rollback invocation");
+    assert_eq!(rollback_call.0, "flatpak");
+    assert!(!rollback_call.2);
+    assert!(rollback_call.1.contains(&format!("--commit={prev_commit}")));
+    assert!(rollback_call.1.contains(&"org.example.App".to_owned()));
+
+    let second = provider.plan(&MutatingOp::Rollback { tx_id: None });
+    assert!(matches!(
+        second,
+        Err(rpmx_core::adapter::BackendError::NotFound(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&base);
 }

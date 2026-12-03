@@ -206,6 +206,9 @@ enum Command {
     Rollback {
         /// Optional transaction or deployment ID.
         tx_id: Option<String>,
+        /// Restrict rollback to a specific provider (`native`, `flatpak`, `appimage`, `tarball`).
+        #[arg(long)]
+        from: Option<String>,
     },
 }
 
@@ -568,7 +571,10 @@ fn build_registry<'a>(
 
     #[cfg(feature = "provider-appimage")]
     entries.push(ProviderEntry {
-        provider: Box::new(AppImageProvider::from_env(runner)),
+        provider: Box::new(AppImageProvider::from_env(runner).with_backup_policy(
+            config.rollback.backup_on_overwrite,
+            usize::try_from(config.rollback.max_backups).unwrap_or(usize::MAX),
+        )),
         auto_usable: true,
     });
 
@@ -576,7 +582,11 @@ fn build_registry<'a>(
     entries.push(ProviderEntry {
         provider: Box::new(
             TarballProvider::from_env(cli.tarball_scope(config), sha256.map(str::to_owned), runner)
-                .with_accelerator(config.downloads.accelerator, config.downloads.parallel),
+                .with_accelerator(config.downloads.accelerator, config.downloads.parallel)
+                .with_backup_policy(
+                    config.rollback.backup_on_overwrite,
+                    usize::try_from(config.rollback.max_backups).unwrap_or(usize::MAX),
+                ),
         ),
         auto_usable: true,
     });
@@ -677,12 +687,22 @@ fn build_elevated_worker_args(cli: &Cli, op: &MutatingOp) -> Result<Vec<String>,
                 pkg.clone(),
             ]);
         }
+        MutatingOp::Rollback { tx_id } => {
+            args.extend([
+                "rollback".to_owned(),
+                "--from".to_owned(),
+                "tarball".to_owned(),
+            ]);
+            if let Some(id) = tx_id {
+                args.push(id.clone());
+            }
+        }
         _ => {
             return Err(emit_failure(
                 cli.output,
                 ExitCode::CliUsage,
                 "invalid_elevation_op",
-                "Only tarball install and remove operations support self-elevation.",
+                "Only tarball install, remove, and rollback operations support self-elevation.",
                 None,
             ));
         }
@@ -1197,7 +1217,11 @@ fn collect_merged_history(
     } else {
         collect_from_providers(&backend_providers, |p| p.history())?
     };
-    records.extend(StateStore::from_env().read_merged_history()?);
+    let store = StateStore::from_env();
+    for src in ["appimage", "tarball"] {
+        records.extend(store.history_from_journal(None, Some(src))?);
+    }
+    records.extend(store.read_merged_history()?);
     Ok(records)
 }
 
@@ -1283,9 +1307,9 @@ fn dispatch_provider_command(ctx: &DispatchCtx<'_>) -> ExitCode {
             collect_merged_history(ctx.ordered),
             "history entry/entries",
         ),
-        Command::Rollback { tx_id } => run_mutating(
+        Command::Rollback { tx_id, from } => run_routed_mutation(
             ctx,
-            native,
+            from.as_deref(),
             &MutatingOp::Rollback {
                 tx_id: tx_id.clone(),
             },
@@ -1355,12 +1379,32 @@ fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), E
                 None,
             )
         }
+        Command::Rollback { tx_id, from } => {
+            if let Some(id) = tx_id.as_deref()
+                && let Err(err) = validate_non_flag(id, "transaction ID")
+            {
+                return Err(emit_failure(
+                    cli.output,
+                    ExitCode::CliUsage,
+                    "invalid_elevated_worker",
+                    &err.to_string(),
+                    None,
+                ));
+            }
+            (
+                MutatingOp::Rollback {
+                    tx_id: tx_id.clone(),
+                },
+                from.as_deref(),
+                None,
+            )
+        }
         _ => {
             return Err(emit_failure(
                 cli.output,
                 ExitCode::CliUsage,
                 "invalid_elevated_worker",
-                "`--elevated-worker` permits only `install` and `remove` operations.",
+                "`--elevated-worker` permits only `install`, `remove`, and `rollback` operations.",
                 None,
             ));
         }
@@ -1392,6 +1436,7 @@ fn run_elevated_worker(cli: &Cli, cancel_flag: Arc<AtomicBool>) -> ExitCode {
     let runner = SystemRunner {
         verbose: cli.verbose,
         cancel_flag: Some(cancel_flag),
+        timeout: None,
         progress_sink: Some(make_progress_sink(cli.output, gate)),
         raw_v1_sink: None,
         log_sink: Some(make_log_sink(logger)),
@@ -1781,6 +1826,9 @@ fn main() -> ProcessExitCode {
                 let runner = SystemRunner {
                     verbose: cli.verbose || config.logs.verbose,
                     cancel_flag: Some(cancel_flag),
+                    timeout: Some(std::time::Duration::from_secs(u64::from(
+                        config.network.timeout_secs,
+                    ))),
                     progress_sink: Some(make_progress_sink(
                         cli.output,
                         Arc::clone(&stream_progress),
