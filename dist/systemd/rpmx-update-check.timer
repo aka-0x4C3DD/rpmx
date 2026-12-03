@@ -1,5 +1,5 @@
 [Unit]
-Description=rpmX Periodic Update Check Timer
+Description=YAPA Periodic Update Check Timer
 
 [Timer]
 OnStartupSec=2m

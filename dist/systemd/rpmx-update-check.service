@@ -1,5 +1,5 @@
 [Unit]
-Description=rpmX Background Update Check
+Description=YAPA Background Update Check
 
 [Service]
 Type=oneshot

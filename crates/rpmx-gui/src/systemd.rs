@@ -209,7 +209,7 @@ pub fn render_systemd_units(exec_start: &str, interval_minutes: u32) -> (String,
     let mins = interval_minutes.max(15);
     let service = format!(
         "[Unit]\n\
-Description=rpmX Background Update Check\n\
+Description=YAPA Background Update Check\n\
 \n\
 [Service]\n\
 Type=oneshot\n\
@@ -217,7 +217,7 @@ ExecStart={exec_start}\n"
     );
     let timer = format!(
         "[Unit]\n\
-Description=rpmX Periodic Update Check Timer\n\
+Description=YAPA Periodic Update Check Timer\n\
 \n\
 [Timer]\n\
 OnStartupSec=2m\n\
@@ -422,7 +422,7 @@ pub fn send_headless_update_notification(count: usize) {
     if count == 0 {
         return;
     }
-    let body = format!("{count} software update(s) ready in rpmX.");
+    let body = format!("{count} software update(s) ready in YAPA.");
     let _ = Command::new("gdbus")
         .args([
             "call",
@@ -433,7 +433,7 @@ pub fn send_headless_update_notification(count: usize) {
             "/org/freedesktop/Notifications",
             "--method",
             "org.freedesktop.Notifications.Notify",
-            "rpmX",
+            "YAPA",
             "0",
             "system-software-update-symbolic",
             "Updates Available",

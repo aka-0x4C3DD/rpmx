@@ -1,11 +1,12 @@
 [Desktop Entry]
 Type=Application
-Name=rpmX
+Name=YAPA
 GenericName=Software Manager
-Comment=Manage Fedora & openSUSE packages, Flatpaks, AppImages, and verified tarballs
+Comment=Yet Another Package management Application for Fedora and openSUSE packages, Flatpaks, AppImages, and verified releases
+Keywords=package;software;dnf;zypper;flatpak;rpm;appimage;cargo;github;rpmx;
 Exec=rpmx-gui %U
 Icon=io.github.aka_0x4C3DD.rpmx
 Terminal=false
-Categories=System;Settings;PackageManager;GTK;
+Categories=System;PackageManager;GTK;
 MimeType=application/x-rpm;application/vnd.flatpak;application/vnd.flatpak.ref;
 StartupNotify=true

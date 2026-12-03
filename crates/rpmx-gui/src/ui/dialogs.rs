@@ -345,7 +345,7 @@ where
     actions
 }
 
-const KNOWN_PROVIDERS: [(&str, &str, &str); 6] = [
+const KNOWN_PROVIDERS: [(&str, &str, &str); 8] = [
     (
         "native",
         "System Native Packages",
@@ -375,6 +375,16 @@ const KNOWN_PROVIDERS: [(&str, &str, &str); 6] = [
         "tarball",
         "Prebuilt Tarballs",
         "Verified archive binaries installed cleanly",
+    ),
+    (
+        "cargo-binstall",
+        "Cargo Binaries (crates.io)",
+        "User-scoped Rust CLI tools via cargo-binstall",
+    ),
+    (
+        "github-releases",
+        "GitHub Releases",
+        "Verified user-scoped Linux release archives and AppImages",
     ),
 ];
 
@@ -1857,7 +1867,7 @@ fn wire_import_export(
     let dlg_exp = dialog.clone();
     export_btn.connect_clicked(move |_| {
         let fd = gtk::FileDialog::builder()
-            .title("Export rpmX Configuration")
+            .title("Export YAPA Configuration")
             .initial_name("rpmx-config.toml")
             .build();
         let win = dlg_exp
@@ -1887,7 +1897,7 @@ fn wire_import_export(
     let dlg_imp = dialog.clone();
     import_btn.connect_clicked(move |_| {
         let fd = gtk::FileDialog::builder()
-            .title("Import rpmX Configuration")
+            .title("Import YAPA Configuration")
             .build();
         let win = dlg_imp
             .root()
@@ -2077,14 +2087,14 @@ fn append_feedback_buttons(
 /// Presents the Libadwaita `AboutDialog`.
 pub fn present_about_dialog(parent: &adw::ApplicationWindow) {
     let about = adw::AboutDialog::builder()
-        .application_name("rpmX")
+        .application_name("YAPA")
         .application_icon(APP_ID)
         .developer_name("aka-0x4C3DD")
         .version(env!("CARGO_PKG_VERSION"))
         .website("https://github.com/aka-0x4C3DD/rpmx")
         .issue_url("https://github.com/aka-0x4C3DD/rpmx/issues/new/choose")
         .license_type(gtk::License::MitX11)
-        .comments("Universal Fedora and openSUSE software manager driving the headless rpmx CLI.")
+        .comments("Yet Another Package management Application — Fedora and openSUSE software manager driving the headless rpmx CLI.")
         .build();
     about.present(Some(parent));
 }

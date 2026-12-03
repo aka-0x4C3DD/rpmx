@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Relm4 / GTK4 GUI for rpmX (spawns the rpmx CLI)"
+description = "Relm4 / GTK4 GUI for YAPA (Yet Another Package management Application, spawns rpmx)"
 
 [lints]
 workspace = true

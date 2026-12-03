@@ -1,4 +1,62 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#16a34a"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">R</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#243146"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="rim-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.03"/>
+    </linearGradient>
+    <linearGradient id="top-face" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#62a0ea"/>
+      <stop offset="100%" stop-color="#2ec27e"/>
+    </linearGradient>
+    <linearGradient id="left-face" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3584e4"/>
+      <stop offset="100%" stop-color="#1a5fb4"/>
+    </linearGradient>
+    <linearGradient id="right-face" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2ec27e"/>
+      <stop offset="100%" stop-color="#1c7a4f"/>
+    </linearGradient>
+    <linearGradient id="y-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#dbeafe"/>
+    </linearGradient>
+    <filter id="drop" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="4" stdDeviation="3.5" flood-color="#020617" flood-opacity="0.5"/>
+    </filter>
+  </defs>
+
+  <!-- Adwaita extruded base lip -->
+  <rect x="12" y="15" width="104" height="103" rx="24" fill="#070b14"/>
+  <!-- Main squircle body -->
+  <rect x="12" y="10" width="104" height="104" rx="24" fill="url(#bg-grad)"/>
+  <rect x="13" y="11" width="102" height="102" rx="23" fill="none" stroke="url(#rim-grad)" stroke-width="2"/>
+
+  <!-- Isometric package cube uniting Fedora Cobalt (left) and openSUSE Emerald (right) -->
+  <g filter="url(#drop)">
+    <!-- Subtle outer rim -->
+    <polygon points="64,23 99,43.2 99,83.8 64,104 29,83.8 29,43.2" fill="#09111f"/>
+
+    <!-- Facets -->
+    <polygon points="64,24.5 97.5,44 64,63.5 30.5,44" fill="url(#top-face)"/>
+    <polygon points="30.5,44 64,63.5 64,102.5 30.5,83" fill="url(#left-face)"/>
+    <polygon points="97.5,44 64,63.5 64,102.5 97.5,83" fill="url(#right-face)"/>
+
+    <!-- Inner edge bevels -->
+    <polygon points="64,24.5 97.5,44 64,63.5 30.5,44" fill="none" stroke="#ffffff" stroke-opacity="0.32" stroke-width="1.2" stroke-linejoin="round"/>
+    <polygon points="64,24.5 97.5,44 97.5,83 64,102.5 30.5,83 30.5,44" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1.4" stroke-linejoin="round"/>
+
+    <!-- Precision recessed channel + crisp white Y-join ribbon -->
+    <path d="M40.5,49.9 L64,63.5 L87.5,49.9 M64,63.5 L64,93.5"
+          fill="none" stroke="#0f172a" stroke-opacity="0.35" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M40.5,49.9 L64,63.5 L87.5,49.9 M64,63.5 L64,93.5"
+          fill="none" stroke="url(#y-grad)" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Minimal isometric package seal / upward chevron on top face -->
+    <path d="M55.5,44.5 L64,37 L72.5,44.5"
+          fill="none" stroke="#ffffff" stroke-opacity="0.9" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
 </svg>

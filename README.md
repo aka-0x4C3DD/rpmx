@@ -1,8 +1,8 @@
-<img src="assets/icon.svg" width="64" height="64" alt="rpmX icon">
+<img src="assets/icon.svg" width="64" height="64" alt="YAPA icon">
 
-# rpmX
+# YAPA (`rpmx`)
 
-**rpmX (`io.github.aka_0x4C3DD.rpmx`)** is a native Linux software manager for **Fedora** and **openSUSE** — supporting mutable systems (`dnf`/`dnf5`, `zypper`) and immutable/atomic desktops (`rpm-ostree`, `transactional-update`) alongside multi-source routing (`flatpak`, `copr`, `obs`, `appimage`, `tarball`).
+**YAPA — Yet Another Package management Application** (`io.github.aka_0x4C3DD.rpmx`) is a native Linux software manager for **Fedora** and **openSUSE** — supporting mutable systems (`dnf`/`dnf5`, `zypper`) and immutable/atomic desktops (`rpm-ostree`, `transactional-update`) alongside multi-source routing (`flatpak`, `copr`, `obs`, `appimage`, `tarball`, `cargo-binstall`, `github-releases`). The desktop UI (`rpmx-gui`) drives the headless `rpmx` CLI via its frozen `v1` NDJSON contract.
 
 - **Rust workspace (Edition `2024`, MSRV `1.93`, `#![forbid(unsafe_code)]`):**
   - [`rpmx-core`](crates/rpmx-core/src/lib.rs) — OS detection, adapter/provider traits, embedded `rusqlite` state store, layered TOML config, redacted logging/diagnostics, headless `ExecutionScheduler`, and the `v1` NDJSON event schema.

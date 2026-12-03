@@ -371,7 +371,7 @@ impl Component for AppModel {
 
     fn init_root() -> Self::Root {
         adw::ApplicationWindow::builder()
-            .title("rpmX")
+            .title("YAPA")
             .default_width(1024)
             .default_height(680)
             .build()
@@ -1468,7 +1468,7 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
     menu_model.append(Some("Preferences"), Some("win.preferences"));
     menu_model.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     menu_model.append(Some("Report Issue or Feedback"), Some("win.feedback"));
-    menu_model.append(Some("About rpmX"), Some("win.about"));
+    menu_model.append(Some("About YAPA"), Some("win.about"));
 
     let menu_btn = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
@@ -1543,6 +1543,8 @@ fn build_search_widgets() -> (
         "obs",
         "appimage",
         "tarball",
+        "cargo-binstall",
+        "github-releases",
     ];
     let source_model = gtk::StringList::new(&source_items);
     let source_dropdown = gtk::DropDown::new(Some(source_model), gtk::Expression::NONE);
@@ -1627,7 +1629,7 @@ fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox, gtk::Label, gtk::
             .build(),
     );
     let brand_lbl = gtk::Label::builder()
-        .label("rpmX")
+        .label("YAPA")
         .css_classes(["heading"])
         .build();
     brand_box.append(&emblem);
@@ -1639,7 +1641,7 @@ fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox, gtk::Label, gtk::
     sidebar_toolbar.add_top_bar(&side_hb);
     sidebar_toolbar.set_content(Some(&nav_list));
     let sidebar_page = adw::NavigationPage::builder()
-        .title("rpmX")
+        .title("YAPA")
         .child(&sidebar_toolbar)
         .build();
     (
@@ -1968,6 +1970,8 @@ fn selected_source_filter(dd: &gtk::DropDown) -> Option<String> {
         4 => Some("obs".to_owned()),
         5 => Some("appimage".to_owned()),
         6 => Some("tarball".to_owned()),
+        7 => Some("cargo-binstall".to_owned()),
+        8 => Some("github-releases".to_owned()),
         _ => None,
     }
 }

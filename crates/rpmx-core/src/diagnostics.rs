@@ -648,7 +648,7 @@ impl DiagnosticReport {
     #[must_use]
     pub fn to_markdown(&self) -> String {
         let mut out = format!(
-            "# rpmX Diagnostics Report\n\n\
+            "# YAPA Diagnostics Report\n\n\
              - **rpmx version:** `{}`\n\
              - **Distro:** {}\n\
              - **Package manager:** `{}` (upgrade: `{}`, immutable: `{}`)\n\

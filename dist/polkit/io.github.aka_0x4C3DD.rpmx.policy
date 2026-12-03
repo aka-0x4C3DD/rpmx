@@ -3,11 +3,11 @@
  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
-  <vendor>rpmX</vendor>
+  <vendor>YAPA</vendor>
   <vendor_url>https://github.com/aka-0x4C3DD/rpmx</vendor_url>
 
   <action id="io.github.aka_0x4C3DD.rpmx.pkexec">
-    <description>Run privileged rpmX package operations</description>
+    <description>Run privileged YAPA package operations</description>
     <message>Authentication is required to modify system packages and repositories.</message>
     <defaults>
       <allow_any>no</allow_any>
