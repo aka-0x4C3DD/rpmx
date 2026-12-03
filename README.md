@@ -49,6 +49,47 @@ Rather than linking fragile C package-manager libraries into a privileged GUI pr
 | [`crates/rpmx`](crates/rpmx) | `rpmx` (Headless CLI) | `clap` CLI & signal handling (`ctrlc`), source priority routing, `ask`-scope confirmation guards, commit-stage `SIGINT`/`SIGTERM` deferral (`cancellable: false`), allowlisted `pkexec` elevation, and `--elevated-worker` validation for `/usr/local` tarballs. |
 | [`crates/rpmx-gui`](crates/rpmx-gui) | `rpmx-gui` (YAPA Desktop) | Relm4 `0.11` + GTK4 + Libadwaita (`gnome_48`) behind `--features gtk`. Spawns `rpmx --output json` (or `flatpak-spawn --host rpmx` inside Flatpak), renders live progress/diffs, and ships a display-free `--check-updates` mode for `systemd --user` timers. |
 
+### Two-Phase Execution & Privilege Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as User / YAPA GUI
+    participant Sched as ExecutionScheduler
+    participant CLI as rpmx CLI (Unprivileged)
+    participant Polkit as Polkit (pkexec)
+    participant Backend as Backend / Elevated Worker
+    participant DB as Split rusqlite State DB
+
+    User->>Sched: Request install / update / remove / rollback
+    Sched->>CLI: Phase 1 — rpmx --output json install ripgrep
+    CLI-->>Sched: NDJSON start -> confirm-required -> done (exit 10)
+    Sched-->>User: Present Review Transaction Sheet (package delta & scope)
+
+    User->>Sched: Approve transaction (Apply)
+    Sched->>CLI: Revalidate plan (detect drift before commit)
+    alt User-scoped provider (Flatpak --user, AppImage, Tarball ~/.local, Cargo, GitHub)
+        Sched->>CLI: Phase 2 — rpmx --output json --yes install ...
+        CLI->>Backend: Execute directly without root
+        Backend->>DB: Record manifest / backup / tx_journal ($XDG_DATA_HOME)
+        CLI-->>Sched: NDJSON progress -> done (exit 0)
+    else System-scoped backend (dnf5, zypper, rpm-ostree, transactional-update, /usr/local tarball)
+        Sched->>Sched: Acquire single Auth Slot + NativeSystem / Target lock
+        Sched->>CLI: Phase 2 — rpmx --output json --yes install ripgrep
+        CLI->>Polkit: Single pkexec invocation (allowlisted binary or --elevated-worker)
+        alt Authorization dismissed
+            Polkit-->>CLI: Exit 126 / 127
+            CLI-->>Sched: NDJSON error -> done (exit 12 ELEVATION_FAILED)
+        else Authorized
+            Polkit->>Backend: Execute transaction (cancellable=false during commit)
+            Backend->>DB: Record state / tx_journal (/var/lib/rpmx/state.db, DELETE mode)
+            Backend-->>CLI: Exit 0 (or staged reboot_required=true)
+            CLI-->>Sched: NDJSON progress -> done (exit 0)
+        end
+    end
+    Sched-->>User: Toast notification + refresh Installed / Updates / History
+```
+
 ---
 
 ## Backends & Multi-Source Matrix
@@ -73,6 +114,25 @@ Rather than linking fragile C package-manager libraries into a privileged GUI pr
 | `tarball` | `provider-tarball` | Enabled *(opt-in routing)* | `--user` (`~/.local`) / `--system` (`/usr/local` via `--elevated-worker`) | Rejects hardlinks, device nodes, path traversal, and escaping symlinks; optional `--sha256`; SQLite file manifest & rollback blobs. |
 | `cargo-binstall` | `provider-cargo-binstall` | Built-in *(opt-in routing)* | User-only (`$CARGO_HOME`) | Queries `crates.io` JSON, inspects `.crates2.json`, plans via `--dry-run`, installs/updates via `cargo-binstall`, removes via `cargo uninstall`. |
 | `github-releases` | `provider-github-releases` | Built-in *(opt-in routing)* | User-only (`~/.local` / `appimages`) | Strict `github.com` / `objects.githubusercontent.com` HTTPS allowlist, host-arch asset scoring, `--sha256` verification, delegates to verified `tarball`/`appimage` installers. |
+
+### 3. Target & Source Routing Flow
+
+```mermaid
+flowchart TD
+    In["CLI / GUI Target Input"] --> FromCheck{"Explicit --from flag?"}
+    FromCheck -- "Yes" --> Direct["Dispatch to requested SourceProvider"]
+    FromCheck -- "No" --> ExtCheck{"File path or URL signature?"}
+
+    ExtCheck -- ".rpm or local path" --> Native["Native DistroAdapter (dnf5 / zypper / rpm-ostree / transactional-update)"]
+    ExtCheck -- ".flatpak / .flatpakref" --> FP["FlatpakProvider"]
+    ExtCheck -- ".AppImage" --> AI["AppImageProvider"]
+    ExtCheck -- ".tar.gz / .tar.xz / .tar.zst / .tgz" --> TB["TarballProvider"]
+    ExtCheck -- "https://github.com/owner/repo" --> GH["GithubReleasesProvider"]
+
+    ExtCheck -- "Package identifier" --> Priority["Iterate ordered sources.priority ∩ sources.enabled"]
+    Priority --> Probe{"First provider where plan() or info() matches"}
+    Probe --> Direct
+```
 
 ---
 
@@ -142,6 +202,40 @@ Built on **Relm4 `0.11` + GTK4 + Libadwaita (`gnome_48`)** and documented in [`D
 | `Ctrl+,` | Open instant-apply 3-page **Preferences** |
 | `Ctrl+?` | Open keyboard shortcuts window |
 | `Ctrl+Q` / `Esc` | Quit application / close active dialog |
+
+### Task Scheduler State Machine & Commit-Stage Signal Safety
+
+```mermaid
+stateDiagram-v2
+    [*] --> Queued: Enqueue task (check resource locks)
+    Queued --> Cancelled: User cancels before spawn
+    Queued --> ValidatingPlan: Locks acquired, run Phase 1 plan()
+
+    ValidatingPlan --> AwaitingConfirmation: Exit 10 (confirm-required)
+    ValidatingPlan --> Failed: Backend / not-found error
+
+    AwaitingConfirmation --> Cancelled: User dismisses Review Sheet
+    AwaitingConfirmation --> AwaitingAuthorization: User clicks Apply (requires_elevation=true)
+    AwaitingConfirmation --> Running: User clicks Apply (unprivileged user scope)
+
+    AwaitingAuthorization --> ElevationDenied: Polkit prompt dismissed (exit 12)
+    AwaitingAuthorization --> Running: Polkit authorized
+
+    Running --> Cancelling: User cancels while cancellable=true (download/fetch)
+    Cancelling --> Cancelled: Subprocess reaped (exit 14)
+
+    Running --> RunningNonInterruptible: Backend enters RPM / OSTree commit stage (cancellable=false)
+    note right of RunningNonInterruptible
+        Cancel button masked & SIGINT/SIGTERM
+        deferred until transaction completes
+    end note
+
+    Running --> Succeeded: Exit 0 (live system)
+    RunningNonInterruptible --> Succeeded: Exit 0 (live system)
+    RunningNonInterruptible --> RebootRequired: Exit 0 (staged atomic deployment)
+    Running --> Failed: Non-zero backend exit
+    RunningNonInterruptible --> Failed: Non-zero backend exit
+```
 
 ---
 
@@ -218,6 +312,22 @@ Build offline RPM source + vendor archives locally:
 
 ```bash
 sh dist/rpm/build-vendor-tarball.sh 0.1.0 /tmp/rpmx-rpm-out
+```
+
+### Automated Tag-to-Release Pipeline (`release.yml`)
+
+```mermaid
+flowchart LR
+    Tag["Push cli-v* or gui-v* tag"] --> Verify["verify-and-source (fmt, desktop/AppStream validate, cargo vendor, git-cliff)"]
+    Verify --> BinX64["build-binaries (x86_64)"]
+    Verify --> BinArm["build-binaries (aarch64)"]
+    Verify --> RpmFed["build-rpm (Fedora Podman)"]
+    Verify --> RpmSuse["build-rpm (openSUSE Podman)"]
+    Verify --> Flatpak["build-flatpak (Leap 16.0 -> GNOME Platform 49)"]
+
+    BinX64 & BinArm & RpmFed & RpmSuse & Flatpak --> Publish["publish-release (SHA256SUMS.txt + GitHub Release)"]
+    Publish --> Copr["Fedora COPR (copr-cli SRPM build)"]
+    Publish --> Obs["openSUSE OBS (osc commit sources + vendor)"]
 ```
 
 ---
