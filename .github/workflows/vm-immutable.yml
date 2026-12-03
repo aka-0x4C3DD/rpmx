@@ -1,0 +1,136 @@
+name: Immutable VM Integration
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/rpmx-core/**"
+      - "crates/rpmx/**"
+      - "scripts/offline-container-smoke.sh"
+      - "scripts/vm-immutable-integration.sh"
+      - ".github/workflows/vm-immutable.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/rpmx-core/**"
+      - "crates/rpmx/**"
+      - "scripts/offline-container-smoke.sh"
+      - "scripts/vm-immutable-integration.sh"
+      - ".github/workflows/vm-immutable.yml"
+  schedule:
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-vm-stage:
+    name: Build Portable VM Stage Binaries (Leap 16.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Podman
+        run: |
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends podman
+          fi
+      - name: Build rpmx, headless rpmx-gui, and dummy RPM inside openSUSE Leap 16.0
+        run: |
+          mkdir -p "${{ runner.temp }}/rpmx-vm-stage"
+          podman run --rm \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "${{ runner.temp }}/rpmx-vm-stage:/stage" \
+            registry.opensuse.org/opensuse/leap:16.0 sh -eu -c '
+              zypper --non-interactive refresh
+              zypper --non-interactive install --no-recommends \
+                cargo rust gcc pkgconf rpm-build tar gzip
+              mkdir -p /tmp/rpmx-src
+              tar -C /work --exclude=target --exclude=.git -cf - . | tar -C /tmp/rpmx-src -xf -
+              export CARGO_TARGET_DIR=/tmp/rpmx-target
+              cd /tmp/rpmx-src
+              cargo build -p rpmx --all-features
+              cargo build -p rpmx-gui --no-default-features
+              cp /tmp/rpmx-target/debug/rpmx /stage/rpmx
+              cp /tmp/rpmx-target/debug/rpmx-gui /stage/rpmx-gui
+
+              RPMTOP=/tmp/rpmbuild
+              mkdir -p "$RPMTOP/SPECS" "$RPMTOP/RPMS" "$RPMTOP/BUILD" "$RPMTOP/SRPMS" "$RPMTOP/SOURCES"
+              cat <<'\''EOF'\'' > "$RPMTOP/SPECS/rpmx-dummy.spec"
+          Name: rpmx-dummy
+          Version: 1.0
+          Release: 1
+          Summary: Real RPM integration test package
+          License: MIT
+          BuildArch: noarch
+          %description
+          Dummy package for live immutable VM rpmx testing.
+          %install
+          mkdir -p %{buildroot}/usr/share/rpmx-dummy
+          echo "installed-by-rpmx" > %{buildroot}/usr/share/rpmx-dummy/marker
+          %files
+          /usr/share/rpmx-dummy/marker
+          EOF
+              rpmbuild --define "_topdir $RPMTOP" -bb "$RPMTOP/SPECS/rpmx-dummy.spec"
+              cp "$(find "$RPMTOP/RPMS" -name "*.rpm" | head -n 1)" /stage/rpmx-dummy.rpm
+              chmod 755 /stage/rpmx /stage/rpmx-gui
+            '
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rpmx-vm-stage
+          path: ${{ runner.temp }}/rpmx-vm-stage
+          retention-days: 1
+
+  immutable-vm:
+    name: Ephemeral VM Integration (${{ matrix.vm }})
+    needs: build-vm-stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        vm: [coreos, microos]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: rpmx-vm-stage
+          path: ${{ runner.temp }}/rpmx-vm-stage
+      - name: Make stage binaries executable
+        run: chmod 755 "${{ runner.temp }}/rpmx-vm-stage/rpmx" "${{ runner.temp }}/rpmx-vm-stage/rpmx-gui"
+      - name: Install QEMU & VM tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils e2fsprogs openssh-client curl xz-utils python3 ca-certificates
+          if [ -e /dev/kvm ]; then
+            sudo chmod a+rw /dev/kvm || true
+          fi
+      - name: Resolve upstream base QCOW2 digest
+        id: meta
+        run: |
+          if [ "${{ matrix.vm }}" = "coreos" ]; then
+            SHA="$(curl -fsSL https://builds.coreos.fedoraproject.org/streams/stable.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["architectures"]["x86_64"]["artifacts"]["qemu"]["formats"]["qcow2.xz"]["disk"]["sha256"])')"
+          else
+            SHA="$(curl -fsSL https://download.opensuse.org/tumbleweed/appliances/openSUSE-MicroOS.x86_64-kvm-and-xen.qcow2.sha256 | awk "{print \$1}")"
+          fi
+          echo "sha256=${SHA}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/rpmx-vm-cache
+          key: vm-qcow2-${{ matrix.vm }}-${{ steps.meta.outputs.sha256 }}
+      - name: Execute 3-boot immutable lifecycle integration
+        env:
+          RPMX_VM_CACHE_DIR: ${{ runner.temp }}/rpmx-vm-cache
+          RPMX_VM_WORK_DIR: ${{ runner.temp }}/rpmx-vm-work
+        run: sh scripts/vm-immutable-integration.sh "${{ matrix.vm }}" "${{ runner.temp }}/rpmx-vm-stage"
