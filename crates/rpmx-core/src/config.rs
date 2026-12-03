@@ -110,6 +110,7 @@ pub struct UpdatesConfig {
     pub check_interval: u32,
     pub notifications: bool,
     pub ask_for_reboot: bool,
+    pub check_on_startup: bool,
     pub ignored: Vec<String>,
 }
 
@@ -119,7 +120,121 @@ impl Default for UpdatesConfig {
             check_interval: 360,
             notifications: true,
             ask_for_reboot: true,
+            check_on_startup: true,
             ignored: Vec::new(),
+        }
+    }
+}
+
+/// Default initial page opened when launching the desktop shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartupTab {
+    #[default]
+    Dashboard,
+    Browse,
+    Installed,
+    Updates,
+}
+
+impl StartupTab {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dashboard => "dashboard",
+            Self::Browse => "browse",
+            Self::Installed => "installed",
+            Self::Updates => "updates",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dashboard" => Ok(Self::Dashboard),
+            "browse" => Ok(Self::Browse),
+            "installed" => Ok(Self::Installed),
+            "updates" => Ok(Self::Updates),
+            other => Err(format!(
+                "invalid ui.startup_tab `{other}` (expected `dashboard`, `browse`, `installed`, or `updates`)"
+            )),
+        }
+    }
+}
+
+/// Visual spacing density for package lists in the GTK frontend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiDensity {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
+impl UiDensity {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Comfortable => "comfortable",
+            Self::Compact => "compact",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "comfortable" => Ok(Self::Comfortable),
+            "compact" => Ok(Self::Compact),
+            other => Err(format!(
+                "invalid ui.density `{other}` (expected `comfortable` or `compact`)"
+            )),
+        }
+    }
+}
+
+/// Color scheme override applied to `adw::StyleManager`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiColorScheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl UiColorScheme {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system" => Ok(Self::System),
+            "light" => Ok(Self::Light),
+            "dark" => Ok(Self::Dark),
+            other => Err(format!(
+                "invalid ui.color_scheme `{other}` (expected `system`, `light`, or `dark`)"
+            )),
+        }
+    }
+}
+
+/// Desktop appearance and Day-1 Browse discovery preferences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiConfig {
+    pub startup_tab: StartupTab,
+    pub density: UiDensity,
+    pub color_scheme: UiColorScheme,
+    pub browse_suggestions: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            startup_tab: StartupTab::Dashboard,
+            density: UiDensity::Comfortable,
+            color_scheme: UiColorScheme::System,
+            browse_suggestions: true,
         }
     }
 }
@@ -224,6 +339,7 @@ pub struct RpmxConfig {
     pub rollback: RollbackConfig,
     pub cache_ttl_minutes: u32,
     pub logs: LogsConfig,
+    pub ui: UiConfig,
 }
 
 impl Default for RpmxConfig {
@@ -254,6 +370,7 @@ impl Default for RpmxConfig {
             rollback: RollbackConfig::default(),
             cache_ttl_minutes: 60,
             logs: LogsConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -362,6 +479,7 @@ impl RpmxConfig {
         let _ = writeln!(out, "check_interval = {}", self.updates.check_interval);
         let _ = writeln!(out, "notifications = {}", self.updates.notifications);
         let _ = writeln!(out, "ask_for_reboot = {}", self.updates.ask_for_reboot);
+        let _ = writeln!(out, "check_on_startup = {}", self.updates.check_on_startup);
         let _ = writeln!(
             out,
             "ignored = {}\n",
@@ -408,7 +526,13 @@ impl RpmxConfig {
 
         let _ = writeln!(out, "[logs]");
         let _ = writeln!(out, "retention = {}", self.logs.retention);
-        let _ = writeln!(out, "verbose = {}", self.logs.verbose);
+        let _ = writeln!(out, "verbose = {}\n", self.logs.verbose);
+
+        let _ = writeln!(out, "[ui]");
+        let _ = writeln!(out, "startup_tab = \"{}\"", self.ui.startup_tab.as_str());
+        let _ = writeln!(out, "density = \"{}\"", self.ui.density.as_str());
+        let _ = writeln!(out, "color_scheme = \"{}\"", self.ui.color_scheme.as_str());
+        let _ = writeln!(out, "browse_suggestions = {}", self.ui.browse_suggestions);
         out
     }
 
@@ -468,6 +592,10 @@ impl RpmxConfig {
                 "updates.ask_for_reboot",
                 self.updates.ask_for_reboot.to_string(),
             ),
+            (
+                "updates.check_on_startup",
+                self.updates.check_on_startup.to_string(),
+            ),
             ("updates.ignored", self.updates.ignored.join(",")),
             ("offline", self.offline.to_string()),
             (
@@ -507,6 +635,13 @@ impl RpmxConfig {
             ("cache.ttl_minutes", self.cache_ttl_minutes.to_string()),
             ("logs.retention", self.logs.retention.to_string()),
             ("logs.verbose", self.logs.verbose.to_string()),
+            ("ui.startup_tab", self.ui.startup_tab.as_str().to_owned()),
+            ("ui.density", self.ui.density.as_str().to_owned()),
+            ("ui.color_scheme", self.ui.color_scheme.as_str().to_owned()),
+            (
+                "ui.browse_suggestions",
+                self.ui.browse_suggestions.to_string(),
+            ),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))
@@ -592,6 +727,9 @@ impl RpmxConfig {
             ("updates", "ask_for_reboot") => {
                 self.updates.ask_for_reboot = parse_bool_value(val, "updates.ask_for_reboot")?;
             }
+            ("updates", "check_on_startup") => {
+                self.updates.check_on_startup = parse_bool_value(val, "updates.check_on_startup")?;
+            }
             ("updates", "ignored") => {
                 self.updates.ignored = parse_list_value(val, toml_mode)?;
             }
@@ -646,6 +784,34 @@ impl RpmxConfig {
             }
             ("logs", "verbose") => {
                 self.logs.verbose = parse_bool_value(val, "logs.verbose")?;
+            }
+            _ => return self.apply_ui_section_key(section, key, val, toml_mode),
+        }
+        Ok(true)
+    }
+
+    fn apply_ui_section_key(
+        &mut self,
+        section: &str,
+        key: &str,
+        val: &str,
+        toml_mode: bool,
+    ) -> Result<bool, String> {
+        match (section, key) {
+            ("ui", "startup_tab") => {
+                let raw = parse_str_value(val, toml_mode)?;
+                self.ui.startup_tab = StartupTab::parse(&raw)?;
+            }
+            ("ui", "density") => {
+                let raw = parse_str_value(val, toml_mode)?;
+                self.ui.density = UiDensity::parse(&raw)?;
+            }
+            ("ui", "color_scheme") => {
+                let raw = parse_str_value(val, toml_mode)?;
+                self.ui.color_scheme = UiColorScheme::parse(&raw)?;
+            }
+            ("ui", "browse_suggestions") | ("browse", "suggestions") => {
+                self.ui.browse_suggestions = parse_bool_value(val, "ui.browse_suggestions")?;
             }
             _ => return Ok(false),
         }

@@ -11,8 +11,8 @@ use rpmx_core::adapter::{
     BackendError, CommandOutput, CommandRequest, CommandRunner, ListFilter, MutatingOp,
 };
 use rpmx_core::config::{
-    DownloadAccelerator, FlatpakScope, RpmxConfig, ScopeSetting,
-    parse_zypp_max_concurrent_connections,
+    DownloadAccelerator, FlatpakScope, RpmxConfig, ScopeSetting, StartupTab, UiColorScheme,
+    UiDensity, parse_zypp_max_concurrent_connections,
 };
 #[cfg(feature = "provider-flatpak")]
 use rpmx_core::source::{FlatpakProvider, SourceProvider};
@@ -454,4 +454,46 @@ fn flatpak_info_falls_back_to_installed_list_when_info_cmd_fails() {
     assert!(details.installed);
     assert_eq!(details.name, "org.example.Smoke");
     assert_eq!(details.summary.as_deref(), Some("Smoke"));
+}
+
+#[test]
+fn config_supports_ui_and_startup_update_preferences() {
+    let defaults = RpmxConfig::default();
+    assert!(defaults.updates.check_on_startup);
+    assert_eq!(defaults.ui.startup_tab, StartupTab::Dashboard);
+    assert_eq!(defaults.ui.density, UiDensity::Comfortable);
+    assert_eq!(defaults.ui.color_scheme, UiColorScheme::System);
+    assert!(defaults.ui.browse_suggestions);
+
+    let raw = r#"
+[updates]
+check_on_startup = false
+
+[ui]
+startup_tab = "updates"
+density = "compact"
+color_scheme = "dark"
+browse_suggestions = false
+"#;
+    let mut cfg = RpmxConfig::parse(raw).expect("parse ui preferences");
+    assert!(!cfg.updates.check_on_startup);
+    assert_eq!(cfg.ui.startup_tab, StartupTab::Updates);
+    assert_eq!(cfg.ui.density, UiDensity::Compact);
+    assert_eq!(cfg.ui.color_scheme, UiColorScheme::Dark);
+    assert!(!cfg.ui.browse_suggestions);
+
+    let alias_cfg = RpmxConfig::parse("[browse]\nsuggestions = false\n").expect("browse alias");
+    assert!(!alias_cfg.ui.browse_suggestions);
+
+    assert_eq!(cfg.get("ui.density").expect("get density"), "compact");
+    assert!(cfg.set("ui.startup_tab", "bogus").is_err());
+    assert!(cfg.set("ui.density", "wide").is_err());
+    assert!(cfg.set("ui.color_scheme", "neon").is_err());
+
+    let serialized = cfg.to_toml();
+    let reparsed = RpmxConfig::parse(&serialized).expect("reparse ui preferences");
+    assert_eq!(reparsed, cfg);
+
+    cfg.reset(Some("ui.density")).expect("reset density");
+    assert_eq!(cfg.ui.density, UiDensity::Comfortable);
 }

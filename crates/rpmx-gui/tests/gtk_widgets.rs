@@ -11,7 +11,7 @@ use relm4::adw::prelude::*;
 use relm4::gtk::{glib, graphene, gsk};
 use relm4::{Component, ComponentController, adw, gtk};
 use rpmx_core::adapter::{HistoryRecord, PackageSummary, RepoSource};
-use rpmx_core::config::{RpmxConfig, ScopeSetting};
+use rpmx_core::config::{RpmxConfig, ScopeSetting, UpdatesConfig};
 use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
 use rpmx_core::events::{Event, EventEnvelope, PlannedChange};
 use rpmx_core::scheduler::{
@@ -189,6 +189,10 @@ fn seed_demo_model(icon_dir: &Path) -> GuiModel {
     let cfg = RpmxConfig {
         flatpak_scope_setting: ScopeSetting::Ask,
         tarball_scope_setting: ScopeSetting::Ask,
+        updates: UpdatesConfig {
+            ignored: vec!["firefox-ignored".to_owned()],
+            ..UpdatesConfig::default()
+        },
         ..RpmxConfig::default()
     };
 
@@ -207,6 +211,9 @@ fn seed_demo_model(icon_dir: &Path) -> GuiModel {
         stock_icon: None,
         cached_icon: Some("demo-app.svg".to_owned()),
         remote_icon: None,
+        categories: vec!["Development".to_owned(), "Utility".to_owned()],
+        homepage: Some("https://example.org/demo".to_owned()),
+        license: Some("MIT".to_owned()),
     }]);
     model.set_catalog(catalog);
 
@@ -263,26 +270,31 @@ fn seed_demo_browse_and_updates(model: &mut GuiModel) {
     model.ingest_events(&events);
 
     model.set_active_updates_task(Some(upd_id));
-    let upd_events: Vec<SchedulerEvent> = ["ripgrep", "fd-find", "org.gnome.Calculator"]
-        .into_iter()
-        .map(|name| SchedulerEvent::Item {
-            task_id: upd_id,
-            kind: "package".to_owned(),
-            data: serde_json::to_value(PackageSummary {
-                name: name.to_owned(),
-                version: Some("2.0.0".to_owned()),
-                source: if name.contains('.') {
-                    "flatpak"
-                } else {
-                    "native"
-                }
-                .to_owned(),
-                installed: true,
-                summary: Some("Available update".to_owned()),
-            })
-            .expect("upd"),
+    let upd_events: Vec<SchedulerEvent> = [
+        "ripgrep",
+        "fd-find",
+        "org.gnome.Calculator",
+        "firefox-ignored",
+    ]
+    .into_iter()
+    .map(|name| SchedulerEvent::Item {
+        task_id: upd_id,
+        kind: "package".to_owned(),
+        data: serde_json::to_value(PackageSummary {
+            name: name.to_owned(),
+            version: Some("2.0.0".to_owned()),
+            source: if name.contains('.') {
+                "flatpak"
+            } else {
+                "native"
+            }
+            .to_owned(),
+            installed: true,
+            summary: Some("Available update".to_owned()),
         })
-        .collect();
+        .expect("upd"),
+    })
+    .collect();
     model.ingest_events(&upd_events);
 }
 
@@ -332,6 +344,13 @@ fn seed_demo_installed_sources_history(model: &mut GuiModel) {
             uri: Some("/home/user/.local/share/rpmx/appimages".to_owned()),
             source: Some("appimage".to_owned()),
         },
+        RepoSource {
+            id: "copr-disabled".to_owned(),
+            name: "Disabled COPR Repo".to_owned(),
+            enabled: false,
+            uri: Some("https://copr.fedorainfracloud.org".to_owned()),
+            source: Some("copr".to_owned()),
+        },
     ]
     .into_iter()
     .map(|s| SchedulerEvent::Item {
@@ -377,6 +396,7 @@ fn run_widget_checks() {
             scheduler: Some(Arc::clone(&scheduler)),
             icon_cache_dirs: Some(vec![icon_dir]),
             skip_startup_queries: true,
+            ..Default::default()
         })
         .detach();
 
@@ -406,7 +426,19 @@ fn run_widget_checks() {
     collect_all_labels(controller.widgets().content_box.upcast_ref(), &mut labels);
     assert!(
         labels.iter().any(|l| l == "Demo & Tools <GTK>"),
-        "expected unescaped literal title in ActionRow: {labels:?}"
+        "expected unescaped literal title in ExpanderRow: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "MIT"),
+        "expected license detail row inside ExpanderRow: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "Development, Utility"),
+        "expected AppStream categories detail row inside ExpanderRow: {labels:?}"
+    );
+    assert!(
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Website").is_some(),
+        "expected Website LinkButton inside ExpanderRow"
     );
     if let Some(ref sd) = shots_dir {
         capture_png(
@@ -438,6 +470,15 @@ fn run_widget_checks() {
         find_button_by_label(controller.widgets().content_box.upcast_ref(), "Ignore").is_some(),
         "Ignore button missing on Updates page"
     );
+    let mut upd_labels = Vec::new();
+    collect_all_labels(
+        controller.widgets().content_box.upcast_ref(),
+        &mut upd_labels,
+    );
+    assert!(
+        upd_labels.iter().any(|l| l.contains("1 ignored update")),
+        "expected hidden ignored update count hint on Updates page: {upd_labels:?}"
+    );
     if let Some(ref sd) = shots_dir {
         capture_png(
             win.upcast_ref(),
@@ -453,6 +494,24 @@ fn run_widget_checks() {
         find_button_by_label(controller.widgets().content_box.upcast_ref(), "Remove").is_some(),
         "Remove button missing on Sources page"
     );
+    assert!(
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Enable").is_some(),
+        "Enable button missing for disabled source on Sources page"
+    );
+    let add_src_btn =
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Add Source")
+            .expect("Add Source button");
+    add_src_btn.emit_clicked();
+    flush_events(6);
+    let mut src_labels = Vec::new();
+    collect_all_labels(
+        controller.widgets().content_box.upcast_ref(),
+        &mut src_labels,
+    );
+    assert!(
+        src_labels.iter().any(|l| l.contains("Enter a repository")),
+        "expected inline validation message when submitting empty Add Source form: {src_labels:?}"
+    );
     if let Some(ref sd) = shots_dir {
         capture_png(
             win.upcast_ref(),
@@ -461,6 +520,16 @@ fn run_widget_checks() {
             800,
         );
     }
+
+    // Check Day-1 Browse category suggestions & ClearSearch flow
+    controller.emit(AppMsg::SelectTab(ViewTab::Browse));
+    controller.emit(AppMsg::ClearSearch);
+    flush_events(10);
+    assert!(
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Development")
+            .is_some(),
+        "expected AppStream category suggestion button on Day-1 Browse page"
+    );
 
     controller.emit(AppMsg::SelectTab(ViewTab::Activity));
     flush_events(10);
@@ -619,14 +688,45 @@ fn run_widget_checks() {
             720,
         );
     }
-    dialogs::present_preferences_dialog(&win, &cfg_snap, |_| {});
+    let prefs = dialogs::present_preferences_dialog(&win, &cfg_snap, |_| {});
     flush_events(12);
+    assert!(
+        find_button_by_label(prefs.upcast_ref(), "Save Configuration").is_none(),
+        "instant-apply Preferences must not hide a Save Configuration button inside Advanced"
+    );
+    assert!(
+        find_button_by_label(prefs.upcast_ref(), "Choose Folder…").is_some(),
+        "expected appimage.dir folder chooser button in Preferences"
+    );
+    assert!(
+        find_button_by_label(prefs.upcast_ref(), "Un-ignore").is_some(),
+        "expected structured Un-ignore button for ignored updates in Preferences"
+    );
+    assert!(
+        find_button_by_label(prefs.upcast_ref(), "Export Config…").is_some(),
+        "expected Export Config… button in Preferences"
+    );
+    assert!(
+        find_button_by_label(prefs.upcast_ref(), "Import Config…").is_some(),
+        "expected Import Config… button in Preferences"
+    );
+    let mut pref_labels = Vec::new();
+    collect_all_labels(prefs.upcast_ref(), &mut pref_labels);
+    for expected in ["Startup Tab", "Color Scheme", "Layout Density"] {
+        assert!(
+            pref_labels.iter().any(|l| l == expected),
+            "missing appearance preference label {expected}: {pref_labels:?}"
+        );
+    }
     if let Some(ref sd) = shots_dir {
         capture_png(win.upcast_ref(), &sd.join("prefs-dark-1024.png"), 1024, 720);
     }
+    prefs.close();
     dialogs::present_task_centre_dialog(&win, &scheduler);
     flush_events(8);
     dialogs::present_feedback_dialog(&win, &cfg_snap);
+    flush_events(8);
+    dialogs::present_shortcuts_dialog(&win);
     flush_events(8);
     verify_timer_row_error_propagation();
 

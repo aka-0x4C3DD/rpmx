@@ -1,6 +1,7 @@
 //! Libadwaita dialogs: Task Centre, Confirmation Sheet, 3-page Preferences, Feedback, and About.
 
 use std::cell::RefCell;
+use std::fs;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -9,13 +10,18 @@ use relm4::adw::prelude::*;
 use relm4::gtk;
 use relm4::gtk::{gio, glib};
 use rpmx_core::APP_ID;
-use rpmx_core::config::{DownloadAccelerator, RpmxConfig, ScopeSetting};
+use rpmx_core::config::{
+    DownloadAccelerator, RpmxConfig, ScopeSetting, StartupTab, UiColorScheme, UiDensity,
+};
 use rpmx_core::diagnostics::IssueTemplate;
+use rpmx_core::events::unix_now_secs;
 use rpmx_core::scheduler::{ExecutionScheduler, PlanDelta, ScopeChoice, TaskState};
 
 use crate::model::{
-    ConfirmationDraft, FeedbackDraft, PreferencesPageId, format_task_state_label,
-    reset_preferences_page, updates_cache_marker_path,
+    ConfirmationDraft, FeedbackDraft, PreferencesPageId, clear_local_caches, format_bytes_human,
+    format_task_state_label, ignore_update_package, measure_local_cache_bytes,
+    move_source_priority, read_updates_cache_timestamp, reset_preferences_page,
+    toggle_enabled_source, unignore_update_package,
 };
 use crate::systemd::{TimerOperation, TimerStatus, apply_timer_operation, query_timer_status};
 
@@ -337,18 +343,113 @@ where
     actions
 }
 
+const KNOWN_PROVIDERS: [(&str, &str, &str); 6] = [
+    (
+        "native",
+        "System Native Packages",
+        "DNF, DNF5, Zypper, or Atomic host backend",
+    ),
+    (
+        "flatpak",
+        "Flatpak",
+        "Flathub and configured Flatpak remotes",
+    ),
+    (
+        "copr",
+        "Fedora COPR",
+        "Community COPR repositories on Fedora",
+    ),
+    (
+        "obs",
+        "openSUSE OBS",
+        "Open Build Service repositories on openSUSE",
+    ),
+    (
+        "appimage",
+        "AppImage",
+        "Standalone desktop AppImage bundles",
+    ),
+    (
+        "tarball",
+        "Prebuilt Tarballs",
+        "Verified archive binaries installed cleanly",
+    ),
+];
+
 #[derive(Clone)]
-struct PrefInputs {
-    enabled: adw::EntryRow,
-    priority: adw::EntryRow,
+struct ErrorBannerSet([(adw::Banner, adw::PreferencesGroup); 3]);
+
+impl ErrorBannerSet {
+    fn show(&self, message: &str) {
+        for (banner, group) in &self.0 {
+            group.set_visible(true);
+            banner.set_title(message);
+            banner.set_revealed(true);
+        }
+    }
+
+    fn clear(&self) {
+        for (banner, group) in &self.0 {
+            banner.set_revealed(false);
+            group.set_visible(false);
+        }
+    }
+}
+
+struct PrefState {
+    cfg: RpmxConfig,
+    syncing: bool,
+    on_saved: Rc<dyn Fn(RpmxConfig)>,
+    banners: ErrorBannerSet,
+    dialog: adw::PreferencesDialog,
+}
+
+impl PrefState {
+    fn commit(&mut self, mutate: impl FnOnce(&mut RpmxConfig) -> bool) {
+        if self.syncing {
+            return;
+        }
+        let mut next = self.cfg.clone();
+        if !mutate(&mut next) {
+            return;
+        }
+        match next.save() {
+            Ok(_) => {
+                self.banners.clear();
+                self.cfg = next.clone();
+                (self.on_saved)(next);
+            }
+            Err(err) => {
+                let msg = format!("Could not save configuration: {err}");
+                self.banners.show(&msg);
+                let toast = adw::Toast::new(&msg);
+                toast.set_use_markup(false);
+                self.dialog.add_toast(toast);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PrefControls {
+    provider_switches: Vec<(String, adw::SwitchRow)>,
+    priority_group: adw::PreferencesGroup,
+    priority_rows: Rc<RefCell<Vec<adw::ActionRow>>>,
     fp_scope: adw::ComboRow,
     tb_scope: adw::ComboRow,
+    startup_tab: adw::ComboRow,
+    color_scheme: adw::ComboRow,
+    density: adw::ComboRow,
+    browse_suggestions: adw::SwitchRow,
+    ai_dir_row: adw::ActionRow,
+    ai_desktop: adw::SwitchRow,
+    ai_auto: adw::SwitchRow,
+    check_on_startup: adw::SwitchRow,
     interval: adw::SpinRow,
     notif: adw::SwitchRow,
     reboot: adw::SwitchRow,
-    ignored: adw::EntryRow,
-    ai_desktop: adw::SwitchRow,
-    ai_auto: adw::SwitchRow,
+    ignored_group: adw::PreferencesGroup,
+    ignored_rows: Rc<RefCell<Vec<adw::ActionRow>>>,
     offline: adw::SwitchRow,
     parallel: adw::SpinRow,
     accel: adw::ComboRow,
@@ -362,54 +463,34 @@ struct PrefInputs {
     log_verb: adw::SwitchRow,
 }
 
-impl PrefInputs {
-    fn read_into_config(&self, mut cfg: RpmxConfig) -> RpmxConfig {
-        cfg.enabled = split_csv(&self.enabled.text());
-        cfg.priority = split_csv(&self.priority.text());
-        cfg.flatpak_scope_setting = index_to_scope(self.fp_scope.selected());
-        cfg.flatpak_scope = cfg.flatpak_scope_setting.flatpak_default();
-        cfg.tarball_scope_setting = index_to_scope(self.tb_scope.selected());
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            cfg.updates.check_interval = self.interval.value() as u32;
-            cfg.downloads.parallel = (self.parallel.value() as u8).clamp(1, 20);
-            cfg.cache_ttl_minutes = self.ttl.value() as u32;
-            cfg.rollback.max_backups = self.max_bk.value() as u32;
-            cfg.logs.retention = self.log_ret.value() as u32;
+impl PrefControls {
+    fn sync_from_config(&self, cfg: &RpmxConfig, state: &Rc<RefCell<PrefState>>) {
+        state.borrow_mut().syncing = true;
+        for (id, sw) in &self.provider_switches {
+            sw.set_active(cfg.is_enabled(id));
         }
-        cfg.updates.notifications = self.notif.is_active();
-        cfg.updates.ask_for_reboot = self.reboot.is_active();
-        cfg.updates.ignored = split_csv(&self.ignored.text());
-        cfg.appimage.desktop_entry = self.ai_desktop.is_active();
-        cfg.appimage.auto_update = self.ai_auto.is_active();
-        cfg.offline = self.offline.is_active();
-        cfg.downloads.accelerator = match self.accel.selected() {
-            1 => DownloadAccelerator::Curl,
-            2 => DownloadAccelerator::Aria2c,
-            _ => DownloadAccelerator::Auto,
-        };
-        cfg.downloads.icons = self.icons.is_active();
-        cfg.security.require_sha256 = self.req_sha.is_active();
-        cfg.security.confirm_third_party_repos = self.trust_repos.is_active();
-        cfg.rollback.backup_on_overwrite = self.backup.is_active();
-        cfg.logs.verbose = self.log_verb.is_active();
-        cfg
-    }
-
-    fn sync_from_config(&self, cfg: &RpmxConfig) {
-        self.enabled.set_text(&cfg.enabled.join(","));
-        self.priority.set_text(&cfg.priority.join(","));
+        rebuild_priority_rows(&self.priority_group, &self.priority_rows, cfg, state, self);
         self.fp_scope
             .set_selected(scope_to_index(cfg.flatpak_scope_setting));
         self.tb_scope
             .set_selected(scope_to_index(cfg.tarball_scope_setting));
+        self.startup_tab
+            .set_selected(startup_to_index(cfg.ui.startup_tab));
+        self.color_scheme
+            .set_selected(scheme_to_index(cfg.ui.color_scheme));
+        self.density.set_selected(density_to_index(cfg.ui.density));
+        self.browse_suggestions
+            .set_active(cfg.ui.browse_suggestions);
+        sync_appimage_dir_subtitle(&self.ai_dir_row, cfg);
+        self.ai_desktop.set_active(cfg.appimage.desktop_entry);
+        self.ai_auto.set_active(cfg.appimage.auto_update);
+        self.check_on_startup
+            .set_active(cfg.updates.check_on_startup);
         self.interval
             .set_value(f64::from(cfg.updates.check_interval));
         self.notif.set_active(cfg.updates.notifications);
         self.reboot.set_active(cfg.updates.ask_for_reboot);
-        self.ignored.set_text(&cfg.updates.ignored.join(","));
-        self.ai_desktop.set_active(cfg.appimage.desktop_entry);
-        self.ai_auto.set_active(cfg.appimage.auto_update);
+        rebuild_ignored_rows(&self.ignored_group, &self.ignored_rows, cfg, state, self);
         self.offline.set_active(cfg.offline);
         self.parallel.set_value(f64::from(cfg.downloads.parallel));
         self.accel.set_selected(match cfg.downloads.accelerator {
@@ -426,171 +507,418 @@ impl PrefInputs {
         self.max_bk.set_value(f64::from(cfg.rollback.max_backups));
         self.log_ret.set_value(f64::from(cfg.logs.retention));
         self.log_verb.set_active(cfg.logs.verbose);
+        state.borrow_mut().syncing = false;
     }
 }
 
-/// Presents the searchable 3-page `adw::PreferencesDialog` backed by `RpmxConfig::save()`.
+/// Presents the searchable instant-apply 3-page `adw::PreferencesDialog`.
 pub fn present_preferences_dialog<F>(
     parent: &adw::ApplicationWindow,
     initial_config: &RpmxConfig,
     on_saved: F,
-) where
+) -> adw::PreferencesDialog
+where
     F: Fn(RpmxConfig) + 'static,
 {
     let dialog = adw::PreferencesDialog::builder()
         .title("Preferences")
         .search_enabled(true)
         .build();
-    let state = Rc::new(RefCell::new(initial_config.clone()));
-    let on_saved: Rc<dyn Fn(RpmxConfig)> = Rc::new(on_saved);
+    let b_src = make_page_banner();
+    let b_upd = make_page_banner();
+    let b_adv = make_page_banner();
+    let banners = ErrorBannerSet([b_src.clone(), b_upd.clone(), b_adv.clone()]);
+    for (banner, _) in &banners.0 {
+        let all = banners.clone();
+        banner.connect_button_clicked(move |_| all.clear());
+    }
 
-    let (p_sources, enabled, priority, reset_src) = build_sources_page(initial_config);
-    let (
-        p_updates,
-        fp_scope,
-        tb_scope,
-        ai_desktop,
-        ai_auto,
-        interval,
-        notif,
-        reboot,
-        ignored,
-        reset_upd,
-    ) = build_updates_page(initial_config);
-    let (
-        p_adv,
-        offline,
-        parallel,
-        accel,
-        icons,
-        ttl,
-        req_sha,
-        trust_repos,
-        backup,
-        max_bk,
-        log_ret,
-        log_verb,
-        save_btn,
-        reset_adv,
-    ) = build_advanced_page(initial_config);
+    let state = Rc::new(RefCell::new(PrefState {
+        cfg: initial_config.clone(),
+        syncing: false,
+        on_saved: Rc::new(on_saved),
+        banners,
+        dialog: dialog.clone(),
+    }));
 
-    dialog.add(&p_sources);
-    dialog.add(&p_updates);
-    dialog.add(&p_adv);
+    let src_parts = build_sources_page(initial_config, &b_src);
+    let upd_parts = build_updates_page(initial_config, &b_upd);
+    let adv_parts = build_advanced_page(initial_config, &b_adv);
 
-    let inputs = PrefInputs {
-        enabled,
-        priority,
-        fp_scope,
-        tb_scope,
-        interval,
-        notif,
-        reboot,
-        ignored,
-        ai_desktop,
-        ai_auto,
-        offline,
-        parallel,
-        accel,
-        icons,
-        ttl,
-        req_sha,
-        trust_repos,
-        backup,
-        max_bk,
-        log_ret,
-        log_verb,
+    let controls = PrefControls {
+        provider_switches: src_parts.provider_switches,
+        priority_group: src_parts.priority_group,
+        priority_rows: src_parts.priority_rows,
+        fp_scope: upd_parts.widgets.fp_scope,
+        tb_scope: upd_parts.widgets.tb_scope,
+        startup_tab: upd_parts.widgets.startup_tab,
+        color_scheme: upd_parts.widgets.color_scheme,
+        density: upd_parts.widgets.density,
+        browse_suggestions: upd_parts.widgets.browse_suggestions,
+        ai_dir_row: upd_parts.widgets.ai_dir_row,
+        ai_desktop: upd_parts.widgets.ai_desktop,
+        ai_auto: upd_parts.widgets.ai_auto,
+        check_on_startup: upd_parts.widgets.check_on_startup,
+        interval: upd_parts.widgets.interval,
+        notif: upd_parts.widgets.notif,
+        reboot: upd_parts.widgets.reboot,
+        ignored_group: upd_parts.widgets.ignored_group,
+        ignored_rows: upd_parts.widgets.ignored_rows,
+        offline: adv_parts.widgets.offline,
+        parallel: adv_parts.widgets.parallel,
+        accel: adv_parts.widgets.accel,
+        icons: adv_parts.widgets.icons,
+        ttl: adv_parts.widgets.ttl,
+        req_sha: adv_parts.widgets.req_sha,
+        trust_repos: adv_parts.widgets.trust_repos,
+        backup: adv_parts.widgets.backup,
+        max_bk: adv_parts.widgets.max_bk,
+        log_ret: adv_parts.widgets.log_ret,
+        log_verb: adv_parts.widgets.log_verb,
     };
 
-    let dlg = dialog.clone();
-    let cb = Rc::clone(&on_saved);
-    let st = Rc::clone(&state);
-    let save_inputs = inputs.clone();
-    save_btn.connect_clicked(move |_| {
-        let cfg = save_inputs.read_into_config(st.borrow().clone());
-        if cfg.save().is_ok() {
-            *st.borrow_mut() = cfg.clone();
-            cb(cfg);
-            dlg.close();
-        }
-    });
-
-    wire_section_reset(
-        &reset_src,
+    wire_instant_apply(&controls, &state);
+    wire_appimage_folder_buttons(
+        &dialog,
+        &upd_parts.widgets.ai_choose_btn,
+        &upd_parts.widgets.ai_reset_btn,
+        &controls.ai_dir_row,
         &state,
-        &on_saved,
-        &inputs,
+    );
+    wire_ignored_add(
+        &upd_parts.widgets.ignored_add_entry,
+        &upd_parts.widgets.ignored_add_btn,
+        &upd_parts.widgets.ignored_err_lbl,
+        &controls,
+        &state,
+    );
+    wire_import_export(
+        &dialog,
+        &adv_parts.export_btn,
+        &adv_parts.import_btn,
+        &controls,
+        &state,
+    );
+    wire_section_reset(
+        &src_parts.reset_btn,
+        &state,
+        &controls,
         PreferencesPageId::Sources,
     );
     wire_section_reset(
-        &reset_upd,
+        &upd_parts.reset_btn,
         &state,
-        &on_saved,
-        &inputs,
+        &controls,
         PreferencesPageId::UpdatesAndBehavior,
     );
     wire_section_reset(
-        &reset_adv,
+        &adv_parts.reset_btn,
         &state,
-        &on_saved,
-        &inputs,
+        &controls,
         PreferencesPageId::Advanced,
     );
+    controls.sync_from_config(initial_config, &state);
+
+    dialog.add(&src_parts.page);
+    dialog.add(&upd_parts.page);
+    dialog.add(&adv_parts.page);
     dialog.present(Some(parent));
+    dialog
+}
+
+fn make_page_banner() -> (adw::Banner, adw::PreferencesGroup) {
+    let b = adw::Banner::new("");
+    b.set_use_markup(false);
+    b.set_button_label(Some("Dismiss"));
+    b.set_revealed(false);
+    let g = adw::PreferencesGroup::new();
+    g.add(&b);
+    g.set_visible(false);
+    (b, g)
+}
+
+struct SourcesPageParts {
+    page: adw::PreferencesPage,
+    provider_switches: Vec<(String, adw::SwitchRow)>,
+    priority_group: adw::PreferencesGroup,
+    priority_rows: Rc<RefCell<Vec<adw::ActionRow>>>,
+    reset_btn: gtk::Button,
 }
 
 fn build_sources_page(
     cfg: &RpmxConfig,
-) -> (
-    adw::PreferencesPage,
-    adw::EntryRow,
-    adw::EntryRow,
-    gtk::Button,
-) {
+    banner: &(adw::Banner, adw::PreferencesGroup),
+) -> SourcesPageParts {
     let page = adw::PreferencesPage::builder()
         .title("Sources")
         .icon_name("network-server-symbolic")
         .build();
-    let group = adw::PreferencesGroup::builder()
-        .title("Source Routing and Priority")
-        .description("Configure active sources and search/install fallback order.")
+    page.add(&banner.1);
+
+    let prov_group = adw::PreferencesGroup::builder()
+        .title("Enabled Sources")
+        .description("Toggle native, Flatpak, COPR, OBS, AppImage, and tarball backends.")
         .build();
-    let enabled = adw::EntryRow::builder()
-        .title("Enabled Sources (comma-separated)")
-        .text(cfg.enabled.join(","))
-        .build();
-    let priority = adw::EntryRow::builder()
+    let mut switches = Vec::new();
+    for (id, title, subtitle) in KNOWN_PROVIDERS {
+        let sw = adw::SwitchRow::builder()
+            .title(title)
+            .subtitle(subtitle)
+            .active(cfg.is_enabled(id))
+            .build();
+        prov_group.add(&sw);
+        switches.push((id.to_owned(), sw));
+    }
+    page.add(&prov_group);
+
+    let priority_group = adw::PreferencesGroup::builder()
         .title("Source Priority Order")
-        .text(cfg.priority.join(","))
+        .description("Search and default install precedence when --from is omitted.")
         .build();
-    let reset = gtk::Button::with_label("Reset Sources to Defaults");
-    reset.add_css_class("rpmx-btn");
-    group.add(&enabled);
-    group.add(&priority);
-    group.add(&reset);
-    page.add(&group);
-    (page, enabled, priority, reset)
+    page.add(&priority_group);
+
+    let reset_btn = gtk::Button::with_label("Reset Sources to Defaults");
+    reset_btn.add_css_class("rpmx-btn");
+    let reset_row = adw::ActionRow::builder()
+        .title("Restore Source Defaults")
+        .build();
+    reset_row.add_suffix(&reset_btn);
+    let reset_group = adw::PreferencesGroup::new();
+    reset_group.add(&reset_row);
+    page.add(&reset_group);
+
+    SourcesPageParts {
+        page,
+        provider_switches: switches,
+        priority_group,
+        priority_rows: Rc::new(RefCell::new(Vec::new())),
+        reset_btn,
+    }
 }
 
-#[allow(clippy::type_complexity)]
+fn rebuild_priority_rows(
+    group: &adw::PreferencesGroup,
+    rows_ref: &Rc<RefCell<Vec<adw::ActionRow>>>,
+    cfg: &RpmxConfig,
+    state: &Rc<RefCell<PrefState>>,
+    controls: &PrefControls,
+) {
+    for old in rows_ref.borrow_mut().drain(..) {
+        group.remove(&old);
+    }
+    let len = cfg.priority.len();
+    for (idx, src_id) in cfg.priority.iter().enumerate() {
+        let row = adw::ActionRow::builder()
+            .title(src_id)
+            .subtitle(format!("Priority position {}", idx + 1))
+            .use_markup(false)
+            .build();
+        let ctrl_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .valign(gtk::Align::Center)
+            .build();
+        let up = gtk::Button::from_icon_name("go-up-symbolic");
+        up.add_css_class("rpmx-btn");
+        up.set_valign(gtk::Align::Center);
+        up.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Move {src_id} up"
+        ))]);
+        up.set_sensitive(idx > 0);
+        {
+            let st = Rc::clone(state);
+            let ctrl = controls.clone();
+            up.connect_clicked(move |_| {
+                st.borrow_mut().commit(|c| move_source_priority(c, idx, -1));
+                let snap = st.borrow().cfg.clone();
+                rebuild_priority_rows(&ctrl.priority_group, &ctrl.priority_rows, &snap, &st, &ctrl);
+            });
+        }
+        let dn = gtk::Button::from_icon_name("go-down-symbolic");
+        dn.add_css_class("rpmx-btn");
+        dn.set_valign(gtk::Align::Center);
+        dn.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Move {src_id} down"
+        ))]);
+        dn.set_sensitive(idx + 1 < len);
+        {
+            let st = Rc::clone(state);
+            let ctrl = controls.clone();
+            dn.connect_clicked(move |_| {
+                st.borrow_mut().commit(|c| move_source_priority(c, idx, 1));
+                let snap = st.borrow().cfg.clone();
+                rebuild_priority_rows(&ctrl.priority_group, &ctrl.priority_rows, &snap, &st, &ctrl);
+            });
+        }
+        ctrl_box.append(&up);
+        ctrl_box.append(&dn);
+        row.add_suffix(&ctrl_box);
+        group.add(&row);
+        rows_ref.borrow_mut().push(row);
+    }
+}
+
+struct UpdatesWidgets {
+    fp_scope: adw::ComboRow,
+    tb_scope: adw::ComboRow,
+    startup_tab: adw::ComboRow,
+    color_scheme: adw::ComboRow,
+    density: adw::ComboRow,
+    browse_suggestions: adw::SwitchRow,
+    ai_dir_row: adw::ActionRow,
+    ai_choose_btn: gtk::Button,
+    ai_reset_btn: gtk::Button,
+    ai_desktop: adw::SwitchRow,
+    ai_auto: adw::SwitchRow,
+    check_on_startup: adw::SwitchRow,
+    interval: adw::SpinRow,
+    notif: adw::SwitchRow,
+    reboot: adw::SwitchRow,
+    ignored_group: adw::PreferencesGroup,
+    ignored_rows: Rc<RefCell<Vec<adw::ActionRow>>>,
+    ignored_add_entry: adw::EntryRow,
+    ignored_add_btn: gtk::Button,
+    ignored_err_lbl: gtk::Label,
+}
+
+struct UpdatesPageParts {
+    page: adw::PreferencesPage,
+    widgets: UpdatesWidgets,
+    reset_btn: gtk::Button,
+}
+
 fn build_updates_page(
     cfg: &RpmxConfig,
-) -> (
-    adw::PreferencesPage,
-    adw::ComboRow,
-    adw::ComboRow,
-    adw::SwitchRow,
-    adw::SwitchRow,
-    adw::SpinRow,
-    adw::SwitchRow,
-    adw::SwitchRow,
-    adw::EntryRow,
-    gtk::Button,
-) {
+    banner: &(adw::Banner, adw::PreferencesGroup),
+) -> UpdatesPageParts {
     let page = adw::PreferencesPage::builder()
         .title("Updates")
         .icon_name("software-update-available-symbolic")
         .build();
+    page.add(&banner.1);
+
+    let (appear_group, startup_tab, color_scheme, density, browse_suggestions) =
+        build_appearance_group(cfg);
+    let (
+        scope_group,
+        fp_scope,
+        tb_scope,
+        ai_dir_row,
+        ai_choose_btn,
+        ai_reset_btn,
+        ai_desktop,
+        ai_auto,
+    ) = build_scopes_appimage_group(cfg);
+    let (upd_group, check_on_startup, interval, notif, reboot) = build_schedule_group(cfg);
+    let (ignored_group, ignored_add_entry, ignored_add_btn, ignored_err_lbl) =
+        build_ignored_group();
+
+    let reset_btn = gtk::Button::with_label("Reset Behavior to Defaults");
+    reset_btn.add_css_class("rpmx-btn");
+    let reset_row = adw::ActionRow::builder()
+        .title("Restore Behavior Defaults")
+        .build();
+    reset_row.add_suffix(&reset_btn);
+    let reset_group = adw::PreferencesGroup::new();
+    reset_group.add(&reset_row);
+
+    page.add(&appear_group);
+    page.add(&scope_group);
+    page.add(&upd_group);
+    page.add(&ignored_group);
+    page.add(&reset_group);
+
+    UpdatesPageParts {
+        page,
+        widgets: UpdatesWidgets {
+            fp_scope,
+            tb_scope,
+            startup_tab,
+            color_scheme,
+            density,
+            browse_suggestions,
+            ai_dir_row,
+            ai_choose_btn,
+            ai_reset_btn,
+            ai_desktop,
+            ai_auto,
+            check_on_startup,
+            interval,
+            notif,
+            reboot,
+            ignored_group,
+            ignored_rows: Rc::new(RefCell::new(Vec::new())),
+            ignored_add_entry,
+            ignored_add_btn,
+            ignored_err_lbl,
+        },
+        reset_btn,
+    }
+}
+
+fn build_appearance_group(
+    cfg: &RpmxConfig,
+) -> (
+    adw::PreferencesGroup,
+    adw::ComboRow,
+    adw::ComboRow,
+    adw::ComboRow,
+    adw::SwitchRow,
+) {
+    let appear_group = adw::PreferencesGroup::builder()
+        .title("Appearance and Startup")
+        .build();
+    let startup_tab = adw::ComboRow::builder()
+        .title("Startup Tab")
+        .model(&gtk::StringList::new(&[
+            "Dashboard",
+            "Browse",
+            "Installed",
+            "Updates",
+        ]))
+        .selected(startup_to_index(cfg.ui.startup_tab))
+        .build();
+    let color_scheme = adw::ComboRow::builder()
+        .title("Color Scheme")
+        .model(&gtk::StringList::new(&["System", "Light", "Dark"]))
+        .selected(scheme_to_index(cfg.ui.color_scheme))
+        .build();
+    let density = adw::ComboRow::builder()
+        .title("Layout Density")
+        .model(&gtk::StringList::new(&["Comfortable", "Compact"]))
+        .selected(density_to_index(cfg.ui.density))
+        .build();
+    let browse_suggestions = adw::SwitchRow::builder()
+        .title("Day-1 Category Suggestions")
+        .subtitle("Show local AppStream category chips on Browse before searching")
+        .active(cfg.ui.browse_suggestions)
+        .build();
+    appear_group.add(&startup_tab);
+    appear_group.add(&color_scheme);
+    appear_group.add(&density);
+    appear_group.add(&browse_suggestions);
+    (
+        appear_group,
+        startup_tab,
+        color_scheme,
+        density,
+        browse_suggestions,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn build_scopes_appimage_group(
+    cfg: &RpmxConfig,
+) -> (
+    adw::PreferencesGroup,
+    adw::ComboRow,
+    adw::ComboRow,
+    adw::ActionRow,
+    gtk::Button,
+    gtk::Button,
+    adw::SwitchRow,
+    adw::SwitchRow,
+) {
     let scope_group = adw::PreferencesGroup::builder()
         .title("Scopes and AppImage Integration")
         .build();
@@ -605,6 +933,24 @@ fn build_updates_page(
         .model(&scope_model)
         .selected(scope_to_index(cfg.tarball_scope_setting))
         .build();
+    let ai_dir_row = adw::ActionRow::builder()
+        .title("AppImage Folder")
+        .use_markup(false)
+        .build();
+    sync_appimage_dir_subtitle(&ai_dir_row, cfg);
+    let ai_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    let ai_choose_btn = gtk::Button::with_label("Choose Folder…");
+    ai_choose_btn.add_css_class("rpmx-btn");
+    let ai_reset_btn = gtk::Button::with_label("Default");
+    ai_reset_btn.add_css_class("rpmx-btn");
+    ai_box.append(&ai_choose_btn);
+    ai_box.append(&ai_reset_btn);
+    ai_dir_row.add_suffix(&ai_box);
+
     let ai_desktop = adw::SwitchRow::builder()
         .title("Create AppImage Desktop Shortcuts")
         .active(cfg.appimage.desktop_entry)
@@ -615,12 +961,37 @@ fn build_updates_page(
         .build();
     scope_group.add(&fp_scope);
     scope_group.add(&tb_scope);
+    scope_group.add(&ai_dir_row);
     scope_group.add(&ai_desktop);
     scope_group.add(&ai_auto);
-    page.add(&scope_group);
+    (
+        scope_group,
+        fp_scope,
+        tb_scope,
+        ai_dir_row,
+        ai_choose_btn,
+        ai_reset_btn,
+        ai_desktop,
+        ai_auto,
+    )
+}
 
+fn build_schedule_group(
+    cfg: &RpmxConfig,
+) -> (
+    adw::PreferencesGroup,
+    adw::SwitchRow,
+    adw::SpinRow,
+    adw::SwitchRow,
+    adw::SwitchRow,
+) {
     let upd_group = adw::PreferencesGroup::builder()
-        .title("Update Polling, Notifications, and Ignored Packages")
+        .title("Update Schedule and Notifications")
+        .build();
+    let check_on_startup = adw::SwitchRow::builder()
+        .title("Check Updates on Launch")
+        .subtitle("Refresh updates automatically when GUI opens past metadata TTL")
+        .active(cfg.updates.check_on_startup)
         .build();
     let interval = adw::SpinRow::with_range(0.0, 10080.0, 30.0);
     interval.set_title("Check Interval (minutes)");
@@ -633,24 +1004,100 @@ fn build_updates_page(
         .title("Highlight Reboot Prompts")
         .active(cfg.updates.ask_for_reboot)
         .build();
-    let ignored = adw::EntryRow::builder()
-        .title("Ignored Packages")
-        .text(cfg.updates.ignored.join(","))
-        .build();
     let systemd_row = build_timer_row(&interval);
-    let reset = gtk::Button::with_label("Reset Behavior to Defaults");
-    reset.add_css_class("rpmx-btn");
+    upd_group.add(&check_on_startup);
     upd_group.add(&interval);
     upd_group.add(&notif);
     upd_group.add(&reboot);
-    upd_group.add(&ignored);
     upd_group.add(&systemd_row);
-    upd_group.add(&reset);
-    page.add(&upd_group);
+    (upd_group, check_on_startup, interval, notif, reboot)
+}
 
+fn build_ignored_group() -> (
+    adw::PreferencesGroup,
+    adw::EntryRow,
+    gtk::Button,
+    gtk::Label,
+) {
+    let ignored_group = adw::PreferencesGroup::builder()
+        .title("Ignored Packages")
+        .description("Packages suppressed from pending update prompts.")
+        .build();
+    let ignored_add_entry = adw::EntryRow::builder()
+        .title("Add Package Name to Ignore")
+        .build();
+    let ignored_add_btn = gtk::Button::with_label("Add");
+    ignored_add_btn.add_css_class("rpmx-btn");
+    ignored_add_btn.set_valign(gtk::Align::Center);
+    ignored_add_entry.add_suffix(&ignored_add_btn);
+    let ignored_err_lbl = gtk::Label::new(None);
+    ignored_err_lbl.add_css_class("error");
+    ignored_err_lbl.set_halign(gtk::Align::Start);
+    ignored_err_lbl.set_visible(false);
+    ignored_group.add(&ignored_add_entry);
+    ignored_group.add(&ignored_err_lbl);
     (
-        page, fp_scope, tb_scope, ai_desktop, ai_auto, interval, notif, reboot, ignored, reset,
+        ignored_group,
+        ignored_add_entry,
+        ignored_add_btn,
+        ignored_err_lbl,
     )
+}
+
+fn rebuild_ignored_rows(
+    group: &adw::PreferencesGroup,
+    rows_ref: &Rc<RefCell<Vec<adw::ActionRow>>>,
+    cfg: &RpmxConfig,
+    state: &Rc<RefCell<PrefState>>,
+    controls: &PrefControls,
+) {
+    for old in rows_ref.borrow_mut().drain(..) {
+        group.remove(&old);
+    }
+    if cfg.updates.ignored.is_empty() {
+        let empty = adw::ActionRow::builder()
+            .title("No ignored packages")
+            .subtitle("Use Ignore on any update or add a package name above.")
+            .use_markup(false)
+            .build();
+        group.add(&empty);
+        rows_ref.borrow_mut().push(empty);
+        return;
+    }
+    for pkg in &cfg.updates.ignored {
+        let pkg_owned = pkg.clone();
+        let row = adw::ActionRow::builder()
+            .title(pkg)
+            .use_markup(false)
+            .build();
+        let unignore_btn = gtk::Button::with_label("Un-ignore");
+        unignore_btn.add_css_class("rpmx-btn");
+        unignore_btn.set_valign(gtk::Align::Center);
+        let st = Rc::clone(state);
+        let ctrl = controls.clone();
+        unignore_btn.connect_clicked(move |_| {
+            st.borrow_mut()
+                .commit(|c| unignore_update_package(c, &pkg_owned));
+            let snap = st.borrow().cfg.clone();
+            rebuild_ignored_rows(&ctrl.ignored_group, &ctrl.ignored_rows, &snap, &st, &ctrl);
+        });
+        row.add_suffix(&unignore_btn);
+        group.add(&row);
+        rows_ref.borrow_mut().push(row);
+    }
+}
+
+fn sync_appimage_dir_subtitle(row: &adw::ActionRow, cfg: &RpmxConfig) {
+    let sub = cfg
+        .appimage
+        .dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(
+            || "~/.local/share/rpmx/appimages (Default)".to_owned(),
+            ToOwned::to_owned,
+        );
+    row.set_subtitle(&sub);
 }
 
 /// Updates the Preferences `systemd --user` timer row subtitle and button availability.
@@ -772,29 +1219,38 @@ pub fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
     systemd_row
 }
 
-#[allow(clippy::type_complexity)]
+struct AdvWidgets {
+    offline: adw::SwitchRow,
+    parallel: adw::SpinRow,
+    accel: adw::ComboRow,
+    icons: adw::SwitchRow,
+    ttl: adw::SpinRow,
+    req_sha: adw::SwitchRow,
+    trust_repos: adw::SwitchRow,
+    backup: adw::SwitchRow,
+    max_bk: adw::SpinRow,
+    log_ret: adw::SpinRow,
+    log_verb: adw::SwitchRow,
+}
+
+struct AdvPageParts {
+    page: adw::PreferencesPage,
+    widgets: AdvWidgets,
+    reset_btn: gtk::Button,
+    export_btn: gtk::Button,
+    import_btn: gtk::Button,
+}
+
 fn build_advanced_page(
     cfg: &RpmxConfig,
-) -> (
-    adw::PreferencesPage,
-    adw::SwitchRow,
-    adw::SpinRow,
-    adw::ComboRow,
-    adw::SwitchRow,
-    adw::SpinRow,
-    adw::SwitchRow,
-    adw::SwitchRow,
-    adw::SwitchRow,
-    adw::SpinRow,
-    adw::SpinRow,
-    adw::SwitchRow,
-    gtk::Button,
-    gtk::Button,
-) {
+    banner: &(adw::Banner, adw::PreferencesGroup),
+) -> AdvPageParts {
     let page = adw::PreferencesPage::builder()
         .title("Advanced")
         .icon_name("preferences-system-symbolic")
         .build();
+    page.add(&banner.1);
+
     let group = adw::PreferencesGroup::builder()
         .title("Network, Parallel Downloads, and Cache")
         .build();
@@ -827,22 +1283,25 @@ fn build_advanced_page(
         build_security_expander(cfg);
 
     let cache_row = adw::ActionRow::builder()
-        .title("Clear GUI Updates Cache")
+        .title("Local Metadata & Icon Cache")
+        .subtitle(format_cache_subtitle())
+        .use_markup(false)
         .build();
     let clear_btn = gtk::Button::with_label("Clear Cache");
     clear_btn.add_css_class("rpmx-btn");
-    clear_btn.connect_clicked(|b| {
-        let _ = std::fs::remove_file(updates_cache_marker_path());
-        b.set_label("Cleared");
-        b.set_sensitive(false);
-    });
+    clear_btn.set_valign(gtk::Align::Center);
+    {
+        let cr = cache_row.clone();
+        clear_btn.connect_clicked(move |b| match clear_local_caches() {
+            Ok(()) => {
+                cr.set_subtitle(&format_cache_subtitle());
+                b.set_label("Cleared");
+                b.set_sensitive(false);
+            }
+            Err(err) => cr.set_subtitle(&err),
+        });
+    }
     cache_row.add_suffix(&clear_btn);
-
-    let save_btn = gtk::Button::with_label("Save Configuration");
-    save_btn.add_css_class("suggested-action");
-    save_btn.add_css_class("rpmx-btn");
-    let reset = gtk::Button::with_label("Reset Advanced to Defaults");
-    reset.add_css_class("rpmx-btn");
 
     group.add(&offline);
     group.add(&parallel);
@@ -851,26 +1310,63 @@ fn build_advanced_page(
     group.add(&ttl);
     group.add(&exp);
     group.add(&cache_row);
-    group.add(&save_btn);
-    group.add(&reset);
     page.add(&group);
 
-    (
+    let (profile_group, export_btn, import_btn, reset_btn) = build_profile_group();
+    page.add(&profile_group);
+
+    AdvPageParts {
         page,
-        offline,
-        parallel,
-        accel,
-        icons,
-        ttl,
-        req_sha,
-        trust_repos,
-        backup,
-        max_bk,
-        log_ret,
-        log_verb,
-        save_btn,
-        reset,
-    )
+        widgets: AdvWidgets {
+            offline,
+            parallel,
+            accel,
+            icons,
+            ttl,
+            req_sha,
+            trust_repos,
+            backup,
+            max_bk,
+            log_ret,
+            log_verb,
+        },
+        reset_btn,
+        export_btn,
+        import_btn,
+    }
+}
+
+fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gtk::Button) {
+    let profile_group = adw::PreferencesGroup::builder()
+        .title("Configuration Profile")
+        .build();
+    let profile_row = adw::ActionRow::builder()
+        .title("Export or Import config.toml")
+        .subtitle("Back up settings or migrate between machines cleanly")
+        .use_markup(false)
+        .build();
+    let profile_btns = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    let export_btn = gtk::Button::with_label("Export Config…");
+    export_btn.add_css_class("rpmx-btn");
+    let import_btn = gtk::Button::with_label("Import Config…");
+    import_btn.add_css_class("rpmx-btn");
+    profile_btns.append(&export_btn);
+    profile_btns.append(&import_btn);
+    profile_row.add_suffix(&profile_btns);
+    profile_group.add(&profile_row);
+
+    let reset = gtk::Button::with_label("Reset Advanced to Defaults");
+    reset.add_css_class("rpmx-btn");
+    let reset_row = adw::ActionRow::builder()
+        .title("Restore Advanced Defaults")
+        .build();
+    reset_row.add_suffix(&reset);
+    profile_group.add(&reset_row);
+    (profile_group, export_btn, import_btn, reset)
 }
 
 fn build_security_expander(
@@ -973,25 +1469,313 @@ fn wire_timer_action<F>(
     });
 }
 
+fn wire_switch<F>(sw: &adw::SwitchRow, state: &Rc<RefCell<PrefState>>, apply: F)
+where
+    F: Fn(&mut RpmxConfig, bool) + 'static,
+{
+    let st = Rc::clone(state);
+    sw.connect_active_notify(move |w| {
+        let val = w.is_active();
+        st.borrow_mut().commit(|cfg| {
+            apply(cfg, val);
+            true
+        });
+    });
+}
+
+fn wire_combo<F>(combo: &adw::ComboRow, state: &Rc<RefCell<PrefState>>, apply: F)
+where
+    F: Fn(&mut RpmxConfig, u32) + 'static,
+{
+    let st = Rc::clone(state);
+    combo.connect_selected_notify(move |c| {
+        let idx = c.selected();
+        st.borrow_mut().commit(|cfg| {
+            apply(cfg, idx);
+            true
+        });
+    });
+}
+
+fn wire_spin<F>(spin: &adw::SpinRow, state: &Rc<RefCell<PrefState>>, apply: F)
+where
+    F: Fn(&mut RpmxConfig, f64) + 'static,
+{
+    let st = Rc::clone(state);
+    spin.connect_value_notify(move |s| {
+        let val = s.value();
+        st.borrow_mut().commit(|cfg| {
+            apply(cfg, val);
+            true
+        });
+    });
+}
+
+fn wire_instant_apply(c: &PrefControls, st: &Rc<RefCell<PrefState>>) {
+    for (id, sw) in &c.provider_switches {
+        let prov = id.clone();
+        wire_switch(sw, st, move |cfg, active| {
+            let _ = toggle_enabled_source(cfg, &prov, active);
+        });
+    }
+    wire_combo(&c.fp_scope, st, |cfg, idx| {
+        cfg.flatpak_scope_setting = index_to_scope(idx);
+        cfg.flatpak_scope = cfg.flatpak_scope_setting.flatpak_default();
+    });
+    wire_combo(&c.tb_scope, st, |cfg, idx| {
+        cfg.tarball_scope_setting = index_to_scope(idx);
+    });
+    wire_combo(&c.startup_tab, st, |cfg, idx| {
+        cfg.ui.startup_tab = index_to_startup(idx);
+    });
+    wire_combo(&c.color_scheme, st, |cfg, idx| {
+        cfg.ui.color_scheme = index_to_scheme(idx);
+    });
+    wire_combo(&c.density, st, |cfg, idx| {
+        cfg.ui.density = index_to_density(idx);
+    });
+    wire_switch(&c.browse_suggestions, st, |cfg, v| {
+        cfg.ui.browse_suggestions = v;
+    });
+    wire_switch(&c.ai_desktop, st, |cfg, v| cfg.appimage.desktop_entry = v);
+    wire_switch(&c.ai_auto, st, |cfg, v| cfg.appimage.auto_update = v);
+    wire_switch(&c.check_on_startup, st, |cfg, v| {
+        cfg.updates.check_on_startup = v;
+    });
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        wire_spin(&c.interval, st, |cfg, v| {
+            cfg.updates.check_interval = v.max(0.0) as u32;
+        });
+        wire_spin(&c.parallel, st, |cfg, v| {
+            cfg.downloads.parallel = (v as u8).clamp(1, 20);
+        });
+        wire_spin(&c.ttl, st, |cfg, v| {
+            cfg.cache_ttl_minutes = v.max(0.0) as u32;
+        });
+        wire_spin(&c.max_bk, st, |cfg, v| {
+            cfg.rollback.max_backups = v.max(0.0) as u32;
+        });
+        wire_spin(&c.log_ret, st, |cfg, v| {
+            cfg.logs.retention = v.max(0.0) as u32;
+        });
+    }
+    wire_switch(&c.notif, st, |cfg, v| cfg.updates.notifications = v);
+    wire_switch(&c.reboot, st, |cfg, v| cfg.updates.ask_for_reboot = v);
+    wire_switch(&c.offline, st, |cfg, v| cfg.offline = v);
+    wire_combo(&c.accel, st, |cfg, idx| {
+        cfg.downloads.accelerator = match idx {
+            1 => DownloadAccelerator::Curl,
+            2 => DownloadAccelerator::Aria2c,
+            _ => DownloadAccelerator::Auto,
+        };
+    });
+    wire_switch(&c.icons, st, |cfg, v| cfg.downloads.icons = v);
+    wire_switch(&c.req_sha, st, |cfg, v| cfg.security.require_sha256 = v);
+    wire_switch(&c.trust_repos, st, |cfg, v| {
+        cfg.security.confirm_third_party_repos = v;
+    });
+    wire_switch(&c.backup, st, |cfg, v| cfg.rollback.backup_on_overwrite = v);
+    wire_switch(&c.log_verb, st, |cfg, v| cfg.logs.verbose = v);
+}
+
+fn wire_appimage_folder_buttons(
+    dialog: &adw::PreferencesDialog,
+    choose_btn: &gtk::Button,
+    reset_btn: &gtk::Button,
+    ai_row: &adw::ActionRow,
+    state: &Rc<RefCell<PrefState>>,
+) {
+    let st_pick = Rc::clone(state);
+    let row_pick = ai_row.clone();
+    let dlg_pick = dialog.clone();
+    choose_btn.connect_clicked(move |_| {
+        let fd = gtk::FileDialog::builder()
+            .title("Select AppImage Storage Folder")
+            .build();
+        let win = dlg_pick
+            .root()
+            .and_then(|r| r.downcast::<gtk::Window>().ok());
+        let st = Rc::clone(&st_pick);
+        let r = row_pick.clone();
+        fd.select_folder(win.as_ref(), gio::Cancellable::NONE, move |res| {
+            if let Ok(folder) = res
+                && let Some(path) = folder.path()
+            {
+                let chosen = path.to_string_lossy().into_owned();
+                st.borrow_mut().commit(|cfg| {
+                    cfg.appimage.dir = Some(chosen);
+                    true
+                });
+                let snap = st.borrow().cfg.clone();
+                sync_appimage_dir_subtitle(&r, &snap);
+            }
+        });
+    });
+
+    let st_rst = Rc::clone(state);
+    let row_rst = ai_row.clone();
+    reset_btn.connect_clicked(move |_| {
+        st_rst.borrow_mut().commit(|cfg| {
+            cfg.appimage.dir = None;
+            true
+        });
+        let snap = st_rst.borrow().cfg.clone();
+        sync_appimage_dir_subtitle(&row_rst, &snap);
+    });
+}
+
+fn wire_ignored_add(
+    entry: &adw::EntryRow,
+    add_btn: &gtk::Button,
+    err_lbl: &gtk::Label,
+    controls: &PrefControls,
+    state: &Rc<RefCell<PrefState>>,
+) {
+    let submit = {
+        let e = entry.clone();
+        let err = err_lbl.clone();
+        let ctrl = controls.clone();
+        let st = Rc::clone(state);
+        move || {
+            let name = e.text().trim().to_owned();
+            if name.is_empty() {
+                err.set_text("Enter a package name to ignore.");
+                err.set_visible(true);
+                return;
+            }
+            let added = {
+                let mut guard = st.borrow_mut();
+                let prev_len = guard.cfg.updates.ignored.len();
+                guard.commit(|cfg| ignore_update_package(cfg, &name));
+                guard.cfg.updates.ignored.len() > prev_len
+            };
+            if added {
+                err.set_visible(false);
+                e.set_text("");
+                let snap = st.borrow().cfg.clone();
+                rebuild_ignored_rows(&ctrl.ignored_group, &ctrl.ignored_rows, &snap, &st, &ctrl);
+            } else if st
+                .borrow()
+                .cfg
+                .updates
+                .ignored
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&name))
+            {
+                err.set_text(&format!("`{name}` is already ignored."));
+                err.set_visible(true);
+            }
+        }
+    };
+    let s1 = submit.clone();
+    add_btn.connect_clicked(move |_| s1());
+    entry.connect_entry_activated(move |_| submit());
+}
+
+fn wire_import_export(
+    dialog: &adw::PreferencesDialog,
+    export_btn: &gtk::Button,
+    import_btn: &gtk::Button,
+    controls: &PrefControls,
+    state: &Rc<RefCell<PrefState>>,
+) {
+    let st_exp = Rc::clone(state);
+    let dlg_exp = dialog.clone();
+    export_btn.connect_clicked(move |_| {
+        let fd = gtk::FileDialog::builder()
+            .title("Export rpmX Configuration")
+            .initial_name("rpmx-config.toml")
+            .build();
+        let win = dlg_exp
+            .root()
+            .and_then(|r| r.downcast::<gtk::Window>().ok());
+        let st = Rc::clone(&st_exp);
+        fd.save(win.as_ref(), gio::Cancellable::NONE, move |res| {
+            if let Ok(file) = res
+                && let Some(path) = file.path()
+            {
+                let guard = st.borrow();
+                match guard.cfg.save_to(&path) {
+                    Ok(()) => {
+                        let toast =
+                            adw::Toast::new(&format!("Exported config to {}", path.display()));
+                        toast.set_use_markup(false);
+                        guard.dialog.add_toast(toast);
+                    }
+                    Err(err) => guard.banners.show(&format!("Export failed: {err}")),
+                }
+            }
+        });
+    });
+
+    let st_imp = Rc::clone(state);
+    let ctrl_imp = controls.clone();
+    let dlg_imp = dialog.clone();
+    import_btn.connect_clicked(move |_| {
+        let fd = gtk::FileDialog::builder()
+            .title("Import rpmX Configuration")
+            .build();
+        let win = dlg_imp
+            .root()
+            .and_then(|r| r.downcast::<gtk::Window>().ok());
+        let st = Rc::clone(&st_imp);
+        let ctrl = ctrl_imp.clone();
+        fd.open(win.as_ref(), gio::Cancellable::NONE, move |res| {
+            if let Ok(file) = res
+                && let Some(path) = file.path()
+            {
+                let parsed = fs::read_to_string(&path)
+                    .map_err(|e| format!("failed reading {}: {e}", path.display()))
+                    .and_then(|raw| RpmxConfig::parse(&raw));
+                match parsed {
+                    Ok(loaded) => {
+                        st.borrow_mut().commit(|cfg| {
+                            *cfg = loaded;
+                            true
+                        });
+                        let snap = st.borrow().cfg.clone();
+                        ctrl.sync_from_config(&snap, &st);
+                    }
+                    Err(err) => st.borrow().banners.show(&format!("Import failed: {err}")),
+                }
+            }
+        });
+    });
+}
+
 fn wire_section_reset(
     btn: &gtk::Button,
-    state: &Rc<RefCell<RpmxConfig>>,
-    on_saved: &Rc<dyn Fn(RpmxConfig)>,
-    inputs: &PrefInputs,
+    state: &Rc<RefCell<PrefState>>,
+    controls: &PrefControls,
     page: PreferencesPageId,
 ) {
     let st = Rc::clone(state);
-    let cb = Rc::clone(on_saved);
-    let inp = inputs.clone();
+    let ctrl = controls.clone();
     btn.connect_clicked(move |_| {
-        let mut cfg = st.borrow().clone();
-        reset_preferences_page(&mut cfg, page);
-        if cfg.save().is_ok() {
-            *st.borrow_mut() = cfg.clone();
-            inp.sync_from_config(&cfg);
-            cb(cfg);
-        }
+        st.borrow_mut().commit(|cfg| {
+            reset_preferences_page(cfg, page);
+            true
+        });
+        let snap = st.borrow().cfg.clone();
+        ctrl.sync_from_config(&snap, &st);
     });
+}
+
+fn format_cache_subtitle() -> String {
+    let bytes = format_bytes_human(measure_local_cache_bytes());
+    let checked = match read_updates_cache_timestamp() {
+        Some(ts) => {
+            let mins = unix_now_secs().saturating_sub(ts) / 60;
+            if mins == 0 {
+                "Just now".to_owned()
+            } else {
+                format!("{mins} min ago")
+            }
+        }
+        None => "Never".to_owned(),
+    };
+    format!("Cache size: {bytes} • Last updates check: {checked}")
 }
 
 /// Shows the `"Report Issue / Send Feedback"` dialog with opt-in redacted log export.
@@ -1132,6 +1916,53 @@ pub fn present_about_dialog(parent: &adw::ApplicationWindow) {
     about.present(Some(parent));
 }
 
+/// Presents a GNOME 48 / GTK4 compatible `ShortcutsWindow` for keyboard navigation.
+#[allow(deprecated)]
+pub fn present_shortcuts_dialog(parent: &adw::ApplicationWindow) {
+    let section = gtk::ShortcutsSection::builder()
+        .section_name("shortcuts")
+        .visible(true)
+        .build();
+    let nav_group = gtk::ShortcutsGroup::builder()
+        .title("Navigation and Search")
+        .build();
+    for (accel, title) in [
+        ("<Control>f", "Search Packages (Browse)"),
+        ("<Control>o", "Install Local File…"),
+        ("F5", "Refresh Active View"),
+    ] {
+        nav_group.add_shortcut(
+            &gtk::ShortcutsShortcut::builder()
+                .accelerator(accel)
+                .title(title)
+                .build(),
+        );
+    }
+    let app_group = gtk::ShortcutsGroup::builder().title("Application").build();
+    for (accel, title) in [
+        ("<Control>comma", "Open Preferences"),
+        ("<Control>question", "Keyboard Shortcuts"),
+        ("Escape", "Dismiss Dialog"),
+        ("<Control>q", "Quit"),
+    ] {
+        app_group.add_shortcut(
+            &gtk::ShortcutsShortcut::builder()
+                .accelerator(accel)
+                .title(title)
+                .build(),
+        );
+    }
+    section.add_group(&nav_group);
+    section.add_group(&app_group);
+
+    let win = gtk::ShortcutsWindow::builder()
+        .transient_for(parent)
+        .modal(true)
+        .build();
+    win.add_section(&section);
+    win.present();
+}
+
 const fn scope_to_index(s: ScopeSetting) -> u32 {
     match s {
         ScopeSetting::User => 0,
@@ -1148,10 +1979,50 @@ const fn index_to_scope(idx: u32) -> ScopeSetting {
     }
 }
 
-fn split_csv(text: &glib::GString) -> Vec<String> {
-    text.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
+const fn startup_to_index(t: StartupTab) -> u32 {
+    match t {
+        StartupTab::Dashboard => 0,
+        StartupTab::Browse => 1,
+        StartupTab::Installed => 2,
+        StartupTab::Updates => 3,
+    }
+}
+
+const fn index_to_startup(idx: u32) -> StartupTab {
+    match idx {
+        1 => StartupTab::Browse,
+        2 => StartupTab::Installed,
+        3 => StartupTab::Updates,
+        _ => StartupTab::Dashboard,
+    }
+}
+
+const fn scheme_to_index(s: UiColorScheme) -> u32 {
+    match s {
+        UiColorScheme::System => 0,
+        UiColorScheme::Light => 1,
+        UiColorScheme::Dark => 2,
+    }
+}
+
+const fn index_to_scheme(idx: u32) -> UiColorScheme {
+    match idx {
+        1 => UiColorScheme::Light,
+        2 => UiColorScheme::Dark,
+        _ => UiColorScheme::System,
+    }
+}
+
+const fn density_to_index(d: UiDensity) -> u32 {
+    match d {
+        UiDensity::Comfortable => 0,
+        UiDensity::Compact => 1,
+    }
+}
+
+const fn index_to_density(idx: u32) -> UiDensity {
+    match idx {
+        1 => UiDensity::Compact,
+        _ => UiDensity::Comfortable,
+    }
 }

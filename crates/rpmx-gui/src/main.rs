@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 #[cfg(any(not(feature = "gtk"), test))]
 use rpmx_core::APP_ID;
 use rpmx_core::config::RpmxConfig;
@@ -13,11 +13,37 @@ use rpmx_core::scheduler::{
     ExecutionScheduler, SchedulerConfig, SchedulerEvent, SubprocessExecutor, TaskRequest,
 };
 use rpmx_gui::bridge::detect_cli_bridge;
-use rpmx_gui::model::{GuiModel, record_updates_cache_now};
+#[cfg(feature = "gtk")]
+use rpmx_gui::model::GuiLaunchOptions;
+use rpmx_gui::model::{GuiModel, ViewTab, clear_local_caches, record_updates_cache_now};
 use rpmx_gui::systemd::send_headless_update_notification;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum GuiTabArg {
+    Dashboard,
+    Browse,
+    Installed,
+    Updates,
+    Sources,
+    Activity,
+}
+
+impl From<GuiTabArg> for ViewTab {
+    fn from(arg: GuiTabArg) -> Self {
+        match arg {
+            GuiTabArg::Dashboard => Self::Dashboard,
+            GuiTabArg::Browse => Self::Browse,
+            GuiTabArg::Installed => Self::Installed,
+            GuiTabArg::Updates => Self::Updates,
+            GuiTabArg::Sources => Self::Sources,
+            GuiTabArg::Activity => Self::Activity,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "rpmx-gui", version, about)]
+#[allow(clippy::struct_excessive_bools)]
 struct GuiArgs {
     /// Perform a quiet one-shot update check suitable for `systemd --user` timers.
     #[arg(long)]
@@ -27,12 +53,31 @@ struct GuiArgs {
     #[arg(long)]
     headless_smoke: bool,
 
+    /// Open directly to the Preferences dialog on launch.
+    #[arg(long = "settings")]
+    open_settings: bool,
+
+    /// Launch the GUI in transient Offline Mode without mutating config.toml.
+    #[arg(long)]
+    offline: bool,
+
+    /// Open directly onto a specific sidebar view (`dashboard`, `browse`, `installed`, `updates`, `sources`, `activity`).
+    #[arg(long, value_enum)]
+    tab: Option<GuiTabArg>,
+
+    /// Clear cached update timestamps and downloaded `AppStream` icons before startup.
+    #[arg(long)]
+    reset_cache: bool,
+
     /// Optional local package file (`.rpm`, `.AppImage`, `.tar.*`, `.flatpak`) to open.
     file: Option<PathBuf>,
 }
 
-fn run_check_updates() -> i32 {
-    let config = RpmxConfig::load().unwrap_or_default();
+fn run_check_updates(force_offline: bool) -> i32 {
+    let mut config = RpmxConfig::load().unwrap_or_default();
+    if force_offline {
+        config.offline = true;
+    }
     let bridge = detect_cli_bridge();
     let Some(inv) = bridge.invocation(&["list", "--updates"]) else {
         eprintln!("rpmx host binary unavailable; skipping update check.");
@@ -107,20 +152,38 @@ fn run_check_updates() -> i32 {
 
 fn main() -> ExitCode {
     let args = GuiArgs::parse();
+    if args.reset_cache
+        && let Err(err) = clear_local_caches()
+    {
+        eprintln!("Warning: {err}");
+    }
     if args.check_updates {
-        let code = run_check_updates();
+        let code = run_check_updates(args.offline);
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
 
     #[cfg(feature = "gtk")]
     {
-        let code = rpmx_gui::ui::launch_gtk(args.headless_smoke, args.file.as_ref());
+        let opts = GuiLaunchOptions {
+            headless_smoke: args.headless_smoke,
+            open_file: args.file,
+            open_settings: args.open_settings,
+            force_offline: args.offline,
+            initial_tab: args.tab.map(ViewTab::from),
+        };
+        let code = rpmx_gui::ui::launch_gtk_with(opts);
         ExitCode::from(u8::try_from(code).unwrap_or(1))
     }
 
     #[cfg(not(feature = "gtk"))]
     {
-        let _ = (args.headless_smoke, args.file);
+        let _ = (
+            args.headless_smoke,
+            args.file,
+            args.open_settings,
+            args.offline,
+            args.tab,
+        );
         println!(
             "rpmx-gui ({APP_ID}) built without `--features gtk`; rebuild with `-p rpmx-gui --features gtk` to launch the Relm4 desktop app."
         );
@@ -148,5 +211,19 @@ mod tests {
             .expect("parse smoke");
         assert!(smoke.headless_smoke);
         assert_eq!(smoke.file, Some(PathBuf::from("/tmp/a.rpm")));
+
+        let power = GuiArgs::try_parse_from([
+            "rpmx-gui",
+            "--settings",
+            "--offline",
+            "--tab",
+            "updates",
+            "--reset-cache",
+        ])
+        .expect("parse power-user flags");
+        assert!(power.open_settings);
+        assert!(power.offline);
+        assert_eq!(power.tab, Some(GuiTabArg::Updates));
+        assert!(power.reset_cache);
     }
 }

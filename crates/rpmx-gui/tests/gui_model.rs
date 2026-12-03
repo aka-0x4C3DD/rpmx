@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rpmx_core::adapter::{MutatingOp, PackageSummary};
-use rpmx_core::config::{RpmxConfig, ScopeSetting};
+use rpmx_core::config::{RpmxConfig, ScopeSetting, StartupTab, UiColorScheme, UiDensity};
 use rpmx_core::diagnostics::IssueTemplate;
 use rpmx_core::events::PlannedChange;
 use rpmx_core::scheduler::{
@@ -19,11 +19,12 @@ use rpmx_gui::catalog::{
 };
 use rpmx_gui::model::{
     ActionAvailability, ArtifactKind, ConfirmationDraft, FeedbackDraft, GuiModel, LayoutMode,
-    MAX_ACTIVITY_LOG_LINES, PreferencesPageId, TwoStepRepoTrust, UiBanner, ViewTab,
-    action_availability_for_locks, classify_local_artifact, filter_preferences_entries,
-    format_task_state_label, ignore_update_package, move_source_priority,
-    render_systemd_user_units, should_refresh_updates_cache, source_provider_id,
-    source_supports_toggle,
+    MAX_ACTIVITY_LOG_LINES, PackageSortOrder, PreferencesPageId, TwoStepRepoTrust, UiBanner,
+    ViewTab, action_availability_for_locks, classify_local_artifact, clear_local_caches_at,
+    filter_preferences_entries, format_task_state_label, ignore_update_package,
+    measure_cache_bytes_at, move_source_priority, render_systemd_user_units,
+    should_refresh_updates_cache, source_provider_id, source_supports_toggle,
+    toggle_enabled_source, unignore_update_package,
 };
 use rpmx_gui::systemd::{
     FlatpakHostProbe, TimerOperation, TimerProbe, TimerStatus, TimerTarget,
@@ -154,6 +155,7 @@ fn catalog_parses_appstream_xml_and_respects_icon_download_policy() {
         stock_icon: None,
         cached_icon: None,
         remote_icon: Some("https://example.invalid/icon.png".to_owned()),
+        ..Default::default()
     };
     assert_eq!(
         resolve_icon_policy(&only_remote, &[], &cfg),
@@ -1176,4 +1178,176 @@ fn real_systemd_user_timer_and_dbus_integration() {
         return;
     }
     verify_real_native_systemd_lifecycle();
+}
+
+#[test]
+fn gui_model_startup_tab_and_toggle_helpers() {
+    let mut cfg = RpmxConfig::default();
+    cfg.ui.startup_tab = StartupTab::Updates;
+    cfg.ui.density = UiDensity::Compact;
+    cfg.ui.color_scheme = UiColorScheme::Dark;
+    cfg.updates.ignored = vec!["kernel".to_owned()];
+
+    let model = GuiModel::new_with_startup(
+        cfg.clone(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+        None,
+        true,
+    );
+    assert_eq!(model.tab(), ViewTab::Updates);
+    assert!(matches!(model.banner(), UiBanner::Offline));
+    assert!(
+        !model.config().offline,
+        "transient --offline must not mutate saved config"
+    );
+
+    let overridden = GuiModel::new_with_startup(
+        cfg.clone(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+        Some(ViewTab::Installed),
+        false,
+    );
+    assert_eq!(overridden.tab(), ViewTab::Installed);
+
+    let mut mut_cfg = cfg;
+    assert!(unignore_update_package(&mut mut_cfg, "KERNEL"));
+    assert!(!unignore_update_package(&mut mut_cfg, "kernel"));
+    assert!(toggle_enabled_source(&mut mut_cfg, "copr", true));
+    assert!(mut_cfg.is_enabled("copr"));
+    assert!(toggle_enabled_source(&mut mut_cfg, "copr", false));
+    assert!(!mut_cfg.is_enabled("copr"));
+}
+
+#[test]
+fn gui_model_filtering_sorting_and_ignored_count() {
+    let mut work = GuiModel::new(
+        RpmxConfig {
+            updates: rpmx_core::config::UpdatesConfig {
+                ignored: vec!["bash".to_owned()],
+                ..Default::default()
+            },
+            ..RpmxConfig::default()
+        },
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let tid = TaskId(77);
+    work.set_active_installed_task(Some(tid));
+    work.ingest_events(&[
+        SchedulerEvent::Item {
+            task_id: tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: "zstd".to_owned(),
+                version: Some("1.5".to_owned()),
+                source: "native".to_owned(),
+                installed: true,
+                summary: None,
+            })
+            .expect("pkg"),
+        },
+        SchedulerEvent::Item {
+            task_id: tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: "app-b".to_owned(),
+                version: Some("2.0".to_owned()),
+                source: "flatpak".to_owned(),
+                installed: true,
+                summary: None,
+            })
+            .expect("pkg"),
+        },
+    ]);
+    work.set_installed_sort(PackageSortOrder::SourceThenName);
+    assert_eq!(work.installed_visible_page()[0].name, "app-b");
+    work.set_installed_filter("zst");
+    assert_eq!(work.installed_visible_page().len(), 1);
+    assert_eq!(work.installed_visible_page()[0].name, "zstd");
+
+    let utid = TaskId(78);
+    work.set_active_updates_task(Some(utid));
+    work.ingest_events(&[
+        SchedulerEvent::Item {
+            task_id: utid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: "bash".to_owned(),
+                version: Some("5.2".to_owned()),
+                source: "native".to_owned(),
+                installed: true,
+                summary: None,
+            })
+            .expect("pkg"),
+        },
+        SchedulerEvent::Item {
+            task_id: utid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: "vim".to_owned(),
+                version: Some("9.1".to_owned()),
+                source: "native".to_owned(),
+                installed: true,
+                summary: None,
+            })
+            .expect("pkg"),
+        },
+    ]);
+    assert_eq!(work.hidden_ignored_updates_count(), 1);
+    assert_eq!(work.updates_visible_page().len(), 1);
+    work.set_updates_filter("missing");
+    assert_eq!(work.updates_visible_page(), []);
+}
+
+#[test]
+fn catalog_metadata_descriptors_and_cache_helpers_work() {
+    for expected in [
+        "appimage.dir",
+        "updates.check_on_startup",
+        "ui.startup_tab",
+        "ui.density",
+        "ui.color_scheme",
+        "ui.browse_suggestions",
+    ] {
+        assert!(
+            !filter_preferences_entries(expected).is_empty(),
+            "missing searchable preference descriptor {expected}"
+        );
+    }
+
+    let xml = r#"<components><component type="desktop-application">
+        <id>org.example.DevTool</id>
+        <pkgname>devtool</pkgname>
+        <name>DevTool</name>
+        <summary>Build cleanly</summary>
+        <project_license>Apache-2.0</project_license>
+        <url type="homepage">https://example.org/devtool</url>
+        <categories><category>Development</category><category>Utility</category></categories>
+    </component></components>"#;
+    let parsed = parse_appstream_xml(xml);
+    assert_eq!(parsed[0].license.as_deref(), Some("Apache-2.0"));
+    assert_eq!(
+        parsed[0].homepage.as_deref(),
+        Some("https://example.org/devtool")
+    );
+    assert_eq!(parsed[0].categories, vec!["Development", "Utility"]);
+    let mut catalog = AppStreamCatalog::default();
+    catalog.insert_components(parsed);
+    let chips = catalog.category_chips();
+    assert!(chips.iter().any(|(cat, _)| cat == "Development"));
+
+    let cache_dir = temp_dir("cache-bytes");
+    let icons = cache_dir.join("icons");
+    fs::create_dir_all(&icons).expect("mkdir icons");
+    fs::write(icons.join("a.png"), vec![1_u8; 64]).expect("write icon");
+    fs::write(cache_dir.join("updates-check.json"), b"{}").expect("write marker");
+    assert_eq!(measure_cache_bytes_at(&cache_dir), 66);
+    clear_local_caches_at(&cache_dir).expect("clear cache");
+    assert_eq!(measure_cache_bytes_at(&cache_dir), 0);
+    let _ = fs::remove_dir_all(&cache_dir);
 }

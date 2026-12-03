@@ -3,10 +3,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rpmx_core::adapter::{HistoryRecord, MutatingOp, PackageSummary, RepoSource};
-use rpmx_core::config::{RpmxConfig, ScopeSetting};
+use rpmx_core::config::{RpmxConfig, ScopeSetting, StartupTab};
 use rpmx_core::diagnostics::{
     DEFAULT_REPO_URL, DiagnosticLogger, DiagnosticReport, IssueTemplate, build_github_issue_url,
     collect_diagnostics, export_report,
@@ -39,6 +39,35 @@ pub enum ViewTab {
     Updates,
     Sources,
     Activity,
+}
+
+/// Client-side list sort mode for `Installed` and `Updates` views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PackageSortOrder {
+    #[default]
+    NameAsc,
+    SourceThenName,
+}
+
+/// Startup parameters passed from CLI arguments (`rpmx-gui`) into `launch_gtk`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuiLaunchOptions {
+    pub headless_smoke: bool,
+    pub open_file: Option<PathBuf>,
+    pub open_settings: bool,
+    pub force_offline: bool,
+    pub initial_tab: Option<ViewTab>,
+}
+
+/// Maps persisted `ui.startup_tab` configuration into an initial [`ViewTab`].
+#[must_use]
+pub const fn startup_tab_to_view(tab: StartupTab) -> ViewTab {
+    match tab {
+        StartupTab::Dashboard => ViewTab::Dashboard,
+        StartupTab::Browse => ViewTab::Browse,
+        StartupTab::Installed => ViewTab::Installed,
+        StartupTab::Updates => ViewTab::Updates,
+    }
 }
 
 /// Breakpoint layout width tier (`Compact` fits phone/narrow panes `< 720px`).
@@ -357,9 +386,21 @@ pub const PREFERENCE_DESCRIPTORS: &[PreferenceDescriptor] = &[
         page: PreferencesPageId::UpdatesAndBehavior,
     },
     PreferenceDescriptor {
+        key: "updates.check_on_startup",
+        title: "Check Updates on Launch",
+        subtitle: "Refresh updates automatically when GUI opens past metadata TTL",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
         key: "updates.ignored",
         title: "Ignored Packages",
-        subtitle: "Comma-separated package names omitted from update lists",
+        subtitle: "Packages hidden from updates with one-click un-ignore",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "appimage.dir",
+        title: "AppImage Folder",
+        subtitle: "Custom folder where managed AppImage binaries are stored",
         page: PreferencesPageId::UpdatesAndBehavior,
     },
     PreferenceDescriptor {
@@ -372,6 +413,30 @@ pub const PREFERENCE_DESCRIPTORS: &[PreferenceDescriptor] = &[
         key: "appimage.auto_update",
         title: "AppImage Auto-Update",
         subtitle: "Use AppImageUpdate delta updates when available",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "ui.startup_tab",
+        title: "Startup Tab",
+        subtitle: "Default section displayed when opening rpmX",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "ui.color_scheme",
+        title: "Color Scheme",
+        subtitle: "Follow system appearance or force light/dark Adwaita theme",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "ui.density",
+        title: "Layout Density",
+        subtitle: "Comfortable Libadwaita rhythm or compact rows",
+        page: PreferencesPageId::UpdatesAndBehavior,
+    },
+    PreferenceDescriptor {
+        key: "ui.browse_suggestions",
+        title: "Day-1 Category Suggestions",
+        subtitle: "Show local AppStream category chips on Browse before searching",
         page: PreferencesPageId::UpdatesAndBehavior,
     },
     PreferenceDescriptor {
@@ -471,6 +536,7 @@ pub fn reset_preferences_page(cfg: &mut RpmxConfig, page: PreferencesPageId) {
             cfg.tarball_scope_setting = defaults.tarball_scope_setting;
             cfg.updates = defaults.updates;
             cfg.appimage = defaults.appimage;
+            cfg.ui = defaults.ui;
         }
         PreferencesPageId::Advanced => {
             cfg.offline = defaults.offline;
@@ -570,9 +636,9 @@ pub const fn should_refresh_updates_cache(
     now_secs.saturating_sub(last) >= (ttl_minutes as u64).saturating_mul(60)
 }
 
-/// Path to the unprivileged GUI updates-check timestamp marker.
+/// User cache root (`$XDG_CACHE_HOME/rpmx`, `~/.cache/rpmx`, or temp fallback).
 #[must_use]
-pub fn updates_cache_marker_path() -> PathBuf {
+pub fn local_cache_root() -> PathBuf {
     let base = env::var("XDG_CACHE_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -585,7 +651,82 @@ pub fn updates_cache_marker_path() -> PathBuf {
             },
             PathBuf::from,
         );
-    base.join("rpmx").join("updates-check.json")
+    base.join("rpmx")
+}
+
+/// Path to the unprivileged GUI updates-check timestamp marker.
+#[must_use]
+pub fn updates_cache_marker_path() -> PathBuf {
+    local_cache_root().join("updates-check.json")
+}
+
+/// Sums regular file sizes under `dir` (bounded to 4 nested levels).
+#[must_use]
+pub fn measure_cache_bytes_at(dir: &Path) -> u64 {
+    fn sum_depth(path: &Path, depth: u8) -> u64 {
+        if depth > 4 || !path.is_dir() {
+            return 0;
+        }
+        let Ok(entries) = fs::read_dir(path) else {
+            return 0;
+        };
+        let mut total = 0_u64;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total = total.saturating_add(sum_depth(&p, depth + 1));
+            } else if let Ok(meta) = p.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
+    }
+    sum_depth(dir, 0)
+}
+
+/// Measures current user GUI cache size in bytes under [`local_cache_root`].
+#[must_use]
+pub fn measure_local_cache_bytes() -> u64 {
+    measure_cache_bytes_at(&local_cache_root())
+}
+
+/// Clears updates timestamp markers and downloaded icon caches under `dir`.
+///
+/// # Errors
+/// Returns an error string if removing a cached file or directory fails.
+pub fn clear_local_caches_at(dir: &Path) -> Result<(), String> {
+    let marker = dir.join("updates-check.json");
+    if marker.exists() {
+        fs::remove_file(&marker)
+            .map_err(|e| format!("failed removing {}: {e}", marker.display()))?;
+    }
+    let icons = dir.join("icons");
+    if icons.exists() {
+        fs::remove_dir_all(&icons)
+            .map_err(|e| format!("failed clearing {}: {e}", icons.display()))?;
+    }
+    Ok(())
+}
+
+/// Clears GUI update timestamp markers and icon caches under [`local_cache_root`].
+///
+/// # Errors
+/// Returns an error string if cache removal fails.
+pub fn clear_local_caches() -> Result<(), String> {
+    clear_local_caches_at(&local_cache_root())
+}
+
+/// Formats byte size into a compact human-readable string (`B`, `KB`, `MB`).
+#[must_use]
+pub fn format_bytes_human(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        let tenths = (bytes * 10) / (1024 * 1024);
+        format!("{}.{} MB", tenths / 10, tenths % 10)
+    }
 }
 
 /// Reads the last updates-check Unix timestamp from cache, returning `None` if absent.
@@ -671,6 +812,84 @@ pub fn ignore_update_package(cfg: &mut RpmxConfig, package: &str) -> bool {
     true
 }
 
+/// Removes `package` from `updates.ignored` case-insensitively, returning `true` if removed.
+pub fn unignore_update_package(cfg: &mut RpmxConfig, package: &str) -> bool {
+    let trimmed = package.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let before = cfg.updates.ignored.len();
+    cfg.updates
+        .ignored
+        .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+    cfg.updates.ignored.len() != before
+}
+
+/// Enables or disables a package provider inside `cfg.enabled`, returning `true` if mutated.
+pub fn toggle_enabled_source(cfg: &mut RpmxConfig, source_id: &str, enable: bool) -> bool {
+    let trimmed = source_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if enable {
+        if cfg.is_enabled(trimmed) {
+            return false;
+        }
+        cfg.enabled.push(trimmed.to_ascii_lowercase());
+        true
+    } else {
+        let before = cfg.enabled.len();
+        cfg.enabled.retain(|s| !s.eq_ignore_ascii_case(trimmed));
+        cfg.enabled.len() != before
+    }
+}
+
+fn filter_and_sort_packages(
+    items: &[PackageSummary],
+    filter: &str,
+    sort: PackageSortOrder,
+    ignored: &[String],
+) -> Vec<PackageSummary> {
+    let needle = filter.trim().to_ascii_lowercase();
+    let mut out: Vec<PackageSummary> = items
+        .iter()
+        .filter(|pkg| {
+            let is_ignored = ignored
+                .iter()
+                .any(|ign| ign.eq_ignore_ascii_case(&pkg.name));
+            if is_ignored {
+                return false;
+            }
+            if needle.is_empty() {
+                return true;
+            }
+            pkg.name.to_ascii_lowercase().contains(&needle)
+                || pkg.source.to_ascii_lowercase().contains(&needle)
+                || pkg
+                    .summary
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
+        })
+        .cloned()
+        .collect();
+    match sort {
+        PackageSortOrder::NameAsc => out.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.source.cmp(&b.source))
+        }),
+        PackageSortOrder::SourceThenName => out.sort_by(|a, b| {
+            a.source.cmp(&b.source).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+        }),
+    }
+    out
+}
+
 /// Shifts a priority item at `index` up (`delta = -1`) or down (`delta = 1`).
 pub fn move_source_priority(cfg: &mut RpmxConfig, index: usize, delta: isize) -> bool {
     let Some(target_idx) = index.checked_add_signed(delta) else {
@@ -729,10 +948,17 @@ pub struct GuiModel {
     browse_has_searched: bool,
     browse_items: Vec<PackageSummary>,
     browse_page: usize,
+    raw_installed_items: Vec<PackageSummary>,
     installed_items: Vec<PackageSummary>,
+    installed_filter: String,
+    installed_sort: PackageSortOrder,
     installed_page: usize,
+    raw_updates_items: Vec<PackageSummary>,
     updates_items: Vec<PackageSummary>,
+    updates_filter: String,
+    updates_sort: PackageSortOrder,
     updates_page: usize,
+    transient_offline: bool,
     sources_items: Vec<RepoSource>,
     history_items: Vec<HistoryRecord>,
     latest_progress: HashMap<TaskId, (String, Option<f32>, bool)>,
@@ -745,9 +971,22 @@ impl GuiModel {
     /// Creates an initial view-model from loaded `config` and host `bridge`.
     #[must_use]
     pub fn new(config: RpmxConfig, bridge: CliBridge) -> Self {
+        Self::new_with_startup(config, bridge, None, false)
+    }
+
+    /// Creates an initial view-model applying optional CLI startup tab and transient offline flags.
+    #[must_use]
+    pub fn new_with_startup(
+        config: RpmxConfig,
+        bridge: CliBridge,
+        tab_override: Option<ViewTab>,
+        force_offline: bool,
+    ) -> Self {
+        let initial_tab =
+            tab_override.unwrap_or_else(|| startup_tab_to_view(config.ui.startup_tab));
         let banner = if !bridge.is_ready() {
             UiBanner::MissingHostCli
-        } else if config.offline {
+        } else if config.offline || force_offline {
             UiBanner::Offline
         } else {
             UiBanner::None
@@ -755,7 +994,7 @@ impl GuiModel {
         Self {
             config,
             bridge,
-            tab: ViewTab::Dashboard,
+            tab: initial_tab,
             layout: LayoutMode::Desktop,
             banner,
             distro: None,
@@ -775,10 +1014,17 @@ impl GuiModel {
             browse_has_searched: false,
             browse_items: Vec::new(),
             browse_page: 0,
+            raw_installed_items: Vec::new(),
             installed_items: Vec::new(),
+            installed_filter: String::new(),
+            installed_sort: PackageSortOrder::NameAsc,
             installed_page: 0,
+            raw_updates_items: Vec::new(),
             updates_items: Vec::new(),
+            updates_filter: String::new(),
+            updates_sort: PackageSortOrder::NameAsc,
             updates_page: 0,
+            transient_offline: force_offline,
             sources_items: Vec::new(),
             history_items: Vec::new(),
             latest_progress: HashMap::new(),
@@ -820,11 +1066,17 @@ impl GuiModel {
     pub fn dismiss_banner(&mut self) {
         self.banner = if !self.bridge.is_ready() {
             UiBanner::MissingHostCli
-        } else if self.config.offline {
+        } else if self.config.offline || self.transient_offline {
             UiBanner::Offline
         } else {
             UiBanner::None
         };
+    }
+
+    /// Returns whether offline behavior is active via config or `--offline` launch flag.
+    #[must_use]
+    pub const fn is_effective_offline(&self) -> bool {
+        self.config.offline || self.transient_offline
     }
 
     #[must_use]
@@ -895,9 +1147,10 @@ impl GuiModel {
 
     pub fn apply_config(&mut self, config: RpmxConfig) {
         self.config = config;
+        self.rebuild_updates_view();
         if !self.bridge.is_ready() {
             self.banner = UiBanner::MissingHostCli;
-        } else if self.config.offline {
+        } else if self.config.offline || self.transient_offline {
             self.banner = UiBanner::Offline;
         } else if matches!(self.banner, UiBanner::Offline) {
             self.banner = UiBanner::None;
@@ -916,6 +1169,42 @@ impl GuiModel {
         self.browse_items.clear();
         self.browse_page = 0;
         self.browse_loading = false;
+    }
+
+    /// Populates Browse locally from `AppStreamCatalog` items matching `category`.
+    pub fn select_browse_category(&mut self, category: &str) {
+        let installed_names: HashSet<String> = self
+            .raw_installed_items
+            .iter()
+            .map(|p| p.name.to_ascii_lowercase())
+            .collect();
+        self.last_browse_query = Some(format!("Category: {category}"));
+        self.browse_has_searched = true;
+        self.browse_loading = false;
+        self.browse_page = 0;
+        self.browse_items = self
+            .catalog
+            .components_in_category(category)
+            .into_iter()
+            .map(|comp| {
+                let target = comp.pkgname.clone().unwrap_or_else(|| comp.id.clone());
+                let is_inst = installed_names.contains(&target.to_ascii_lowercase())
+                    || installed_names.contains(&comp.id.to_ascii_lowercase());
+                let source = if comp.id.contains('.') {
+                    "flatpak"
+                } else {
+                    "native"
+                }
+                .to_owned();
+                PackageSummary {
+                    name: target,
+                    version: None,
+                    source,
+                    installed: is_inst,
+                    summary: comp.summary.clone(),
+                }
+            })
+            .collect();
     }
 
     #[must_use]
@@ -941,6 +1230,7 @@ impl GuiModel {
         self.active_installed_task = id;
         self.installed_loading = id.is_some();
         if id.is_some() {
+            self.raw_installed_items.clear();
             self.installed_items.clear();
             self.installed_page = 0;
         }
@@ -950,6 +1240,7 @@ impl GuiModel {
         self.active_updates_task = id;
         self.updates_loading = id.is_some();
         if id.is_some() {
+            self.raw_updates_items.clear();
             self.updates_items.clear();
             self.updates_page = 0;
         }
@@ -1048,9 +1339,97 @@ impl GuiModel {
     }
 
     pub fn drop_ignored_update(&mut self, package: &str) {
-        self.updates_items
-            .retain(|pkg| !pkg.name.eq_ignore_ascii_case(package));
+        let _ = package;
+        self.rebuild_updates_view();
+    }
+
+    fn rebuild_installed_view(&mut self) {
+        self.installed_items = filter_and_sort_packages(
+            &self.raw_installed_items,
+            &self.installed_filter,
+            self.installed_sort,
+            &[],
+        );
+        self.installed_page = clamp_page_for(self.installed_items.len(), self.installed_page);
+    }
+
+    fn rebuild_updates_view(&mut self) {
+        self.updates_items = filter_and_sort_packages(
+            &self.raw_updates_items,
+            &self.updates_filter,
+            self.updates_sort,
+            &self.config.updates.ignored,
+        );
         self.updates_page = clamp_page_for(self.updates_items.len(), self.updates_page);
+    }
+
+    /// Updates inline text filter for Installed packages cleanly.
+    pub fn set_installed_filter(&mut self, filter: &str) {
+        filter.clone_into(&mut self.installed_filter);
+        self.installed_page = 0;
+        self.rebuild_installed_view();
+    }
+
+    #[must_use]
+    pub fn installed_filter(&self) -> &str {
+        &self.installed_filter
+    }
+
+    /// Updates sort order for Installed packages cleanly.
+    pub fn set_installed_sort(&mut self, sort: PackageSortOrder) {
+        self.installed_sort = sort;
+        self.installed_page = 0;
+        self.rebuild_installed_view();
+    }
+
+    #[must_use]
+    pub const fn installed_sort(&self) -> PackageSortOrder {
+        self.installed_sort
+    }
+
+    /// Total unfiltered installed package count before inline text filtering.
+    #[must_use]
+    pub fn installed_total_raw_items(&self) -> usize {
+        self.raw_installed_items.len()
+    }
+
+    /// Updates inline text filter for Updates list cleanly.
+    pub fn set_updates_filter(&mut self, filter: &str) {
+        filter.clone_into(&mut self.updates_filter);
+        self.updates_page = 0;
+        self.rebuild_updates_view();
+    }
+
+    #[must_use]
+    pub fn updates_filter(&self) -> &str {
+        &self.updates_filter
+    }
+
+    /// Updates sort order for pending updates cleanly.
+    pub fn set_updates_sort(&mut self, sort: PackageSortOrder) {
+        self.updates_sort = sort;
+        self.updates_page = 0;
+        self.rebuild_updates_view();
+    }
+
+    #[must_use]
+    pub const fn updates_sort(&self) -> PackageSortOrder {
+        self.updates_sort
+    }
+
+    /// Count of pending updates currently hidden due to `updates.ignored`.
+    #[must_use]
+    pub fn hidden_ignored_updates_count(&self) -> usize {
+        self.raw_updates_items
+            .iter()
+            .filter(|pkg| {
+                self.config
+                    .updates
+                    .ignored
+                    .iter()
+                    .any(|ign| ign.eq_ignore_ascii_case(&pkg.name))
+            })
+            .count()
     }
 
     #[must_use]
@@ -1308,17 +1687,11 @@ impl GuiModel {
                     if self.active_browse_task == Some(task_id) {
                         self.browse_items.push(pkg);
                     } else if self.active_installed_task == Some(task_id) {
-                        self.installed_items.push(pkg);
+                        self.raw_installed_items.push(pkg);
+                        self.rebuild_installed_view();
                     } else if self.active_updates_task == Some(task_id) {
-                        let ignored = self
-                            .config
-                            .updates
-                            .ignored
-                            .iter()
-                            .any(|ign| ign.eq_ignore_ascii_case(&pkg.name));
-                        if !ignored {
-                            self.updates_items.push(pkg);
-                        }
+                        self.raw_updates_items.push(pkg);
+                        self.rebuild_updates_view();
                     }
                 }
             }

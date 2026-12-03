@@ -3,7 +3,9 @@
 pub mod dialogs;
 pub mod pages;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +15,7 @@ use relm4::gtk::{gdk, gio, glib};
 use relm4::{Component, ComponentParts, ComponentSender, RelmApp, Sender, gtk};
 use rpmx_core::APP_ID;
 use rpmx_core::adapter::MutatingOp;
-use rpmx_core::config::RpmxConfig;
+use rpmx_core::config::{RpmxConfig, UiColorScheme, UiDensity};
 use rpmx_core::events::unix_now_secs;
 use rpmx_core::scheduler::{
     ExecutionScheduler, ResourceLock, SchedulerConfig, SchedulerEvent, SubprocessExecutor, TaskId,
@@ -26,9 +28,10 @@ use crate::catalog::{
     resolve_cached_or_policy, spawn_remote_icon_downloads, user_icon_cache_dir,
 };
 use crate::model::{
-    GuiModel, MAX_CONCURRENT_ICON_DOWNLOADS, TwoStepRepoTrust, UiBanner, ViewTab,
-    classify_local_artifact, format_task_state_label, ignore_update_package, move_source_priority,
-    read_updates_cache_timestamp, record_updates_cache_now, should_refresh_updates_cache,
+    GuiLaunchOptions, GuiModel, MAX_CONCURRENT_ICON_DOWNLOADS, PackageSortOrder, TwoStepRepoTrust,
+    UiBanner, ViewTab, classify_local_artifact, format_task_state_label, ignore_update_package,
+    move_source_priority, read_updates_cache_timestamp, record_updates_cache_now,
+    should_refresh_updates_cache,
 };
 
 const APP_CSS: &str = "
@@ -53,6 +56,11 @@ button.rpmx-btn:disabled {
   border: 1px solid @borders;
   padding: 8px 12px;
 }
+.rpmx-compact row {
+  min-height: 40px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
 ";
 
 const TABS: [(&str, ViewTab); 6] = [
@@ -66,9 +74,13 @@ const TABS: [(&str, ViewTab); 6] = [
 
 /// Initialization payload for [`AppModel`].
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AppInit {
     pub headless_smoke: bool,
     pub open_file: Option<PathBuf>,
+    pub open_settings: bool,
+    pub force_offline: bool,
+    pub initial_tab: Option<ViewTab>,
     pub model: Option<GuiModel>,
     pub scheduler: Option<Arc<ExecutionScheduler>>,
     pub icon_cache_dirs: Option<Vec<PathBuf>>,
@@ -81,6 +93,7 @@ pub enum AppMsg {
     SelectTab(ViewTab),
     OpenPreferences,
     OpenAbout,
+    OpenShortcuts,
     OpenTaskCentre,
     OpenFeedback,
     BannerAction,
@@ -93,10 +106,17 @@ pub enum AppMsg {
         provides: bool,
         source: Option<String>,
     },
+    SelectBrowseCategory(String),
     ClearSearch,
     BrowsePage(usize),
     InstalledPage(usize),
     UpdatesPage(usize),
+    InstalledFilter(String),
+    InstalledSort(PackageSortOrder),
+    UpdatesFilter(String),
+    UpdatesSort(PackageSortOrder),
+    ListFilterInput(String),
+    ListSortInput(PackageSortOrder),
     RefreshInstalled,
     RefreshHistory,
     RefreshActiveTab,
@@ -119,6 +139,10 @@ pub enum AppMsg {
         from: String,
         name: String,
         uri: Option<String>,
+    },
+    SourceEnable {
+        from: String,
+        id: String,
     },
     SourceToggle {
         from: String,
@@ -157,11 +181,16 @@ pub struct AppModel {
 pub struct AppWidgets {
     pub window: adw::ApplicationWindow,
     pub split_view: adw::NavigationSplitView,
+    pub content_page: adw::NavigationPage,
     pub nav_list: gtk::ListBox,
     pub search_bar: gtk::SearchBar,
     pub search_entry: gtk::SearchEntry,
     pub provides_toggle: gtk::ToggleButton,
     pub source_dropdown: gtk::DropDown,
+    pub list_filter_bar: gtk::Box,
+    pub list_filter_entry: gtk::SearchEntry,
+    pub list_sort_dropdown: gtk::DropDown,
+    pub syncing_list_bar: Rc<Cell<bool>>,
     pub banner: adw::Banner,
     pub content_box: gtk::Box,
     pub pill_revealer: gtk::Revealer,
@@ -200,6 +229,10 @@ impl pages::PageCallbacks for UiCallbacks {
         let _ = self.0.send(AppMsg::OpenTaskCentre);
     }
 
+    fn on_open_preferences(&self) {
+        let _ = self.0.send(AppMsg::OpenPreferences);
+    }
+
     fn on_browse_tab(&self) {
         let _ = self.0.send(AppMsg::SelectTab(ViewTab::Browse));
     }
@@ -220,6 +253,10 @@ impl pages::PageCallbacks for UiCallbacks {
         });
     }
 
+    fn on_select_category(&self, category: String) {
+        let _ = self.0.send(AppMsg::SelectBrowseCategory(category));
+    }
+
     fn on_clear_search(&self) {
         let _ = self.0.send(AppMsg::ClearSearch);
     }
@@ -234,6 +271,22 @@ impl pages::PageCallbacks for UiCallbacks {
 
     fn on_updates_page(&self, page: usize) {
         let _ = self.0.send(AppMsg::UpdatesPage(page));
+    }
+
+    fn on_installed_filter(&self, query: String) {
+        let _ = self.0.send(AppMsg::InstalledFilter(query));
+    }
+
+    fn on_installed_sort(&self, sort: PackageSortOrder) {
+        let _ = self.0.send(AppMsg::InstalledSort(sort));
+    }
+
+    fn on_updates_filter(&self, query: String) {
+        let _ = self.0.send(AppMsg::UpdatesFilter(query));
+    }
+
+    fn on_updates_sort(&self, sort: PackageSortOrder) {
+        let _ = self.0.send(AppMsg::UpdatesSort(sort));
     }
 
     fn on_install(&self, source: String, pkg: String, repo: Option<String>) {
@@ -260,6 +313,10 @@ impl pages::PageCallbacks for UiCallbacks {
         let _ = self.0.send(AppMsg::SourceAdd { from, name, uri });
     }
 
+    fn on_source_enable(&self, from: String, id: String) {
+        let _ = self.0.send(AppMsg::SourceEnable { from, id });
+    }
+
     fn on_source_toggle(&self, from: String, id: String, remove: bool) {
         let _ = self.0.send(AppMsg::SourceToggle { from, id, remove });
     }
@@ -273,9 +330,19 @@ impl pages::PageCallbacks for UiCallbacks {
     }
 }
 
-/// Launches the interactive Relm4 / Libadwaita desktop shell.
+/// Launches the interactive Relm4 / Libadwaita desktop shell cleanly.
 #[must_use]
 pub fn launch_gtk(headless_smoke: bool, open_file: Option<&PathBuf>) -> i32 {
+    launch_gtk_with(GuiLaunchOptions {
+        headless_smoke,
+        open_file: open_file.cloned(),
+        ..Default::default()
+    })
+}
+
+/// Launches the interactive Relm4 / Libadwaita shell honoring startup tab, settings, and offline flags.
+#[must_use]
+pub fn launch_gtk_with(opts: GuiLaunchOptions) -> i32 {
     if adw::init().is_err() {
         eprintln!("failed to initialize libadwaita runtime");
         return 1;
@@ -289,8 +356,11 @@ pub fn launch_gtk(headless_smoke: bool, open_file: Option<&PathBuf>) -> i32 {
 
     let relm_app = RelmApp::from_app(adw_app).with_args(Vec::new());
     relm_app.run::<AppModel>(AppInit {
-        headless_smoke,
-        open_file: open_file.cloned(),
+        headless_smoke: opts.headless_smoke,
+        open_file: opts.open_file,
+        open_settings: opts.open_settings,
+        force_offline: opts.force_offline,
+        initial_tab: opts.initial_tab,
         ..Default::default()
     });
     0
@@ -320,7 +390,12 @@ impl Component for AppModel {
         relm4::set_global_css(APP_CSS);
 
         let model = init.model.unwrap_or_else(|| {
-            GuiModel::new(RpmxConfig::load().unwrap_or_default(), detect_cli_bridge())
+            GuiModel::new_with_startup(
+                RpmxConfig::load().unwrap_or_default(),
+                detect_cli_bridge(),
+                init.initial_tab,
+                init.force_offline,
+            )
         });
         let scheduler = init.scheduler.unwrap_or_else(|| {
             Arc::new(ExecutionScheduler::new(
@@ -365,14 +440,25 @@ impl Component for AppModel {
             });
             app.dispatch_query("Detect host", &["detect"], QueryKind::Detect);
             let ttl = app.model.config().cache_ttl_minutes;
-            if should_refresh_updates_cache(read_updates_cache_timestamp(), unix_now_secs(), ttl) {
+            if app.model.config().updates.check_on_startup
+                && should_refresh_updates_cache(
+                    read_updates_cache_timestamp(),
+                    unix_now_secs(),
+                    ttl,
+                )
+            {
                 app.dispatch_query("Check updates", &["list", "--updates"], QueryKind::Updates);
                 record_updates_cache_now();
             }
             if let Some(ref f) = init.open_file {
                 app.handle_local_file(f);
             }
+            if init.open_settings {
+                let _ = sender.input_sender().send(AppMsg::OpenPreferences);
+            }
         }
+
+        apply_visual_preferences(&root, app.model.config());
 
         if init.headless_smoke {
             let win_close = root.clone();
@@ -421,9 +507,30 @@ impl Component for AppModel {
             &snap,
         );
         let is_browse = self.model.tab() == ViewTab::Browse;
+        let show_list_filter = matches!(self.model.tab(), ViewTab::Installed | ViewTab::Updates);
         widgets.split_view.set_show_content(true);
+        widgets.content_page.set_title(tab_title(self.model.tab()));
         widgets.search_bar.set_visible(is_browse);
         widgets.search_bar.set_search_mode(is_browse);
+        widgets.list_filter_bar.set_visible(show_list_filter);
+        if show_list_filter {
+            let (expected_filter, expected_sort) = match self.model.tab() {
+                ViewTab::Installed => (self.model.installed_filter(), self.model.installed_sort()),
+                _ => (self.model.updates_filter(), self.model.updates_sort()),
+            };
+            let sort_idx = match expected_sort {
+                PackageSortOrder::NameAsc => 0,
+                PackageSortOrder::SourceThenName => 1,
+            };
+            widgets.syncing_list_bar.set(true);
+            if widgets.list_filter_entry.text().as_str() != expected_filter {
+                widgets.list_filter_entry.set_text(expected_filter);
+            }
+            if widgets.list_sort_dropdown.selected() != sort_idx {
+                widgets.list_sort_dropdown.set_selected(sort_idx);
+            }
+            widgets.syncing_list_bar.set(false);
+        }
         sync_banner(&widgets.banner, self.model.banner());
 
         if let Some(idx) = TABS.iter().position(|(_, t)| *t == self.model.tab())
@@ -447,12 +554,20 @@ impl Component for AppModel {
                 &self.icon_cache_dirs,
                 &cb,
             ),
-            ViewTab::Installed => {
-                pages::populate_installed(&widgets.content_box, &self.model, &snap, &cb);
-            }
-            ViewTab::Updates => {
-                pages::populate_updates(&widgets.content_box, &self.model, &snap, &cb);
-            }
+            ViewTab::Installed => pages::populate_installed(
+                &widgets.content_box,
+                &self.model,
+                &snap,
+                &self.icon_cache_dirs,
+                &cb,
+            ),
+            ViewTab::Updates => pages::populate_updates(
+                &widgets.content_box,
+                &self.model,
+                &snap,
+                &self.icon_cache_dirs,
+                &cb,
+            ),
             ViewTab::Sources => {
                 pages::populate_sources(&widgets.content_box, &self.model, &snap, &cb);
             }
@@ -522,11 +637,16 @@ fn widgets_clone_ref(w: &AppWidgets) -> AppWidgets {
     AppWidgets {
         window: w.window.clone(),
         split_view: w.split_view.clone(),
+        content_page: w.content_page.clone(),
         nav_list: w.nav_list.clone(),
         search_bar: w.search_bar.clone(),
         search_entry: w.search_entry.clone(),
         provides_toggle: w.provides_toggle.clone(),
         source_dropdown: w.source_dropdown.clone(),
+        list_filter_bar: w.list_filter_bar.clone(),
+        list_filter_entry: w.list_filter_entry.clone(),
+        list_sort_dropdown: w.list_sort_dropdown.clone(),
+        syncing_list_bar: Rc::clone(&w.syncing_list_bar),
         banner: w.banner.clone(),
         content_box: w.content_box.clone(),
         pill_revealer: w.pill_revealer.clone(),
@@ -640,7 +760,7 @@ impl AppModel {
 
     fn maybe_fetch_remote_icons(&self) {
         let cfg = self.model.config();
-        if cfg.offline || !cfg.downloads.icons {
+        if self.model.is_effective_offline() || !cfg.downloads.icons {
             return;
         }
         let mut urls = Vec::new();
@@ -812,6 +932,7 @@ impl AppModel {
                 });
             }
             AppMsg::OpenAbout => dialogs::present_about_dialog(root),
+            AppMsg::OpenShortcuts => dialogs::present_shortcuts_dialog(root),
             AppMsg::OpenTaskCentre => dialogs::present_task_centre_dialog(root, &self.scheduler),
             AppMsg::OpenFeedback => dialogs::present_feedback_dialog(root, self.model.config()),
             AppMsg::BannerAction => match self.model.banner().clone() {
@@ -885,6 +1006,11 @@ impl AppModel {
                     self.content_dirty = true;
                 }
             }
+            AppMsg::SelectBrowseCategory(category) => {
+                self.model.select_browse_category(&category);
+                self.content_dirty = true;
+                self.maybe_fetch_remote_icons();
+            }
             AppMsg::ClearSearch => {
                 self.model.clear_browse_search();
                 self.content_dirty = true;
@@ -900,6 +1026,38 @@ impl AppModel {
             }
             AppMsg::UpdatesPage(p) => {
                 self.model.set_updates_page(p);
+                self.content_dirty = true;
+            }
+            AppMsg::InstalledFilter(q) => {
+                self.model.set_installed_filter(&q);
+                self.content_dirty = true;
+            }
+            AppMsg::InstalledSort(s) => {
+                self.model.set_installed_sort(s);
+                self.content_dirty = true;
+            }
+            AppMsg::UpdatesFilter(q) => {
+                self.model.set_updates_filter(&q);
+                self.content_dirty = true;
+            }
+            AppMsg::UpdatesSort(s) => {
+                self.model.set_updates_sort(s);
+                self.content_dirty = true;
+            }
+            AppMsg::ListFilterInput(q) => {
+                match self.model.tab() {
+                    ViewTab::Installed => self.model.set_installed_filter(&q),
+                    ViewTab::Updates => self.model.set_updates_filter(&q),
+                    _ => return,
+                }
+                self.content_dirty = true;
+            }
+            AppMsg::ListSortInput(s) => {
+                match self.model.tab() {
+                    ViewTab::Installed => self.model.set_installed_sort(s),
+                    ViewTab::Updates => self.model.set_updates_sort(s),
+                    _ => return,
+                }
                 self.content_dirty = true;
             }
             AppMsg::RefreshInstalled => {
@@ -1029,6 +1187,28 @@ impl AppModel {
                     vec![ResourceLock::NativeSystem],
                 );
             }
+            AppMsg::SourceEnable { from, id } => {
+                let plan = vec![
+                    "sources".into(),
+                    "add".into(),
+                    "--from".into(),
+                    from.clone(),
+                    id.clone(),
+                ];
+                let mut apply = vec!["--yes".into()];
+                apply.extend(plan.iter().cloned());
+                let locks = if from == "flatpak" {
+                    infer_locks_for_action(
+                        "flatpak",
+                        self.model.config().flatpak_scope_setting,
+                        self.model.config().tarball_scope_setting,
+                        &id,
+                    )
+                } else {
+                    vec![ResourceLock::NativeSystem]
+                };
+                self.dispatch_two_phase(&format!("Enable source {id}"), &plan, &apply, locks);
+            }
             AppMsg::SourceToggle { from, id, remove } => {
                 let verb = if remove { "remove" } else { "disable" };
                 let plan = vec![
@@ -1063,7 +1243,7 @@ impl AppModel {
             }
             AppMsg::ApplySavedConfig(cfg) => {
                 self.model.apply_config(*cfg);
-                self.toast_queue.push("Configuration saved.".to_owned());
+                apply_visual_preferences(root, self.model.config());
                 self.content_dirty = true;
             }
             AppMsg::RefreshAfterConfirm => self.content_dirty = true,
@@ -1213,6 +1393,7 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
     let menu_model = gio::Menu::new();
     menu_model.append(Some("Task Centre"), Some("win.tasks"));
     menu_model.append(Some("Preferences"), Some("win.preferences"));
+    menu_model.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     menu_model.append(Some("Report Issue or Feedback"), Some("win.feedback"));
     menu_model.append(Some("About rpmX"), Some("win.about"));
 
@@ -1224,11 +1405,12 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
         .build();
     menu_btn.update_property(&[gtk::accessible::Property::Label("Main menu")]);
 
-    let actions: [(&str, u8); 4] = [
+    let actions: [(&str, u8); 5] = [
         ("tasks", 0),
         ("preferences", 1),
-        ("feedback", 2),
-        ("about", 3),
+        ("shortcuts", 2),
+        ("feedback", 3),
+        ("about", 4),
     ];
     for (name, kind) in actions {
         let act = gio::SimpleAction::new(name, None);
@@ -1237,7 +1419,8 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
             let msg = match kind {
                 0 => AppMsg::OpenTaskCentre,
                 1 => AppMsg::OpenPreferences,
-                2 => AppMsg::OpenFeedback,
+                2 => AppMsg::OpenShortcuts,
+                3 => AppMsg::OpenFeedback,
                 _ => AppMsg::OpenAbout,
             };
             let _ = t.send(msg);
@@ -1325,11 +1508,38 @@ fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox) {
                 .build(),
         );
     }
+    let sidebar_toolbar = adw::ToolbarView::new();
+    sidebar_toolbar.add_top_bar(&adw::HeaderBar::new());
+    sidebar_toolbar.set_content(Some(&nav_list));
     let sidebar_page = adw::NavigationPage::builder()
         .title("rpmX")
-        .child(&nav_list)
+        .child(&sidebar_toolbar)
         .build();
     (sidebar_page, nav_list)
+}
+
+fn build_list_filter_bar() -> (gtk::Box, gtk::SearchEntry, gtk::DropDown) {
+    let bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(12)
+        .margin_end(12)
+        .visible(false)
+        .build();
+    let entry = gtk::SearchEntry::builder()
+        .hexpand(true)
+        .width_chars(8)
+        .placeholder_text("Filter list by package or source…")
+        .build();
+    entry.update_property(&[gtk::accessible::Property::Label("Filter listed packages")]);
+    let sort_model = gtk::StringList::new(&["Sort: Name (A–Z)", "Sort: Source"]);
+    let sort_dd = gtk::DropDown::new(Some(sort_model), gtk::Expression::NONE);
+    sort_dd.update_property(&[gtk::accessible::Property::Label("Sort package list")]);
+    bar.append(&entry);
+    bar.append(&sort_dd);
+    (bar, entry, sort_dd)
 }
 
 fn build_shell_widgets(
@@ -1354,15 +1564,21 @@ fn build_shell_widgets(
     let (search_bar, search_box, search_entry, provides_toggle, source_dropdown) =
         build_search_widgets();
     search_bar.set_visible(false);
+    let (list_filter_bar, list_filter_entry, list_sort_dropdown) = build_list_filter_bar();
+    let syncing_list_bar = Rc::new(Cell::new(false));
     let sb_ref = search_box.clone();
+    let lfb_ref = list_filter_bar.clone();
     split_view.connect_collapsed_notify(move |sv| {
-        sb_ref.set_orientation(if sv.is_collapsed() {
+        let orient = if sv.is_collapsed() {
             gtk::Orientation::Vertical
         } else {
             gtk::Orientation::Horizontal
-        });
+        };
+        sb_ref.set_orientation(orient);
+        lfb_ref.set_orientation(orient);
     });
     content_toolbar.add_top_bar(&search_bar);
+    content_toolbar.add_top_bar(&list_filter_bar);
 
     let main_col = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -1393,7 +1609,7 @@ fn build_shell_widgets(
     toast_overlay.set_child(Some(&content_toolbar));
 
     let content_page = adw::NavigationPage::builder()
-        .title("Software")
+        .title("Dashboard")
         .child(&toast_overlay)
         .build();
     split_view.set_sidebar(Some(&sidebar_page));
@@ -1407,6 +1623,9 @@ fn build_shell_widgets(
         &search_entry,
         &provides_toggle,
         &source_dropdown,
+        &list_filter_entry,
+        &list_sort_dropdown,
+        &syncing_list_bar,
         &banner,
         &pill_btn,
         sender.input_sender(),
@@ -1416,11 +1635,16 @@ fn build_shell_widgets(
     AppWidgets {
         window: root.clone(),
         split_view,
+        content_page,
         nav_list,
         search_bar,
         search_entry,
         provides_toggle,
         source_dropdown,
+        list_filter_bar,
+        list_filter_entry,
+        list_sort_dropdown,
+        syncing_list_bar,
         banner,
         content_box,
         pill_revealer,
@@ -1463,6 +1687,9 @@ fn wire_shell_events(
     search_entry: &gtk::SearchEntry,
     provides_toggle: &gtk::ToggleButton,
     source_dropdown: &gtk::DropDown,
+    list_filter_entry: &gtk::SearchEntry,
+    list_sort_dropdown: &gtk::DropDown,
+    syncing_list_bar: &Rc<Cell<bool>>,
     banner: &adw::Banner,
     pill_btn: &gtk::Button,
     tx: &Sender<AppMsg>,
@@ -1488,6 +1715,29 @@ fn wire_shell_events(
             provides: pt.is_active(),
             source: src,
         });
+    });
+
+    let lf_tx = tx.clone();
+    let filter_sync = Rc::clone(syncing_list_bar);
+    list_filter_entry.connect_search_changed(move |entry| {
+        if filter_sync.get() {
+            return;
+        }
+        let _ = lf_tx.send(AppMsg::ListFilterInput(entry.text().to_string()));
+    });
+
+    let ls_tx = tx.clone();
+    let sort_sync = Rc::clone(syncing_list_bar);
+    list_sort_dropdown.connect_selected_notify(move |dd| {
+        if sort_sync.get() {
+            return;
+        }
+        let order = if dd.selected() == 1 {
+            PackageSortOrder::SourceThenName
+        } else {
+            PackageSortOrder::NameAsc
+        };
+        let _ = ls_tx.send(AppMsg::ListSortInput(order));
     });
 
     let b_tx = tx.clone();
@@ -1517,25 +1767,23 @@ fn wire_shell_events(
 fn install_shortcuts(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) {
     let ctrl = gtk::ShortcutController::new();
     ctrl.set_scope(gtk::ShortcutScope::Local);
-    let pairs: [(&str, AppMsg); 4] = [
-        ("<Primary>f", AppMsg::FocusSearch),
-        ("<Primary>comma", AppMsg::OpenPreferences),
-        ("F5", AppMsg::RefreshActiveTab),
-        ("<Primary>q", AppMsg::QuitApp),
+    let pairs: [(&str, u8); 6] = [
+        ("<Primary>f", 0),
+        ("<Primary>comma", 1),
+        ("F5", 2),
+        ("<Primary>o", 3),
+        ("<Primary>question", 4),
+        ("<Primary>q", 5),
     ];
-    for (accel, msg) in pairs {
+    for (accel, variant) in pairs {
         let t = tx.clone();
-        let variant = match msg {
-            AppMsg::FocusSearch => 0_u8,
-            AppMsg::OpenPreferences => 1,
-            AppMsg::RefreshActiveTab => 2,
-            _ => 3,
-        };
         let action = gtk::CallbackAction::new(move |_, _| {
             let next = match variant {
                 0 => AppMsg::FocusSearch,
                 1 => AppMsg::OpenPreferences,
                 2 => AppMsg::RefreshActiveTab,
+                3 => AppMsg::OpenLocalFileChooser,
+                4 => AppMsg::OpenShortcuts,
                 _ => AppMsg::QuitApp,
             };
             let _ = t.send(next);
@@ -1546,6 +1794,30 @@ fn install_shortcuts(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) {
         }
     }
     root.add_controller(ctrl);
+}
+
+const fn tab_title(tab: ViewTab) -> &'static str {
+    match tab {
+        ViewTab::Dashboard => "Dashboard",
+        ViewTab::Browse => "Browse",
+        ViewTab::Installed => "Installed",
+        ViewTab::Updates => "Updates",
+        ViewTab::Sources => "Sources",
+        ViewTab::Activity => "Activity",
+    }
+}
+
+fn apply_visual_preferences(root: &adw::ApplicationWindow, cfg: &RpmxConfig) {
+    let mgr = adw::StyleManager::default();
+    mgr.set_color_scheme(match cfg.ui.color_scheme {
+        UiColorScheme::System => adw::ColorScheme::Default,
+        UiColorScheme::Light => adw::ColorScheme::ForceLight,
+        UiColorScheme::Dark => adw::ColorScheme::ForceDark,
+    });
+    match cfg.ui.density {
+        UiDensity::Comfortable => root.remove_css_class("rpmx-compact"),
+        UiDensity::Compact => root.add_css_class("rpmx-compact"),
+    }
 }
 
 fn selected_source_filter(dd: &gtk::DropDown) -> Option<String> {

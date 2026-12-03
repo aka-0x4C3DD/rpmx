@@ -14,7 +14,7 @@ const MAX_XML_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ICON_BYTES: &str = "2097152";
 
 /// Parsed `AppStream` component metadata used to enrich package cards with icons and summaries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AppStreamComponent {
     pub id: String,
     pub pkgname: Option<String>,
@@ -23,6 +23,9 @@ pub struct AppStreamComponent {
     pub stock_icon: Option<String>,
     pub cached_icon: Option<String>,
     pub remote_icon: Option<String>,
+    pub categories: Vec<String>,
+    pub homepage: Option<String>,
+    pub license: Option<String>,
 }
 
 /// Resolution result indicating where to load a package icon from under current policy.
@@ -75,6 +78,36 @@ impl AppStreamCatalog {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.by_id.is_empty() && self.by_pkgname.is_empty()
+    }
+
+    /// Returns distinct `AppStream` category labels paired with component counts, sorted descending.
+    #[must_use]
+    pub fn category_chips(&self) -> Vec<(String, usize)> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for comp in self.by_id.values() {
+            for cat in &comp.categories {
+                *counts.entry(cat.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        list
+    }
+
+    /// Returns indexed `AppStream` components tagged with `category` (case-insensitive).
+    #[must_use]
+    pub fn components_in_category(&self, category: &str) -> Vec<&AppStreamComponent> {
+        let mut items: Vec<&AppStreamComponent> = self
+            .by_id
+            .values()
+            .filter(|c| {
+                c.categories
+                    .iter()
+                    .any(|cat| cat.eq_ignore_ascii_case(category))
+            })
+            .collect();
+        items.sort_by_key(|a| a.name.to_ascii_lowercase());
+        items
     }
 }
 
@@ -185,6 +218,9 @@ pub fn parse_appstream_xml(xml: &str) -> Vec<AppStreamComponent> {
         let name = extract_first_tag_text(block, "name").unwrap_or_else(|| id.clone());
         let summary = extract_first_tag_text(block, "summary");
         let (stock_icon, cached_icon, remote_icon) = extract_icons(block);
+        let categories = extract_all_tag_text(block, "category");
+        let homepage = extract_homepage_url(block);
+        let license = extract_first_tag_text(block, "project_license");
 
         components.push(AppStreamComponent {
             id,
@@ -194,6 +230,9 @@ pub fn parse_appstream_xml(xml: &str) -> Vec<AppStreamComponent> {
             stock_icon,
             cached_icon,
             remote_icon,
+            categories,
+            homepage,
+            license,
         });
     }
     components
@@ -263,6 +302,55 @@ fn extract_icons(block: &str) -> (Option<String>, Option<String>, Option<String>
         }
     }
     (stock, cached, remote)
+}
+
+fn extract_all_tag_text(block: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut cursor = block;
+    while let Some(idx) = cursor.find(&open) {
+        let after = &cursor[idx + open.len()..];
+        let Some(first_ch) = after.chars().next() else {
+            break;
+        };
+        if first_ch != '>' && !first_ch.is_ascii_whitespace() {
+            cursor = after;
+            continue;
+        }
+        let Some(gt_idx) = after.find('>') else {
+            break;
+        };
+        let body = &after[gt_idx + 1..];
+        let Some(end_idx) = body.find(&close) else {
+            break;
+        };
+        let text = decode_basic_entities(body[..end_idx].trim());
+        if !text.is_empty() && !out.iter().any(|existing: &String| existing == &text) {
+            out.push(text);
+        }
+        cursor = &body[end_idx + close.len()..];
+    }
+    out
+}
+
+fn extract_homepage_url(block: &str) -> Option<String> {
+    let mut rest = block;
+    while let Some(idx) = rest.find("<url") {
+        let after = &rest[idx + "<url".len()..];
+        let gt_idx = after.find('>')?;
+        let attrs = &after[..gt_idx];
+        let body = &after[gt_idx + 1..];
+        let end_idx = body.find("</url>")?;
+        let raw = decode_basic_entities(body[..end_idx].trim());
+        rest = &body[end_idx + "</url>".len()..];
+        if (attrs.contains("type=\"homepage\"") || attrs.contains("type='homepage'"))
+            && (raw.starts_with("https://") || raw.starts_with("http://"))
+        {
+            return Some(raw);
+        }
+    }
+    None
 }
 
 fn decode_basic_entities(s: &str) -> String {
