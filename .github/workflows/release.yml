@@ -292,12 +292,15 @@ jobs:
             $PRE_FLAG \
             /tmp/release-upload/*
 
-      - name: Trigger Fedora COPR build (if COPR_CONFIG secret set)
-        if: ${{ secrets.COPR_CONFIG != '' && secrets.COPR_PROJECT != '' }}
+      - name: Trigger Fedora COPR build (if COPR_CONFIG & COPR_PROJECT secrets set)
         env:
           COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
           COPR_PROJECT: ${{ secrets.COPR_PROJECT }}
         run: |
+          if [ -z "$COPR_CONFIG" ] || [ -z "$COPR_PROJECT" ]; then
+            echo "COPR secrets not configured; skipping COPR upload."
+            exit 0
+          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends copr-cli
           umask 077
@@ -308,12 +311,17 @@ jobs:
           rm -f ~/.config/copr
 
       - name: Push updated sources to openSUSE OBS (if OBS secrets set)
-        if: ${{ secrets.OBS_USER != '' && secrets.OBS_PASSWORD != '' && secrets.OBS_PROJECT != '' }}
         env:
           OBS_USER: ${{ secrets.OBS_USER }}
           OBS_PASSWORD: ${{ secrets.OBS_PASSWORD }}
           OBS_PROJECT: ${{ secrets.OBS_PROJECT }}
+          OBS_PACKAGE: ${{ secrets.OBS_PACKAGE }}
         run: |
+          if [ -z "$OBS_USER" ] || [ -z "$OBS_PASSWORD" ] || [ -z "$OBS_PROJECT" ]; then
+            echo "OBS secrets not configured; skipping openSUSE OBS upload."
+            exit 0
+          fi
+          OBS_PKG="${OBS_PACKAGE:-rpmx}"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends osc
           umask 077
@@ -326,8 +334,8 @@ jobs:
           EOF
           mkdir -p /tmp/obs-checkout
           cd /tmp/obs-checkout
-          osc checkout "$OBS_PROJECT" rpmx
-          cd "$OBS_PROJECT/rpmx"
+          osc checkout "$OBS_PROJECT" "$OBS_PKG"
+          cd "$OBS_PROJECT/$OBS_PKG"
           rm -f rpmx-*.tar.gz rpmx-*-vendor.tar.xz
           cp /tmp/all-artifacts/release-sources/rpmx-*.tar.gz .
           cp /tmp/all-artifacts/release-sources/rpmx-*-vendor.tar.xz .
