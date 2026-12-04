@@ -414,11 +414,30 @@ button.rpmx-stat-cell:disabled image {
   opacity: 1;
   filter: none;
 }
+.rpmx-option-row:disabled,
+row.rpmx-option-row:disabled {
+  opacity: 1;
+  filter: none;
+}
+.rpmx-option-row:disabled label,
+row.rpmx-option-row:disabled label,
+.rpmx-option-row:disabled .title,
+row.rpmx-option-row:disabled .title,
+.rpmx-option-row:disabled .subtitle,
+row.rpmx-option-row:disabled .subtitle {
+  color: alpha(@window_fg_color, 0.72);
+  opacity: 1;
+  filter: none;
+}
 .rpmx-btn:focus-visible,
 button.rpmx-category-card:focus-visible,
 button.rpmx-pill:focus-visible {
   outline: 2px solid @rpmx_accent;
   outline-offset: 2px;
+}
+list.boxed-list > row:focus-visible {
+  outline: 2px solid @rpmx_accent;
+  outline-offset: -2px;
 }
 
 .rpmx-sidebar-list row {
@@ -1097,6 +1116,19 @@ mod tests {
         assert!(
             KIT_CSS.contains(".rpmx-btn:disabled"),
             "KIT_CSS must raise disabled button contrast against host dark themes"
+        );
+    }
+
+    #[test]
+    fn disabled_option_row_contrast_and_boxed_list_focus_ring() {
+        assert!(
+            KIT_CSS.contains(".rpmx-option-row:disabled")
+                && KIT_CSS.contains("list.boxed-list > row:focus-visible"),
+            "KIT_CSS must style disabled option rows for >=4.5:1 contrast and boxed-list focus-visible rings"
+        );
+        assert!(
+            !KIT_CSS.contains('#') && !KIT_CSS.contains(".rpmx-compact row"),
+            "KIT_CSS hygiene invariants must still hold"
         );
     }
 }

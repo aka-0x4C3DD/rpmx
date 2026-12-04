@@ -285,7 +285,7 @@ fn format_change_action_verb(action: &str) -> String {
 }
 
 fn confirmation_scope_labels(source: &str) -> [&'static str; 2] {
-    if source.eq_ignore_ascii_case("flatpak") {
+    if source.trim().eq_ignore_ascii_case("flatpak") {
         ["User", "System (Administrator)"]
     } else {
         ["User (~/.local)", "System (/usr/local)"]
@@ -396,12 +396,50 @@ fn append_delta_group(body: &gtk::Box, delta: &PlanDelta) {
     body.append(&delta_group);
 }
 
+fn sync_delete_data_row_state(sw: &adw::SwitchRow, can_delete: bool, source: &str) {
+    let active_sub = if source.trim().eq_ignore_ascii_case("flatpak") {
+        "Deletes this app's sandboxed user data and cache under ~/.var/app/."
+    } else {
+        "Deletes this app's per-app user data and cache in your XDG home directories."
+    };
+    let disabled_sub =
+        "Only available for User-scope uninstalls; system-wide app data is preserved.";
+    let msg = if can_delete { active_sub } else { disabled_sub };
+    if !can_delete && sw.is_active() {
+        sw.set_active(false);
+    }
+    sw.set_sensitive(can_delete);
+    sw.set_subtitle(msg);
+    sw.set_tooltip_text(Some(msg));
+    sw.upcast_ref::<gtk::Widget>()
+        .update_property(&[gtk::accessible::Property::Description(msg)]);
+}
+
 fn append_confirmation_options(
     body: &gtk::Box,
     draft: &ConfirmationDraft,
     state: &Rc<RefCell<ConfirmationDraft>>,
 ) -> (gtk::Label, adw::PreferencesRow, Option<adw::EntryRow>) {
     let opts_group = adw::PreferencesGroup::new();
+    let delete_sw = if draft.supports_delete_data() {
+        let sw = adw::SwitchRow::builder()
+            .title("Also remove application data and cache")
+            .active(false)
+            .use_markup(false)
+            .build();
+        sw.add_css_class("rpmx-option-row");
+        sw.add_css_class("rpmx-switch-row");
+        sw.set_widget_name("confirm-delete-data-switch");
+        sync_delete_data_row_state(&sw, draft.can_delete_data(), &draft.plan.source);
+        let st_ref = Rc::clone(state);
+        sw.connect_active_notify(move |row| {
+            st_ref.borrow_mut().set_delete_data(row.is_active());
+        });
+        Some(sw)
+    } else {
+        None
+    };
+
     if draft.allow_scope_choice {
         let scope_labels = confirmation_scope_labels(&draft.plan.source);
         let model = gtk::StringList::new(&scope_labels);
@@ -414,12 +452,22 @@ fn append_confirmation_options(
             combo.set_selected(1);
         }
         let st_ref = Rc::clone(state);
+        let sw_opt = delete_sw.clone();
+        let src_owned = draft.plan.source.clone();
         combo.connect_selected_notify(move |c| {
-            st_ref.borrow_mut().selected_scope = Some(if c.selected() == 1 {
+            let scope = if c.selected() == 1 {
                 ScopeChoice::System
             } else {
                 ScopeChoice::User
-            });
+            };
+            let can_del = {
+                let mut st = st_ref.borrow_mut();
+                st.set_selected_scope(Some(scope));
+                st.can_delete_data()
+            };
+            if let Some(ref sw) = sw_opt {
+                sync_delete_data_row_state(sw, can_del, &src_owned);
+            }
         });
         opts_group.add(&combo);
     }
@@ -440,7 +488,9 @@ fn append_confirmation_options(
         .build();
 
     let mut sha_row_out = None;
-    if draft.plan.source == "tarball" && draft.plan.action == "install" {
+    if draft.plan.source.trim().eq_ignore_ascii_case("tarball")
+        && draft.plan.action.trim().eq_ignore_ascii_case("install")
+    {
         let sha_row = adw::EntryRow::builder()
             .title(if draft.requires_sha256 {
                 "SHA256 Checksum (Required)"
@@ -460,7 +510,10 @@ fn append_confirmation_options(
         opts_group.add(&sha_err_row);
         sha_row_out = Some(sha_row);
     }
-    if draft.allow_scope_choice || draft.plan.source == "tarball" {
+    if let Some(ref sw) = delete_sw {
+        opts_group.add(sw);
+    }
+    if draft.allow_scope_choice || sha_row_out.is_some() || delete_sw.is_some() {
         body.append(&opts_group);
     }
     (sha_err_lbl, sha_err_row, sha_row_out)
@@ -546,7 +599,11 @@ where
                     if res.replace(true) {
                         return;
                     }
-                    let _ = sched.confirm(current.task_id, &overrides);
+                    let _ = sched.confirm_with_options(
+                        current.task_id,
+                        &overrides,
+                        current.effective_delete_data(),
+                    );
                     dlg.close();
                     done_cb(true);
                 }
@@ -3028,6 +3085,10 @@ mod tests {
         );
         assert_eq!(
             confirmation_scope_labels("Flatpak"),
+            ["User", "System (Administrator)"]
+        );
+        assert_eq!(
+            confirmation_scope_labels(" Flatpak "),
             ["User", "System (Administrator)"]
         );
         assert_eq!(

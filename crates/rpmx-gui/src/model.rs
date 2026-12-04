@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rpmx_core::adapter::{HistoryRecord, MutatingOp, PackageSummary, RepoSource};
-use rpmx_core::config::{RpmxConfig, ScopeSetting, StartupTab};
+use rpmx_core::config::{FlatpakScope, RpmxConfig, ScopeSetting, StartupTab};
 use rpmx_core::diagnostics::{
     DEFAULT_REPO_URL, DiagnosticLogger, DiagnosticReport, IssueTemplate, build_github_issue_url,
     collect_diagnostics, export_report,
@@ -181,6 +181,19 @@ pub fn classify_local_artifact(path: &str) -> Result<ArtifactKind, String> {
     }
 }
 
+/// Returns whether `action` + `source` at `effective_scope` supports opt-in user data/cache removal.
+#[must_use]
+pub fn supports_delete_data_for(action: &str, source: &str, effective_scope: ScopeSetting) -> bool {
+    if !action.trim().eq_ignore_ascii_case("remove") {
+        return false;
+    }
+    match source.trim().to_ascii_lowercase().as_str() {
+        "appimage" | "github-releases" => true,
+        "flatpak" | "tarball" => !matches!(effective_scope, ScopeSetting::System),
+        _ => false,
+    }
+}
+
 /// Draft backing the non-blocking Confirmation sheet (`confirm-required` + `PlanDelta`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmationDraft {
@@ -189,8 +202,10 @@ pub struct ConfirmationDraft {
     pub delta: Option<PlanDelta>,
     pub allow_scope_choice: bool,
     pub selected_scope: Option<ScopeChoice>,
+    pub configured_scope: ScopeSetting,
     pub requires_sha256: bool,
     pub sha256_hex: String,
+    pub delete_data: bool,
 }
 
 impl ConfirmationDraft {
@@ -202,7 +217,7 @@ impl ConfirmationDraft {
         delta: Option<PlanDelta>,
         config: &RpmxConfig,
     ) -> Self {
-        let src = plan.source.to_ascii_lowercase();
+        let src = plan.source.trim().to_ascii_lowercase();
         let allow_scope_choice = (src == "flatpak"
             && config.flatpak_scope_setting == ScopeSetting::Ask)
             || (src == "tarball" && config.tarball_scope_setting == ScopeSetting::Ask);
@@ -215,6 +230,33 @@ impl ConfirmationDraft {
         } else {
             None
         };
+        let configured_scope = match src.as_str() {
+            "flatpak" => {
+                if config.flatpak_scope_setting == ScopeSetting::Ask {
+                    ScopeSetting::Ask
+                } else if config.flatpak_scope_setting == ScopeSetting::System
+                    || config.flatpak_scope == FlatpakScope::System
+                    || plan.requires_elevation
+                {
+                    ScopeSetting::System
+                } else {
+                    ScopeSetting::User
+                }
+            }
+            "tarball" => {
+                if config.tarball_scope_setting == ScopeSetting::Ask {
+                    ScopeSetting::Ask
+                } else if config.tarball_scope_setting == ScopeSetting::System
+                    || plan.requires_elevation
+                {
+                    ScopeSetting::System
+                } else {
+                    ScopeSetting::User
+                }
+            }
+            _ if plan.requires_elevation => ScopeSetting::System,
+            _ => ScopeSetting::User,
+        };
         let requires_sha256 =
             src == "tarball" && plan.action == "install" && config.security.require_sha256;
 
@@ -224,9 +266,49 @@ impl ConfirmationDraft {
             delta,
             allow_scope_choice,
             selected_scope,
+            configured_scope,
             requires_sha256,
             sha256_hex: String::new(),
+            delete_data: false,
         }
+    }
+
+    /// Returns whether this confirmation may show the opt-in data/cache removal switch.
+    #[must_use]
+    pub fn supports_delete_data(&self) -> bool {
+        if !self.plan.action.trim().eq_ignore_ascii_case("remove") {
+            return false;
+        }
+        let src = self.plan.source.trim().to_ascii_lowercase();
+        if matches!(src.as_str(), "appimage" | "github-releases") {
+            return !self.plan.requires_elevation;
+        }
+        supports_delete_data_for(&self.plan.action, &src, self.configured_scope)
+    }
+
+    /// Returns whether data/cache removal is currently allowed under the active scope selection.
+    #[must_use]
+    pub fn can_delete_data(&self) -> bool {
+        self.supports_delete_data() && self.selected_scope != Some(ScopeChoice::System)
+    }
+
+    /// Updates `selected_scope` and resets `delete_data` if the new scope disallows it.
+    pub fn set_selected_scope(&mut self, scope: Option<ScopeChoice>) {
+        self.selected_scope = scope;
+        if !self.can_delete_data() {
+            self.delete_data = false;
+        }
+    }
+
+    /// Sets `delete_data` when supported and permitted for the current scope.
+    pub fn set_delete_data(&mut self, enabled: bool) {
+        self.delete_data = enabled && self.can_delete_data();
+    }
+
+    /// Returns the effective opt-in `delete_data` flag safe to pass to `ExecutionScheduler`.
+    #[must_use]
+    pub fn effective_delete_data(&self) -> bool {
+        self.delete_data && self.can_delete_data()
     }
 
     /// Validates scope and optional/required SHA256 before returning [`ConfirmOverrides`].

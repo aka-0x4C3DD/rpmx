@@ -895,6 +895,7 @@ fn run_widget_checks() {
     verify_m3_r1_remediations(&dir);
     verify_m4_slice3_slice5_ux_remediations(&dir);
     verify_m3_a11y_stat_strip_contrast_and_layout(&dir);
+    verify_r3_gui_uninstall_delete_data(&dir);
 
     win.close();
     controller.detach_runtime();
@@ -5573,6 +5574,558 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
 
     win.close();
     controller.detach_runtime();
+}
+
+fn find_switch_row_by_title(root: &gtk::Widget, title: &str) -> Option<adw::SwitchRow> {
+    if let Ok(row) = root.clone().downcast::<adw::SwitchRow>()
+        && row.title() == title
+    {
+        return Some(row);
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_switch_row_by_title(&c, title) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+struct RecordingTwoPhaseExecutor {
+    calls: Arc<std::sync::Mutex<Vec<CommandInvocation>>>,
+    default_requires_elevation: bool,
+}
+
+impl CommandExecutor for RecordingTwoPhaseExecutor {
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        self.calls
+            .lock()
+            .expect("recording two-phase calls lock")
+            .push(invocation.clone());
+        let is_yes = invocation.args.iter().any(|a| a == "--yes");
+        let cmd = invocation
+            .args
+            .iter()
+            .find(|a| !a.starts_with('-') && *a != "json")
+            .cloned()
+            .unwrap_or_default();
+        let source = invocation
+            .args
+            .windows(2)
+            .find(|w| w[0] == "--from")
+            .map_or_else(|| "native".to_owned(), |w| w[1].clone());
+        let pkg = invocation
+            .args
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "demo".to_owned());
+        let requires_elevation = self.default_requires_elevation;
+        if !is_yes && matches!(cmd.as_str(), "install" | "remove" | "update" | "rollback") {
+            on_event(EventEnvelope::now(Event::ConfirmRequired {
+                action: cmd.clone(),
+                source: source.clone(),
+                requires_elevation,
+                reboot_required: false,
+                summary: format!("{cmd} {pkg}"),
+                changes: vec![PlannedChange {
+                    action: cmd,
+                    name: pkg,
+                    version: Some("1.0".to_owned()),
+                    source,
+                }],
+            }));
+        }
+        on_event(EventEnvelope::now(Event::Done {
+            ok: true,
+            exit_code: 0,
+            staged: false,
+            reboot_required: false,
+            summary: Some("Done".to_owned()),
+        }));
+        Ok(Box::new(ScriptedDummyHandle))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_r3_gui_uninstall_delete_data(base_dir: &Path) {
+    const DELETE_SWITCH_TITLE: &str = "Also remove application data and cache";
+    let icon_dir = base_dir.join("icons-r3-gui");
+    let _ = fs::create_dir_all(&icon_dir);
+
+    let wait_for_confirm_dialog = |win: &adw::ApplicationWindow| -> adw::Dialog {
+        for _ in 0..40 {
+            flush_events(3);
+            if let Some(dlg) = win.visible_dialog()
+                && dlg.is_mapped()
+                && dlg.height() > 0
+                && win.is_active()
+            {
+                return dlg;
+            }
+        }
+        panic!(
+            "timed out waiting for mapped/active Review Transaction dialog (visible={}, is_active={})",
+            win.visible_dialog().is_some(),
+            win.is_active()
+        );
+    };
+    let wait_for_switch_mapped = |win: &adw::ApplicationWindow,
+                                  sw: &adw::SwitchRow,
+                                  label: &str| {
+        for _ in 0..25 {
+            flush_events(2);
+            if sw.is_mapped() && sw.height() > 0 && win.is_active() {
+                return;
+            }
+        }
+        assert!(
+            win.is_active(),
+            "{label}: test window became inactive on display compositor before SwitchRow interaction"
+        );
+        assert!(
+            sw.is_mapped() && sw.height() > 0,
+            "{label}: delete-data SwitchRow did not map with non-zero height"
+        );
+    };
+    let wait_for_apply_call = |label: &str,
+                               calls: &Arc<std::sync::Mutex<Vec<CommandInvocation>>>|
+     -> CommandInvocation {
+        for _ in 0..50 {
+            flush_events(3);
+            if let Some(found) = calls
+                .lock()
+                .expect("calls lock")
+                .iter()
+                .find(|c| c.args.iter().any(|a| a == "--yes"))
+                .cloned()
+            {
+                return found;
+            }
+        }
+        let recorded: Vec<Vec<String>> = calls
+            .lock()
+            .expect("calls lock")
+            .iter()
+            .map(|c| c.args.clone())
+            .collect();
+        panic!(
+            "{label}: timed out waiting for --yes apply CommandInvocation; recorded={recorded:?}"
+        );
+    };
+    let launch_with_cfg = |name: &str, cfg: RpmxConfig, default_elev: bool| {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sched = Arc::new(ExecutionScheduler::new(
+            Arc::new(RecordingTwoPhaseExecutor {
+                calls: Arc::clone(&calls),
+                default_requires_elevation: default_elev,
+            }),
+            SchedulerConfig::default(),
+        ));
+        let model = GuiModel::new(
+            cfg,
+            CliBridge::Direct {
+                program: "rpmx".to_owned(),
+            },
+        );
+        let ctrl = AppModel::builder()
+            .launch(AppInit {
+                headless_smoke: false,
+                model: Some(model),
+                scheduler: Some(Arc::clone(&sched)),
+                icon_cache_dirs: Some(vec![icon_dir.clone()]),
+                skip_startup_queries: true,
+                config_path: Some(base_dir.join(format!("{name}.toml"))),
+                cache_dir: Some(base_dir.join("cache")),
+                ..Default::default()
+            })
+            .detach();
+        let win = ctrl.widgets().window.clone();
+        present_and_settle(&win);
+        (ctrl, win, sched, calls)
+    };
+
+    // Case 1: AppImage remove — default preserves data
+    {
+        let (mut ctrl, win, _sched, calls) =
+            launch_with_cfg("r3-case1", RpmxConfig::default(), false);
+        ctrl.emit(AppMsg::Remove {
+            source: "appimage".to_owned(),
+            pkg: "krita".to_owned(),
+        });
+        let dlg = wait_for_confirm_dialog(&win);
+        let sw = find_switch_row_by_title(dlg.upcast_ref(), DELETE_SWITCH_TITLE)
+            .expect("Case 1: AppImage remove must show delete-data SwitchRow");
+        wait_for_switch_mapped(&win, &sw, "Case 1");
+        assert!(!sw.is_active(), "Case 1: switch must default to unchecked");
+        assert!(sw.is_sensitive(), "Case 1: switch must be sensitive");
+        assert!(
+            sw.is_focusable(),
+            "Case 1: switch must remain keyboard-focusable"
+        );
+        assert!(
+            !sw.uses_markup(),
+            "Case 1: switch must disable Pango markup"
+        );
+        let sub = sw.subtitle().unwrap_or_default().to_string();
+        assert!(
+            !sub.is_empty(),
+            "Case 1: switch must have explanatory subtitle"
+        );
+        assert!(
+            !sub.contains("WARNING") && !sub.contains("DANGER"),
+            "Case 1: subtitle must be non-alarmist: {sub}"
+        );
+        let rm_btn =
+            find_button_by_label(dlg.upcast_ref(), "Remove").expect("Case 1: Remove button");
+        rm_btn.emit_clicked();
+        let apply = wait_for_apply_call("Case 1", &calls);
+        assert!(
+            !apply.args.iter().any(|a| a == "--delete-data"),
+            "Case 1: default AppImage uninstall must omit --delete-data: {:?}",
+            apply.args
+        );
+        flush_events(4);
+        win.close();
+        flush_events(4);
+        ctrl.detach_runtime();
+    }
+
+    // Case 2: AppImage & GitHub Releases remove — opt-in passes --delete-data & keyboard reachable
+    for source in ["appimage", "github-releases"] {
+        let (mut ctrl, win, _sched, calls) =
+            launch_with_cfg(&format!("r3-case2-{source}"), RpmxConfig::default(), false);
+        ctrl.emit(AppMsg::Remove {
+            source: source.to_owned(),
+            pkg: "obsidian".to_owned(),
+        });
+        let dlg = wait_for_confirm_dialog(&win);
+        let sw = find_switch_row_by_title(dlg.upcast_ref(), DELETE_SWITCH_TITLE)
+            .unwrap_or_else(|| panic!("Case 2 ({source}): missing SwitchRow"));
+        let rm_btn = find_button_by_label(dlg.upcast_ref(), "Remove")
+            .unwrap_or_else(|| panic!("Case 2 ({source}): missing Remove button"));
+        wait_for_switch_mapped(&win, &sw, &format!("Case 2 ({source})"));
+        assert!(
+            win.is_active(),
+            "Case 2 ({source}): test window must be active before Tab focus walk"
+        );
+        let visited = walk_focus_forward(&win, dlg.upcast_ref(), 24);
+        assert!(
+            visited.iter().any(|w| w == sw.upcast_ref::<gtk::Widget>()),
+            "Case 2 ({source}): Tab focus traversal must reach delete-data SwitchRow"
+        );
+        assert!(
+            visited
+                .iter()
+                .any(|w| w == rm_btn.upcast_ref::<gtk::Widget>()),
+            "Case 2 ({source}): Tab focus traversal must reach Remove button"
+        );
+        sw.set_active(true);
+        flush_events(4);
+        assert!(sw.is_active());
+        rm_btn.emit_clicked();
+        let apply = wait_for_apply_call(&format!("Case 2 ({source})"), &calls);
+        assert!(
+            apply.args.iter().any(|a| a == "--delete-data"),
+            "Case 2 ({source}): opt-in uninstall must pass --delete-data: {:?}",
+            apply.args
+        );
+        flush_events(4);
+        win.close();
+        flush_events(4);
+        ctrl.detach_runtime();
+    }
+
+    // Case 3: Flatpak remove with ScopeSetting::Ask — reactive disable/uncheck/re-enable
+    {
+        let ask_cfg = RpmxConfig {
+            flatpak_scope_setting: ScopeSetting::Ask,
+            ..Default::default()
+        };
+        let (mut ctrl, win, _sched, calls) = launch_with_cfg("r3-case3a", ask_cfg.clone(), false);
+        ctrl.emit(AppMsg::Remove {
+            source: "flatpak".to_owned(),
+            pkg: "org.gimp.GIMP".to_owned(),
+        });
+        let dlg = wait_for_confirm_dialog(&win);
+        let combo = find_combo_row_by_title(dlg.upcast_ref(), "Transaction Scope")
+            .expect("Case 3a: Transaction Scope ComboRow");
+        assert_eq!(combo.selected(), 0, "Case 3a: Ask scope defaults to User");
+        let sw = find_switch_row_by_title(dlg.upcast_ref(), DELETE_SWITCH_TITLE)
+            .expect("Case 3a: Flatpak Ask SwitchRow");
+        wait_for_switch_mapped(&win, &sw, "Case 3a");
+        assert!(sw.is_sensitive());
+        assert!(!sw.is_active());
+        sw.set_active(true);
+        flush_events(3);
+        assert!(sw.is_active());
+
+        combo.set_selected(1); // System (Administrator)
+        flush_events(4);
+        assert!(
+            !sw.is_sensitive(),
+            "Case 3a: switching to System must disable delete-data SwitchRow"
+        );
+        assert!(
+            !sw.is_active(),
+            "Case 3a: switching to System must uncheck delete-data SwitchRow"
+        );
+        assert!(
+            sw.has_css_class("rpmx-option-row"),
+            "Case 3a: SwitchRow must carry .rpmx-option-row for >=4.5:1 disabled contrast"
+        );
+        let disabled_sub = sw.subtitle().unwrap_or_default().to_string();
+        assert!(
+            disabled_sub.to_ascii_lowercase().contains("user"),
+            "Case 3a: disabled subtitle should explain User-scope restriction: {disabled_sub}"
+        );
+        let rm_btn =
+            find_button_by_label(dlg.upcast_ref(), "Remove").expect("Case 3a: Remove button");
+        rm_btn.emit_clicked();
+        let apply = wait_for_apply_call("Case 3a", &calls);
+        assert!(
+            apply.args.iter().any(|a| a == "--system"),
+            "Case 3a: System scope confirm must pass --system: {:?}",
+            apply.args
+        );
+        assert!(
+            !apply.args.iter().any(|a| a == "--delete-data"),
+            "Case 3a: System scope confirm must omit --delete-data: {:?}",
+            apply.args
+        );
+        flush_events(4);
+        win.close();
+        flush_events(4);
+        ctrl.detach_runtime();
+
+        // Case 3b: User -> System -> User keeps unchecked until explicit re-opt-in
+        let (mut ctrl2, win2, _sched2, calls2) = launch_with_cfg("r3-case3b", ask_cfg, false);
+        ctrl2.emit(AppMsg::Remove {
+            source: "flatpak".to_owned(),
+            pkg: "org.gimp.GIMP".to_owned(),
+        });
+        let dlg2 = wait_for_confirm_dialog(&win2);
+        let combo2 = find_combo_row_by_title(dlg2.upcast_ref(), "Transaction Scope")
+            .expect("Case 3b: ComboRow");
+        let sw2 = find_switch_row_by_title(dlg2.upcast_ref(), DELETE_SWITCH_TITLE)
+            .expect("Case 3b: SwitchRow");
+        wait_for_switch_mapped(&win2, &sw2, "Case 3b");
+        sw2.set_active(true);
+        flush_events(3);
+        combo2.set_selected(1);
+        flush_events(4);
+        assert!(!sw2.is_sensitive() && !sw2.is_active());
+
+        combo2.set_selected(0); // Back to User
+        flush_events(4);
+        assert!(
+            sw2.is_sensitive(),
+            "Case 3b: switching back to User must re-enable SwitchRow"
+        );
+        assert!(
+            !sw2.is_active(),
+            "Case 3b: switching back to User must leave SwitchRow unchecked until explicit opt-in"
+        );
+        sw2.set_active(true);
+        flush_events(3);
+        let rm_btn2 =
+            find_button_by_label(dlg2.upcast_ref(), "Remove").expect("Case 3b: Remove button");
+        rm_btn2.emit_clicked();
+        let apply2 = wait_for_apply_call("Case 3b", &calls2);
+        assert!(
+            apply2.args.iter().any(|a| a == "--user")
+                && apply2.args.iter().any(|a| a == "--delete-data"),
+            "Case 3b: re-opted-in User uninstall must pass --user and --delete-data: {:?}",
+            apply2.args
+        );
+        flush_events(4);
+        win2.close();
+        flush_events(4);
+        ctrl2.detach_runtime();
+    }
+
+    // Case 4: Tarball remove — ScopeSetting::User vs ScopeSetting::System
+    {
+        let tb_user_cfg = RpmxConfig {
+            tarball_scope_setting: ScopeSetting::User,
+            ..Default::default()
+        };
+        let (mut ctrl, win, _sched, calls) = launch_with_cfg("r3-case4-user", tb_user_cfg, false);
+        ctrl.emit(AppMsg::Remove {
+            source: "tarball".to_owned(),
+            pkg: "helix".to_owned(),
+        });
+        let dlg = wait_for_confirm_dialog(&win);
+        let sw = find_switch_row_by_title(dlg.upcast_ref(), DELETE_SWITCH_TITLE)
+            .expect("Case 4 (User): tarball remove must show SwitchRow");
+        wait_for_switch_mapped(&win, &sw, "Case 4 (User)");
+        assert!(!sw.is_active());
+        sw.set_active(true);
+        flush_events(3);
+        find_button_by_label(dlg.upcast_ref(), "Remove")
+            .expect("Case 4 (User): Remove button")
+            .emit_clicked();
+        let apply = wait_for_apply_call("Case 4 (User)", &calls);
+        assert!(
+            apply.args.iter().any(|a| a == "--delete-data"),
+            "Case 4 (User): tarball opt-in must pass --delete-data: {:?}",
+            apply.args
+        );
+        flush_events(4);
+        win.close();
+        flush_events(4);
+        ctrl.detach_runtime();
+
+        let tb_sys_cfg = RpmxConfig {
+            tarball_scope_setting: ScopeSetting::System,
+            ..Default::default()
+        };
+        let (mut ctrl_sys, win_sys, _sched_sys, calls_sys) =
+            launch_with_cfg("r3-case4-sys", tb_sys_cfg, true);
+        ctrl_sys.emit(AppMsg::Remove {
+            source: "tarball".to_owned(),
+            pkg: "helix".to_owned(),
+        });
+        let dlg_sys = wait_for_confirm_dialog(&win_sys);
+        assert!(
+            find_switch_row_by_title(dlg_sys.upcast_ref(), DELETE_SWITCH_TITLE).is_none(),
+            "Case 4 (System): tarball System remove must omit delete-data SwitchRow"
+        );
+        find_button_by_label(dlg_sys.upcast_ref(), "Remove")
+            .expect("Case 4 (System): Remove button")
+            .emit_clicked();
+        let apply_sys = wait_for_apply_call("Case 4 (System)", &calls_sys);
+        assert!(
+            !apply_sys.args.iter().any(|a| a == "--delete-data"),
+            "Case 4 (System): tarball System remove must omit --delete-data: {:?}",
+            apply_sys.args
+        );
+        flush_events(4);
+        win_sys.close();
+        flush_events(4);
+        ctrl_sys.detach_runtime();
+    }
+
+    // Case 5: Unsupported source/action omission & trimmed source/action dialog labels
+    {
+        let (mut ctrl, win, sched, _calls) =
+            launch_with_cfg("r3-case5", RpmxConfig::default(), false);
+        let native_draft = ConfirmationDraft::from_plan(
+            TaskId(910),
+            ConfirmPlan {
+                action: "remove".to_owned(),
+                source: "native".to_owned(),
+                requires_elevation: true,
+                reboot_required: false,
+                summary: "Remove htop".to_owned(),
+                changes: vec![PlannedChange {
+                    action: "remove".to_owned(),
+                    name: "htop".to_owned(),
+                    version: Some("3.3".to_owned()),
+                    source: "native".to_owned(),
+                }],
+            },
+            None,
+            &RpmxConfig::default(),
+        );
+        dialogs::present_confirmation_dialog(&win, &native_draft, &sched, |_| {});
+        let dlg_native = wait_for_confirm_dialog(&win);
+        assert!(
+            find_switch_row_by_title(dlg_native.upcast_ref(), DELETE_SWITCH_TITLE).is_none(),
+            "Case 5: native remove must omit delete-data SwitchRow"
+        );
+        dlg_native.close();
+        flush_events(5);
+
+        let appimage_install_draft = ConfirmationDraft::from_plan(
+            TaskId(911),
+            ConfirmPlan {
+                action: "install".to_owned(),
+                source: "appimage".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: "Install krita".to_owned(),
+                changes: vec![PlannedChange {
+                    action: "install".to_owned(),
+                    name: "krita".to_owned(),
+                    version: None,
+                    source: "appimage".to_owned(),
+                }],
+            },
+            None,
+            &RpmxConfig::default(),
+        );
+        dialogs::present_confirmation_dialog(&win, &appimage_install_draft, &sched, |_| {});
+        let dlg_inst = wait_for_confirm_dialog(&win);
+        assert!(
+            find_switch_row_by_title(dlg_inst.upcast_ref(), DELETE_SWITCH_TITLE).is_none(),
+            "Case 5: appimage install must omit delete-data SwitchRow"
+        );
+        dlg_inst.close();
+        flush_events(5);
+
+        let padded_flatpak_draft = ConfirmationDraft::from_plan(
+            TaskId(912),
+            ConfirmPlan {
+                action: "remove".to_owned(),
+                source: " Flatpak ".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: "Remove org.gimp.GIMP".to_owned(),
+                changes: vec![],
+            },
+            None,
+            &RpmxConfig {
+                flatpak_scope_setting: ScopeSetting::Ask,
+                ..Default::default()
+            },
+        );
+        dialogs::present_confirmation_dialog(&win, &padded_flatpak_draft, &sched, |_| {});
+        let dlg_fp = wait_for_confirm_dialog(&win);
+        let fp_combo = find_combo_row_by_title(dlg_fp.upcast_ref(), "Transaction Scope")
+            .expect("Case 5: padded Flatpak Transaction Scope ComboRow");
+        let fp_model = fp_combo
+            .model()
+            .and_then(|m| m.downcast::<gtk::StringList>().ok())
+            .expect("Case 5: ComboRow StringList model");
+        assert_eq!(fp_model.string(0).as_deref(), Some("User"));
+        assert_eq!(
+            fp_model.string(1).as_deref(),
+            Some("System (Administrator)")
+        );
+        dlg_fp.close();
+        flush_events(5);
+
+        let padded_tarball_draft = ConfirmationDraft::from_plan(
+            TaskId(913),
+            ConfirmPlan {
+                action: " Install ".to_owned(),
+                source: " Tarball ".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: "Install helix".to_owned(),
+                changes: vec![],
+            },
+            None,
+            &RpmxConfig::default(),
+        );
+        dialogs::present_confirmation_dialog(&win, &padded_tarball_draft, &sched, |_| {});
+        let dlg_tb = wait_for_confirm_dialog(&win);
+        assert!(
+            find_entry_row_by_title(dlg_tb.upcast_ref(), "Optional SHA256 Checksum").is_some(),
+            "Case 5: padded Tarball Install must show SHA256 EntryRow"
+        );
+        dlg_tb.close();
+        flush_events(5);
+
+        win.close();
+        flush_events(4);
+        ctrl.detach_runtime();
+    }
 }
 
 fn acquire_display_test_lock() -> Option<fs::File> {

@@ -2,17 +2,20 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rpmx_core::adapter::{MutatingOp, PackageSummary};
 use rpmx_core::config::{
-    RpmxConfig, ScopeSetting, StartupTab, UiColorScheme, UiDensity, UiSurfaceStyle, UiTheme,
+    FlatpakScope, RpmxConfig, ScopeSetting, StartupTab, UiColorScheme, UiDensity, UiSurfaceStyle,
+    UiTheme,
 };
 use rpmx_core::diagnostics::IssueTemplate;
-use rpmx_core::events::PlannedChange;
+use rpmx_core::events::{Event, EventEnvelope, PlannedChange};
 use rpmx_core::scheduler::{
-    ConfirmPlan, PlanDelta, ResourceLock, SchedulerEvent, SchedulerSnapshot, ScopeChoice, TaskId,
-    TaskSnapshot, TaskState,
+    CancelHandle, CommandExecutor, CommandInvocation, ConfirmPlan, ExecutionScheduler, PlanDelta,
+    ResourceLock, RunningCommand, SchedulerConfig, SchedulerEvent, SchedulerSnapshot, ScopeChoice,
+    TaskId, TaskRequest, TaskSnapshot, TaskState,
 };
 use rpmx_gui::bridge::{BridgeProbe, CliBridge, resolve_bridge_with};
 use rpmx_gui::catalog::{
@@ -25,8 +28,8 @@ use rpmx_gui::model::{
     ViewTab, action_availability_for_locks, classify_local_artifact, clear_local_caches_at,
     filter_preferences_entries, format_task_state_label, ignore_update_package, locks_for_updates,
     measure_cache_bytes_at, move_source_priority, render_systemd_user_units,
-    should_refresh_updates_cache, source_provider_id, source_supports_toggle, third_party_repo_id,
-    toggle_enabled_source, unignore_update_package,
+    should_refresh_updates_cache, source_provider_id, source_supports_toggle,
+    supports_delete_data_for, third_party_repo_id, toggle_enabled_source, unignore_update_package,
 };
 use rpmx_gui::systemd::{
     FlatpakHostProbe, TimerOperation, TimerProbe, TimerStatus, TimerTarget,
@@ -2468,5 +2471,385 @@ fn reboot_banner_honors_ask_for_reboot_and_polkit_denial_avoids_duplicate_cancel
             );
         }
         other => panic!("expected PermissionDenied, got {other:?}"),
+    }
+}
+
+fn make_delete_data_test_plan(action: &str, source: &str, requires_elevation: bool) -> ConfirmPlan {
+    ConfirmPlan {
+        action: action.to_owned(),
+        source: source.to_owned(),
+        requires_elevation,
+        reboot_required: false,
+        summary: format!("{action} {source}"),
+        changes: vec![PlannedChange {
+            action: action.to_owned(),
+            name: "demo".to_owned(),
+            version: Some("1.0".to_owned()),
+            source: source.to_owned(),
+        }],
+    }
+}
+
+#[test]
+fn confirmation_draft_delete_data_defaults_false_and_matches_source_scope_matrix() {
+    for (action, source, scope, expected) in [
+        ("remove", "appimage", ScopeSetting::User, true),
+        (" REMOVE ", "github-releases", ScopeSetting::User, true),
+        ("remove", "flatpak", ScopeSetting::User, true),
+        ("remove", "flatpak", ScopeSetting::Ask, true),
+        ("remove", "flatpak", ScopeSetting::System, false),
+        ("remove", "tarball", ScopeSetting::User, true),
+        ("remove", "tarball", ScopeSetting::Ask, true),
+        ("remove", "tarball", ScopeSetting::System, false),
+        ("remove", "native", ScopeSetting::User, false),
+        ("remove", "copr", ScopeSetting::User, false),
+        ("remove", "obs", ScopeSetting::User, false),
+        ("remove", "cargo-binstall", ScopeSetting::User, false),
+        ("install", "appimage", ScopeSetting::User, false),
+        ("update", "flatpak", ScopeSetting::User, false),
+        ("upgrade", "native", ScopeSetting::User, false),
+        ("rollback", "tarball", ScopeSetting::User, false),
+        ("sources-remove", "copr", ScopeSetting::User, false),
+    ] {
+        assert_eq!(
+            supports_delete_data_for(action, source, scope),
+            expected,
+            "supports_delete_data_for({action:?}, {source:?}, {scope:?})"
+        );
+    }
+
+    for source in ["appimage", "github-releases"] {
+        for scope in [ScopeSetting::User, ScopeSetting::System] {
+            let cfg = RpmxConfig {
+                flatpak_scope_setting: scope,
+                tarball_scope_setting: scope,
+                ..Default::default()
+            };
+            let mut draft = ConfirmationDraft::from_plan(
+                TaskId(1),
+                make_delete_data_test_plan("remove", source, false),
+                None,
+                &cfg,
+            );
+            assert!(draft.supports_delete_data() && draft.can_delete_data());
+            assert!(!draft.delete_data && !draft.effective_delete_data());
+            draft.set_delete_data(true);
+            assert!(draft.delete_data && draft.effective_delete_data());
+        }
+        let elevated = ConfirmationDraft::from_plan(
+            TaskId(2),
+            make_delete_data_test_plan("remove", source, true),
+            None,
+            &RpmxConfig::default(),
+        );
+        assert!(!elevated.supports_delete_data() && !elevated.effective_delete_data());
+    }
+}
+
+#[test]
+fn confirmation_draft_delete_data_respects_flatpak_and_tarball_configured_scopes() {
+    let fp_user_cfg = RpmxConfig {
+        flatpak_scope_setting: ScopeSetting::User,
+        flatpak_scope: FlatpakScope::User,
+        ..Default::default()
+    };
+    let mut fp_user = ConfirmationDraft::from_plan(
+        TaskId(3),
+        make_delete_data_test_plan("remove", "flatpak", false),
+        None,
+        &fp_user_cfg,
+    );
+    assert!(fp_user.supports_delete_data() && fp_user.can_delete_data());
+    assert!(!fp_user.effective_delete_data());
+    fp_user.set_delete_data(true);
+    assert!(fp_user.effective_delete_data());
+
+    for (flatpak_scope_setting, flatpak_scope) in [
+        (ScopeSetting::System, FlatpakScope::User),
+        (ScopeSetting::User, FlatpakScope::System),
+    ] {
+        let cfg = RpmxConfig {
+            flatpak_scope_setting,
+            flatpak_scope,
+            ..Default::default()
+        };
+        let mut fp_sys = ConfirmationDraft::from_plan(
+            TaskId(4),
+            make_delete_data_test_plan("remove", "flatpak", false),
+            None,
+            &cfg,
+        );
+        assert!(!fp_sys.supports_delete_data() && !fp_sys.can_delete_data());
+        fp_sys.delete_data = true;
+        assert!(!fp_sys.effective_delete_data());
+    }
+
+    let tb_user_cfg = RpmxConfig {
+        tarball_scope_setting: ScopeSetting::User,
+        ..Default::default()
+    };
+    let mut tb_user = ConfirmationDraft::from_plan(
+        TaskId(6),
+        make_delete_data_test_plan("remove", "tarball", false),
+        None,
+        &tb_user_cfg,
+    );
+    assert!(tb_user.supports_delete_data());
+    tb_user.set_delete_data(true);
+    assert!(tb_user.effective_delete_data());
+
+    let tb_sys_cfg = RpmxConfig {
+        tarball_scope_setting: ScopeSetting::System,
+        ..Default::default()
+    };
+    let mut tb_sys = ConfirmationDraft::from_plan(
+        TaskId(7),
+        make_delete_data_test_plan("remove", "tarball", false),
+        None,
+        &tb_sys_cfg,
+    );
+    assert!(!tb_sys.supports_delete_data());
+    tb_sys.set_delete_data(true);
+    assert!(!tb_sys.delete_data && !tb_sys.effective_delete_data());
+}
+
+#[test]
+fn confirmation_draft_delete_data_resets_on_scope_switch_and_plan_delta() {
+    for source in ["flatpak", "tarball"] {
+        let ask_cfg = RpmxConfig {
+            flatpak_scope_setting: ScopeSetting::Ask,
+            tarball_scope_setting: ScopeSetting::Ask,
+            ..Default::default()
+        };
+        let mut ask_draft = ConfirmationDraft::from_plan(
+            TaskId(8),
+            make_delete_data_test_plan("remove", source, false),
+            None,
+            &ask_cfg,
+        );
+        assert_eq!(ask_draft.selected_scope, Some(ScopeChoice::User));
+        assert!(ask_draft.supports_delete_data() && ask_draft.can_delete_data());
+        ask_draft.set_delete_data(true);
+        assert!(ask_draft.effective_delete_data());
+
+        ask_draft.set_selected_scope(Some(ScopeChoice::System));
+        assert!(ask_draft.supports_delete_data() && !ask_draft.can_delete_data());
+        assert!(!ask_draft.delete_data && !ask_draft.effective_delete_data());
+
+        ask_draft.set_selected_scope(Some(ScopeChoice::User));
+        assert!(ask_draft.can_delete_data());
+        assert!(!ask_draft.delete_data && !ask_draft.effective_delete_data());
+    }
+
+    for (action, source) in [
+        ("remove", "native"),
+        ("remove", "copr"),
+        ("remove", "obs"),
+        ("remove", "cargo-binstall"),
+        ("install", "appimage"),
+        ("update", "flatpak"),
+        ("upgrade", "native"),
+        ("rollback", "tarball"),
+        ("sources-remove", "copr"),
+    ] {
+        let mut d = ConfirmationDraft::from_plan(
+            TaskId(10),
+            make_delete_data_test_plan(action, source, false),
+            None,
+            &RpmxConfig::default(),
+        );
+        assert!(!d.supports_delete_data());
+        d.set_delete_data(true);
+        assert!(!d.effective_delete_data());
+    }
+
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    model.ingest_events(&[SchedulerEvent::PlanReady {
+        task_id: TaskId(11),
+        plan: make_delete_data_test_plan("remove", "appimage", false),
+        delta: Some(PlanDelta {
+            added: vec![PlannedChange {
+                action: "remove".to_owned(),
+                name: "demo".to_owned(),
+                version: Some("1.0".to_owned()),
+                source: "appimage".to_owned(),
+            }],
+            removed: Vec::new(),
+            version_changed: Vec::new(),
+            elevation_changed: false,
+            reboot_changed: false,
+        }),
+    }]);
+    let reprompt = model
+        .take_pending_confirmation()
+        .expect("reprompt confirmation draft");
+    assert!(reprompt.supports_delete_data());
+    assert!(!reprompt.delete_data && !reprompt.effective_delete_data());
+}
+
+struct MockCaptureHandle;
+struct MockCaptureCancel;
+impl CancelHandle for MockCaptureCancel {
+    fn cancel(&self) {}
+}
+impl RunningCommand for MockCaptureHandle {
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+        Arc::new(MockCaptureCancel)
+    }
+
+    fn wait(self: Box<Self>) -> Result<i32, String> {
+        Ok(0)
+    }
+}
+
+struct MockCaptureExecutor {
+    calls: Arc<Mutex<Vec<CommandInvocation>>>,
+}
+
+impl CommandExecutor for MockCaptureExecutor {
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        self.calls
+            .lock()
+            .expect("capture lock")
+            .push(invocation.clone());
+        let is_yes = invocation.args.iter().any(|a| a == "--yes");
+        if !is_yes {
+            on_event(EventEnvelope::now(Event::ConfirmRequired {
+                action: "remove".to_owned(),
+                source: "appimage".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: "Remove krita".to_owned(),
+                changes: vec![PlannedChange {
+                    action: "remove".to_owned(),
+                    name: "krita".to_owned(),
+                    version: None,
+                    source: "appimage".to_owned(),
+                }],
+            }));
+        }
+        on_event(EventEnvelope::now(Event::Done {
+            ok: true,
+            exit_code: 0,
+            staged: false,
+            reboot_required: false,
+            summary: Some("Done".to_owned()),
+        }));
+        Ok(Box::new(MockCaptureHandle))
+    }
+}
+
+#[test]
+fn confirmation_delete_data_wires_confirm_with_options_into_scheduler_invocations() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sched = ExecutionScheduler::new(
+        Arc::new(MockCaptureExecutor {
+            calls: Arc::clone(&calls),
+        }),
+        SchedulerConfig::default(),
+    );
+
+    for (opt_in, expect_flag) in [(false, false), (true, true)] {
+        calls.lock().expect("clear lock").clear();
+        let rx = sched.subscribe();
+        let tid = sched.submit(TaskRequest::two_phase(
+            "Remove krita".to_owned(),
+            CommandInvocation {
+                program: "rpmx".to_owned(),
+                args: vec![
+                    "--output".into(),
+                    "json".into(),
+                    "remove".into(),
+                    "--from".into(),
+                    "appimage".into(),
+                    "krita".into(),
+                ],
+                env: Vec::new(),
+            },
+            CommandInvocation {
+                program: "rpmx".to_owned(),
+                args: vec![
+                    "--output".into(),
+                    "json".into(),
+                    "--yes".into(),
+                    "remove".into(),
+                    "--from".into(),
+                    "appimage".into(),
+                    "krita".into(),
+                ],
+                env: Vec::new(),
+            },
+            vec![ResourceLock::AppImageTarget("krita".into())],
+            false,
+        ));
+
+        let mut plan = None;
+        for _ in 0..50 {
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(SchedulerEvent::PlanReady {
+                    task_id,
+                    plan: p,
+                    delta: _,
+                }) if task_id == tid => {
+                    plan = Some(p);
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("timed out waiting for PlanReady: {e}"),
+            }
+        }
+        let mut draft = ConfirmationDraft::from_plan(
+            tid,
+            plan.expect("ConfirmPlan"),
+            None,
+            &RpmxConfig::default(),
+        );
+        if opt_in {
+            draft.set_delete_data(true);
+        }
+        let overrides = draft.validate_before_confirm().expect("valid overrides");
+        sched
+            .confirm_with_options(tid, &overrides, draft.effective_delete_data())
+            .expect("confirm_with_options");
+
+        for _ in 0..50 {
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(SchedulerEvent::Finished { task_id, .. }) if task_id == tid => break,
+                Ok(_) => {}
+                Err(e) => panic!("timed out waiting for Finished: {e}"),
+            }
+        }
+
+        let recorded = calls.lock().expect("recorded lock");
+        let apply_inv = recorded
+            .iter()
+            .find(|inv| inv.args.iter().any(|a| a == "--yes"))
+            .expect("apply invocation");
+        assert_eq!(
+            apply_inv.args.iter().any(|a| a == "--delete-data"),
+            expect_flag,
+            "unexpected --delete-data state in apply args: {:?}",
+            apply_inv.args
+        );
+        if expect_flag {
+            let rm_idx = apply_inv
+                .args
+                .iter()
+                .position(|a| a == "remove")
+                .expect("remove arg");
+            assert_eq!(
+                apply_inv.args.get(rm_idx + 1).map(String::as_str),
+                Some("--delete-data")
+            );
+        }
     }
 }
