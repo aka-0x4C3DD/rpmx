@@ -31,8 +31,8 @@ use crate::catalog::{
 use crate::model::{
     GuiLaunchOptions, GuiModel, MAX_CONCURRENT_ICON_DOWNLOADS, PackageSortOrder, TwoStepRepoTrust,
     UiBanner, ViewTab, classify_local_artifact, format_task_state_label, ignore_update_package,
-    move_source_priority, read_updates_cache_timestamp, record_updates_cache_now,
-    should_refresh_updates_cache, unignore_update_package,
+    local_cache_root, move_source_priority, read_updates_cache_timestamp_at,
+    record_updates_cache_now_at, should_refresh_updates_cache, unignore_update_package,
 };
 
 const TABS: [(&str, &str, ViewTab); 6] = [
@@ -70,6 +70,7 @@ pub struct AppInit {
     pub icon_cache_dirs: Option<Vec<PathBuf>>,
     pub skip_startup_queries: bool,
     pub config_path: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
 }
 
 /// UI inputs handled cleanly inside the Relm4 event loop.
@@ -150,6 +151,7 @@ pub enum AppMsg {
     ApplySavedConfig(Box<RpmxConfig>),
     ThemeAppearanceChanged,
     ViewportCollapsed(bool),
+    StatStripCompact(bool),
     RefreshAfterConfirm,
     FocusSearch,
     QuitApp,
@@ -196,6 +198,7 @@ pub struct AppModel {
     prev_held_locks: BTreeSet<ResourceLock>,
     toast_queue: Vec<ToastItem>,
     config_path: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
     sender: ComponentSender<Self>,
 }
 
@@ -223,6 +226,7 @@ pub struct AppWidgets {
     pub content_box: gtk::Box,
     pub sources_widgets: pages::SourcesWidgets,
     pub pill_revealer: gtk::Revealer,
+    pub pill_btn: gtk::Button,
     pub pill_label: gtk::Label,
     pub pill_progress: gtk::ProgressBar,
     pub toast_overlay: adw::ToastOverlay,
@@ -483,6 +487,7 @@ impl Component for AppModel {
             prev_held_locks: BTreeSet::new(),
             toast_queue: Vec::new(),
             config_path: init.config_path,
+            cache_dir: init.cache_dir,
             sender: sender.clone(),
         };
 
@@ -502,7 +507,7 @@ impl Component for AppModel {
             let ttl = app.model.config().cache_ttl_minutes;
             if app.model.config().updates.check_on_startup
                 && should_refresh_updates_cache(
-                    read_updates_cache_timestamp(),
+                    read_updates_cache_timestamp_at(&app.effective_cache_root()),
                     rpmx_core::events::unix_now_secs(),
                     ttl,
                 )
@@ -572,6 +577,7 @@ impl Component for AppModel {
         let snap = self.scheduler.snapshot();
         sync_progress_pill(
             &widgets.pill_revealer,
+            &widgets.pill_btn,
             &widgets.pill_label,
             &widgets.pill_progress,
             &snap,
@@ -711,6 +717,7 @@ impl Component for AppModel {
             let snap = self.scheduler.snapshot();
             sync_progress_pill(
                 &widgets.pill_revealer,
+                &widgets.pill_btn,
                 &widgets.pill_label,
                 &widgets.pill_progress,
                 &snap,
@@ -769,6 +776,7 @@ impl Component for AppModel {
             let snap = self.scheduler.snapshot();
             sync_progress_pill(
                 &widgets.pill_revealer,
+                &widgets.pill_btn,
                 &widgets.pill_label,
                 &widgets.pill_progress,
                 &snap,
@@ -809,6 +817,7 @@ fn widgets_clone_ref(w: &AppWidgets) -> AppWidgets {
         content_box: w.content_box.clone(),
         sources_widgets: w.sources_widgets.clone(),
         pill_revealer: w.pill_revealer.clone(),
+        pill_btn: w.pill_btn.clone(),
         pill_label: w.pill_label.clone(),
         pill_progress: w.pill_progress.clone(),
         toast_overlay: w.toast_overlay.clone(),
@@ -863,8 +872,15 @@ impl AppModel {
         }
     }
 
+    fn effective_cache_root(&self) -> PathBuf {
+        self.cache_dir.clone().unwrap_or_else(local_cache_root)
+    }
+
     fn dispatch_query(&mut self, label: &str, args: &[&str], kind: QueryKind) {
-        let Some(inv) = self.model.invocation(args) else {
+        let Some(inv) = self
+            .model
+            .invocation_with_cache_root(args, &self.effective_cache_root())
+        else {
             return;
         };
         let id = self.scheduler.submit(TaskRequest::direct(
@@ -894,8 +910,13 @@ impl AppModel {
         apply_args: &[String],
         locks: Vec<ResourceLock>,
     ) -> Option<TaskId> {
-        let plan_inv = self.model.invocation_strings(plan_args)?;
-        let apply_inv = self.model.invocation_strings(apply_args)?;
+        let cache_root = self.effective_cache_root();
+        let plan_inv = self
+            .model
+            .invocation_strings_with_cache_root(plan_args, &cache_root)?;
+        let apply_inv = self
+            .model
+            .invocation_strings_with_cache_root(apply_args, &cache_root)?;
         let id = self.scheduler.submit(TaskRequest::two_phase(
             label.to_owned(),
             plan_inv,
@@ -1091,7 +1112,7 @@ impl AppModel {
                     *finished_browse = true;
                 }
                 if self.model.is_updates_task(*task_id) && *state == TaskState::Succeeded {
-                    record_updates_cache_now();
+                    record_updates_cache_now_at(&self.effective_cache_root());
                 }
                 if self.model.is_query_task(*task_id) {
                     if tab == ViewTab::Dashboard || self.task_matches_tab(*task_id, tab) {
@@ -1349,7 +1370,10 @@ impl AppModel {
                     args.push(src.clone());
                 }
                 args.push(q.clone());
-                if let Some(inv) = self.model.invocation_strings(&args) {
+                if let Some(inv) = self
+                    .model
+                    .invocation_strings_with_cache_root(&args, &self.effective_cache_root())
+                {
                     if let Some(prev_id) = self.model.active_browse_task() {
                         let _ = self.scheduler.cancel(prev_id);
                     }
@@ -1667,8 +1691,16 @@ impl AppModel {
             }
             AppMsg::ViewportCollapsed(collapsed) => {
                 let prev = self.model.layout();
-                self.model.set_width(if collapsed { 360 } else { 1024 });
-                if self.model.layout() != prev {
+                let prev_stats = self.model.is_stat_strip_compact();
+                self.model.set_layout_collapsed(collapsed);
+                if self.model.layout() != prev || self.model.is_stat_strip_compact() != prev_stats {
+                    self.content_dirty = true;
+                }
+            }
+            AppMsg::StatStripCompact(compact) => {
+                let prev = self.model.is_stat_strip_compact();
+                self.model.set_stat_strip_compact(compact);
+                if self.model.is_stat_strip_compact() != prev {
                     self.content_dirty = true;
                 }
             }
@@ -2065,7 +2097,7 @@ fn build_search_widgets() -> (
     provides_toggle.set_tooltip_text(Some(
         "Match package file paths and provided capabilities (--provides)",
     ));
-    provides_toggle.update_property(&[gtk::accessible::Property::Label("Match provided files")]);
+    pages::set_button_a11y_label(&provides_toggle, "Match provided files", None);
 
     let source_items = [
         "All Sources",
@@ -2278,6 +2310,7 @@ fn build_shell_widgets(
         .build();
     let content_scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&clamp)
         .build();
     let status_box = gtk::Box::builder()
@@ -2321,7 +2354,36 @@ fn build_shell_widgets(
         let _ = sv_tx.send(AppMsg::ViewportCollapsed(collapsed));
     });
 
-    content_toolbar.set_content(Some(&main_col));
+    let bp_probe_bin = adw::BreakpointBin::builder()
+        .width_request(1)
+        .height_request(1)
+        .can_target(false)
+        .can_focus(false)
+        .child(&gtk::Box::new(gtk::Orientation::Horizontal, 0))
+        .build();
+    let stat_bp_cond = adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        660.0,
+        adw::LengthUnit::Sp,
+    );
+    let stat_bp = adw::Breakpoint::new(stat_bp_cond);
+    {
+        let tx_apply = sender.input_sender().clone();
+        stat_bp.connect_apply(move |_| {
+            let _ = tx_apply.send(AppMsg::StatStripCompact(true));
+        });
+        let tx_unapply = sender.input_sender().clone();
+        stat_bp.connect_unapply(move |_| {
+            let _ = tx_unapply.send(AppMsg::StatStripCompact(false));
+        });
+    }
+    bp_probe_bin.add_breakpoint(stat_bp);
+
+    let content_overlay = gtk::Overlay::new();
+    content_overlay.set_child(Some(&main_col));
+    content_overlay.add_overlay(&bp_probe_bin);
+
+    content_toolbar.set_content(Some(&content_overlay));
     let toast_overlay = adw::ToastOverlay::new();
     toast_overlay.set_child(Some(&content_toolbar));
 
@@ -2375,6 +2437,7 @@ fn build_shell_widgets(
         content_box,
         sources_widgets,
         pill_revealer,
+        pill_btn,
         pill_label,
         pill_progress,
         toast_overlay,
@@ -2412,6 +2475,7 @@ fn build_progress_pill() -> (
         .valign(gtk::Align::Center)
         .width_request(110)
         .build();
+    pill_progress.update_property(&[gtk::accessible::Property::Label("Active task progress")]);
     pill_row.append(&pill_label);
     pill_row.append(&pill_progress);
     pill_btn.set_child(Some(&pill_row));
@@ -2788,6 +2852,7 @@ fn selected_source_filter(dd: &gtk::DropDown) -> Option<String> {
 
 fn sync_progress_pill(
     revealer: &gtk::Revealer,
+    btn: &gtk::Button,
     label: &gtk::Label,
     progress: &gtk::ProgressBar,
     snap: &rpmx_core::scheduler::SchedulerSnapshot,
@@ -2798,6 +2863,7 @@ fn sync_progress_pill(
             |msg| format!("{}: {msg}", task.label),
         );
         label.set_text(&text);
+        btn.update_property(&[gtk::accessible::Property::Description(&text)]);
         if let Some(pct) = task.progress_percent {
             progress.set_fraction(f64::from((pct / 100.0).clamp(0.0, 1.0)));
         } else {
@@ -2805,6 +2871,7 @@ fn sync_progress_pill(
         }
         revealer.set_reveal_child(true);
     } else {
+        btn.reset_property(gtk::AccessibleProperty::Description);
         revealer.set_reveal_child(false);
     }
 }

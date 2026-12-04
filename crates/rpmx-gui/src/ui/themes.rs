@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use relm4::adw;
 use relm4::adw::prelude::*;
-use relm4::gtk::{self, gdk};
+use relm4::gtk::{self, gdk, glib};
 use rpmx_core::config::{RpmxConfig, UiColorScheme, UiSurfaceStyle, UiTheme};
 use rpmx_core::distro::{DistroFamily, DistroInfo};
 
@@ -92,6 +92,32 @@ impl ThemeCssController {
         let dark = mgr.is_dark();
         let css = render_token_css(cfg, distro, dark);
         self.inner.tokens.load_from_string(&css);
+        // Host user gtk.css themes (e.g. MacTahoe-Dark-solid) can pin dark surfaces and light fg even under ForceLight.
+        if !dark {
+            let root_weak = root.downgrade();
+            let tokens_weak = self.inner.tokens.downgrade();
+            let cfg_snap = cfg.clone();
+            let distro_snap = distro.cloned();
+            glib::idle_add_local_once(move || {
+                let Some(win) = root_weak.upgrade() else {
+                    return;
+                };
+                let Some(provider) = tokens_weak.upgrade() else {
+                    return;
+                };
+                if adw::StyleManager::default().is_dark() {
+                    return;
+                }
+                let fg = win.color();
+                let lum = 0.2126 * f64::from(fg.red())
+                    + 0.7152 * f64::from(fg.green())
+                    + 0.0722 * f64::from(fg.blue());
+                if lum > 0.5 {
+                    let dark_css = render_token_css(&cfg_snap, distro_snap.as_ref(), true);
+                    provider.load_from_string(&dark_css);
+                }
+            });
+        }
     }
 }
 
@@ -295,9 +321,9 @@ fn append_semantic_tokens(css: &mut String, dark: bool) {
             ("rpmx_src_copr", "#6d3bd6", "0.24"),
             ("rpmx_src_obs", "#1a7f4e", "0.24"),
             ("rpmx_src_appimage", "#b84a00", "0.24"),
-            ("rpmx_src_tarball", "#57565b", "0.28"),
+            ("rpmx_src_tarball", "#57565b", "0.48"),
             ("rpmx_src_cargo_binstall", "#9e5200", "0.26"),
-            ("rpmx_src_github_releases", "#4f5660", "0.28"),
+            ("rpmx_src_github_releases", "#4f5660", "0.48"),
             ("rpmx_status_ok", "#1a7f4e", "0.24"),
             ("rpmx_status_warn", "#8f5d00", "0.26"),
             ("rpmx_status_err", "#c01c28", "0.22"),
@@ -360,10 +386,56 @@ switch > image {
   border-radius: 8px;
   transition: all 140ms ease;
 }
+.rpmx-btn:disabled,
+button.rpmx-btn:disabled,
+button.rpmx-btn.suggested-action:disabled,
+button.rpmx-btn.destructive-action:disabled,
+button.rpmx-stat-cell:disabled {
+  color: alpha(@window_fg_color, 0.72);
+  background-color: alpha(@window_fg_color, 0.06);
+  background-image: none;
+  border-color: alpha(@window_fg_color, 0.14);
+  opacity: 1;
+  filter: none;
+}
+.rpmx-btn:disabled label,
+.rpmx-btn:disabled > label,
+button.rpmx-btn:disabled label,
+button.rpmx-btn:disabled > label,
+button.rpmx-btn.suggested-action:disabled label,
+button.rpmx-btn.destructive-action:disabled label,
+.rpmx-btn:disabled image,
+button.rpmx-btn:disabled image,
+button.rpmx-btn.suggested-action:disabled image,
+button.rpmx-btn.destructive-action:disabled image,
+button.rpmx-stat-cell:disabled label,
+button.rpmx-stat-cell:disabled image {
+  color: alpha(@window_fg_color, 0.72);
+  opacity: 1;
+  filter: none;
+}
+.rpmx-btn:focus-visible,
+button.rpmx-category-card:focus-visible,
+button.rpmx-pill:focus-visible {
+  outline: 2px solid @rpmx_accent;
+  outline-offset: 2px;
+}
 
 .rpmx-sidebar-list row {
   min-height: 42px;
   border: 1px solid transparent;
+}
+.rpmx-sidebar-list.navigation-sidebar > row:focus-visible,
+.rpmx-sidebar-list.navigation-sidebar > row:selected:focus-visible,
+.rpmx-sidebar-list.navigation-sidebar > row:selected:focus-visible:focus-within {
+  outline: 2px solid @rpmx_accent;
+  outline-offset: -2px;
+}
+
+row.entry.error,
+row.spin.error,
+label.error {
+  color: @rpmx_status_err;
 }
 
 .rpmx-compact list.boxed-list:not(.navigation-sidebar) > row,
@@ -509,8 +581,10 @@ switch > image {
   border-color: @rpmx_hero_border;
 }
 button.rpmx-stat-cell {
+  min-width: 0;
+  min-height: 0;
   border-radius: 8px;
-  padding: 10px 10px;
+  padding: 8px 6px;
   background-color: transparent;
   background-image: none;
   border: 1px solid transparent;
@@ -521,8 +595,13 @@ button.rpmx-stat-cell:hover {
   background-color: alpha(@rpmx_accent_bg, 0.10);
   border-color: alpha(@rpmx_accent_bg, 0.24);
 }
+button.rpmx-stat-cell:focus-visible {
+  outline: 2px solid @rpmx_accent;
+  outline-offset: -2px;
+}
 .rpmx-stat-value {
   font-size: 1.38em;
+  line-height: 1.2;
   font-weight: 700;
 }
 .rpmx-stat-value-accent {
@@ -852,9 +931,33 @@ mod tests {
             "KIT_CSS must not contain hex literals"
         );
         assert!(
-            !KIT_CSS.contains("rpmx-btn:disabled"),
-            "KIT_CSS must not override disabled button text alpha"
+            KIT_CSS.contains(".rpmx-btn:disabled"),
+            "KIT_CSS must enforce accessible disabled button contrast"
         );
+        for selector in [
+            ".rpmx-btn:disabled label",
+            "button.rpmx-btn:disabled label",
+            "button.rpmx-btn.suggested-action:disabled label",
+            "button.rpmx-btn.destructive-action:disabled label",
+            ".rpmx-btn:disabled image",
+            "button.rpmx-stat-cell:disabled label",
+            "opacity: 1;",
+        ] {
+            assert!(
+                KIT_CSS.contains(selector),
+                "KIT_CSS must override host label:disabled / image:disabled via '{selector}'"
+            );
+        }
+        for (fg, bg) in [
+            ((36, 36, 40), (250, 250, 250)), // Adwaita Light
+            ((255, 255, 255), (52, 52, 56)), // Adwaita Dark
+            ((218, 218, 218), (31, 31, 31)), // Host dark-solid override
+        ] {
+            let disabled_ink = mix_rgb(bg, fg, 0.72);
+            let disabled_surface = mix_rgb(bg, fg, 0.06);
+            let cr = test_contrast_ratio(disabled_ink, disabled_surface);
+            assert!(cr >= 4.5, "disabled button contrast {cr:.2} < 4.5");
+        }
         assert!(
             !KIT_CSS.contains("0.78em"),
             "badges must use >= 0.85em font size"
@@ -969,5 +1072,31 @@ mod tests {
             let cr = test_contrast_ratio(fg, bg);
             assert!(cr >= 4.5, "{hex} failed WCAG AA: {cr:.2}");
         }
+    }
+
+    #[test]
+    fn kit_css_enforces_focus_rings_error_color_stat_cell_sizing_and_disabled_contrast() {
+        assert!(
+            KIT_CSS.contains(".rpmx-sidebar-list") && KIT_CSS.contains("outline: 2px solid"),
+            "KIT_CSS must enforce visible 2px focus-visible ring on sidebar rows"
+        );
+        assert!(
+            KIT_CSS.contains("button.rpmx-stat-cell:focus-visible")
+                && KIT_CSS.contains("button.rpmx-category-card:focus-visible")
+                && KIT_CSS.contains(".rpmx-btn:focus-visible"),
+            "KIT_CSS must define :focus-visible rings on stat cells, category cards, and buttons"
+        );
+        assert!(
+            KIT_CSS.contains("row.entry.error") && KIT_CSS.contains("@rpmx_status_err"),
+            "KIT_CSS must override host row.entry.error color with @rpmx_status_err"
+        );
+        assert!(
+            KIT_CSS.contains("line-height:") && KIT_CSS.contains("min-width: 0;"),
+            "KIT_CSS must set line-height on .rpmx-stat-value and min-width: 0 on stat cells"
+        );
+        assert!(
+            KIT_CSS.contains(".rpmx-btn:disabled"),
+            "KIT_CSS must raise disabled button contrast against host dark themes"
+        );
     }
 }

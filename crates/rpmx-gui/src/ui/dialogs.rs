@@ -20,7 +20,10 @@ use rpmx_core::distro::DistroInfo;
 use rpmx_core::events::unix_now_secs;
 use rpmx_core::scheduler::{ExecutionScheduler, PlanDelta, ScopeChoice, TaskState};
 
-use super::pages::{build_priority_row_shell, link_entry_error_relation, source_pill};
+use super::pages::{
+    bind_row_action_button, build_priority_row_shell, link_entry_error_relation,
+    set_button_a11y_label, source_pill,
+};
 use super::themes::preview_accent_rgb;
 use crate::model::{
     ConfirmationDraft, FeedbackDraft, PreferencesPageId, clear_local_caches, format_bytes_human,
@@ -61,7 +64,10 @@ pub fn present_task_centre_dialog(
         .margin_start(16)
         .margin_end(16)
         .build();
-    let scrolled = gtk::ScrolledWindow::builder().child(&content).build();
+    let scrolled = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&content)
+        .build();
     stack.add_named(&scrolled, Some("list"));
 
     let first_cancel = rebuild_task_centre_content(&stack, &content, scheduler);
@@ -115,6 +121,9 @@ fn rebuild_task_centre_content(
             pct_lbl.add_css_class("dim-label");
             pct_lbl.set_valign(gtk::Align::Center);
             row.add_suffix(&pct_lbl);
+            row.upcast_ref::<gtk::Widget>().update_relation(&[
+                gtk::accessible::Relation::DescribedBy(&[pct_lbl.upcast_ref()]),
+            ]);
         }
         if task.state.is_terminal() {
             if has_cancellable_after {
@@ -124,10 +133,11 @@ fn rebuild_task_centre_content(
             let btn = gtk::Button::with_label("Cancel");
             btn.add_css_class("rpmx-btn");
             btn.set_valign(gtk::Align::Center);
-            btn.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Cancel {}",
-                task.label
-            ))]);
+            set_button_a11y_label(
+                &btn,
+                &format!("Cancel {}", task.label),
+                Some(row.upcast_ref()),
+            );
             if task.state == TaskState::RunningNonInterruptible || !task.cancellable {
                 let reason = "Transaction is committing cleanly and cannot be interrupted safely.";
                 btn.set_sensitive(false);
@@ -198,16 +208,30 @@ pub fn present_confirmation_dialog<F>(
     toolbar.set_top_bar_style(adw::ToolbarStyle::Raised);
     toolbar.set_bottom_bar_style(adw::ToolbarStyle::Raised);
     toolbar.add_top_bar(&adw::HeaderBar::new());
+    let outer = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(0)
+        .build();
+    let header_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .margin_top(16)
+        .margin_bottom(4)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    append_confirmation_header(&header_box, draft);
+    outer.append(&header_box);
+
     let body = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
-        .margin_top(16)
+        .margin_top(8)
         .margin_bottom(16)
         .margin_start(16)
         .margin_end(16)
         .build();
 
-    append_confirmation_summary(&body, draft);
+    append_confirmation_changes(&body, draft);
     if let Some(ref delta) = draft.delta {
         append_delta_group(&body, delta);
     }
@@ -225,7 +249,13 @@ pub fn present_confirmation_dialog<F>(
         on_complete,
     );
 
-    toolbar.set_content(Some(&gtk::ScrolledWindow::builder().child(&body).build()));
+    let scrolled = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&body)
+        .build();
+    outer.append(&scrolled);
+    toolbar.set_content(Some(&outer));
     toolbar.add_bottom_bar(&actions);
     dialog.set_child(Some(&toolbar));
     dialog.present(Some(parent));
@@ -262,7 +292,7 @@ fn confirmation_scope_labels(source: &str) -> [&'static str; 2] {
     }
 }
 
-fn append_confirmation_summary(body: &gtk::Box, draft: &ConfirmationDraft) {
+fn append_confirmation_header(container: &gtk::Box, draft: &ConfirmationDraft) {
     let header = adw::ActionRow::builder()
         .title(&draft.plan.summary)
         .subtitle(format!(
@@ -279,8 +309,10 @@ fn append_confirmation_summary(body: &gtk::Box, draft: &ConfirmationDraft) {
     header.set_focusable(false);
     let header_group = adw::PreferencesGroup::new();
     header_group.add(&header);
-    body.append(&header_group);
+    container.append(&header_group);
+}
 
+fn append_confirmation_changes(body: &gtk::Box, draft: &ConfirmationDraft) {
     if !draft.plan.changes.is_empty() {
         let ch_group = adw::PreferencesGroup::builder()
             .title("Planned Changes")
@@ -459,6 +491,7 @@ where
         .build();
     let cancel_btn = gtk::Button::with_label("Cancel");
     cancel_btn.add_css_class("rpmx-btn");
+    set_button_a11y_label(&cancel_btn, "Cancel transaction", None);
     let (confirm_label, is_destructive) = confirmation_action_style(&draft.plan.action);
     let confirm_btn = gtk::Button::with_label(confirm_label);
     confirm_btn.add_css_class(if is_destructive {
@@ -467,6 +500,8 @@ where
         "suggested-action"
     });
     confirm_btn.add_css_class("rpmx-btn");
+    set_button_a11y_label(&confirm_btn, confirm_label, None);
+    confirm_btn.update_property(&[gtk::accessible::Property::Description(&draft.plan.summary)]);
 
     let resolved = Rc::new(Cell::new(false));
     let on_done: Rc<dyn Fn(bool)> = Rc::new(on_complete);
@@ -1013,8 +1048,7 @@ fn build_sources_page(
         .title("Restore Source Defaults")
         .build();
     reset_row.set_focusable(false);
-    reset_row.add_suffix(&reset_btn);
-    reset_row.set_activatable_widget(Some(&reset_btn));
+    bind_row_action_button(&reset_row, &reset_btn, "Reset Sources to Defaults");
     let reset_group = adw::PreferencesGroup::new();
     reset_group.add(&reset_row);
     page.add(&reset_group);
@@ -1140,8 +1174,7 @@ fn build_appearance_page(
         .title("Restore Appearance Defaults")
         .build();
     reset_row.set_focusable(false);
-    reset_row.add_suffix(&reset_btn);
-    reset_row.set_activatable_widget(Some(&reset_btn));
+    bind_row_action_button(&reset_row, &reset_btn, "Reset Appearance to Defaults");
     let reset_group = adw::PreferencesGroup::new();
     reset_group.add(&reset_row);
 
@@ -1186,7 +1219,7 @@ fn build_updates_page(
 ) -> UpdatesPageParts {
     let page = adw::PreferencesPage::builder()
         .name("updates")
-        .title("Behavior & Updates")
+        .title("Updates")
         .icon_name("software-update-available-symbolic")
         .build();
     page.add(&banner.1);
@@ -1212,8 +1245,7 @@ fn build_updates_page(
         .title("Restore Updates Defaults")
         .build();
     reset_row.set_focusable(false);
-    reset_row.add_suffix(&reset_btn);
-    reset_row.set_activatable_widget(Some(&reset_btn));
+    bind_row_action_button(&reset_row, &reset_btn, "Reset Updates to Defaults");
     let reset_group = adw::PreferencesGroup::new();
     reset_group.add(&reset_row);
 
@@ -1312,9 +1344,6 @@ fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> Appe
     accent_reset_btn.add_css_class("rpmx-btn");
     accent_reset_btn.set_valign(gtk::Align::Center);
     accent_reset_btn.set_tooltip_text(Some("Reset custom accent color to theme default"));
-    accent_reset_btn.update_property(&[gtk::accessible::Property::Label(
-        "Reset custom accent color to theme default",
-    )]);
     let accent_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
@@ -1328,6 +1357,11 @@ fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> Appe
         .build();
     accent_row.set_focusable(false);
     accent_row.add_suffix(&accent_box);
+    set_button_a11y_label(
+        &accent_reset_btn,
+        "Reset custom accent color to theme default",
+        Some(accent_row.upcast_ref()),
+    );
     sync_accent_controls(&accent_row, &accent_btn, &accent_reset_btn, cfg, distro);
 
     let density = adw::ComboRow::builder()
@@ -1402,12 +1436,19 @@ fn build_scopes_appimage_group(
         .build();
     let ai_choose_btn = gtk::Button::with_label("Choose Folder…");
     ai_choose_btn.add_css_class("rpmx-btn");
+    set_button_a11y_label(
+        &ai_choose_btn,
+        "Choose AppImage storage folder",
+        Some(ai_dir_row.upcast_ref()),
+    );
     let ai_reset_btn = gtk::Button::with_label("Default");
     ai_reset_btn.add_css_class("rpmx-btn");
     ai_reset_btn.set_tooltip_text(Some("Reset AppImage folder to default"));
-    ai_reset_btn.update_property(&[gtk::accessible::Property::Label(
+    set_button_a11y_label(
+        &ai_reset_btn,
         "Reset AppImage folder to default",
-    )]);
+        Some(ai_dir_row.upcast_ref()),
+    );
     sync_appimage_dir_subtitle(&ai_dir_row, &ai_reset_btn, cfg);
     ai_box.append(&ai_choose_btn);
     ai_box.append(&ai_reset_btn);
@@ -1495,6 +1536,11 @@ fn build_ignored_group() -> (
     let ignored_add_btn = gtk::Button::with_label("Add");
     ignored_add_btn.add_css_class("rpmx-btn");
     ignored_add_btn.set_valign(gtk::Align::Center);
+    set_button_a11y_label(
+        &ignored_add_btn,
+        "Add package to ignored updates",
+        Some(ignored_add_entry.upcast_ref()),
+    );
     ignored_add_entry.add_suffix(&ignored_add_btn);
     let ignored_err_lbl = gtk::Label::new(None);
     ignored_err_lbl.add_css_class("error");
@@ -1554,9 +1600,6 @@ fn rebuild_ignored_rows(
         let unignore_btn = gtk::Button::with_label("Un-ignore");
         unignore_btn.add_css_class("rpmx-btn");
         unignore_btn.set_valign(gtk::Align::Center);
-        unignore_btn.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Un-ignore {pkg}"
-        ))]);
         let st = Rc::clone(state);
         let ctrl = controls.clone();
         unignore_btn.connect_clicked(move |_| {
@@ -1565,8 +1608,7 @@ fn rebuild_ignored_rows(
             let snap = st.borrow().cfg.clone();
             rebuild_ignored_rows(&ctrl.ignored_group, &ctrl.ignored_rows, &snap, &st, &ctrl);
         });
-        row.add_suffix(&unignore_btn);
-        row.set_activatable_widget(Some(&unignore_btn));
+        bind_row_action_button(&row, &unignore_btn, &format!("Un-ignore {pkg}"));
         group.add(&row);
         rows_ref.borrow_mut().push(row);
     }
@@ -1595,6 +1637,11 @@ pub fn apply_timer_ui_status(
         Ok(TimerStatus::Enabled) => {
             row.set_subtitle("Active — checks periodically in the background");
             install_btn.set_label("Update Interval");
+            set_button_a11y_label(
+                install_btn,
+                "Update background timer interval",
+                Some(row.upcast_ref()),
+            );
             install_btn.set_sensitive(true);
             disable_btn.set_sensitive(true);
             remove_btn.set_sensitive(true);
@@ -1602,6 +1649,11 @@ pub fn apply_timer_ui_status(
         Ok(TimerStatus::Disabled) => {
             row.set_subtitle("Installed but disabled");
             install_btn.set_label("Enable Timer");
+            set_button_a11y_label(
+                install_btn,
+                "Enable background update timer",
+                Some(row.upcast_ref()),
+            );
             install_btn.set_sensitive(true);
             disable_btn.set_sensitive(false);
             remove_btn.set_sensitive(true);
@@ -1609,6 +1661,11 @@ pub fn apply_timer_ui_status(
         Ok(TimerStatus::NotInstalled) => {
             row.set_subtitle("Not installed (opt-in background timer)");
             install_btn.set_label("Enable Timer");
+            set_button_a11y_label(
+                install_btn,
+                "Enable background update timer",
+                Some(row.upcast_ref()),
+            );
             install_btn.set_sensitive(true);
             disable_btn.set_sensitive(false);
             remove_btn.set_sensitive(false);
@@ -1656,8 +1713,23 @@ pub fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
         .valign(gtk::Align::Center)
         .build();
     let install_btn = gtk::Button::with_label("Enable Timer");
+    set_button_a11y_label(
+        &install_btn,
+        "Enable background update timer",
+        Some(systemd_row.upcast_ref()),
+    );
     let disable_btn = gtk::Button::with_label("Disable");
+    set_button_a11y_label(
+        &disable_btn,
+        "Disable background update timer",
+        Some(systemd_row.upcast_ref()),
+    );
     let remove_btn = gtk::Button::with_label("Remove");
+    set_button_a11y_label(
+        &remove_btn,
+        "Remove background update timer",
+        Some(systemd_row.upcast_ref()),
+    );
     remove_btn.add_css_class("destructive-action");
     for b in [&install_btn, &disable_btn, &remove_btn] {
         b.add_css_class("rpmx-btn");
@@ -1801,13 +1873,17 @@ fn build_advanced_page(
             Ok(()) => {
                 sync_cache_row(&cr, b);
                 b.set_label("Cleared");
+                set_button_a11y_label(b, "Local cache cleared", Some(cr.upcast_ref()));
                 b.set_sensitive(false);
             }
             Err(err) => cr.set_subtitle(&err),
         });
     }
-    cache_row.add_suffix(&clear_btn);
-    cache_row.set_activatable_widget(Some(&clear_btn));
+    bind_row_action_button(
+        &cache_row,
+        &clear_btn,
+        "Clear local metadata and icon cache",
+    );
 
     group.add(&offline);
     group.add(&parallel);
@@ -1850,6 +1926,11 @@ fn build_advanced_page(
 fn sync_cache_row(row: &adw::ActionRow, clear_btn: &gtk::Button) {
     row.set_subtitle(&format_cache_subtitle());
     clear_btn.set_label("Clear Cache");
+    set_button_a11y_label(
+        clear_btn,
+        "Clear local metadata and icon cache",
+        Some(row.upcast_ref()),
+    );
     let has_cache = measure_local_cache_bytes() > 0 || read_updates_cache_timestamp().is_some();
     clear_btn.set_sensitive(has_cache);
 }
@@ -1871,8 +1952,18 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
         .build();
     let export_btn = gtk::Button::with_label("Export Config…");
     export_btn.add_css_class("rpmx-btn");
+    set_button_a11y_label(
+        &export_btn,
+        "Export configuration profile",
+        Some(profile_row.upcast_ref()),
+    );
     let import_btn = gtk::Button::with_label("Import Config…");
     import_btn.add_css_class("rpmx-btn");
+    set_button_a11y_label(
+        &import_btn,
+        "Import configuration profile",
+        Some(profile_row.upcast_ref()),
+    );
     profile_btns.append(&export_btn);
     profile_btns.append(&import_btn);
     profile_row.add_suffix(&profile_btns);
@@ -1885,8 +1976,7 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
         .title("Restore Advanced Defaults")
         .build();
     reset_row.set_focusable(false);
-    reset_row.add_suffix(&reset);
-    reset_row.set_activatable_widget(Some(&reset));
+    bind_row_action_button(&reset_row, &reset, "Reset Advanced to Defaults");
     profile_group.add(&reset_row);
     (profile_group, export_btn, import_btn, reset)
 }
@@ -2290,6 +2380,7 @@ fn wire_ignored_add(
                 err.set_text("Enter a package name to ignore.");
                 er.set_visible(true);
                 e.add_css_class("error");
+                let _ = e.grab_focus();
                 return;
             }
             let added = {
@@ -2315,6 +2406,7 @@ fn wire_ignored_add(
                 err.set_text(&format!("`{name}` is already ignored."));
                 er.set_visible(true);
                 e.add_css_class("error");
+                let _ = e.grab_focus();
             }
         }
     };
@@ -2509,13 +2601,19 @@ pub fn present_feedback_dialog(parent: &adw::ApplicationWindow, config: &RpmxCon
 
     let export_status = gtk::Label::new(None);
     export_status.set_wrap(true);
+    export_status.set_visible(false);
     export_status.add_css_class("dim-label");
     box_ui.append(&export_status);
 
     wire_feedback_controls(&tmpl_combo, &attach_sw, &draft);
     let btns = build_feedback_buttons(&dialog, config, &draft, export_status);
 
-    toolbar.set_content(Some(&gtk::ScrolledWindow::builder().child(&box_ui).build()));
+    toolbar.set_content(Some(
+        &gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&box_ui)
+            .build(),
+    ));
     toolbar.add_bottom_bar(&btns);
     dialog.set_child(Some(&toolbar));
     dialog.present(Some(parent));
@@ -2573,12 +2671,16 @@ fn build_feedback_buttons(
                 "Saved redacted bundle to {} — attach or paste into the GitHub issue.",
                 path.display()
             ));
+            export_status.set_visible(true);
             if let Some(parent_dir) = path.parent() {
                 let uri = gio::File::for_path(parent_dir).uri();
                 let _ = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE);
             }
         }
-        Err(err) => export_status.set_text(&err),
+        Err(err) => {
+            export_status.set_text(&err);
+            export_status.set_visible(true);
+        }
     });
 
     let cfg2 = config.clone();
@@ -2703,7 +2805,12 @@ pub fn present_shortcuts_dialog(parent: &adw::ApplicationWindow) {
 
     body.append(&nav_group);
     body.append(&app_group);
-    toolbar.set_content(Some(&gtk::ScrolledWindow::builder().child(&body).build()));
+    toolbar.set_content(Some(
+        &gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&body)
+            .build(),
+    ));
     dialog.set_child(Some(&toolbar));
     dialog.present(Some(parent));
 }
@@ -2711,6 +2818,7 @@ pub fn present_shortcuts_dialog(parent: &adw::ApplicationWindow) {
 fn shortcut_row(keys: &str, title: &str) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(title)
+        .title_lines(2)
         .use_markup(false)
         .build();
     row.set_focusable(false);

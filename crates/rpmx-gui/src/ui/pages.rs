@@ -259,7 +259,12 @@ fn build_hero_cta_bar<C: PageCallbacks>(
         upg_btn.connect_clicked(move |_| c.on_upgrade());
     }
     let refresh_btn = styled_button("Check Updates");
-    refresh_btn.set_sensitive(!model.is_updates_loading());
+    set_button_a11y_label(&refresh_btn, "Check for updates", None);
+    apply_loading_state(
+        &refresh_btn,
+        model.is_updates_loading(),
+        "Checking for updates…",
+    );
     {
         let c = cb.clone();
         refresh_btn.connect_clicked(move |_| c.on_check_updates());
@@ -328,7 +333,7 @@ fn build_dashboard_stat_strip<C: PageCallbacks>(model: &GuiModel, cb: &C) -> gtk
             ViewTab::Activity,
         ),
     ];
-    let compact = model.layout() == LayoutMode::Compact;
+    let compact = model.is_stat_strip_compact();
     for (idx, (count, queried, error, label, emphasize, tab)) in cells.into_iter().enumerate() {
         let btn = build_stat_cell(count, queried, error, label, emphasize, tab, cb);
         let idx_i32 = i32::try_from(idx).unwrap_or(0);
@@ -367,17 +372,24 @@ fn build_stat_cell<C: PageCallbacks>(
         .orientation(gtk::Orientation::Vertical)
         .spacing(2)
         .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
         .build();
     vbox.append(
         &gtk::Label::builder()
             .label(&val_text)
             .css_classes(val_classes)
+            .xalign(0.5)
+            .justify(gtk::Justification::Center)
+            .valign(gtk::Align::Center)
             .build(),
     );
     vbox.append(
         &gtk::Label::builder()
             .label(label)
             .css_classes(["rpmx-stat-label"])
+            .wrap(true)
+            .xalign(0.5)
+            .justify(gtk::Justification::Center)
             .build(),
     );
     let btn = gtk::Button::builder()
@@ -407,7 +419,11 @@ fn build_dashboard_sources_and_actions<C: PageCallbacks>(
         .description("System mirror rankings remain untouched; priority order drives resolution")
         .build();
 
-    let manage_btn = styled_button("Manage Sources");
+    let manage_btn = styled_button(if model.layout() == LayoutMode::Compact {
+        "Manage"
+    } else {
+        "Manage Sources"
+    });
     manage_btn.set_valign(gtk::Align::Center);
     {
         let c = cb.clone();
@@ -417,8 +433,7 @@ fn build_dashboard_sources_and_actions<C: PageCallbacks>(
         "Mirror Policy & Resolution Order",
         Some("System-controlled (dnf and zypper mirror rankings preserved)"),
     );
-    mirror_row.add_suffix(&manage_btn);
-    mirror_row.set_activatable_widget(Some(&manage_btn));
+    bind_row_action_button(&mirror_row, &manage_btn, "Manage Sources");
     group.add(&mirror_row);
 
     let src_flow = adw::WrapBox::builder()
@@ -510,6 +525,7 @@ pub fn populate_browse<C: PageCallbacks>(
         .build();
     let clear_btn = styled_button("Clear");
     clear_btn.set_valign(gtk::Align::Center);
+    set_button_a11y_label(&clear_btn, "Clear search results", None);
     {
         let c = cb.clone();
         clear_btn.connect_clicked(move |_| c.on_clear_search());
@@ -525,6 +541,7 @@ pub fn populate_browse<C: PageCallbacks>(
             &pkg.name,
         );
         let display_name = comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
+        let mut install_btn_a11y: Option<(gtk::Button, String)> = None;
         let suffix: gtk::Widget = if pkg.installed {
             pill_tag("Installed", "rpmx-status-ok").upcast()
         } else {
@@ -544,16 +561,19 @@ pub fn populate_browse<C: PageCallbacks>(
                     source_badge_label(&pkg.source)
                 )
             };
-            btn.update_property(&[gtk::accessible::Property::Label(&a11y_label)]);
             apply_lock_state(&btn, action_availability_for_locks(snap, &locks));
             let c = cb.clone();
             let src = pkg.source.clone();
             let name = pkg.name.clone();
             let repo_opt = third_party_repo_id(pkg);
             btn.connect_clicked(move |_| c.on_install(src.clone(), name.clone(), repo_opt.clone()));
+            install_btn_a11y = Some((btn.clone(), a11y_label));
             btn.upcast()
         };
         let row = build_package_expander_row(pkg, comp, icon_dirs, model, &suffix, &expanded);
+        if let Some((btn, a11y_label)) = install_btn_a11y {
+            set_button_a11y_label(&btn, &a11y_label, Some(row.upcast_ref()));
+        }
         group.add(&row);
     }
     container.append(&group);
@@ -606,7 +626,12 @@ pub fn populate_installed<C: PageCallbacks>(
         .build();
     let refresh_btn = styled_button("Refresh");
     refresh_btn.set_valign(gtk::Align::Center);
-    refresh_btn.set_sensitive(!model.is_installed_loading());
+    set_button_a11y_label(&refresh_btn, "Refresh installed packages", None);
+    apply_loading_state(
+        &refresh_btn,
+        model.is_installed_loading(),
+        "Refreshing installed packages…",
+    );
     {
         let c = cb.clone();
         refresh_btn.connect_clicked(move |_| c.on_refresh_installed());
@@ -624,9 +649,6 @@ pub fn populate_installed<C: PageCallbacks>(
         let display_name = comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
         let btn = styled_button("Remove");
         btn.set_valign(gtk::Align::Center);
-        btn.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Remove {display_name}"
-        ))]);
         apply_lock_state(&btn, action_availability_for_locks(snap, &locks));
         let c = cb.clone();
         let src = pkg.source.clone();
@@ -634,6 +656,11 @@ pub fn populate_installed<C: PageCallbacks>(
         btn.connect_clicked(move |_| c.on_remove(src.clone(), name.clone()));
         let row =
             build_package_expander_row(pkg, comp, icon_dirs, model, btn.upcast_ref(), &expanded);
+        set_button_a11y_label(
+            &btn,
+            &format!("Remove {display_name}"),
+            Some(row.upcast_ref()),
+        );
         group.add(&row);
     }
     container.append(&group);
@@ -686,30 +713,7 @@ pub fn populate_updates<C: PageCallbacks>(
         return;
     }
 
-    let update_all_btn = styled_button("Update All");
-    update_all_btn.add_css_class("suggested-action");
-    let update_locks = locks_for_updates(updates, model.config());
-    if update_locks.is_empty() {
-        let reason = "Update All covers Native, Flatpak, AppImage, Cargo, and GitHub Releases; update Tarball packages individually.";
-        update_all_btn.set_sensitive(false);
-        update_all_btn.set_tooltip_text(Some(reason));
-        update_all_btn.update_property(&[gtk::accessible::Property::Description(reason)]);
-    } else {
-        apply_lock_state(
-            &update_all_btn,
-            action_availability_for_locks(snap, &update_locks),
-        );
-    }
-    {
-        let c = cb.clone();
-        update_all_btn.connect_clicked(move |_| c.on_update_all());
-    }
-    let check_btn = styled_button("Check Again");
-    check_btn.set_sensitive(!model.is_updates_loading());
-    {
-        let c = cb.clone();
-        check_btn.connect_clicked(move |_| c.on_check_updates());
-    }
+    let (update_all_btn, check_btn) = build_updates_top_actions(updates, model, snap, cb);
 
     let compact = model.layout() == LayoutMode::Compact;
     if compact {
@@ -756,10 +760,62 @@ pub fn populate_updates<C: PageCallbacks>(
     );
 }
 
+fn build_updates_top_actions<C: PageCallbacks>(
+    updates: &[rpmx_core::adapter::PackageSummary],
+    model: &GuiModel,
+    snap: &SchedulerSnapshot,
+    cb: &C,
+) -> (gtk::Button, gtk::Button) {
+    let update_all_btn = styled_button("Update All");
+    update_all_btn.add_css_class("suggested-action");
+    set_button_a11y_label(
+        &update_all_btn,
+        &format!(
+            "Update all {} available {}",
+            updates.len(),
+            if updates.len() == 1 {
+                "package"
+            } else {
+                "packages"
+            }
+        ),
+        None,
+    );
+    let update_locks = locks_for_updates(updates, model.config());
+    if update_locks.is_empty() {
+        let reason = "Update All covers Native, Flatpak, AppImage, Cargo, and GitHub Releases; update Tarball packages individually.";
+        update_all_btn.set_sensitive(false);
+        update_all_btn.set_tooltip_text(Some(reason));
+        update_all_btn.update_property(&[gtk::accessible::Property::Description(reason)]);
+    } else {
+        apply_lock_state(
+            &update_all_btn,
+            action_availability_for_locks(snap, &update_locks),
+        );
+    }
+    {
+        let c = cb.clone();
+        update_all_btn.connect_clicked(move |_| c.on_update_all());
+    }
+    let check_btn = styled_button("Check Again");
+    set_button_a11y_label(&check_btn, "Check for updates again", None);
+    apply_loading_state(
+        &check_btn,
+        model.is_updates_loading(),
+        "Checking for updates…",
+    );
+    {
+        let c = cb.clone();
+        check_btn.connect_clicked(move |_| c.on_check_updates());
+    }
+    (update_all_btn, check_btn)
+}
+
 fn build_installed_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::StatusPage {
     if model.installed_total_raw_items() > 0 && !model.installed_filter().trim().is_empty() {
         let clear_btn = styled_button("Clear Filter");
         clear_btn.set_halign(gtk::Align::Center);
+        set_button_a11y_label(&clear_btn, "Clear installed filter", None);
         let c = cb.clone();
         clear_btn.connect_clicked(move |_| c.on_installed_filter(String::new()));
         return adw::StatusPage::builder()
@@ -784,7 +840,12 @@ fn build_installed_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw
         .halign(gtk::Align::Center)
         .build();
     let refresh_btn = styled_button("Refresh List");
-    refresh_btn.set_sensitive(!model.is_installed_loading());
+    set_button_a11y_label(&refresh_btn, "Refresh installed packages", None);
+    apply_loading_state(
+        &refresh_btn,
+        model.is_installed_loading(),
+        "Refreshing installed packages…",
+    );
     let browse_btn = styled_button("Browse Packages");
     browse_btn.add_css_class("suggested-action");
     {
@@ -809,6 +870,7 @@ fn build_browse_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::S
     if model.browse_has_searched() {
         let clear_btn = styled_button("Clear Search");
         clear_btn.set_halign(gtk::Align::Center);
+        set_button_a11y_label(&clear_btn, "Clear search results", None);
         let c = cb.clone();
         clear_btn.connect_clicked(move |_| c.on_clear_search());
         let q = model.last_browse_query().unwrap_or("");
@@ -899,6 +961,7 @@ fn build_updates_empty_view<C: PageCallbacks>(
     if !model.updates_filter().trim().is_empty() {
         let clear_btn = styled_button("Clear Filter");
         clear_btn.set_halign(gtk::Align::Center);
+        set_button_a11y_label(&clear_btn, "Clear updates filter", None);
         let c = cb.clone();
         clear_btn.connect_clicked(move |_| c.on_updates_filter(String::new()));
         return adw::StatusPage::builder()
@@ -916,7 +979,12 @@ fn build_updates_empty_view<C: PageCallbacks>(
         let check_btn = styled_button("Check Updates");
         check_btn.add_css_class("suggested-action");
         check_btn.set_halign(gtk::Align::Center);
-        check_btn.set_sensitive(!model.is_updates_loading());
+        set_button_a11y_label(&check_btn, "Check for updates", None);
+        apply_loading_state(
+            &check_btn,
+            model.is_updates_loading(),
+            "Checking for updates…",
+        );
         let c = cb.clone();
         check_btn.connect_clicked(move |_| c.on_check_updates());
         return adw::StatusPage::builder()
@@ -933,7 +1001,12 @@ fn build_updates_empty_view<C: PageCallbacks>(
         .halign(gtk::Align::Center)
         .build();
     let check_btn = styled_button("Check Again");
-    check_btn.set_sensitive(!model.is_updates_loading());
+    set_button_a11y_label(&check_btn, "Check for updates again", None);
+    apply_loading_state(
+        &check_btn,
+        model.is_updates_loading(),
+        "Checking for updates…",
+    );
     {
         let c = cb.clone();
         check_btn.connect_clicked(move |_| c.on_check_updates());
@@ -941,6 +1014,7 @@ fn build_updates_empty_view<C: PageCallbacks>(
     actions.append(&check_btn);
     let desc = if hidden_ignored > 0 {
         let manage_btn = styled_button("Manage Ignored");
+        set_button_a11y_label(&manage_btn, "Manage ignored updates", None);
         let c = cb.clone();
         manage_btn.connect_clicked(move |_| c.on_manage_ignored());
         actions.append(&manage_btn);
@@ -986,8 +1060,7 @@ fn build_ignored_notice_group<C: PageCallbacks>(
     manage_btn.set_valign(gtk::Align::Center);
     let c = cb.clone();
     manage_btn.connect_clicked(move |_| c.on_manage_ignored());
-    hint_row.add_suffix(&manage_btn);
-    hint_row.set_activatable_widget(Some(&manage_btn));
+    bind_row_action_button(&hint_row, &manage_btn, "Manage ignored updates");
     ign_group.add(&hint_row);
     ign_group
 }
@@ -1033,9 +1106,6 @@ fn build_updates_group<C: PageCallbacks>(
 
         let ignore_btn = styled_button("Ignore");
         ignore_btn.set_widget_name(&format!("ignore-btn:{idx}"));
-        ignore_btn.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Ignore updates for {display_name}"
-        ))]);
         {
             let c = cb.clone();
             let name = pkg.name.clone();
@@ -1044,9 +1114,6 @@ fn build_updates_group<C: PageCallbacks>(
 
         let btn = styled_button("Update");
         btn.add_css_class("suggested-action");
-        btn.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Update {display_name}"
-        ))]);
         apply_lock_state(&btn, action_availability_for_locks(snap, &locks));
         {
             let c = cb.clone();
@@ -1058,6 +1125,16 @@ fn build_updates_group<C: PageCallbacks>(
         btn_box.append(&btn);
         let row =
             build_package_expander_row(pkg, comp, icon_dirs, model, btn_box.upcast_ref(), expanded);
+        set_button_a11y_label(
+            &ignore_btn,
+            &format!("Ignore update for {display_name}"),
+            Some(row.upcast_ref()),
+        );
+        set_button_a11y_label(
+            &btn,
+            &format!("Update {display_name}"),
+            Some(row.upcast_ref()),
+        );
         group.add(&row);
     }
     group
@@ -1136,9 +1213,11 @@ pub(super) fn build_priority_row_shell(
     up_btn.set_widget_name(&format!("prio-up:{idx}"));
     up_btn.set_valign(gtk::Align::Center);
     up_btn.set_tooltip_text(Some(&format!("Move {label} up")));
-    up_btn.update_property(&[gtk::accessible::Property::Label(&format!(
-        "Move {label} up in priority"
-    ))]);
+    set_button_a11y_label(
+        &up_btn,
+        &format!("Move {label} up in priority"),
+        Some(row.upcast_ref()),
+    );
     up_btn.set_sensitive(idx > 0);
 
     let dn_btn = gtk::Button::from_icon_name("go-down-symbolic");
@@ -1146,9 +1225,11 @@ pub(super) fn build_priority_row_shell(
     dn_btn.set_widget_name(&format!("prio-dn:{idx}"));
     dn_btn.set_valign(gtk::Align::Center);
     dn_btn.set_tooltip_text(Some(&format!("Move {label} down")));
-    dn_btn.update_property(&[gtk::accessible::Property::Label(&format!(
-        "Move {label} down in priority"
-    ))]);
+    set_button_a11y_label(
+        &dn_btn,
+        &format!("Move {label} down in priority"),
+        Some(row.upcast_ref()),
+    );
     dn_btn.set_sensitive(idx + 1 < len);
 
     ctrl_box.append(&up_btn);
@@ -1188,51 +1269,31 @@ fn apply_add_source_provider_copy(
     name_entry: &adw::EntryRow,
     uri_entry: &adw::EntryRow,
 ) {
-    let (desc, name_title, uri_title, name_ph, uri_ph) = match selected {
+    let (desc, name_title, uri_title) = match selected {
         1 => (
             "Enable an openSUSE OBS project repository (e.g., home:user:project).",
             "OBS Project (project:subproject)",
             "Optional Repository URL",
-            "home:user:project",
-            "https://download.opensuse.org/repositories/...",
         ),
         2 => (
-            "Add a Flatpak remote by name and .flatpakrepo / repository URL.",
+            "Add a Flatpak remote by name (e.g., flathub) and .flatpakrepo / repository URL.",
             "Flatpak Remote Name",
             "Remote URL (.flatpakrepo)",
-            "flathub",
-            "https://dl.flathub.org/repo/flathub.flatpakrepo",
         ),
         3 => (
-            "Add a native DNF or Zypper repository by alias or .repo URL.",
+            "Add a native DNF or Zypper repository by alias (e.g., rpmfusion-free) or .repo URL.",
             "Repository Alias or Name",
             "Repository URL (.repo)",
-            "rpmfusion-free",
-            "https://example.org/example.repo",
         ),
         _ => (
             "Enable a Fedora COPR repository using owner/project (e.g., atim/lazygit).",
             "COPR Repository (owner/project)",
             "Optional Custom Base URL",
-            "atim/lazygit",
-            "Leave blank for standard COPR",
         ),
     };
     add_group.set_description(Some(desc));
     name_entry.set_title(name_title);
     uri_entry.set_title(uri_title);
-    if let Some(t) = name_entry
-        .delegate()
-        .and_then(|d| d.downcast::<gtk::Text>().ok())
-    {
-        t.set_placeholder_text(Some(name_ph));
-    }
-    if let Some(t) = uri_entry
-        .delegate()
-        .and_then(|d| d.downcast::<gtk::Text>().ok())
-    {
-        t.set_placeholder_text(Some(uri_ph));
-    }
 }
 
 const fn add_source_provider_id(selected: u32) -> &'static str {
@@ -1324,8 +1385,7 @@ fn build_add_source_group<C: PageCallbacks>(
         .subtitle("COPR/OBS repos prompt two-step confirmation when enabled")
         .build();
     submit_row.set_focusable(false);
-    submit_row.add_suffix(&add_btn);
-    submit_row.set_activatable_widget(Some(&add_btn));
+    bind_row_action_button(&submit_row, &add_btn, "Add Source");
     add_group.add(&src_combo);
     add_group.add(&name_entry);
     add_group.add(&uri_entry);
@@ -1412,7 +1472,12 @@ fn build_configured_sources_group<C: PageCallbacks>(
         .build();
     let refresh_btn = styled_button("Refresh");
     refresh_btn.set_valign(gtk::Align::Center);
-    refresh_btn.set_sensitive(!model.is_sources_loading());
+    set_button_a11y_label(&refresh_btn, "Refresh configured sources", None);
+    apply_loading_state(
+        &refresh_btn,
+        model.is_sources_loading(),
+        "Refreshing configured sources…",
+    );
     {
         let c = cb.clone();
         refresh_btn.connect_clicked(move |_| c.on_refresh_sources());
@@ -1492,10 +1557,11 @@ fn build_configured_source_row<C: PageCallbacks>(
         };
         let state_btn = if src.enabled {
             let b = styled_button("Disable");
-            b.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Disable {}",
-                src.name
-            ))]);
+            set_button_a11y_label(
+                &b,
+                &format!("Disable source {}", src.name),
+                Some(row.upcast_ref()),
+            );
             apply_lock_state(&b, action_availability_for_locks(snap, &lock_slice));
             let c = cb.clone();
             let id = src.id.clone();
@@ -1505,10 +1571,11 @@ fn build_configured_source_row<C: PageCallbacks>(
         } else {
             let b = styled_button("Enable");
             b.add_css_class("suggested-action");
-            b.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Enable {}",
-                src.name
-            ))]);
+            set_button_a11y_label(
+                &b,
+                &format!("Enable source {}", src.name),
+                Some(row.upcast_ref()),
+            );
             apply_lock_state(&b, action_availability_for_locks(snap, &lock_slice));
             let c = cb.clone();
             let id = src.id.clone();
@@ -1517,10 +1584,11 @@ fn build_configured_source_row<C: PageCallbacks>(
             b
         };
         let rm_btn = styled_button("Remove");
-        rm_btn.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Remove {}",
-            src.name
-        ))]);
+        set_button_a11y_label(
+            &rm_btn,
+            &format!("Remove source {}", src.name),
+            Some(row.upcast_ref()),
+        );
         apply_lock_state(&rm_btn, action_availability_for_locks(snap, &lock_slice));
         {
             let c = cb.clone();
@@ -1553,7 +1621,12 @@ pub fn populate_activity<C: PageCallbacks>(
         export_btn.connect_clicked(move |_| c.on_export_diagnostics());
     }
     let refresh_btn = styled_button("Refresh History");
-    refresh_btn.set_sensitive(!model.is_history_loading());
+    set_button_a11y_label(&refresh_btn, "Refresh transaction history", None);
+    apply_loading_state(
+        &refresh_btn,
+        model.is_history_loading(),
+        "Refreshing transaction history…",
+    );
     {
         let c = cb.clone();
         refresh_btn.connect_clicked(move |_| c.on_refresh_history());
@@ -1651,13 +1724,16 @@ fn build_activity_history_group<C: PageCallbacks>(
         empty_row.set_subtitle_lines(2);
         let load_btn = styled_button("Load History");
         load_btn.set_valign(gtk::Align::Center);
-        load_btn.set_sensitive(!model.is_history_loading());
+        apply_loading_state(
+            &load_btn,
+            model.is_history_loading(),
+            "Loading transaction history…",
+        );
         {
             let c = cb.clone();
             load_btn.connect_clicked(move |_| c.on_refresh_history());
         }
-        empty_row.add_suffix(&load_btn);
-        empty_row.set_activatable_widget(Some(&load_btn));
+        bind_row_action_button(&empty_row, &load_btn, "Load transaction history");
         hist_group.add(&empty_row);
     } else {
         for h in model.history_items().iter().take(40) {
@@ -1716,10 +1792,6 @@ fn build_history_row<C: PageCallbacks>(
         }
         let btn = styled_button("Roll Back");
         btn.set_valign(gtk::Align::Center);
-        btn.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Roll back {}",
-            h.command
-        ))]);
         let source = h.source.as_deref().unwrap_or("native").to_owned();
         let provider_from = match source.as_str() {
             "dnf" | "dnf5" | "zypper" | "rpm-ostree" | "transactional-update" => "native",
@@ -1739,8 +1811,7 @@ fn build_history_row<C: PageCallbacks>(
         let c = cb.clone();
         let id_owned = rb_id.to_owned();
         btn.connect_clicked(move |_| c.on_rollback(source.clone(), id_owned.clone()));
-        row.add_suffix(&btn);
-        row.set_activatable_widget(Some(&btn));
+        bind_row_action_button(&row, &btn, &format!("Roll back {}", h.command));
     } else {
         row.set_title_selectable(true);
     }
@@ -1781,8 +1852,7 @@ fn inline_error_group(
         .use_markup(false)
         .build();
     row.set_focusable(false);
-    row.add_suffix(&retry_btn);
-    row.set_activatable_widget(Some(&retry_btn));
+    bind_row_action_button(&row, &retry_btn, "Try Again");
     group.add(&row);
     group
 }
@@ -1918,11 +1988,11 @@ fn build_package_expander_row(
             if url.starts_with("https://") {
                 let link_btn = gtk::LinkButton::with_label(url, "Website");
                 link_btn.set_valign(gtk::Align::Center);
-                link_btn.update_property(&[gtk::accessible::Property::Label(&format!(
-                    "Open {display_name} website"
-                ))]);
-                link_row.add_suffix(&link_btn);
-                link_row.set_activatable_widget(Some(&link_btn));
+                bind_row_action_button(
+                    &link_row,
+                    &link_btn,
+                    &format!("Open {display_name} website"),
+                );
             } else {
                 link_row.set_title_selectable(true);
             }
@@ -1983,6 +2053,8 @@ where
     next_btn.set_widget_name("page-next");
     next_btn.set_sensitive(current_page + 1 < total_pages);
     next_btn.connect_clicked(move |_| on_page(current_page + 1));
+    set_button_a11y_label(&prev_btn, "Previous page", Some(lbl.upcast_ref()));
+    set_button_a11y_label(&next_btn, "Next page", Some(lbl.upcast_ref()));
     nav.append(&prev_btn);
     nav.append(&lbl);
     nav.append(&next_btn);
@@ -2045,6 +2117,30 @@ fn plain_row(title: &str, subtitle: Option<&str>) -> adw::ActionRow {
     row
 }
 
+pub(super) fn set_button_a11y_label(
+    btn: &impl IsA<gtk::Widget>,
+    label: &str,
+    described_by: Option<&gtk::Widget>,
+) {
+    let widget = btn.as_ref();
+    widget.reset_relation(gtk::AccessibleRelation::LabelledBy);
+    widget.update_property(&[gtk::accessible::Property::Label(label)]);
+    if let Some(desc) = described_by {
+        widget.update_relation(&[gtk::accessible::Relation::DescribedBy(&[desc.upcast_ref()])]);
+    }
+}
+
+pub(super) fn bind_row_action_button(
+    row: &adw::ActionRow,
+    btn: &impl IsA<gtk::Widget>,
+    a11y_label: &str,
+) {
+    let widget = btn.as_ref();
+    row.add_suffix(widget);
+    row.set_activatable_widget(Some(widget));
+    set_button_a11y_label(widget, a11y_label, Some(row.upcast_ref()));
+}
+
 pub(super) fn link_entry_error_relation(entry: &adw::EntryRow, err_lbl: &gtk::Label) {
     let relations = [
         gtk::accessible::Relation::DescribedBy(&[err_lbl.upcast_ref()]),
@@ -2057,6 +2153,17 @@ pub(super) fn link_entry_error_relation(entry: &adw::EntryRow, err_lbl: &gtk::La
         && let Ok(text) = delegate.downcast::<gtk::Text>()
     {
         text.update_relation(&relations);
+    }
+}
+
+fn apply_loading_state(btn: &gtk::Button, loading: bool, busy_reason: &str) {
+    btn.set_sensitive(!loading);
+    if loading {
+        btn.set_tooltip_text(Some(busy_reason));
+        btn.update_property(&[gtk::accessible::Property::Description(busy_reason)]);
+    } else {
+        btn.set_tooltip_text(None);
+        btn.reset_property(gtk::AccessibleProperty::Description);
     }
 }
 

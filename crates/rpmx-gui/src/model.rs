@@ -824,22 +824,33 @@ pub fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
-/// Reads the last updates-check Unix timestamp from cache, returning `None` if absent.
+/// Reads the last updates-check Unix timestamp from cache at `cache_root`, returning `None` if absent.
 #[must_use]
-pub fn read_updates_cache_timestamp() -> Option<u64> {
-    let content = fs::read_to_string(updates_cache_marker_path()).ok()?;
+pub fn read_updates_cache_timestamp_at(cache_root: &Path) -> Option<u64> {
+    let content = fs::read_to_string(cache_root.join("updates-check.json")).ok()?;
     let val: serde_json::Value = serde_json::from_str(&content).ok()?;
     val["last_checked_secs"].as_u64()
 }
 
-/// Writes the current updates-check timestamp to cache cleanly.
-pub fn record_updates_cache_now() {
-    let path = updates_cache_marker_path();
+/// Reads the last updates-check Unix timestamp from cache, returning `None` if absent.
+#[must_use]
+pub fn read_updates_cache_timestamp() -> Option<u64> {
+    read_updates_cache_timestamp_at(&local_cache_root())
+}
+
+/// Writes the current updates-check timestamp to cache cleanly at `cache_root`.
+pub fn record_updates_cache_now_at(cache_root: &Path) {
+    let path = cache_root.join("updates-check.json");
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let payload = format!("{{\"last_checked_secs\":{}}}\n", unix_now_secs());
     let _ = fs::write(path, payload);
+}
+
+/// Writes the current updates-check timestamp to cache cleanly.
+pub fn record_updates_cache_now() {
+    record_updates_cache_now_at(&local_cache_root());
 }
 
 /// Renders lightweight opt-in `systemd --user` unit and timer contents for `/usr/bin/rpmx-gui`.
@@ -1073,6 +1084,7 @@ pub struct GuiModel {
     bridge: CliBridge,
     tab: ViewTab,
     layout: LayoutMode,
+    stat_strip_compact: bool,
     banner: UiBanner,
     distro: Option<DistroInfo>,
     catalog: AppStreamCatalog,
@@ -1153,6 +1165,7 @@ impl GuiModel {
             bridge,
             tab: initial_tab,
             layout: LayoutMode::Desktop,
+            stat_strip_compact: false,
             banner,
             distro: None,
             catalog: AppStreamCatalog::default(),
@@ -1343,6 +1356,26 @@ impl GuiModel {
 
     pub fn set_width(&mut self, width_px: i32) {
         self.layout = LayoutMode::for_width(width_px);
+        self.stat_strip_compact = width_px <= 960;
+    }
+
+    /// Updates only the sidebar collapse layout mode, leaving `stat_strip_compact`
+    /// under the exclusive control of `bp_probe_bin` / `StatStripCompact`.
+    pub const fn set_layout_collapsed(&mut self, collapsed: bool) {
+        self.layout = if collapsed {
+            LayoutMode::Compact
+        } else {
+            LayoutMode::Desktop
+        };
+    }
+
+    #[must_use]
+    pub const fn is_stat_strip_compact(&self) -> bool {
+        matches!(self.layout, LayoutMode::Compact) || self.stat_strip_compact
+    }
+
+    pub fn set_stat_strip_compact(&mut self, compact: bool) {
+        self.stat_strip_compact = compact;
     }
 
     #[must_use]

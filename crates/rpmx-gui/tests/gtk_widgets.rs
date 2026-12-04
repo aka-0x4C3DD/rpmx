@@ -94,6 +94,16 @@ fn flush_events(rounds: usize) {
     }
 }
 
+fn present_and_settle(win: &adw::ApplicationWindow) {
+    win.present();
+    for _ in 0..20 {
+        flush_events(2);
+        if win.is_active() {
+            break;
+        }
+    }
+}
+
 fn button_contains_label(root: &gtk::Widget, target: &str) -> bool {
     if let Ok(lbl) = root.clone().downcast::<gtk::Label>()
         && lbl.text() == target
@@ -437,13 +447,14 @@ fn run_widget_checks() {
             scheduler: Some(Arc::clone(&scheduler)),
             icon_cache_dirs: Some(vec![icon_dir]),
             skip_startup_queries: true,
+            config_path: Some(dir.join("main-config.toml")),
+            cache_dir: Some(dir.join("cache")),
             ..Default::default()
         })
         .detach();
 
     let win = controller.widgets().window.clone();
-    win.present();
-    flush_events(12);
+    present_and_settle(&win);
 
     let shots_dir = env::var_os("RPMX_SHOTS_DIR").map(PathBuf::from);
     set_test_color_scheme(&win, false);
@@ -883,6 +894,7 @@ fn run_widget_checks() {
     verify_m2_r2_regressions(&dir);
     verify_m3_r1_remediations(&dir);
     verify_m4_slice3_slice5_ux_remediations(&dir);
+    verify_m3_a11y_stat_strip_contrast_and_layout(&dir);
 
     win.close();
     controller.detach_runtime();
@@ -1102,7 +1114,7 @@ impl RunningCommand for DelayedHandle {
             let (next, timeout) = self
                 .gate
                 .cv
-                .wait_timeout(st, Duration::from_secs(3))
+                .wait_timeout(st, Duration::from_secs(15))
                 .expect("gate wait");
             st = next;
             if timeout.timed_out() {
@@ -1155,17 +1167,17 @@ impl CommandExecutor for DelayedSearchExecutor {
 
 fn verify_m1_ux_audit_regressions(base_dir: &Path) {
     verify_f1_f6_f10_confirmation_and_task_centre(base_dir);
-    verify_f2_per_view_errors_and_dismissible_banner();
-    verify_f2_updates_error_not_masked_by_active_filter();
+    verify_f2_per_view_errors_and_dismissible_banner(base_dir);
+    verify_f2_updates_error_not_masked_by_active_filter(base_dir);
     verify_f3_sources_entry_focus_preserved_across_rebuild(base_dir);
-    verify_f7_clear_search_ignores_stale_inflight_results();
-    verify_f7_superseded_search_cancels_and_never_triggers_mutation_refresh();
+    verify_f7_clear_search_ignores_stale_inflight_results(base_dir);
+    verify_f7_superseded_search_cancels_and_never_triggers_mutation_refresh(base_dir);
     verify_f9_config_save_error_rollback(base_dir);
     verify_f3_f5_f7_f8_f9_f10_shell_flows(base_dir);
 }
 
 #[allow(clippy::too_many_lines)]
-fn verify_f1_f6_f10_confirmation_and_task_centre(_base_dir: &Path) {
+fn verify_f1_f6_f10_confirmation_and_task_centre(base_dir: &Path) {
     let scheduler = Arc::new(ExecutionScheduler::new(
         Arc::new(TwoPhaseMockExecutor),
         SchedulerConfig::default(),
@@ -1175,8 +1187,7 @@ fn verify_f1_f6_f10_confirmation_and_task_centre(_base_dir: &Path) {
         .default_width(1024)
         .default_height(720)
         .build();
-    win.present();
-    flush_events(10);
+    present_and_settle(&win);
 
     // F1 + F10: Closing Confirmation dialog via dlg.close() cancels awaiting task & frees lock.
     let tid = scheduler.submit(TaskRequest::two_phase(
@@ -1555,12 +1566,13 @@ fn verify_f1_f6_f10_confirmation_and_task_centre(_base_dir: &Path) {
             model: Some(q_model),
             scheduler: Some(Arc::clone(&scheduler)),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("f6-queue-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let app_win = app_ctrl.widgets().window.clone();
-    app_win.present();
-    flush_events(10);
+    present_and_settle(&app_win);
     app_ctrl.emit(AppMsg::RefreshAfterConfirm);
     flush_events(10);
     let first_dlg = app_win.visible_dialog().expect("first confirmation dialog");
@@ -1636,7 +1648,7 @@ fn verify_f1_f6_f10_confirmation_and_task_centre(_base_dir: &Path) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn verify_f2_per_view_errors_and_dismissible_banner() {
+fn verify_f2_per_view_errors_and_dismissible_banner(base_dir: &Path) {
     let scheduler = Arc::new(ExecutionScheduler::new(
         Arc::new(FailingQueryExecutor),
         SchedulerConfig::default(),
@@ -1655,13 +1667,14 @@ fn verify_f2_per_view_errors_and_dismissible_banner() {
             scheduler: Some(Arc::clone(&scheduler)),
             initial_tab: Some(ViewTab::Updates),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("f2-errors-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let win = controller.widgets().window.clone();
     win.set_default_size(1024, 720);
-    win.present();
-    flush_events(10);
+    present_and_settle(&win);
 
     controller.emit(AppMsg::CheckUpdates);
     flush_events(15);
@@ -1743,7 +1756,7 @@ fn verify_f2_per_view_errors_and_dismissible_banner() {
     controller.detach_runtime();
 }
 
-fn verify_f2_updates_error_not_masked_by_active_filter() {
+fn verify_f2_updates_error_not_masked_by_active_filter(base_dir: &Path) {
     let scheduler = Arc::new(ExecutionScheduler::new(
         Arc::new(FailingQueryExecutor),
         SchedulerConfig::default(),
@@ -1782,13 +1795,14 @@ fn verify_f2_updates_error_not_masked_by_active_filter() {
             scheduler: Some(scheduler),
             initial_tab: Some(ViewTab::Updates),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("f2-filter-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let win = controller.widgets().window.clone();
     win.set_default_size(1024, 720);
-    win.present();
-    flush_events(10);
+    present_and_settle(&win);
 
     assert!(
         find_status_title(
@@ -1834,13 +1848,13 @@ fn verify_f3_sources_entry_focus_preserved_across_rebuild(base_dir: &Path) {
             icon_cache_dirs: Some(vec![icon_dir]),
             skip_startup_queries: true,
             config_path: Some(base_dir.join("sources-focus-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let win = controller.widgets().window.clone();
     win.set_default_size(1024, 720);
-    win.present();
-    flush_events(12);
+    present_and_settle(&win);
 
     let name_entry = find_widget_by_name(
         controller.widgets().content_box.upcast_ref(),
@@ -1939,7 +1953,7 @@ fn verify_f3_sources_entry_focus_preserved_across_rebuild(base_dir: &Path) {
     controller.detach_runtime();
 }
 
-fn verify_f7_clear_search_ignores_stale_inflight_results() {
+fn verify_f7_clear_search_ignores_stale_inflight_results(base_dir: &Path) {
     use std::sync::{Condvar, Mutex};
 
     let gate = Arc::new(DelayedGate {
@@ -1975,13 +1989,14 @@ fn verify_f7_clear_search_ignores_stale_inflight_results() {
             scheduler: Some(Arc::clone(&scheduler)),
             initial_tab: Some(ViewTab::Browse),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("f7-clear-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let win = controller.widgets().window.clone();
     win.set_default_size(1024, 720);
-    win.present();
-    flush_events(10);
+    present_and_settle(&win);
 
     controller.widgets().search_entry.set_text("ripgrep");
     controller.emit(AppMsg::Search {
@@ -2048,7 +2063,7 @@ fn verify_f7_clear_search_ignores_stale_inflight_results() {
     controller.detach_runtime();
 }
 
-fn verify_f7_superseded_search_cancels_and_never_triggers_mutation_refresh() {
+fn verify_f7_superseded_search_cancels_and_never_triggers_mutation_refresh(base_dir: &Path) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
 
@@ -2076,13 +2091,14 @@ fn verify_f7_superseded_search_cancels_and_never_triggers_mutation_refresh() {
             scheduler: Some(Arc::clone(&scheduler)),
             initial_tab: Some(ViewTab::Browse),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("f7-clear-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let win = controller.widgets().window.clone();
     win.set_default_size(1024, 720);
-    win.present();
-    flush_events(10);
+    present_and_settle(&win);
 
     controller.emit(AppMsg::Search {
         query: "ripgrep".to_owned(),
@@ -2159,7 +2175,7 @@ impl RunningCommand for RaceHandle {
                 let (next, to) = self
                     .gate
                     .cv
-                    .wait_timeout(rel, Duration::from_secs(3))
+                    .wait_timeout(rel, Duration::from_secs(15))
                     .expect("race wait");
                 rel = next;
                 if to.timed_out() {
@@ -2231,13 +2247,13 @@ fn verify_f9_config_save_error_rollback(base_dir: &Path) {
             icon_cache_dirs: Some(vec![icon_dir]),
             skip_startup_queries: true,
             config_path: Some(unwritable_cfg),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let win = controller.widgets().window.clone();
     win.set_default_size(1024, 720);
-    win.present();
-    flush_events(12);
+    present_and_settle(&win);
 
     // 1. MoveSourcePriority save failure rolls back order, shows error banner, keeps focus at index 0.
     let dn0 = find_widget_by_name(controller.widgets().content_box.upcast_ref(), "prio-dn:0")
@@ -2326,13 +2342,14 @@ fn verify_f3_f5_f7_f8_f9_f10_shell_flows(base_dir: &Path) {
             model: Some(fresh_model),
             scheduler: Some(Arc::clone(&scheduler)),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("fresh-offline-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let fresh_win = fresh_ctrl.widgets().window.clone();
     fresh_win.set_default_size(1024, 720);
-    fresh_win.present();
-    flush_events(10);
+    present_and_settle(&fresh_win);
     let mut fresh_labels = Vec::new();
     collect_all_labels(
         fresh_ctrl.widgets().content_box.upcast_ref(),
@@ -2385,13 +2402,13 @@ fn verify_f3_f5_f7_f8_f9_f10_shell_flows(base_dir: &Path) {
             icon_cache_dirs: Some(vec![icon_dir]),
             skip_startup_queries: true,
             config_path: Some(base_dir.join("shell-flows-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let win = controller.widgets().window.clone();
     win.set_default_size(1024, 720);
-    win.present();
-    flush_events(12);
+    present_and_settle(&win);
 
     // F9: Installed exposes Refresh button
     controller.emit(AppMsg::SelectTab(ViewTab::Installed));
@@ -2484,12 +2501,13 @@ fn verify_f3_f5_f7_f8_f9_f10_shell_flows(base_dir: &Path) {
             scheduler: Some(Arc::clone(&slow_upd_sched)),
             initial_tab: Some(ViewTab::Dashboard),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("loading-dash-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let loading_win = loading_ctrl.widgets().window.clone();
-    loading_win.present();
-    flush_events(8);
+    present_and_settle(&loading_win);
     loading_ctrl.emit(AppMsg::CheckUpdates);
     flush_events(6);
     let chk_btn = find_button_by_label(
@@ -2813,13 +2831,13 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
             icon_cache_dirs: Some(vec![icon_dir]),
             skip_startup_queries: true,
             config_path: Some(base_dir.join("m2-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let win = controller.widgets().window.clone();
     win.set_default_size(1024, 720);
-    win.present();
-    flush_events(12);
+    present_and_settle(&win);
 
     // F11 + F15: Dashboard has zero FlowBox, Clamp(860), activatable Mirror Policy row, pill margins
     assert!(
@@ -3073,7 +3091,14 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
     // F16 + F15: Compact 320x700 switches Dashboard stat strip to 2x2 gtk::Grid & shrinks pill_progress
     controller.emit(AppMsg::SelectTab(ViewTab::Dashboard));
     win.set_default_size(320, 700);
-    flush_events(18);
+    for _ in 0..25 {
+        flush_events(2);
+        if controller.widgets().split_view.is_collapsed()
+            && controller.model().state().is_stat_strip_compact()
+        {
+            break;
+        }
+    }
     let grid = find_first_grid(controller.widgets().content_box.upcast_ref())
         .expect("Dashboard stat strip must use gtk::Grid");
     let cell = grid.child_at(1, 1);
@@ -3255,12 +3280,13 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
             scheduler: Some(empty_sched),
             initial_tab: Some(ViewTab::Installed),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("empty-installed-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let empty_win = empty_ctrl.widgets().window.clone();
-    empty_win.present();
-    flush_events(8);
+    present_and_settle(&empty_win);
     assert!(
         !empty_ctrl.widgets().list_filter_bar.is_visible(),
         "F15: list_filter_bar must be hidden when Installed is unfiltered-empty"
@@ -3420,13 +3446,13 @@ fn verify_m2_r2_regressions(base_dir: &Path) {
             icon_cache_dirs: Some(vec![icon_dir]),
             skip_startup_queries: true,
             config_path: Some(base_dir.join("m2-r2-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let win = controller.widgets().window.clone();
     win.set_default_size(1024, 720);
-    win.present();
-    flush_events(12);
+    present_and_settle(&win);
 
     // 1. Defect 2 & 3b: Activity TextView accepts_tab(false) + Tab chain reaches Roll Back
     controller.emit(AppMsg::SelectTab(ViewTab::Activity));
@@ -3483,9 +3509,18 @@ fn verify_m2_r2_regressions(base_dir: &Path) {
     .and_then(|w| w.downcast::<adw::ExpanderRow>().ok())
     .expect("Demo ExpanderRow");
     demo_exp.set_expanded(true);
-    flush_events(6);
     let website_btn = find_button_by_label(demo_exp.upcast_ref(), "Website")
         .expect("Homepage Website LinkButton");
+    for _ in 0..25 {
+        flush_events(2);
+        if website_btn.is_mapped() && website_btn.height() > 0 && win.is_active() {
+            break;
+        }
+    }
+    assert!(
+        win.is_active(),
+        "F11: test window became inactive on display compositor before ExpanderRow Tab walk"
+    );
     let exp_focus_chain =
         walk_focus_forward(&win, controller.widgets().content_stack.upcast_ref(), 48);
     assert!(
@@ -3552,12 +3587,13 @@ fn verify_m2_r2_regressions(base_dir: &Path) {
             scheduler: Some(Arc::clone(&upg_sched)),
             skip_startup_queries: true,
             config_path: Some(base_dir.join("m2-r2-upg.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let upg_win = upg_ctrl.widgets().window.clone();
     upg_win.set_default_size(360, 700);
-    upg_win.present();
+    present_and_settle(&upg_win);
     flush_events(16);
     assert!(upg_ctrl.widgets().split_view.is_collapsed());
     upg_ctrl.emit(AppMsg::SystemUpgrade);
@@ -3615,11 +3651,12 @@ fn verify_m2_r2_regressions(base_dir: &Path) {
             initial_tab: Some(ViewTab::Updates),
             skip_startup_queries: true,
             config_path: Some(base_dir.join("m2-r2-upd.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let filter_win = filter_ctrl.widgets().window.clone();
-    filter_win.present();
+    present_and_settle(&filter_win);
     flush_events(8);
     filter_ctrl.emit(AppMsg::UpdatesFilter("ripgrep".to_owned()));
     flush_events(6);
@@ -3667,12 +3704,13 @@ fn verify_m2_r2_regressions(base_dir: &Path) {
             scheduler: Some(re_sched),
             skip_startup_queries: true,
             config_path: Some(base_dir.join("m2-r2-prefs.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let re_win = re_ctrl.widgets().window.clone();
     re_win.set_default_size(1024, 720);
-    re_win.present();
+    present_and_settle(&re_win);
     flush_events(10);
     adw::StyleManager::default().set_color_scheme(adw::ColorScheme::Default);
     flush_events(6);
@@ -3868,12 +3906,13 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
             initial_tab: Some(ViewTab::Updates),
             skip_startup_queries: true,
             config_path: Some(base_dir.join("m3-r1-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let win = controller.widgets().window.clone();
     win.set_default_size(1280, 800);
-    win.present();
+    present_and_settle(&win);
     flush_events(14);
 
     // Gap 1: System Adwaita Light selected sidebar badge retains high-contrast foreground
@@ -4273,13 +4312,14 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
             scheduler: Some(unq_sched),
             initial_tab: Some(ViewTab::Updates),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("m3-unqueried-updates.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let unq_win = unq_ctrl.widgets().window.clone();
     unq_win.set_default_size(1024, 720);
-    unq_win.present();
-    flush_events(10);
+    present_and_settle(&unq_win);
 
     assert!(
         find_status_title(
@@ -4340,12 +4380,13 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
             scheduler: Some(err_sched),
             initial_tab: Some(ViewTab::Sources),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("m3-sources-err.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let err_win = err_ctrl.widgets().window.clone();
-    err_win.present();
-    flush_events(8);
+    present_and_settle(&err_win);
     err_ctrl.emit(AppMsg::RefreshSources);
     flush_events(14);
     let retry_row =
@@ -4453,12 +4494,13 @@ fn verify_m4_slice3_slice5_ux_remediations(base_dir: &Path) {
             icon_cache_dirs: Some(vec![icon_dir]),
             skip_startup_queries: true,
             config_path: Some(base_dir.join("m4-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let win = controller.widgets().window.clone();
     win.set_default_size(1280, 800);
-    win.present();
+    present_and_settle(&win);
     flush_events(12);
 
     // R-06: Zero "(s)" substrings across all 6 tabs
@@ -4808,13 +4850,14 @@ fn verify_m4_slice3_slice5_ux_remediations(base_dir: &Path) {
             scheduler: Some(Arc::clone(&lock_sched)),
             initial_tab: Some(ViewTab::Sources),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("m4-empty-sources.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let empty_win = empty_ctrl.widgets().window.clone();
     empty_win.set_default_size(1024, 720);
-    empty_win.present();
-    flush_events(10);
+    present_and_settle(&empty_win);
 
     // Error banner surfaces hint
     let err_banner_title = empty_ctrl.widgets().banner.title().to_string();
@@ -4910,12 +4953,13 @@ fn verify_m4_slice3_slice5_ux_remediations(base_dir: &Path) {
             scheduler: Some(Arc::clone(&rb_sched)),
             initial_tab: Some(ViewTab::Activity),
             skip_startup_queries: true,
+            config_path: Some(base_dir.join("m4-rb-lock.toml")),
+            cache_dir: Some(base_dir.join("cache")),
             ..Default::default()
         })
         .detach();
     let rb_win = rb_ctrl.widgets().window.clone();
-    rb_win.present();
-    flush_events(10);
+    present_and_settle(&rb_win);
     let polkit_title = rb_ctrl.widgets().banner.title().to_string();
     assert_eq!(
         polkit_title
@@ -4958,7 +5002,599 @@ where
     out
 }
 
+struct DpiResetGuard(gtk::Settings, i32);
+
+impl Drop for DpiResetGuard {
+    fn drop(&mut self) {
+        self.0.set_gtk_xft_dpi(self.1);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-m3-a11y");
+    let _ = fs::create_dir_all(&icon_dir);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+
+    let mut model = GuiModel::new(
+        RpmxConfig {
+            flatpak_scope_setting: ScopeSetting::Ask,
+            tarball_scope_setting: ScopeSetting::Ask,
+            updates: UpdatesConfig {
+                ignored: vec!["ignored-pkg".to_owned()],
+                ..UpdatesConfig::default()
+            },
+            ..RpmxConfig::default()
+        },
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let inst_tid = TaskId(701);
+    let upd_tid = TaskId(702);
+    let src_tid = TaskId(703);
+    let hist_tid = TaskId(704);
+
+    model.set_active_installed_task(Some(inst_tid));
+    let inst_events: Vec<SchedulerEvent> = (0..1248)
+        .map(|i| SchedulerEvent::Item {
+            task_id: inst_tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: format!("pkg-{i:04}"),
+                version: Some("1.0".to_owned()),
+                source: "native".to_owned(),
+                installed: true,
+                summary: None,
+            })
+            .expect("inst pkg"),
+        })
+        .collect();
+    model.ingest_events(&inst_events);
+
+    model.set_active_updates_task(Some(upd_tid));
+    let upd_events: Vec<SchedulerEvent> = (0..9999)
+        .map(|i| SchedulerEvent::Item {
+            task_id: upd_tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: format!("upd-{i:04}"),
+                version: Some("2.0".to_owned()),
+                source: "native".to_owned(),
+                installed: true,
+                summary: None,
+            })
+            .expect("upd pkg"),
+        })
+        .collect();
+    model.ingest_events(&upd_events);
+
+    model.set_active_sources_task(Some(src_tid));
+    let src_events: Vec<SchedulerEvent> = (0..12)
+        .map(|i| SchedulerEvent::Item {
+            task_id: src_tid,
+            kind: "source".to_owned(),
+            data: serde_json::to_value(RepoSource {
+                id: format!("src-{i}"),
+                name: format!("Source {i}"),
+                enabled: true,
+                uri: None,
+                source: Some("native".to_owned()),
+            })
+            .expect("src"),
+        })
+        .collect();
+    model.ingest_events(&src_events);
+
+    model.set_active_history_task(Some(hist_tid));
+    let hist_events: Vec<SchedulerEvent> = (0..456)
+        .map(|i| SchedulerEvent::Item {
+            task_id: hist_tid,
+            kind: "history-entry".to_owned(),
+            data: serde_json::to_value(HistoryRecord {
+                id: format!("h-{i}"),
+                timestamp: Some("2026-12-04 12:00".to_owned()),
+                command: format!("install pkg-{i}"),
+                summary: None,
+                source: Some("native".to_owned()),
+                rollback_id: Some(format!("rb-{i}")),
+            })
+            .expect("hist"),
+        })
+        .collect();
+    model.ingest_events(&hist_events);
+
+    let search_tid = TaskId(705);
+    model.set_active_browse_task(Some(search_tid));
+    model.ingest_events(&[
+        SchedulerEvent::Item {
+            task_id: search_tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: "demo-browse".to_owned(),
+                version: Some("1.0".to_owned()),
+                source: "native".to_owned(),
+                installed: false,
+                summary: Some("Demo browse package".to_owned()),
+            })
+            .expect("browse pkg"),
+        },
+        SchedulerEvent::Finished {
+            task_id: search_tid,
+            state: TaskState::Succeeded,
+            exit_code: 0,
+            staged: false,
+            reboot_required: false,
+            summary: None,
+        },
+    ]);
+
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m3-a11y-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    present_and_settle(&win);
+
+    // 1. content_scroll must forbid horizontal scrolling
+    let main_scroll = find_first_scrolled_window(controller.widgets().content_stack.upcast_ref())
+        .expect("content_scroll");
+    assert_eq!(
+        main_scroll.hscrollbar_policy(),
+        gtk::PolicyType::Never,
+        "content_scroll must set hscrollbar_policy(Never)"
+    );
+
+    // 2. Stat-strip geometry & scaling checks across (1280,800), (740,700), (360,700) at 1.0x and 2.0x
+    let gtk_settings = gtk::Settings::default().expect("gtk::Settings");
+    let orig_dpi = gtk_settings.gtk_xft_dpi();
+    let _dpi_guard = DpiResetGuard(gtk_settings.clone(), orig_dpi);
+
+    let shots_dir = env::var_os("RPMX_SHOTS_DIR").map(PathBuf::from);
+    for (scale_dpi, scale_tag) in [(96 * 1024, "1.0x"), (96 * 1024 * 2, "2.0x")] {
+        gtk_settings.set_gtk_xft_dpi(scale_dpi);
+        flush_events(10);
+        for (w, h, expect_2x2, expect_collapsed) in [
+            (1280, 800, scale_dpi > 96 * 1024, scale_dpi > 96 * 1024),
+            (740, 700, true, scale_dpi > 96 * 1024),
+            (360, 700, true, true),
+            (740, 700, true, scale_dpi > 96 * 1024),
+        ] {
+            win.set_default_size(w, h);
+            flush_events(20);
+            assert_eq!(
+                controller.widgets().split_view.is_collapsed(),
+                expect_collapsed,
+                "split_view collapsed state mismatch at {w}x{h} ({scale_tag})"
+            );
+            assert_eq!(
+                controller.model().state().layout(),
+                if expect_collapsed {
+                    rpmx_gui::model::LayoutMode::Compact
+                } else {
+                    rpmx_gui::model::LayoutMode::Desktop
+                },
+                "model layout mismatch at {w}x{h} ({scale_tag})"
+            );
+            if let Some(ref sd) = shots_dir {
+                capture_png(
+                    win.upcast_ref(),
+                    &sd.join(format!("dashboard-stat-{w}x{h}-{scale_tag}.png")),
+                    w,
+                    h,
+                );
+            }
+            let grid = find_first_grid(controller.widgets().content_box.upcast_ref())
+                .unwrap_or_else(|| {
+                    let mut children = Vec::new();
+                    let mut ch = controller.widgets().content_box.first_child();
+                    while let Some(c) = ch {
+                        children.push(c.type_().name().to_owned());
+                        ch = c.next_sibling();
+                    }
+                    panic!(
+                        "Dashboard stat strip gtk::Grid missing at {w}x{h} ({scale_tag}); tab={:?}, children={children:?}",
+                        controller.model().state().tab()
+                    );
+                });
+            if expect_2x2 {
+                assert!(
+                    grid.child_at(1, 1).is_some(),
+                    "stat strip must wrap to 2x2 at {w}x{h} ({scale_tag})"
+                );
+            }
+            let content_page = &controller.widgets().content_page;
+            let strip_bounds = grid
+                .compute_bounds(content_page)
+                .expect("strip bounds in content_page");
+            #[allow(clippy::cast_precision_loss)]
+            let page_w = content_page.width() as f32;
+            assert!(
+                strip_bounds.x() >= 0.0 && strip_bounds.x() + strip_bounds.width() <= page_w + 0.5,
+                "stat strip overflow at {w}x{h} ({scale_tag}): strip_x={} strip_w={} page_w={page_w}",
+                strip_bounds.x(),
+                strip_bounds.width()
+            );
+
+            let stat_btns = find_all_matching(grid.upcast_ref(), |child| {
+                child.has_css_class("rpmx-stat-cell")
+            });
+            assert_eq!(stat_btns.len(), 4);
+            for btn_w in stat_btns {
+                let btn = btn_w.downcast::<gtk::Button>().expect("stat btn");
+                let vbox = btn.child().expect("stat cell vbox");
+                assert_eq!(
+                    vbox.valign(),
+                    gtk::Align::Center,
+                    "stat cell vbox must be vertically centered"
+                );
+                let vb_bounds = vbox.compute_bounds(&btn).expect("vbox bounds in btn");
+                #[allow(clippy::cast_precision_loss)]
+                let (bw, bh) = (btn.width() as f32, btn.height() as f32);
+                assert!(
+                    vb_bounds.x() >= -0.5
+                        && vb_bounds.y() >= -0.5
+                        && vb_bounds.x() + vb_bounds.width() <= bw + 0.5
+                        && vb_bounds.y() + vb_bounds.height() <= bh + 0.5,
+                    "stat cell vbox overflow at {w}x{h} ({scale_tag}): vbox={vb_bounds:?} btn=({bw}, {bh})"
+                );
+                for lbl_w in find_all_matching(&vbox, glib::object::ObjectExt::is::<gtk::Label>) {
+                    let lbl = lbl_w.downcast::<gtk::Label>().expect("stat label");
+                    assert!(
+                        !lbl.layout().is_ellipsized(),
+                        "stat label '{}' ellipsized at {w}x{h} ({scale_tag})",
+                        lbl.text()
+                    );
+                    let (min_w, _, _, _) = lbl.measure(gtk::Orientation::Horizontal, -1);
+                    let (min_h, _, _, _) = lbl.measure(gtk::Orientation::Vertical, lbl.width());
+                    assert!(
+                        lbl.width() >= min_w && lbl.height() >= min_h,
+                        "stat label '{}' clipped at {w}x{h} ({scale_tag}): alloc=({}x{}) min=({min_w}x{min_h})",
+                        lbl.text(),
+                        lbl.width(),
+                        lbl.height()
+                    );
+                }
+            }
+        }
+    }
+    gtk_settings.set_gtk_xft_dpi(orig_dpi);
+    flush_events(10);
+    // Explicitly assert ViewportCollapsed(false) does not clobber StatStripCompact(true)
+    controller.emit(AppMsg::StatStripCompact(true));
+    controller.emit(AppMsg::ViewportCollapsed(true));
+    controller.emit(AppMsg::ViewportCollapsed(false));
+    flush_events(6);
+    assert!(
+        controller.model().state().is_stat_strip_compact(),
+        "ViewportCollapsed(false) must not clobber StatStripCompact(true)"
+    );
+    let post_grid =
+        find_first_grid(controller.widgets().content_box.upcast_ref()).expect("stat grid");
+    assert!(
+        post_grid.child_at(1, 1).is_some(),
+        "stat strip must stay 2x2 after ViewportCollapsed(false) when StatStripCompact(true)"
+    );
+    win.set_default_size(1024, 720);
+    flush_events(12);
+
+    // 3. Sources AdwEntryRow must NOT set delegate placeholder_text (collides with floating title)
+    controller.emit(AppMsg::SelectTab(ViewTab::Sources));
+    flush_events(8);
+    for entry_name in ["sources-name-entry", "sources-uri-entry"] {
+        let row = find_widget_by_name(controller.widgets().content_box.upcast_ref(), entry_name)
+            .and_then(|w| w.downcast::<adw::EntryRow>().ok())
+            .expect("sources EntryRow");
+        let text = find_entry_inner_text(&row).expect("inner GtkText");
+        assert!(
+            text.placeholder_text().is_none(),
+            "{entry_name} must not set delegate placeholder_text (collides with AdwEntryRow title)"
+        );
+    }
+
+    // 4. Review Transaction keeps summary visible at top on open (never scrolled under header bar)
+    let cfg_snap = controller.model().state().config().clone();
+    let draft = ConfirmationDraft::from_plan(
+        TaskId(999),
+        ConfirmPlan {
+            action: "install".to_owned(),
+            source: "tarball".to_owned(),
+            requires_elevation: false,
+            reboot_required: false,
+            summary: "Install demo & tool".to_owned(),
+            changes: vec![PlannedChange {
+                action: "install".to_owned(),
+                name: "demo.tar.zst".to_owned(),
+                version: Some("1.0".to_owned()),
+                source: "tarball".to_owned(),
+            }],
+        },
+        None,
+        &cfg_snap,
+    );
+    dialogs::present_confirmation_dialog(&win, &draft, &scheduler, |_| {});
+    flush_events(12);
+    let confirm_dlg = win.visible_dialog().expect("Confirmation dialog");
+    let summary_row = find_action_row_by_title(confirm_dlg.upcast_ref(), "Install demo & tool")
+        .expect("Confirmation summary row");
+    let sum_bounds = summary_row
+        .compute_bounds(&confirm_dlg)
+        .expect("summary bounds in dialog");
+    assert!(
+        sum_bounds.y() >= 40.0,
+        "Review Transaction summary row clipped/scrolled under header bar: y={}",
+        sum_bounds.y()
+    );
+    confirm_dlg.close();
+    flush_events(6);
+
+    // 5. Preferences page 3 tab title is "Updates", ignored validation error focuses EntryRow
+    let prefs = dialogs::present_preferences_dialog_with_path(
+        &win,
+        &cfg_snap,
+        None,
+        Some(base_dir.join("m3-a11y-prefs.toml")),
+        |_| {},
+    );
+    flush_events(10);
+    prefs.set_visible_page_name("updates");
+    flush_events(6);
+    assert!(
+        find_all_matching(prefs.upcast_ref(), |w| {
+            w.clone()
+                .downcast::<gtk::Label>()
+                .is_ok_and(|l| l.text() == "Updates" && !l.layout().is_ellipsized())
+        })
+        .into_iter()
+        .next()
+        .is_some(),
+        "Preferences page 3 tab title must be unellipsized 'Updates'"
+    );
+    let ign_entry = find_entry_row_by_title(prefs.upcast_ref(), "Add Package Name to Ignore")
+        .expect("Ignored entry row");
+    let ign_add = find_button_by_label(ign_entry.upcast_ref(), "Add").expect("Ignored Add btn");
+    ign_add.emit_clicked();
+    flush_events(4);
+    let ign_text = find_entry_inner_text(&ign_entry).expect("ign_entry inner GtkText");
+    assert!(
+        ign_text.is_focus(),
+        "empty Ignored Add submit must move focus onto the errored EntryRow"
+    );
+    prefs.close();
+    flush_events(6);
+
+    // 6. Feedback export_status hidden when empty
+    dialogs::present_feedback_dialog(&win, &cfg_snap);
+    flush_events(8);
+    let fb_dlg = win.visible_dialog().expect("Feedback dialog");
+    let empty_visible_labels = find_all_matching(fb_dlg.upcast_ref(), |w| {
+        w.is_visible()
+            && w.clone()
+                .downcast::<gtk::Label>()
+                .is_ok_and(|l| l.text().is_empty() && l.has_css_class("dim-label"))
+    });
+    assert!(
+        empty_visible_labels.is_empty(),
+        "Feedback empty export_status label must be hidden until populated"
+    );
+    fb_dlg.close();
+    flush_events(6);
+
+    // 7. Shortcuts rows set title_lines(2)
+    dialogs::present_shortcuts_dialog(&win);
+    flush_events(8);
+    let sc_dlg = win.visible_dialog().expect("Shortcuts dialog");
+    let sc_row =
+        find_action_row_by_title(sc_dlg.upcast_ref(), "Search Packages or Filter Active List")
+            .expect("Shortcuts row");
+    assert_eq!(
+        sc_row.title_lines(),
+        2,
+        "Shortcuts dialog rows must allow 2 title lines"
+    );
+    sc_dlg.close();
+    flush_events(6);
+
+    // 8. M3 A11y regression assertions: LabelledBy must not shadow contextual Property::Label
+    controller.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    flush_events(8);
+    let mirror_row = find_action_row_by_title(
+        controller.widgets().content_box.upcast_ref(),
+        "Mirror Policy & Resolution Order",
+    )
+    .expect("Dashboard Mirror Policy row");
+    let mirror_btn = find_button_by_label(mirror_row.upcast_ref(), "Manage Sources")
+        .expect("Dashboard Manage Sources button");
+    assert!(
+        !gtk::test_accessible_has_relation(&mirror_btn, gtk::AccessibleRelation::LabelledBy),
+        "mirror_row action button must clear LabelledBy"
+    );
+    assert!(
+        gtk::test_accessible_has_property(&mirror_btn, gtk::AccessibleProperty::Label),
+        "mirror_row action button must set AccessibleProperty::Label"
+    );
+    assert!(
+        gtk::test_accessible_has_relation(&mirror_btn, gtk::AccessibleRelation::DescribedBy),
+        "mirror_row action button must set DescribedBy"
+    );
+    assert!(
+        gtk::test_accessible_has_property(
+            &controller.widgets().pill_progress,
+            gtk::AccessibleProperty::Label
+        ),
+        "pill_progress must expose AccessibleProperty::Label"
+    );
+
+    controller.emit(AppMsg::SelectTab(ViewTab::Browse));
+    flush_events(8);
+    let install_btn =
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Install")
+            .expect("Browse Install button");
+    assert!(
+        !gtk::test_accessible_has_relation(&install_btn, gtk::AccessibleRelation::LabelledBy),
+        "Browse Install button must clear LabelledBy so contextual Label surfaces in AT-SPI"
+    );
+    assert!(
+        gtk::test_accessible_has_property(&install_btn, gtk::AccessibleProperty::Label),
+        "Browse Install button must set AccessibleProperty::Label"
+    );
+    assert!(
+        gtk::test_accessible_has_relation(&install_btn, gtk::AccessibleRelation::DescribedBy),
+        "Browse Install button must set DescribedBy"
+    );
+
+    controller.emit(AppMsg::SelectTab(ViewTab::Installed));
+    flush_events(8);
+    let remove_btn = find_button_by_label(controller.widgets().content_box.upcast_ref(), "Remove")
+        .expect("Installed Remove button");
+    assert!(
+        !gtk::test_accessible_has_relation(&remove_btn, gtk::AccessibleRelation::LabelledBy),
+        "Installed Remove button must clear LabelledBy"
+    );
+    assert!(
+        gtk::test_accessible_has_property(&remove_btn, gtk::AccessibleProperty::Label),
+        "Installed Remove button must set AccessibleProperty::Label"
+    );
+    assert!(
+        gtk::test_accessible_has_relation(&remove_btn, gtk::AccessibleRelation::DescribedBy),
+        "Installed Remove button must set DescribedBy"
+    );
+    let page_prev = find_widget_by_name(controller.widgets().content_box.upcast_ref(), "page-prev")
+        .and_then(|w| w.downcast::<gtk::Button>().ok())
+        .expect("Installed page-prev button");
+    assert!(
+        !gtk::test_accessible_has_relation(&page_prev, gtk::AccessibleRelation::LabelledBy),
+        "page-prev must clear LabelledBy"
+    );
+    assert!(
+        gtk::test_accessible_has_property(&page_prev, gtk::AccessibleProperty::Label),
+        "page-prev must set AccessibleProperty::Label"
+    );
+    assert!(
+        gtk::test_accessible_has_relation(&page_prev, gtk::AccessibleRelation::DescribedBy),
+        "page-prev must set DescribedBy"
+    );
+
+    controller.emit(AppMsg::SelectTab(ViewTab::Updates));
+    flush_events(8);
+    let ignore_btn = find_button_by_label(controller.widgets().content_box.upcast_ref(), "Ignore")
+        .expect("Updates Ignore button");
+    let update_btn = find_button_by_label(controller.widgets().content_box.upcast_ref(), "Update")
+        .expect("Updates Update button");
+    for (name, btn) in [
+        ("Updates Ignore", &ignore_btn),
+        ("Updates Update", &update_btn),
+    ] {
+        assert!(
+            !gtk::test_accessible_has_relation(btn, gtk::AccessibleRelation::LabelledBy),
+            "{name} button must clear LabelledBy"
+        );
+        assert!(
+            gtk::test_accessible_has_property(btn, gtk::AccessibleProperty::Label),
+            "{name} button must set AccessibleProperty::Label"
+        );
+        assert!(
+            gtk::test_accessible_has_relation(btn, gtk::AccessibleRelation::DescribedBy),
+            "{name} button must set DescribedBy"
+        );
+    }
+
+    controller.emit(AppMsg::SelectTab(ViewTab::Sources));
+    flush_events(8);
+    let src_rm_btn = find_button_by_label(controller.widgets().content_box.upcast_ref(), "Remove")
+        .expect("Sources Remove button");
+    assert!(
+        !gtk::test_accessible_has_relation(&src_rm_btn, gtk::AccessibleRelation::LabelledBy),
+        "Sources Remove button must clear LabelledBy"
+    );
+    assert!(
+        gtk::test_accessible_has_property(&src_rm_btn, gtk::AccessibleProperty::Label),
+        "Sources Remove button must set AccessibleProperty::Label"
+    );
+    assert!(
+        gtk::test_accessible_has_relation(&src_rm_btn, gtk::AccessibleRelation::DescribedBy),
+        "Sources Remove button must set DescribedBy"
+    );
+
+    let tc_gate = Arc::new(DelayedGate {
+        pair: std::sync::Mutex::new((false, false)),
+        cv: std::sync::Condvar::new(),
+    });
+    let tc_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(DelayedSearchExecutor(Arc::clone(&tc_gate))),
+        SchedulerConfig::default(),
+    ));
+    let _ = tc_sched.submit(TaskRequest::direct(
+        "Install demo-task".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec!["search".to_owned(), "demo".to_owned()],
+            env: Vec::new(),
+        },
+        Vec::new(),
+        false,
+    ));
+    flush_events(6);
+    dialogs::present_task_centre_dialog(&win, &tc_sched);
+    flush_events(8);
+    let tc_dlg = win.visible_dialog().expect("Task Centre dialog");
+    let cancel_btn =
+        find_button_by_label(tc_dlg.upcast_ref(), "Cancel").expect("Task Centre Cancel button");
+    assert!(
+        !gtk::test_accessible_has_relation(&cancel_btn, gtk::AccessibleRelation::LabelledBy),
+        "Task Centre Cancel button must clear LabelledBy"
+    );
+    assert!(
+        gtk::test_accessible_has_property(&cancel_btn, gtk::AccessibleProperty::Label),
+        "Task Centre Cancel button must set AccessibleProperty::Label"
+    );
+    assert!(
+        gtk::test_accessible_has_relation(&cancel_btn, gtk::AccessibleRelation::DescribedBy),
+        "Task Centre Cancel button must set DescribedBy"
+    );
+    tc_dlg.close();
+    {
+        let mut st = tc_gate.pair.lock().expect("tc_gate lock");
+        st.0 = true;
+        tc_gate.cv.notify_all();
+    }
+    flush_events(6);
+
+    win.close();
+    controller.detach_runtime();
+}
+
+fn acquire_display_test_lock() -> Option<fs::File> {
+    let lock_dir = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(env::temp_dir);
+    let _ = fs::create_dir_all(&lock_dir);
+    let lock_path = lock_dir.join("rpmx-gtk-widgets.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 fn main() {
+    let _display_lock = acquire_display_test_lock();
     if adw::init().is_err() {
         assert!(
             env::var_os("RPMX_REQUIRE_DISPLAY").is_none(),

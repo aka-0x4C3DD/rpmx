@@ -2150,6 +2150,32 @@ fn layout_mode_switches_at_720px_boundary_for_compact_stat_grid() {
 }
 
 #[test]
+fn stat_strip_wraps_at_narrow_desktop_width_while_keeping_desktop_sidebar() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    assert!(!model.is_stat_strip_compact());
+    model.set_width(740);
+    assert_eq!(model.layout(), LayoutMode::Desktop);
+    assert!(model.is_stat_strip_compact());
+    model.set_width(1280);
+    assert!(!model.is_stat_strip_compact());
+
+    // Widening from collapsed compact (360x700) to narrow desktop (740x700)
+    // must keep stat_strip_compact independent of ViewportCollapsed(false).
+    model.set_stat_strip_compact(true);
+    model.set_layout_collapsed(true);
+    assert_eq!(model.layout(), LayoutMode::Compact);
+    assert!(model.is_stat_strip_compact());
+    model.set_layout_collapsed(false);
+    assert_eq!(model.layout(), LayoutMode::Desktop);
+    assert!(model.is_stat_strip_compact());
+}
+
+#[test]
 fn preferences_descriptors_split_appearance_into_fourth_page() {
     let pages: std::collections::HashSet<_> = filter_preferences_entries("")
         .iter()
