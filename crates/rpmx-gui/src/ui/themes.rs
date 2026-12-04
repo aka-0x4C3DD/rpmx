@@ -193,7 +193,7 @@ pub fn render_token_css(cfg: &RpmxConfig, distro: Option<&DistroInfo>, dark: boo
     let vivid = matches!(cfg.ui.surface, UiSurfaceStyle::Vivid);
 
     let mut css = String::with_capacity(1600);
-    append_accent_and_surface_tokens(&mut css, accent_rgb, use_system_accent, vivid);
+    append_accent_and_surface_tokens(&mut css, accent_rgb, use_system_accent, vivid, dark);
     append_semantic_tokens(&mut css, dark);
     css
 }
@@ -203,12 +203,19 @@ fn append_accent_and_surface_tokens(
     accent_rgb: (u8, u8, u8),
     use_system_accent: bool,
     vivid: bool,
+    dark: bool,
 ) {
     use std::fmt::Write;
 
     let (ar, ag, ab) = accent_rgb;
     let accent_hex = format!("#{ar:02x}{ag:02x}{ab:02x}");
     let accent_fg = contrast_fg_for_bg(accent_rgb);
+    let accent_lum = wcag_relative_luminance(accent_rgb);
+    let accent_mix = if (!dark && accent_lum > 0.25) || (dark && accent_lum < 0.25) {
+        "0.48"
+    } else {
+        "0.24"
+    };
 
     if use_system_accent {
         let _ = writeln!(css, "@define-color rpmx_accent @accent_color;");
@@ -219,7 +226,7 @@ fn append_accent_and_surface_tokens(
         let _ = writeln!(css, "@define-color accent_fg_color {accent_fg};");
         let _ = writeln!(
             css,
-            "@define-color accent_color mix({accent_hex}, @window_fg_color, 0.24);"
+            "@define-color accent_color mix({accent_hex}, @window_fg_color, {accent_mix});"
         );
         let _ = writeln!(css, ":root {{");
         let _ = writeln!(css, "  --accent-bg-color: {accent_hex};");
@@ -332,10 +339,14 @@ fn wcag_contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
 }
 
 fn contrast_fg_for_bg(bg: (u8, u8, u8)) -> &'static str {
-    if wcag_contrast_ratio(bg, (27, 27, 33)) >= wcag_contrast_ratio(bg, (255, 255, 255)) {
-        "#1b1b21"
-    } else {
+    let c_dark = wcag_contrast_ratio(bg, (27, 27, 33));
+    let c_light = wcag_contrast_ratio(bg, (255, 255, 255));
+    if c_dark >= c_light {
+        if c_dark >= 4.5 { "#1b1b21" } else { "#000000" }
+    } else if c_light >= 4.5 {
         "#ffffff"
+    } else {
+        "#000000"
     }
 }
 
@@ -350,10 +361,26 @@ switch > image {
   transition: all 140ms ease;
 }
 
-.rpmx-compact row {
+.rpmx-sidebar-list row {
+  min-height: 42px;
+  border: 1px solid transparent;
+}
+
+.rpmx-compact list.boxed-list:not(.navigation-sidebar) > row,
+.rpmx-compact list.boxed-list:not(.navigation-sidebar) row.header,
+.rpmx-compact list.boxed-list:not(.navigation-sidebar) box.header {
   min-height: 40px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+.rpmx-compact list.boxed-list:not(.navigation-sidebar) box.header > box.title {
   padding-top: 2px;
   padding-bottom: 2px;
+  margin-top: 0;
+  margin-bottom: 0;
+}
+.rpmx-compact .rpmx-icon-frame {
+  padding: 2px;
 }
 
 .rpmx-vivid .rpmx-sidebar-bar,
@@ -397,8 +424,15 @@ switch > image {
   color: @rpmx_accent;
 }
 .rpmx-custom-accent .rpmx-sidebar-list row:selected {
-  background-color: @rpmx_accent_bg;
-  color: @rpmx_accent_fg;
+  background-color: alpha(@rpmx_accent_bg, 0.16);
+  border: 1px solid alpha(@rpmx_accent_bg, 0.28);
+  color: @window_fg_color;
+}
+.rpmx-custom-accent .rpmx-sidebar-list row:selected:hover {
+  background-color: alpha(@rpmx_accent_bg, 0.22);
+}
+.rpmx-custom-accent .rpmx-sidebar-list row:selected:focus-visible {
+  outline-color: @rpmx_accent;
 }
 .rpmx-custom-accent switch:checked {
   background-color: @rpmx_accent_bg;
@@ -432,11 +466,15 @@ switch > image {
   border: 1px solid alpha(@window_fg_color, 0.14);
   color: alpha(@window_fg_color, 0.82);
 }
-.rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-accent,
+.rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-accent {
+  background-color: alpha(@rpmx_accent_bg, 0.22);
+  border-color: alpha(@rpmx_accent_bg, 0.42);
+  color: @window_fg_color;
+}
 .rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-muted {
-  background-color: alpha(@accent_fg_color, 0.22);
-  border-color: alpha(@accent_fg_color, 0.42);
-  color: @accent_fg_color;
+  background-color: alpha(@window_fg_color, 0.14);
+  border-color: alpha(@window_fg_color, 0.24);
+  color: @window_fg_color;
 }
 
 .rpmx-hero-card {
@@ -496,7 +534,7 @@ button.rpmx-stat-cell:hover {
 }
 
 .rpmx-pill {
-  border-radius: 12px;
+  border-radius: 8px;
   background-color: @rpmx_card_tint;
   border: 1px solid @borders;
   padding: 8px 12px;
@@ -597,7 +635,7 @@ button.rpmx-stat-cell:hover {
 }
 
 button.rpmx-category-card {
-  border-radius: 12px;
+  border-radius: 8px;
   padding: 10px 14px;
   border: 1px solid @borders;
   background-color: @rpmx_card_tint;
@@ -635,6 +673,14 @@ button.rpmx-category-card:hover {
 .rpmx-vivid row.expander:hover,
 .rpmx-vivid row.action:hover {
   background-color: alpha(@rpmx_accent_bg, 0.04);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rpmx-btn,
+  button.rpmx-stat-cell,
+  button.rpmx-category-card {
+    transition: none;
+  }
 }
 ";
 
@@ -870,6 +916,58 @@ mod tests {
                 cr >= 4.5,
                 "System selected badge contrast {cr:.2} < 4.5 for accent={accent:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sidebar_tonal_selection_compact_scoping_geometry_and_cross_scheme_accent() {
+        assert!(KIT_CSS.contains(".rpmx-sidebar-list row {\n  min-height: 42px;"));
+        assert!(!KIT_CSS.contains("row:selected {\n  background-color: @rpmx_accent_bg;"));
+        assert!(KIT_CSS.contains("background-color: alpha(@rpmx_accent_bg, 0.16);"));
+        assert!(
+            KIT_CSS.contains(".rpmx-custom-accent .rpmx-sidebar-list row:selected:focus-visible")
+        );
+
+        assert!(!KIT_CSS.contains(".rpmx-compact row"));
+        assert!(KIT_CSS.contains(".rpmx-compact list.boxed-list:not(.navigation-sidebar) > row"));
+        assert!(
+            KIT_CSS.contains(".rpmx-compact list.boxed-list:not(.navigation-sidebar) row.header")
+        );
+        assert!(KIT_CSS.contains(
+            ".rpmx-compact list.boxed-list:not(.navigation-sidebar) box.header > box.title"
+        ));
+        assert!(KIT_CSS.contains(".rpmx-compact .rpmx-icon-frame"));
+
+        assert!(KIT_CSS.contains(".rpmx-pill {\n  border-radius: 8px;"));
+        assert!(KIT_CSS.contains("button.rpmx-category-card {\n  border-radius: 8px;"));
+        assert!(KIT_CSS.contains("@media (prefers-reduced-motion: reduce)"));
+        assert!(KIT_CSS.contains("transition: none;"));
+
+        let mut cfg = RpmxConfig::default();
+        cfg.ui.accent_color = Some("#57e389".to_owned());
+        let cross_light = render_token_css(&cfg, None, false);
+        let match_dark = render_token_css(&cfg, None, true);
+        assert!(
+            cross_light
+                .contains("@define-color accent_color mix(#57e389, @window_fg_color, 0.48);")
+        );
+        assert!(
+            match_dark.contains("@define-color accent_color mix(#57e389, @window_fg_color, 0.24);")
+        );
+
+        cfg.ui.accent_color = Some("#1a5fb4".to_owned());
+        let cross_dark = render_token_css(&cfg, None, true);
+        assert!(
+            cross_dark.contains("@define-color accent_color mix(#1a5fb4, @window_fg_color, 0.48);")
+        );
+
+        for hex in [
+            "#2ec27e", "#57e389", "#00b4d8", "#f5c211", "#2b7bd6", "#3584e4", "#1a5fb4",
+        ] {
+            let bg = super::parse_hex_rgb(hex).expect("sample hex");
+            let fg = super::parse_hex_rgb(contrast_fg_for_bg(bg)).expect("fg hex");
+            let cr = test_contrast_ratio(fg, bg);
+            assert!(cr >= 4.5, "{hex} failed WCAG AA: {cr:.2}");
         }
     }
 }

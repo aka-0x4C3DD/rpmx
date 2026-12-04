@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -20,12 +20,12 @@ use rpmx_core::distro::DistroInfo;
 use rpmx_core::events::unix_now_secs;
 use rpmx_core::scheduler::{ExecutionScheduler, PlanDelta, ScopeChoice, TaskState};
 
-use super::pages::{build_priority_row_shell, link_entry_error_relation};
+use super::pages::{build_priority_row_shell, link_entry_error_relation, source_pill};
 use super::themes::preview_accent_rgb;
 use crate::model::{
     ConfirmationDraft, FeedbackDraft, PreferencesPageId, clear_local_caches, format_bytes_human,
-    format_task_state_label, ignore_update_package, measure_local_cache_bytes,
-    move_source_priority, read_updates_cache_timestamp, reset_preferences_page,
+    format_task_state_label, ignore_update_package, local_cache_root, measure_local_cache_bytes,
+    move_source_priority, read_updates_cache_timestamp, reset_preferences_page, source_badge_label,
     toggle_enabled_source, unignore_update_package,
 };
 use crate::systemd::{TimerOperation, TimerStatus, apply_timer_operation, query_timer_status};
@@ -231,12 +231,43 @@ pub fn present_confirmation_dialog<F>(
     dialog.present(Some(parent));
 }
 
+fn format_change_action_verb(action: &str) -> String {
+    let trimmed = action.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "rollback" => "Roll Back".to_owned(),
+        "sources-add" | "source-add" => "Add Source".to_owned(),
+        "sources-remove" | "source-remove" => "Remove Source".to_owned(),
+        "sources-enable" | "source-enable" => "Enable Source".to_owned(),
+        "sources-disable" | "source-disable" => "Disable Source".to_owned(),
+        _ => trimmed
+            .split(['-', '_', ' '])
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+fn confirmation_scope_labels(source: &str) -> [&'static str; 2] {
+    if source.eq_ignore_ascii_case("flatpak") {
+        ["User", "System (Administrator)"]
+    } else {
+        ["User (~/.local)", "System (/usr/local)"]
+    }
+}
+
 fn append_confirmation_summary(body: &gtk::Box, draft: &ConfirmationDraft) {
     let header = adw::ActionRow::builder()
         .title(&draft.plan.summary)
         .subtitle(format!(
             "Source: {} • Elevation: {}",
-            draft.plan.source,
+            source_badge_label(&draft.plan.source),
             if draft.plan.requires_elevation {
                 "Administrator (Polkit)"
             } else {
@@ -255,12 +286,19 @@ fn append_confirmation_summary(body: &gtk::Box, draft: &ConfirmationDraft) {
             .title("Planned Changes")
             .build();
         for ch in draft.plan.changes.iter().take(15) {
-            let row = adw::ActionRow::builder()
-                .title(format!("{} {}", ch.action, ch.name))
-                .subtitle(ch.version.as_deref().unwrap_or(&ch.source))
-                .use_markup(false)
-                .build();
+            let mut builder = adw::ActionRow::builder()
+                .title(format!(
+                    "{} {}",
+                    format_change_action_verb(&ch.action),
+                    ch.name
+                ))
+                .use_markup(false);
+            if let Some(ref ver) = ch.version {
+                builder = builder.subtitle(ver);
+            }
+            let row = builder.build();
             row.set_focusable(false);
+            row.add_suffix(&source_pill(&ch.source));
             ch_group.add(&row);
         }
         if draft.plan.changes.len() > 15 {
@@ -287,7 +325,11 @@ fn append_delta_group(body: &gtk::Box, delta: &PlanDelta) {
         .build();
     for ch in &delta.added {
         let row = adw::ActionRow::builder()
-            .title(format!("+ {} {}", ch.action, ch.name))
+            .title(format!(
+                "+ {} {}",
+                format_change_action_verb(&ch.action),
+                ch.name
+            ))
             .subtitle(ch.version.as_deref().unwrap_or("latest"))
             .use_markup(false)
             .build();
@@ -296,7 +338,11 @@ fn append_delta_group(body: &gtk::Box, delta: &PlanDelta) {
     }
     for ch in &delta.removed {
         let row = adw::ActionRow::builder()
-            .title(format!("- {} {}", ch.action, ch.name))
+            .title(format!(
+                "- {} {}",
+                format_change_action_verb(&ch.action),
+                ch.name
+            ))
             .use_markup(false)
             .build();
         row.set_focusable(false);
@@ -325,9 +371,10 @@ fn append_confirmation_options(
 ) -> (gtk::Label, adw::PreferencesRow, Option<adw::EntryRow>) {
     let opts_group = adw::PreferencesGroup::new();
     if draft.allow_scope_choice {
-        let model = gtk::StringList::new(&["User (~/.local)", "System (/usr/local)"]);
+        let scope_labels = confirmation_scope_labels(&draft.plan.source);
+        let model = gtk::StringList::new(&scope_labels);
         let combo = adw::ComboRow::builder()
-            .title("Installation Scope")
+            .title("Transaction Scope")
             .subtitle("Configured to ask per transaction")
             .model(&model)
             .build();
@@ -488,6 +535,9 @@ where
     }
     actions.append(&cancel_btn);
     actions.append(&confirm_btn);
+    if !is_destructive {
+        dialog.set_default_widget(Some(&confirm_btn));
+    }
     actions
 }
 
@@ -596,11 +646,13 @@ impl PrefState {
     }
 }
 
+type PriorityRowList = Rc<RefCell<Vec<(adw::ActionRow, gtk::Button, gtk::Button)>>>;
+
 #[derive(Clone)]
 struct PrefControls {
     provider_switches: Vec<(String, adw::SwitchRow)>,
     priority_group: adw::PreferencesGroup,
-    priority_rows: Rc<RefCell<Vec<adw::ActionRow>>>,
+    priority_rows: PriorityRowList,
     fp_scope: adw::ComboRow,
     tb_scope: adw::ComboRow,
     startup_tab: adw::ComboRow,
@@ -917,7 +969,7 @@ struct SourcesPageParts {
     page: adw::PreferencesPage,
     provider_switches: Vec<(String, adw::SwitchRow)>,
     priority_group: adw::PreferencesGroup,
-    priority_rows: Rc<RefCell<Vec<adw::ActionRow>>>,
+    priority_rows: PriorityRowList,
     reset_btn: gtk::Button,
 }
 
@@ -926,6 +978,7 @@ fn build_sources_page(
     banner: &(adw::Banner, adw::PreferencesGroup),
 ) -> SourcesPageParts {
     let page = adw::PreferencesPage::builder()
+        .name("sources")
         .title("Sources")
         .icon_name("network-server-symbolic")
         .build();
@@ -949,7 +1002,7 @@ fn build_sources_page(
 
     let priority_group = adw::PreferencesGroup::builder()
         .title("Source Priority Order")
-        .description("Search and default install precedence when --from is omitted.")
+        .description("Search and default install precedence when no specific source is chosen.")
         .build();
     page.add(&priority_group);
 
@@ -975,14 +1028,72 @@ fn build_sources_page(
     }
 }
 
+fn priority_focus_target(idx: usize, delta: isize, len: usize, committed: bool) -> (usize, bool) {
+    let target_idx = if committed {
+        idx.checked_add_signed(delta)
+            .filter(|&i| i < len)
+            .unwrap_or(idx)
+    } else {
+        idx
+    };
+    let prefer_up = if delta < 0 {
+        target_idx > 0
+    } else {
+        target_idx + 1 >= len
+    };
+    (target_idx, prefer_up)
+}
+
+fn move_and_focus_priority(
+    idx: usize,
+    delta: isize,
+    state: &Rc<RefCell<PrefState>>,
+    controls: &PrefControls,
+) {
+    let committed = state
+        .borrow_mut()
+        .commit(|c| move_source_priority(c, idx, delta));
+    let snap = state.borrow().cfg.clone();
+    rebuild_priority_rows(
+        &controls.priority_group,
+        &controls.priority_rows,
+        &snap,
+        state,
+        controls,
+    );
+    let (target_idx, prefer_up) = priority_focus_target(idx, delta, snap.priority.len(), committed);
+    let focus_btn = controls
+        .priority_rows
+        .borrow()
+        .get(target_idx)
+        .map(|(_, u, d)| {
+            if prefer_up {
+                if u.is_sensitive() {
+                    u.clone()
+                } else {
+                    d.clone()
+                }
+            } else if d.is_sensitive() {
+                d.clone()
+            } else {
+                u.clone()
+            }
+        });
+    if let Some(btn) = focus_btn
+        && btn.is_sensitive()
+    {
+        let _ = btn.grab_focus();
+    }
+}
+
 fn rebuild_priority_rows(
     group: &adw::PreferencesGroup,
-    rows_ref: &Rc<RefCell<Vec<adw::ActionRow>>>,
+    rows_ref: &PriorityRowList,
     cfg: &RpmxConfig,
     state: &Rc<RefCell<PrefState>>,
     controls: &PrefControls,
 ) {
-    for old in rows_ref.borrow_mut().drain(..) {
+    for (old, _, _) in rows_ref.borrow_mut().drain(..) {
         group.remove(&old);
     }
     let len = cfg.priority.len();
@@ -991,23 +1102,15 @@ fn rebuild_priority_rows(
         {
             let st = Rc::clone(state);
             let ctrl = controls.clone();
-            up.connect_clicked(move |_| {
-                st.borrow_mut().commit(|c| move_source_priority(c, idx, -1));
-                let snap = st.borrow().cfg.clone();
-                rebuild_priority_rows(&ctrl.priority_group, &ctrl.priority_rows, &snap, &st, &ctrl);
-            });
+            up.connect_clicked(move |_| move_and_focus_priority(idx, -1, &st, &ctrl));
         }
         {
             let st = Rc::clone(state);
             let ctrl = controls.clone();
-            dn.connect_clicked(move |_| {
-                st.borrow_mut().commit(|c| move_source_priority(c, idx, 1));
-                let snap = st.borrow().cfg.clone();
-                rebuild_priority_rows(&ctrl.priority_group, &ctrl.priority_rows, &snap, &st, &ctrl);
-            });
+            dn.connect_clicked(move |_| move_and_focus_priority(idx, 1, &st, &ctrl));
         }
         group.add(&row);
-        rows_ref.borrow_mut().push(row);
+        rows_ref.borrow_mut().push((row, up, dn));
     }
 }
 
@@ -1083,7 +1186,7 @@ fn build_updates_page(
 ) -> UpdatesPageParts {
     let page = adw::PreferencesPage::builder()
         .name("updates")
-        .title("Updates")
+        .title("Behavior & Updates")
         .icon_name("software-update-available-symbolic")
         .build();
     page.add(&banner.1);
@@ -1274,15 +1377,17 @@ fn build_scopes_appimage_group(
     let scope_group = adw::PreferencesGroup::builder()
         .title("Scopes and AppImage Integration")
         .build();
-    let scope_model = gtk::StringList::new(&["User (~/.local)", "System", "Ask Every Time"]);
+    let fp_scope_model = gtk::StringList::new(&["User", "System", "Ask Every Time"]);
+    let tb_scope_model =
+        gtk::StringList::new(&["User (~/.local)", "System (/usr/local)", "Ask Every Time"]);
     let fp_scope = adw::ComboRow::builder()
         .title("Flatpak Scope")
-        .model(&scope_model)
+        .model(&fp_scope_model)
         .selected(scope_to_index(cfg.flatpak_scope_setting))
         .build();
     let tb_scope = adw::ComboRow::builder()
         .title("Tarball Scope")
-        .model(&scope_model)
+        .model(&tb_scope_model)
         .selected(scope_to_index(cfg.tarball_scope_setting))
         .build();
     let ai_dir_row = adw::ActionRow::builder()
@@ -1347,13 +1452,14 @@ fn build_schedule_group(
         .build();
     let check_on_startup = adw::SwitchRow::builder()
         .title("Check Updates on Launch")
-        .subtitle("Refresh updates automatically when GUI opens past metadata TTL")
+        .subtitle("Refresh updates automatically on startup when cached results expire")
         .active(cfg.updates.check_on_startup)
         .build();
     let interval = adw::SpinRow::with_range(0.0, 10080.0, 30.0);
     interval.set_title("Check Interval (minutes)");
-    interval
-        .set_subtitle("0 disables background checks; systemd timers require at least 15 minutes");
+    interval.set_subtitle(
+        "0 disables background checks; background timers require at least 15 minutes",
+    );
     interval.set_value(f64::from(cfg.updates.check_interval));
     let notif = adw::SwitchRow::builder()
         .title("Desktop Update Notifications")
@@ -1429,7 +1535,7 @@ fn rebuild_ignored_rows(
     }
     if cfg.updates.ignored.is_empty() {
         let empty = adw::ActionRow::builder()
-            .title("No ignored packages")
+            .title("No Ignored Packages")
             .subtitle("Use Ignore on any update or add a package name above.")
             .use_markup(false)
             .build();
@@ -1538,8 +1644,9 @@ pub fn apply_timer_ui_status(
 #[must_use]
 pub fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
     let systemd_row = adw::ActionRow::builder()
-        .title("Background Update Check Timer (systemd --user)")
+        .title("Background Update Check Timer")
         .subtitle("Checking timer availability…")
+        .subtitle_lines(2)
         .use_markup(false)
         .build();
     systemd_row.set_focusable(false);
@@ -1638,6 +1745,7 @@ fn build_advanced_page(
     banner: &(adw::Banner, adw::PreferencesGroup),
 ) -> AdvPageParts {
     let page = adw::PreferencesPage::builder()
+        .name("advanced")
         .title("Advanced")
         .icon_name("preferences-system-symbolic")
         .build();
@@ -1653,7 +1761,7 @@ fn build_advanced_page(
     let parallel = adw::SpinRow::with_range(1.0, 20.0, 1.0);
     parallel.set_title("Parallel Downloads");
     parallel.set_value(f64::from(cfg.downloads.parallel));
-    let accel_model = gtk::StringList::new(&["Auto", "curl", "aria2c"]);
+    let accel_model = gtk::StringList::new(&["Automatic", "curl", "aria2c"]);
     let accel = adw::ComboRow::builder()
         .title("Download Accelerator")
         .model(&accel_model)
@@ -1668,7 +1776,7 @@ fn build_advanced_page(
         .active(cfg.downloads.icons)
         .build();
     let ttl = adw::SpinRow::with_range(0.0, 10080.0, 15.0);
-    ttl.set_title("Metadata Cache TTL (minutes)");
+    ttl.set_title("Metadata Cache Lifetime (minutes)");
     ttl.set_value(f64::from(cfg.cache_ttl_minutes));
 
     let timeout_secs = adw::SpinRow::with_range(5.0, 3600.0, 5.0);
@@ -1751,7 +1859,7 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
         .title("Configuration Profile")
         .build();
     let profile_row = adw::ActionRow::builder()
-        .title("Export or Import config.toml")
+        .title("Export or Import Settings")
         .subtitle("Back up settings or migrate between machines cleanly")
         .use_markup(false)
         .build();
@@ -2294,6 +2402,15 @@ fn wire_import_export(
     });
 }
 
+const fn reset_toast_title(page: PreferencesPageId) -> &'static str {
+    match page {
+        PreferencesPageId::Sources => "Sources reset to defaults",
+        PreferencesPageId::Appearance => "Appearance reset to defaults",
+        PreferencesPageId::UpdatesAndBehavior => "Behavior & Updates reset to defaults",
+        PreferencesPageId::Advanced => "Advanced settings reset to defaults",
+    }
+}
+
 fn wire_section_reset(
     btn: &gtk::Button,
     state: &Rc<RefCell<PrefState>>,
@@ -2303,12 +2420,33 @@ fn wire_section_reset(
     let st = Rc::clone(state);
     let ctrl = controls.clone();
     btn.connect_clicked(move |_| {
-        st.borrow_mut().commit(|cfg| {
+        let prev_cfg = st.borrow().cfg.clone();
+        let committed = st.borrow_mut().commit(|cfg| {
             reset_preferences_page(cfg, page);
             true
         });
         let snap = st.borrow().cfg.clone();
         ctrl.sync_from_config(&snap, &st);
+        if committed {
+            let toast = adw::Toast::new(reset_toast_title(page));
+            toast.set_use_markup(false);
+            toast.set_button_label(Some("Undo"));
+            let st_undo = Rc::clone(&st);
+            let ctrl_undo = ctrl.clone();
+            toast.connect_button_clicked(move |_| {
+                let restored = prev_cfg.clone();
+                let ok = st_undo.borrow_mut().commit(|cfg| {
+                    *cfg = restored;
+                    true
+                });
+                if ok {
+                    let undo_snap = st_undo.borrow().cfg.clone();
+                    ctrl_undo.sync_from_config(&undo_snap, &st_undo);
+                }
+            });
+            let dlg = st.borrow().dialog.clone();
+            dlg.add_toast(toast);
+        }
     });
 }
 
@@ -2361,7 +2499,7 @@ pub fn present_feedback_dialog(parent: &adw::ApplicationWindow, config: &RpmxCon
         .model(&tmpl_model)
         .build();
     let attach_sw = adw::SwitchRow::builder()
-        .title("Attach redacted system info and logs")
+        .title("Attach Redacted System Info and Logs")
         .subtitle("Scrubs $USER, $HOME, credentials, and tokens automatically")
         .active(true)
         .build();
@@ -2457,6 +2595,37 @@ fn build_feedback_buttons(
     btns
 }
 
+const BUNDLED_APP_ICON_SVG: &str = include_str!("../../../../assets/icon.svg");
+
+fn stage_bundled_app_icon_at(cache_root: &Path) -> std::io::Result<PathBuf> {
+    let icons_root = cache_root.join("icons");
+    let svg_dir = icons_root.join("hicolor/scalable/apps");
+    let svg_path = svg_dir.join(format!("{APP_ID}.svg"));
+    if !svg_path.is_file() {
+        fs::create_dir_all(&svg_dir)?;
+        fs::write(&svg_path, BUNDLED_APP_ICON_SVG)?;
+    }
+    Ok(icons_root)
+}
+
+fn ensure_bundled_about_icon_at(theme: &gtk::IconTheme, cache_root: &Path) {
+    let icons_root = cache_root.join("icons");
+    let already_registered = theme.search_path().iter().any(|p| p == &icons_root);
+    if theme.has_icon(APP_ID) && !already_registered {
+        return;
+    }
+    if stage_bundled_app_icon_at(cache_root).is_err() {
+        return;
+    }
+    if !already_registered {
+        theme.add_search_path(&icons_root);
+    } else if !theme.has_icon(APP_ID) {
+        let paths = theme.search_path();
+        let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        theme.set_search_path(&refs);
+    }
+}
+
 fn select_about_icon_name(has_icon: impl Fn(&str) -> bool) -> &'static str {
     [
         APP_ID,
@@ -2473,6 +2642,7 @@ fn select_about_icon_name(has_icon: impl Fn(&str) -> bool) -> &'static str {
 pub fn present_about_dialog(parent: &adw::ApplicationWindow) {
     let display = gtk::prelude::WidgetExt::display(parent);
     let theme = gtk::IconTheme::for_display(&display);
+    ensure_bundled_about_icon_at(&theme, &local_cache_root());
     let icon_name = select_about_icon_name(|name| theme.has_icon(name));
     let about = adw::AboutDialog::builder()
         .application_name("YAPA")
@@ -2514,7 +2684,7 @@ pub fn present_shortcuts_dialog(parent: &adw::ApplicationWindow) {
         ("Ctrl+F", "Search Packages or Filter Active List"),
         ("Alt+1 – 6", "Switch Section Tab"),
         ("Ctrl+O", "Install Local File…"),
-        ("F5", "Refresh Active View"),
+        ("F5 / Ctrl+R", "Refresh Active View"),
     ] {
         nav_group.add(&shortcut_row(keys, title));
     }
@@ -2687,9 +2857,18 @@ fn rgba_to_hex(rgba: &gdk::RGBA) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use rpmx_core::APP_ID;
 
-    use super::select_about_icon_name;
+    use crate::model::{PreferencesPageId, clear_local_caches_at};
+
+    use super::{
+        BUNDLED_APP_ICON_SVG, confirmation_scope_labels, format_change_action_verb,
+        priority_focus_target, reset_toast_title, select_about_icon_name,
+        stage_bundled_app_icon_at,
+    };
 
     #[test]
     fn about_icon_probes_standard_fallbacks_in_order() {
@@ -2707,5 +2886,67 @@ mod tests {
             select_about_icon_name(|n| n == "package-x-generic-symbolic"),
             "package-x-generic-symbolic"
         );
+    }
+
+    #[test]
+    fn stage_bundled_app_icon_writes_and_restages_real_yapa_svg() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "rpmx-about-icon-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let icons_root = stage_bundled_app_icon_at(&dir).expect("stage bundled icon");
+        let svg_path = icons_root.join(format!("hicolor/scalable/apps/{APP_ID}.svg"));
+        let contents = fs::read_to_string(&svg_path).expect("read staged svg");
+        assert_eq!(contents, BUNDLED_APP_ICON_SVG);
+        assert!(contents.contains("<svg"));
+
+        // Clearing local caches removes staged icons, and staging again restores it cleanly.
+        clear_local_caches_at(&dir).expect("clear local caches");
+        assert!(!svg_path.exists());
+        stage_bundled_app_icon_at(&dir).expect("restage bundled icon");
+        assert!(svg_path.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirmation_scope_labels_and_verbs_follow_hig() {
+        assert_eq!(
+            confirmation_scope_labels("flatpak"),
+            ["User", "System (Administrator)"]
+        );
+        assert_eq!(
+            confirmation_scope_labels("Flatpak"),
+            ["User", "System (Administrator)"]
+        );
+        assert_eq!(
+            confirmation_scope_labels("tarball"),
+            ["User (~/.local)", "System (/usr/local)"]
+        );
+        assert_eq!(format_change_action_verb("install"), "Install");
+        assert_eq!(format_change_action_verb("remove"), "Remove");
+        assert_eq!(format_change_action_verb("rollback"), "Roll Back");
+        assert_eq!(format_change_action_verb("sources-add"), "Add Source");
+        assert_eq!(
+            reset_toast_title(PreferencesPageId::UpdatesAndBehavior),
+            "Behavior & Updates reset to defaults"
+        );
+    }
+
+    #[test]
+    fn priority_focus_target_tracks_moved_row_and_edge_buttons() {
+        // Moving row 0 down -> lands at row 1 (middle of 3), keeps Down button focused
+        assert_eq!(priority_focus_target(0, 1, 3, true), (1, false));
+        // Moving row 1 down -> lands at row 2 (bottom of 3), switches to Up button
+        assert_eq!(priority_focus_target(1, 1, 3, true), (2, true));
+        // Moving row 1 up -> lands at row 0 (top of 3), switches to Down button
+        assert_eq!(priority_focus_target(1, -1, 3, true), (0, false));
+        // Moving row 2 up -> lands at row 1 (middle of 3), keeps Up button focused
+        assert_eq!(priority_focus_target(2, -1, 3, true), (1, true));
+        // Save failure (!committed) stays on original row
+        assert_eq!(priority_focus_target(0, 1, 3, false), (0, false));
     }
 }

@@ -481,11 +481,25 @@ pub fn resolve_cached_or_policy(
     cached_dirs: &[PathBuf],
     config: &RpmxConfig,
 ) -> IconResolution {
-    match resolve_icon_policy(comp, cached_dirs, config) {
+    resolve_cached_or_effective(comp, cached_dirs, config, false)
+}
+
+/// Resolves an icon offline-first like [`resolve_cached_or_policy`], additionally honoring a
+/// transient session `force_offline` override (`--offline`) to block remote icon downloads.
+#[must_use]
+pub fn resolve_cached_or_effective(
+    candidate: &AppStreamComponent,
+    icon_dirs: &[PathBuf],
+    config: &RpmxConfig,
+    force_offline: bool,
+) -> IconResolution {
+    match resolve_icon_policy(candidate, icon_dirs, config) {
         IconResolution::RemoteDownload(url) => {
             let local = user_icon_cache_dir().join(cached_icon_filename(&url));
             if local.is_file() {
                 IconResolution::CachedFile(local)
+            } else if force_offline {
+                IconResolution::FallbackIcon("package-x-generic".to_owned())
             } else {
                 IconResolution::RemoteDownload(url)
             }
@@ -587,4 +601,64 @@ pub fn fetch_https_icon_with_program(
     }
     fs::rename(&tmp, &dest).ok()?;
     Some(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process;
+
+    use rpmx_core::config::DownloadsConfig;
+
+    use super::*;
+
+    #[test]
+    fn force_offline_blocks_remote_icon_downloads_even_when_config_allows_icons() {
+        let cfg = RpmxConfig {
+            offline: false,
+            downloads: DownloadsConfig {
+                icons: true,
+                ..DownloadsConfig::default()
+            },
+            ..RpmxConfig::default()
+        };
+
+        let url = format!(
+            "https://example.invalid/rpmx-transient-offline-{}.png",
+            process::id()
+        );
+        let comp = AppStreamComponent {
+            id: "io.example.TransientOffline".to_owned(),
+            name: "Transient Offline App".to_owned(),
+            remote_icon: Some(url.clone()),
+            ..AppStreamComponent::default()
+        };
+
+        assert_eq!(
+            resolve_cached_or_policy(&comp, &[], &cfg),
+            IconResolution::RemoteDownload(url.clone())
+        );
+        assert_eq!(
+            resolve_cached_or_effective(&comp, &[], &cfg, false),
+            IconResolution::RemoteDownload(url)
+        );
+        assert_eq!(
+            resolve_cached_or_effective(&comp, &[], &cfg, true),
+            IconResolution::FallbackIcon("package-x-generic".to_owned())
+        );
+
+        let icon_dir = env::temp_dir().join(format!("rpmx-cat-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&icon_dir);
+        fs::create_dir_all(&icon_dir).expect("create temp icon dir");
+        let cached_file = icon_dir.join("local.png");
+        fs::write(&cached_file, b"PNG").expect("write cached icon");
+        let cached_comp = AppStreamComponent {
+            cached_icon: Some("local.png".to_owned()),
+            ..comp
+        };
+        assert_eq!(
+            resolve_cached_or_effective(&cached_comp, std::slice::from_ref(&icon_dir), &cfg, true),
+            IconResolution::CachedFile(cached_file)
+        );
+        let _ = fs::remove_dir_all(&icon_dir);
+    }
 }

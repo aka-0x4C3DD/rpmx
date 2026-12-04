@@ -74,12 +74,10 @@ struct GuiArgs {
 }
 
 fn run_check_updates(force_offline: bool) -> i32 {
-    let mut config = RpmxConfig::load().unwrap_or_default();
-    if force_offline {
-        config.offline = true;
-    }
+    let config = RpmxConfig::load().unwrap_or_default();
     let bridge = detect_cli_bridge();
-    let Some(inv) = bridge.invocation(&["list", "--updates"]) else {
+    let mut model = GuiModel::new_with_startup(config, bridge, None, force_offline);
+    let Some(inv) = model.invocation(&["list", "--updates"]) else {
         eprintln!("rpmx host binary unavailable; skipping update check.");
         return 1;
     };
@@ -87,7 +85,6 @@ fn run_check_updates(force_offline: bool) -> i32 {
     let scheduler =
         ExecutionScheduler::new(Arc::new(SubprocessExecutor), SchedulerConfig::default());
     let rx = scheduler.subscribe();
-    let mut model = GuiModel::new(config, bridge);
     let task_id = scheduler.submit(TaskRequest::direct(
         "Check updates".to_owned(),
         inv,
@@ -143,7 +140,10 @@ fn run_check_updates(force_offline: bool) -> i32 {
         if model.config().updates.notifications {
             send_headless_update_notification(count);
         }
-        println!("{count} update(s) available.");
+        println!(
+            "{count} {} available.",
+            if count == 1 { "update" } else { "updates" }
+        );
     } else {
         println!("System is up to date.");
     }

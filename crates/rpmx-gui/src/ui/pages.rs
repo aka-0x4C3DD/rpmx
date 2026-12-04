@@ -1,17 +1,19 @@
 //! View builders for Dashboard, Browse/Search, Installed, Updates, Sources, and Activity.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk;
-use relm4::gtk::pango;
+use rpmx_core::config::ScopeSetting;
 use rpmx_core::scheduler::{ResourceLock, SchedulerSnapshot};
 
 use crate::bridge::infer_locks_for_action;
-use crate::catalog::{AppStreamComponent, IconResolution, resolve_cached_or_policy};
+use crate::catalog::{AppStreamComponent, IconResolution, resolve_cached_or_effective};
 use crate::model::{
     ActionAvailability, GuiModel, LayoutMode, PackageSortOrder, ViewTab,
     action_availability_for_locks, locks_for_updates, source_badge_label, source_css_class,
@@ -25,6 +27,9 @@ pub trait PageCallbacks: Clone + 'static {
     fn on_open_local_file(&self);
     fn on_open_task_centre(&self);
     fn on_open_preferences(&self);
+    fn on_manage_ignored(&self) {
+        self.on_open_preferences();
+    }
     fn on_select_tab(&self, tab: ViewTab);
     fn on_refresh_installed(&self);
     fn on_refresh_sources(&self);
@@ -53,13 +58,17 @@ pub trait PageCallbacks: Clone + 'static {
     fn on_export_diagnostics(&self);
 }
 
+type SourcesLockContext = Rc<RefCell<(ScopeSetting, ScopeSetting, SchedulerSnapshot)>>;
+
 /// Persistent widget slots for the Sources page so the Add Repository form survives background updates.
 #[derive(Clone)]
 pub struct SourcesWidgets {
     pub priority_slot: gtk::Box,
     pub add_group: adw::PreferencesGroup,
+    pub src_combo: adw::ComboRow,
     pub add_btn: gtk::Button,
     pub configured_slot: gtk::Box,
+    lock_ctx: SourcesLockContext,
 }
 
 /// Constructs persistent Sources page widget containers once for the shell lifetime.
@@ -68,7 +77,16 @@ pub fn build_sources_widgets<C: PageCallbacks>(cb: &C) -> SourcesWidgets {
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
         .build();
-    let (add_group, add_btn) = build_add_source_group(cb);
+    let lock_ctx: SourcesLockContext = Rc::new(RefCell::new((
+        ScopeSetting::Ask,
+        ScopeSetting::Ask,
+        SchedulerSnapshot {
+            tasks: Vec::new(),
+            held_locks: std::collections::BTreeSet::new(),
+            auth_busy: false,
+        },
+    )));
+    let (add_group, src_combo, add_btn) = build_add_source_group(cb, &lock_ctx);
     let configured_slot = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
@@ -76,8 +94,10 @@ pub fn build_sources_widgets<C: PageCallbacks>(cb: &C) -> SourcesWidgets {
     SourcesWidgets {
         priority_slot,
         add_group,
+        src_combo,
         add_btn,
         configured_slot,
+        lock_ctx,
     }
 }
 
@@ -206,7 +226,13 @@ fn build_hero_status_badges(
         } else if upd_count == 0 {
             ("Up to Date".to_owned(), "rpmx-status-ok")
         } else {
-            (format!("{upd_count} Update(s) Ready"), "rpmx-status-warn")
+            (
+                format!(
+                    "{upd_count} {} Ready",
+                    if upd_count == 1 { "Update" } else { "Updates" }
+                ),
+                "rpmx-status-warn",
+            )
         };
     badges.append(&pill_tag(&upd_badge_txt, upd_badge_cls));
     badges
@@ -238,7 +264,7 @@ fn build_hero_cta_bar<C: PageCallbacks>(
         let c = cb.clone();
         refresh_btn.connect_clicked(move |_| c.on_check_updates());
     }
-    let browse_btn = styled_button("Browse Software");
+    let browse_btn = styled_button("Browse Packages");
     {
         let c = cb.clone();
         browse_btn.connect_clicked(move |_| c.on_select_tab(ViewTab::Browse));
@@ -399,6 +425,8 @@ fn build_dashboard_sources_and_actions<C: PageCallbacks>(
         .child_spacing(6)
         .line_spacing(6)
         .margin_top(8)
+        .margin_start(12)
+        .margin_end(12)
         .build();
     for src in model.config().ordered_enabled_sources() {
         src_flow.append(&source_pill(src));
@@ -409,6 +437,8 @@ fn build_dashboard_sources_and_actions<C: PageCallbacks>(
         .child_spacing(8)
         .line_spacing(8)
         .margin_top(6)
+        .margin_start(12)
+        .margin_end(12)
         .build();
 
     let open_btn = styled_button("Install Local File…");
@@ -467,8 +497,16 @@ pub fn populate_browse<C: PageCallbacks>(
         return;
     }
 
+    let total_results = model.browse_total_items();
     let group = adw::PreferencesGroup::builder()
-        .title(format!("{} Result(s)", model.browse_total_items()))
+        .title(format!(
+            "{total_results} {}",
+            if total_results == 1 {
+                "Result"
+            } else {
+                "Results"
+            }
+        ))
         .build();
     let clear_btn = styled_button("Clear");
     clear_btn.set_valign(gtk::Align::Center);
@@ -490,13 +528,23 @@ pub fn populate_browse<C: PageCallbacks>(
         let suffix: gtk::Widget = if pkg.installed {
             pill_tag("Installed", "rpmx-status-ok").upcast()
         } else {
-            let btn = styled_button("Install");
+            let is_copr_repo = pkg.source.eq_ignore_ascii_case("copr") && pkg.name.contains('/');
+            let btn = styled_button(if is_copr_repo {
+                "Enable Repo"
+            } else {
+                "Install"
+            });
             btn.add_css_class("suggested-action");
             btn.set_valign(gtk::Align::Center);
-            btn.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Install {display_name} ({})",
-                source_badge_label(&pkg.source)
-            ))]);
+            let a11y_label = if is_copr_repo {
+                format!("Enable COPR repository {display_name}")
+            } else {
+                format!(
+                    "Install {display_name} ({})",
+                    source_badge_label(&pkg.source)
+                )
+            };
+            btn.update_property(&[gtk::accessible::Property::Label(&a11y_label)]);
             apply_lock_state(&btn, action_availability_for_locks(snap, &locks));
             let c = cb.clone();
             let src = pkg.source.clone();
@@ -545,8 +593,16 @@ pub fn populate_installed<C: PageCallbacks>(
         return;
     }
 
+    let inst_count = items.len();
     let group = adw::PreferencesGroup::builder()
-        .title(format!("{} Installed Package(s)", items.len()))
+        .title(format!(
+            "{inst_count} Installed {}",
+            if inst_count == 1 {
+                "Package"
+            } else {
+                "Packages"
+            }
+        ))
         .build();
     let refresh_btn = styled_button("Refresh");
     refresh_btn.set_valign(gtk::Align::Center);
@@ -806,8 +862,9 @@ fn build_browse_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::S
                     .xalign(0.0)
                     .build(),
             );
+            let pkg_noun = if count == 1 { "package" } else { "packages" };
             let sub = gtk::Label::builder()
-                .label(format!("{count} package(s)"))
+                .label(format!("{count} {pkg_noun}"))
                 .css_classes(["dim-label", "caption"])
                 .xalign(0.0)
                 .build();
@@ -819,11 +876,10 @@ fn build_browse_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::S
                 .child(&card_box)
                 .build();
             chip.update_property(&[gtk::accessible::Property::Label(&format!(
-                "{cat}, {count} {}",
-                if count == 1 { "package" } else { "packages" }
+                "{cat}, {count} {pkg_noun}"
             ))]);
             chip.set_tooltip_text(Some(&format!(
-                "Browse {count} local AppStream package(s) in {cat}"
+                "Browse {count} local AppStream {pkg_noun} in {cat}"
             )));
             let c = cb.clone();
             let chosen = cat.clone();
@@ -886,10 +942,15 @@ fn build_updates_empty_view<C: PageCallbacks>(
     let desc = if hidden_ignored > 0 {
         let manage_btn = styled_button("Manage Ignored");
         let c = cb.clone();
-        manage_btn.connect_clicked(move |_| c.on_open_preferences());
+        manage_btn.connect_clicked(move |_| c.on_manage_ignored());
         actions.append(&manage_btn);
         format!(
-            "No pending updates shown ({hidden_ignored} ignored update(s) hidden by your preferences)."
+            "No pending updates shown ({hidden_ignored} ignored {} hidden by your preferences).",
+            if hidden_ignored == 1 {
+                "update"
+            } else {
+                "updates"
+            }
         )
     } else {
         "No pending updates across enabled sources.".to_owned()
@@ -909,21 +970,22 @@ fn build_ignored_notice_group<C: PageCallbacks>(
     let ign_group = adw::PreferencesGroup::new();
     let hint_row = adw::ActionRow::builder()
         .title(format!(
-            "{hidden_ignored} ignored {} hidden",
+            "{hidden_ignored} Ignored {} Hidden",
             if hidden_ignored == 1 {
-                "update is"
+                "Update"
             } else {
-                "updates are"
+                "Updates"
             }
         ))
         .subtitle("Open Preferences → Updates to un-ignore suppressed packages.")
+        .subtitle_lines(2)
         .use_markup(false)
         .build();
     hint_row.set_focusable(false);
     let manage_btn = styled_button("Manage Ignored");
     manage_btn.set_valign(gtk::Align::Center);
     let c = cb.clone();
-    manage_btn.connect_clicked(move |_| c.on_open_preferences());
+    manage_btn.connect_clicked(move |_| c.on_manage_ignored());
     hint_row.add_suffix(&manage_btn);
     hint_row.set_activatable_widget(Some(&manage_btn));
     ign_group.add(&hint_row);
@@ -940,7 +1002,14 @@ fn build_updates_group<C: PageCallbacks>(
     cb: &C,
 ) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
-        .title(format!("{total_count} Available Update(s)"))
+        .title(format!(
+            "{total_count} Available {}",
+            if total_count == 1 {
+                "Update"
+            } else {
+                "Updates"
+            }
+        ))
         .build();
     let compact = model.layout() == LayoutMode::Compact;
     for (idx, pkg) in visible.iter().enumerate() {
@@ -1009,9 +1078,17 @@ pub fn populate_sources<C: PageCallbacks>(
         container.append(&sw.configured_slot);
     }
 
-    apply_lock_state(
+    *sw.lock_ctx.borrow_mut() = (
+        model.config().flatpak_scope_setting,
+        model.config().tarball_scope_setting,
+        snap.clone(),
+    );
+    sync_add_source_btn_lock(
         &sw.add_btn,
-        action_availability_for_locks(snap, &[ResourceLock::NativeSystem]),
+        sw.src_combo.selected(),
+        model.config().flatpak_scope_setting,
+        model.config().tarball_scope_setting,
+        snap,
     );
 
     clear_children(&sw.priority_slot);
@@ -1044,7 +1121,7 @@ pub(super) fn build_priority_row_shell(
     idx: usize,
     len: usize,
     src_id: &str,
-    compact: bool,
+    _compact: bool,
 ) -> (adw::ActionRow, gtk::Button, gtk::Button) {
     let label = source_badge_label(src_id);
     let row = plain_row(label, None);
@@ -1054,9 +1131,6 @@ pub(super) fn build_priority_row_shell(
         .spacing(6)
         .valign(gtk::Align::Center)
         .build();
-    if !compact {
-        ctrl_box.append(&source_pill(src_id));
-    }
     let up_btn = gtk::Button::from_icon_name("go-up-symbolic");
     up_btn.add_css_class("rpmx-btn");
     up_btn.set_widget_name(&format!("prio-up:{idx}"));
@@ -1089,7 +1163,7 @@ pub(super) fn build_priority_row_shell(
 fn build_priority_group<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::PreferencesGroup {
     let prio_group = adw::PreferencesGroup::builder()
         .title("Source Priority Order")
-        .description("Search and default install precedence when --from is omitted.")
+        .description("Search and default install precedence across enabled sources.")
         .build();
     let prio_len = model.config().priority.len();
     let compact = model.layout() == LayoutMode::Compact;
@@ -1161,11 +1235,35 @@ fn apply_add_source_provider_copy(
     }
 }
 
-fn build_add_source_group<C: PageCallbacks>(cb: &C) -> (adw::PreferencesGroup, gtk::Button) {
+const fn add_source_provider_id(selected: u32) -> &'static str {
+    match selected {
+        1 => "obs",
+        2 => "flatpak",
+        3 => "native",
+        _ => "copr",
+    }
+}
+
+fn sync_add_source_btn_lock(
+    btn: &gtk::Button,
+    selected: u32,
+    flatpak_scope: ScopeSetting,
+    tarball_scope: ScopeSetting,
+    snap: &SchedulerSnapshot,
+) {
+    let from = add_source_provider_id(selected);
+    let locks = infer_locks_for_action(from, flatpak_scope, tarball_scope, from);
+    apply_lock_state(btn, action_availability_for_locks(snap, &locks));
+}
+
+fn build_add_source_group<C: PageCallbacks>(
+    cb: &C,
+    lock_ctx: &SourcesLockContext,
+) -> (adw::PreferencesGroup, adw::ComboRow, gtk::Button) {
     let add_group = adw::PreferencesGroup::builder()
         .title("Add Repository or Remote")
         .build();
-    let src_model = gtk::StringList::new(&["COPR", "OBS", "Flatpak", "Native"]);
+    let src_model = gtk::StringList::new(&["Fedora COPR", "openSUSE OBS", "Flatpak", "Native"]);
     let src_combo = adw::ComboRow::builder()
         .title("Source Provider")
         .model(&src_model)
@@ -1179,18 +1277,23 @@ fn build_add_source_group<C: PageCallbacks>(cb: &C) -> (adw::PreferencesGroup, g
         .build();
     uri_entry.set_widget_name("sources-uri-entry");
     apply_add_source_provider_copy(0, &add_group, &name_entry, &uri_entry);
-    {
-        let ag = add_group.clone();
-        let ne = name_entry.clone();
-        let ue = uri_entry.clone();
-        src_combo.connect_selected_notify(move |c| {
-            apply_add_source_provider_copy(c.selected(), &ag, &ne, &ue);
-        });
-    }
 
     let add_btn = styled_button("Add Source");
     add_btn.add_css_class("suggested-action");
     add_btn.set_valign(gtk::Align::Center);
+    {
+        let ag = add_group.clone();
+        let ne = name_entry.clone();
+        let ue = uri_entry.clone();
+        let btn_lock = add_btn.clone();
+        let ctx_ref = Rc::clone(lock_ctx);
+        src_combo.connect_selected_notify(move |c| {
+            let sel = c.selected();
+            apply_add_source_provider_copy(sel, &ag, &ne, &ue);
+            let (fp_scope, tb_scope, ref snap) = *ctx_ref.borrow();
+            sync_add_source_btn_lock(&btn_lock, sel, fp_scope, tb_scope, snap);
+        });
+    }
     let err_lbl = gtk::Label::new(None);
     err_lbl.add_css_class("error");
     err_lbl.set_halign(gtk::Align::Start);
@@ -1228,7 +1331,7 @@ fn build_add_source_group<C: PageCallbacks>(cb: &C) -> (adw::PreferencesGroup, g
     add_group.add(&uri_entry);
     add_group.add(&submit_row);
     add_group.add(&err_row);
-    (add_group, add_btn)
+    (add_group, src_combo, add_btn)
 }
 
 fn wire_add_source_form<C: PageCallbacks>(
@@ -1307,105 +1410,140 @@ fn build_configured_sources_group<C: PageCallbacks>(
     let list_group = adw::PreferencesGroup::builder()
         .title("Configured Repositories")
         .build();
+    let refresh_btn = styled_button("Refresh");
+    refresh_btn.set_valign(gtk::Align::Center);
+    refresh_btn.set_sensitive(!model.is_sources_loading());
+    {
+        let c = cb.clone();
+        refresh_btn.connect_clicked(move |_| c.on_refresh_sources());
+    }
+    list_group.set_header_suffix(Some(&refresh_btn));
+
+    if model.sources_items().is_empty() {
+        let empty_row = plain_row(
+            "No Configured Repositories",
+            Some("Refresh to inspect active repositories and remotes, or add one above."),
+        );
+        empty_row.set_subtitle_lines(2);
+        list_group.add(&empty_row);
+        return list_group;
+    }
+
     let compact = model.layout() == LayoutMode::Compact;
     for src in model.sources_items() {
-        let provider = source_provider_id(src);
-        let raw_sub = src.uri.as_deref().unwrap_or(&src.id);
-        let sub = if compact {
-            format!(
-                "{raw_sub} • {} • {}",
-                source_badge_label(provider),
-                if src.enabled { "Enabled" } else { "Disabled" }
-            )
-        } else {
-            raw_sub.to_owned()
-        };
-        let row = plain_row(&src.name, Some(&sub));
-        let icon = gtk::Image::builder()
-            .icon_name(source_icon_name(provider))
-            .pixel_size(20)
-            .build();
-        row.add_prefix(&icon_frame(&icon));
-        if !compact {
-            row.add_suffix(&source_pill(provider));
-            let status_pill = if src.enabled {
-                pill_tag("Enabled", "rpmx-status-ok")
-            } else {
-                pill_tag("Disabled", "rpmx-status-muted")
-            };
-            row.add_suffix(&status_pill);
-        }
-        if source_supports_toggle(src) {
-            let act_box = gtk::Box::builder()
-                .orientation(if compact {
-                    gtk::Orientation::Vertical
-                } else {
-                    gtk::Orientation::Horizontal
-                })
-                .spacing(if compact { 4 } else { 6 })
-                .valign(gtk::Align::Center)
-                .build();
-            let lock_slice = if provider == "flatpak" {
-                infer_locks_for_action(
-                    "flatpak",
-                    model.config().flatpak_scope_setting,
-                    model.config().tarball_scope_setting,
-                    &src.id,
-                )
-            } else {
-                vec![ResourceLock::NativeSystem]
-            };
-            let state_btn = if src.enabled {
-                let b = styled_button("Disable");
-                b.update_property(&[gtk::accessible::Property::Label(&format!(
-                    "Disable {}",
-                    src.name
-                ))]);
-                apply_lock_state(&b, action_availability_for_locks(snap, &lock_slice));
-                let c = cb.clone();
-                let id = src.id.clone();
-                let prov = provider.to_owned();
-                b.connect_clicked(move |_| c.on_source_toggle(prov.clone(), id.clone(), false));
-                b
-            } else {
-                let b = styled_button("Enable");
-                b.add_css_class("suggested-action");
-                b.update_property(&[gtk::accessible::Property::Label(&format!(
-                    "Enable {}",
-                    src.name
-                ))]);
-                apply_lock_state(&b, action_availability_for_locks(snap, &lock_slice));
-                let c = cb.clone();
-                let id = src.id.clone();
-                let prov = provider.to_owned();
-                b.connect_clicked(move |_| c.on_source_enable(prov.clone(), id.clone()));
-                b
-            };
-            let rm_btn = styled_button("Remove");
-            rm_btn.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Remove {}",
-                src.name
-            ))]);
-            apply_lock_state(&rm_btn, action_availability_for_locks(snap, &lock_slice));
-            {
-                let c = cb.clone();
-                let id = src.id.clone();
-                let prov = provider.to_owned();
-                rm_btn.connect_clicked(move |_| c.on_source_toggle(prov.clone(), id.clone(), true));
-            }
-            act_box.append(&state_btn);
-            act_box.append(&rm_btn);
-            row.add_suffix(&act_box);
-        } else {
-            row.set_title_selectable(true);
-        }
-        list_group.add(&row);
+        list_group.add(&build_configured_source_row(src, compact, model, snap, cb));
     }
     list_group
 }
 
+fn build_configured_source_row<C: PageCallbacks>(
+    src: &rpmx_core::adapter::RepoSource,
+    compact: bool,
+    model: &GuiModel,
+    snap: &SchedulerSnapshot,
+    cb: &C,
+) -> adw::ActionRow {
+    let provider = source_provider_id(src);
+    let raw_sub = src.uri.as_deref().unwrap_or(&src.id);
+    let sub = if compact {
+        format!(
+            "{raw_sub} • {} • {}",
+            source_badge_label(provider),
+            if src.enabled { "Enabled" } else { "Disabled" }
+        )
+    } else {
+        raw_sub.to_owned()
+    };
+    let row = plain_row(&src.name, Some(&sub));
+    row.set_subtitle_lines(2);
+    let icon = gtk::Image::builder()
+        .icon_name(source_icon_name(provider))
+        .pixel_size(20)
+        .build();
+    row.add_prefix(&icon_frame(&icon));
+    if !compact {
+        row.add_suffix(&source_pill(provider));
+        let status_pill = if src.enabled {
+            pill_tag("Enabled", "rpmx-status-ok")
+        } else {
+            pill_tag("Disabled", "rpmx-status-muted")
+        };
+        row.add_suffix(&status_pill);
+    }
+    if source_supports_toggle(src) {
+        let act_box = gtk::Box::builder()
+            .orientation(if compact {
+                gtk::Orientation::Vertical
+            } else {
+                gtk::Orientation::Horizontal
+            })
+            .spacing(if compact { 4 } else { 6 })
+            .valign(gtk::Align::Center)
+            .build();
+        let lock_slice = if provider == "flatpak" {
+            infer_locks_for_action(
+                "flatpak",
+                model.config().flatpak_scope_setting,
+                model.config().tarball_scope_setting,
+                &src.id,
+            )
+        } else {
+            vec![ResourceLock::NativeSystem]
+        };
+        let state_btn = if src.enabled {
+            let b = styled_button("Disable");
+            b.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Disable {}",
+                src.name
+            ))]);
+            apply_lock_state(&b, action_availability_for_locks(snap, &lock_slice));
+            let c = cb.clone();
+            let id = src.id.clone();
+            let prov = provider.to_owned();
+            b.connect_clicked(move |_| c.on_source_toggle(prov.clone(), id.clone(), false));
+            b
+        } else {
+            let b = styled_button("Enable");
+            b.add_css_class("suggested-action");
+            b.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Enable {}",
+                src.name
+            ))]);
+            apply_lock_state(&b, action_availability_for_locks(snap, &lock_slice));
+            let c = cb.clone();
+            let id = src.id.clone();
+            let prov = provider.to_owned();
+            b.connect_clicked(move |_| c.on_source_enable(prov.clone(), id.clone()));
+            b
+        };
+        let rm_btn = styled_button("Remove");
+        rm_btn.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Remove {}",
+            src.name
+        ))]);
+        apply_lock_state(&rm_btn, action_availability_for_locks(snap, &lock_slice));
+        {
+            let c = cb.clone();
+            let id = src.id.clone();
+            let prov = provider.to_owned();
+            rm_btn.connect_clicked(move |_| c.on_source_toggle(prov.clone(), id.clone(), true));
+        }
+        act_box.append(&state_btn);
+        act_box.append(&rm_btn);
+        row.add_suffix(&act_box);
+    } else {
+        row.set_title_selectable(true);
+    }
+    row
+}
+
 /// Rebuilds the Activity & History view with redacted streaming logs and export trigger.
-pub fn populate_activity<C: PageCallbacks>(container: &gtk::Box, model: &GuiModel, cb: &C) {
+pub fn populate_activity<C: PageCallbacks>(
+    container: &gtk::Box,
+    model: &GuiModel,
+    snap: &SchedulerSnapshot,
+    cb: &C,
+) {
     clear_children(container);
 
     let export_btn = styled_button("Diagnostics & Feedback…");
@@ -1487,16 +1625,17 @@ pub fn populate_activity<C: PageCallbacks>(container: &gtk::Box, model: &GuiMode
         return;
     }
 
-    container.append(&build_activity_history_group(model, cb));
+    container.append(&build_activity_history_group(model, snap, cb));
 }
 
 fn build_activity_history_group<C: PageCallbacks>(
     model: &GuiModel,
+    snap: &SchedulerSnapshot,
     cb: &C,
 ) -> adw::PreferencesGroup {
     let total_history = model.history_items().len();
     let hist_group = adw::PreferencesGroup::builder()
-        .title("Package and Tarball History")
+        .title("Transaction History")
         .build();
     if total_history > 40 {
         hist_group.set_description(Some(&format!(
@@ -1505,61 +1644,24 @@ fn build_activity_history_group<C: PageCallbacks>(
     }
     let compact = model.layout() == LayoutMode::Compact;
     if model.history_items().is_empty() {
-        hist_group.add(&plain_row(
+        let empty_row = plain_row(
             "No History Recorded Yet",
             Some("Installed transactions will appear here."),
-        ));
+        );
+        empty_row.set_subtitle_lines(2);
+        let load_btn = styled_button("Load History");
+        load_btn.set_valign(gtk::Align::Center);
+        load_btn.set_sensitive(!model.is_history_loading());
+        {
+            let c = cb.clone();
+            load_btn.connect_clicked(move |_| c.on_refresh_history());
+        }
+        empty_row.add_suffix(&load_btn);
+        empty_row.set_activatable_widget(Some(&load_btn));
+        hist_group.add(&empty_row);
     } else {
         for h in model.history_items().iter().take(40) {
-            let mut sub = format!(
-                "{}{}",
-                h.timestamp.as_deref().unwrap_or("Recent"),
-                h.summary
-                    .as_deref()
-                    .map_or_else(String::new, |s| format!(" • {s}"))
-            );
-            if compact {
-                if let Some(ref src) = h.source {
-                    let _ = write!(sub, " • {}", source_badge_label(src));
-                }
-                if h.rollback_id.is_some() {
-                    sub.push_str(" • Rollback ready");
-                }
-            }
-            let row = plain_row(&h.command, Some(&sub));
-            let hist_icon = gtk::Image::builder()
-                .icon_name(if h.rollback_id.is_some() {
-                    "view-refresh-symbolic"
-                } else {
-                    "document-open-recent-symbolic"
-                })
-                .pixel_size(18)
-                .build();
-            row.add_prefix(&icon_frame(&hist_icon));
-            if !compact && let Some(ref src) = h.source {
-                row.add_suffix(&source_pill(src));
-            }
-            if let Some(rb_id) = h.rollback_id.as_deref() {
-                if !compact {
-                    row.add_suffix(&pill_tag("Rollback ready", "rpmx-status-ok"));
-                }
-                let btn = styled_button("Roll Back");
-                btn.set_valign(gtk::Align::Center);
-                btn.set_tooltip_text(Some("Roll back this transaction"));
-                btn.update_property(&[gtk::accessible::Property::Label(&format!(
-                    "Roll back {}",
-                    h.command
-                ))]);
-                let c = cb.clone();
-                let source = h.source.as_deref().unwrap_or("native").to_owned();
-                let id_owned = rb_id.to_owned();
-                btn.connect_clicked(move |_| c.on_rollback(source.clone(), id_owned.clone()));
-                row.add_suffix(&btn);
-                row.set_activatable_widget(Some(&btn));
-            } else {
-                row.set_title_selectable(true);
-            }
-            hist_group.add(&row);
+            hist_group.add(&build_history_row(h, compact, model, snap, cb));
         }
         if total_history > 40 {
             let omitted = total_history - 40;
@@ -1570,6 +1672,79 @@ fn build_activity_history_group<C: PageCallbacks>(
         }
     }
     hist_group
+}
+
+fn build_history_row<C: PageCallbacks>(
+    h: &rpmx_core::adapter::HistoryRecord,
+    compact: bool,
+    model: &GuiModel,
+    snap: &SchedulerSnapshot,
+    cb: &C,
+) -> adw::ActionRow {
+    let mut sub = format!(
+        "{}{}",
+        h.timestamp.as_deref().unwrap_or("Recent"),
+        h.summary
+            .as_deref()
+            .map_or_else(String::new, |s| format!(" • {s}"))
+    );
+    if compact {
+        if let Some(ref src) = h.source {
+            let _ = write!(sub, " • {}", source_badge_label(src));
+        }
+        if h.rollback_id.is_some() {
+            sub.push_str(" • Rollback ready");
+        }
+    }
+    let row = plain_row(&h.command, Some(&sub));
+    row.set_subtitle_lines(2);
+    let hist_icon = gtk::Image::builder()
+        .icon_name(if h.rollback_id.is_some() {
+            "view-refresh-symbolic"
+        } else {
+            "document-open-recent-symbolic"
+        })
+        .pixel_size(18)
+        .build();
+    row.add_prefix(&icon_frame(&hist_icon));
+    if !compact && let Some(ref src) = h.source {
+        row.add_suffix(&source_pill(src));
+    }
+    if let Some(rb_id) = h.rollback_id.as_deref() {
+        if !compact {
+            row.add_suffix(&pill_tag("Rollback ready", "rpmx-status-ok"));
+        }
+        let btn = styled_button("Roll Back");
+        btn.set_valign(gtk::Align::Center);
+        btn.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Roll back {}",
+            h.command
+        ))]);
+        let source = h.source.as_deref().unwrap_or("native").to_owned();
+        let provider_from = match source.as_str() {
+            "dnf" | "dnf5" | "zypper" | "rpm-ostree" | "transactional-update" => "native",
+            other => other,
+        };
+        let rb_locks = infer_locks_for_action(
+            provider_from,
+            model.config().flatpak_scope_setting,
+            model.config().tarball_scope_setting,
+            rb_id,
+        );
+        let availability = action_availability_for_locks(snap, &rb_locks);
+        apply_lock_state(&btn, availability);
+        if availability == ActionAvailability::Available {
+            btn.set_tooltip_text(Some("Roll back this transaction"));
+        }
+        let c = cb.clone();
+        let id_owned = rb_id.to_owned();
+        btn.connect_clicked(move |_| c.on_rollback(source.clone(), id_owned.clone()));
+        row.add_suffix(&btn);
+        row.set_activatable_widget(Some(&btn));
+    } else {
+        row.set_title_selectable(true);
+    }
+    row
 }
 
 /// Formats Activity log lines or returns a helpful empty-state placeholder.
@@ -1697,6 +1872,7 @@ fn build_package_expander_row(
     let row = adw::ExpanderRow::builder()
         .use_markup(false)
         .title_lines(2)
+        .subtitle_lines(2)
         .build();
     let key = format!("pkg-row::{}::{}", pkg.source, pkg.name);
     row.set_widget_name(&key);
@@ -1717,23 +1893,28 @@ fn build_package_expander_row(
         Some(&format!("{} ({})", pkg.name, pkg.source)),
     );
     id_row.set_title_selectable(true);
+    id_row.set_subtitle_selectable(true);
     row.add_row(&id_row);
     let desc_row = plain_row("Description", Some(desc_text));
     desc_row.set_title_selectable(true);
+    desc_row.set_subtitle_selectable(true);
     row.add_row(&desc_row);
     if let Some(c) = comp {
         if let Some(ref lic) = c.license {
             let lic_row = plain_row("License", Some(lic));
             lic_row.set_title_selectable(true);
+            lic_row.set_subtitle_selectable(true);
             row.add_row(&lic_row);
         }
         if !c.categories.is_empty() {
             let cat_row = plain_row("Categories", Some(&c.categories.join(", ")));
             cat_row.set_title_selectable(true);
+            cat_row.set_subtitle_selectable(true);
             row.add_row(&cat_row);
         }
         if let Some(ref url) = c.homepage {
             let link_row = plain_row("Homepage", Some(url));
+            link_row.set_subtitle_selectable(true);
             if url.starts_with("https://") {
                 let link_btn = gtk::LinkButton::with_label(url, "Website");
                 link_btn.set_valign(gtk::Align::Center);
@@ -1758,9 +1939,10 @@ fn package_icon_widget(
     model: &GuiModel,
 ) -> gtk::Image {
     let fallback = source_icon_name(source);
+    let force_offline = model.is_effective_offline();
     let resolved = comp.map_or_else(
         || IconResolution::FallbackIcon(fallback.to_owned()),
-        |c| resolve_cached_or_policy(c, icon_dirs, model.config()),
+        |c| resolve_cached_or_effective(c, icon_dirs, model.config(), force_offline),
     );
     let img = match resolved {
         IconResolution::CachedFile(path) => gtk::Image::from_file(path),
@@ -1860,7 +2042,6 @@ fn plain_row(title: &str, subtitle: Option<&str>) -> adw::ActionRow {
     if let Some(sub) = subtitle {
         row.set_subtitle(sub);
     }
-    let _ = pango::EllipsizeMode::End;
     row
 }
 

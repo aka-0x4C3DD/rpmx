@@ -24,7 +24,7 @@ pub enum CliBridge {
     Direct { program: String },
     /// Invoke `flatpak-spawn --host rpmx` from inside a Flatpak sandbox.
     FlatpakHost,
-    /// Running inside a Flatpak sandbox (`/.flatpak-info` present) but host `rpmx` is missing.
+    /// Host `rpmx` CLI is unavailable (neither `$RPMX_CLI_BIN`, sibling, `PATH`, nor Flatpak host).
     MissingHostCli,
 }
 
@@ -109,9 +109,7 @@ pub fn resolve_bridge_with(probe: BridgeProbe) -> CliBridge {
         };
     }
 
-    CliBridge::Direct {
-        program: "rpmx".to_owned(),
-    }
+    CliBridge::MissingHostCli
 }
 
 /// Probes the live runtime environment (`$RPMX_CLI_BIN`, `/.flatpak-info`, sibling, `PATH`).
@@ -204,5 +202,79 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process;
+
+    use super::*;
+
+    #[test]
+    fn native_bridge_resolves_present_and_missing_cli_probes() {
+        let dir = env::temp_dir().join(format!("rpmx-bridge-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let exe = dir.join("rpmx-mock");
+        fs::write(&exe, "#!/bin/sh\nexit 0\n").expect("write mock exe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("chmod mock exe");
+        }
+        let exe_str = exe.to_string_lossy().into_owned();
+
+        let env_override = resolve_bridge_with(BridgeProbe {
+            env_cli_bin: Some(exe_str.clone()),
+            flatpak_info_exists: false,
+            sibling_cli: None,
+            path_has_rpmx: false,
+            host_rpmx_reachable: false,
+        });
+        assert_eq!(
+            env_override,
+            CliBridge::Direct {
+                program: exe_str.clone()
+            }
+        );
+
+        let sibling_present = resolve_bridge_with(BridgeProbe {
+            env_cli_bin: None,
+            flatpak_info_exists: false,
+            sibling_cli: Some(exe),
+            path_has_rpmx: false,
+            host_rpmx_reachable: false,
+        });
+        assert_eq!(sibling_present, CliBridge::Direct { program: exe_str });
+
+        let path_present = resolve_bridge_with(BridgeProbe {
+            env_cli_bin: None,
+            flatpak_info_exists: false,
+            sibling_cli: None,
+            path_has_rpmx: true,
+            host_rpmx_reachable: false,
+        });
+        assert_eq!(
+            path_present,
+            CliBridge::Direct {
+                program: "rpmx".to_owned()
+            }
+        );
+        assert!(path_present.is_ready());
+
+        let native_missing = resolve_bridge_with(BridgeProbe {
+            env_cli_bin: None,
+            flatpak_info_exists: false,
+            sibling_cli: Some(dir.join("missing-rpmx")),
+            path_has_rpmx: false,
+            host_rpmx_reachable: false,
+        });
+        assert_eq!(native_missing, CliBridge::MissingHostCli);
+        assert!(!native_missing.is_ready());
+        assert!(native_missing.invocation(&["detect"]).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -537,7 +537,9 @@ fn run_widget_checks() {
         &mut upd_labels,
     );
     assert!(
-        upd_labels.iter().any(|l| l.contains("1 ignored update")),
+        upd_labels
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("1 ignored update hidden")),
         "expected hidden ignored update count hint on Updates page: {upd_labels:?}"
     );
     if let Some(ref sd) = shots_dir {
@@ -880,6 +882,7 @@ fn run_widget_checks() {
     verify_m2_polish_regressions(&dir);
     verify_m2_r2_regressions(&dir);
     verify_m3_r1_remediations(&dir);
+    verify_m4_slice3_slice5_ux_remediations(&dir);
 
     win.close();
     controller.detach_runtime();
@@ -1850,22 +1853,22 @@ fn verify_f3_sources_entry_focus_preserved_across_rebuild(base_dir: &Path) {
     name_entry.set_text("atim/lazygit");
     flush_events(6);
     assert!(
-        name_text.has_focus(),
+        name_text.is_focus(),
         "precondition: Sources name_entry inner GtkText must be focused"
     );
 
     controller.emit(AppMsg::RefreshSources);
     flush_events(12);
     assert!(
-        name_text.has_focus(),
-        "F3: Sources name_entry must retain has_focus() across F5 rebuilds without jumping into AdwComboRow popover"
+        name_text.is_focus(),
+        "F3: Sources name_entry must retain is_focus() across F5 rebuilds without jumping into AdwComboRow popover"
     );
 
     controller.emit(AppMsg::MoveSourcePriority { index: 0, delta: 1 });
     flush_events(10);
     assert!(
-        name_text.has_focus(),
-        "F3: Sources name_entry must retain has_focus() across priority move rebuilds"
+        name_text.is_focus(),
+        "F3: Sources name_entry must retain is_focus() across priority move rebuilds"
     );
 
     let uri_entry = find_widget_by_name(
@@ -1879,15 +1882,15 @@ fn verify_f3_sources_entry_focus_preserved_across_rebuild(base_dir: &Path) {
     uri_entry.set_text("https://example.com");
     flush_events(6);
     assert!(
-        uri_text.has_focus(),
+        uri_text.is_focus(),
         "precondition: Sources uri_entry inner GtkText must be focused"
     );
 
     controller.emit(AppMsg::RefreshSources);
     flush_events(12);
     assert!(
-        uri_text.has_focus(),
-        "F3: Sources uri_entry must retain has_focus() across F5 rebuilds without jumping into AdwComboRow popover"
+        uri_text.is_focus(),
+        "F3: Sources uri_entry must retain is_focus() across F5 rebuilds without jumping into AdwComboRow popover"
     );
 
     controller.emit(AppMsg::MoveSourcePriority {
@@ -1896,8 +1899,8 @@ fn verify_f3_sources_entry_focus_preserved_across_rebuild(base_dir: &Path) {
     });
     flush_events(10);
     assert!(
-        uri_text.has_focus(),
-        "F3: Sources uri_entry must retain has_focus() across priority move rebuilds"
+        uri_text.is_focus(),
+        "F3: Sources uri_entry must retain is_focus() across priority move rebuilds"
     );
 
     let dn0 = find_widget_by_name(controller.widgets().content_box.upcast_ref(), "prio-dn:0")
@@ -3034,7 +3037,7 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
     .next()
     .expect("list_filter_entry GtkText");
     assert!(
-        lf_text.has_focus(),
+        lf_text.is_focus(),
         "F18: Ctrl+F on populated Updates must focus list_filter_entry"
     );
 
@@ -3055,7 +3058,7 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
     .next()
     .expect("search_entry GtkText");
     assert!(
-        se_text.has_focus(),
+        se_text.is_focus(),
         "F18: Ctrl+F on Dashboard must focus search_entry after switching to Browse"
     );
 
@@ -3904,29 +3907,36 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
         "Gap 1: System Light selected sidebar badge contrast {cr:.2} < 4.5 (fg={badge_rgb:?}, bg={sel_bg:?})"
     );
 
-    // Custom accent preset still switches selected sidebar badge to @accent_fg_color
+    // Custom accent preset keeps selected sidebar badge foreground matched to selected row foreground
     let mut cobalt_cfg = sys_light_cfg;
     cobalt_cfg.ui.theme = UiTheme::Cobalt;
     controller.emit(AppMsg::ApplySavedConfig(Box::new(cobalt_cfg)));
     flush_events(10);
     assert!(win.has_css_class("rpmx-custom-accent"));
     let cobalt_badge_fg = controller.widgets().nav_updates_badge.color();
+    let sel_row_fg = controller
+        .widgets()
+        .nav_list
+        .selected_row()
+        .expect("selected Updates row")
+        .color();
     assert!(
-        cobalt_badge_fg.red() > 0.9
-            && cobalt_badge_fg.green() > 0.9
-            && cobalt_badge_fg.blue() > 0.9,
-        "Gap 1: Cobalt Light selected sidebar badge should use white @accent_fg_color, got {:?}",
+        (cobalt_badge_fg.red() - sel_row_fg.red()).abs() < 0.05
+            && (cobalt_badge_fg.green() - sel_row_fg.green()).abs() < 0.05
+            && (cobalt_badge_fg.blue() - sel_row_fg.blue()).abs() < 0.05,
+        "Gap 1: Cobalt Light selected sidebar badge fg {:?} must match selected row fg {:?}",
         (
             cobalt_badge_fg.red(),
             cobalt_badge_fg.green(),
             cobalt_badge_fg.blue()
-        )
+        ),
+        (sel_row_fg.red(), sel_row_fg.green(), sel_row_fg.blue()),
     );
 
     // Gap 6.2 (pages.rs:889): Updates ignored notice row is not focusable and has activatable_widget
     let ign_notice_row = find_action_row_by_title(
         controller.widgets().content_box.upcast_ref(),
-        "1 ignored update is hidden",
+        "1 Ignored Update Hidden",
     )
     .expect("Updates ignored notice ActionRow");
     assert!(
@@ -4348,6 +4358,588 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
     assert!(retry_row.activatable_widget().is_some());
     err_win.close();
     err_ctrl.detach_runtime();
+}
+
+struct RecordingExecutor {
+    calls: Arc<std::sync::Mutex<Vec<CommandInvocation>>>,
+}
+
+impl CommandExecutor for RecordingExecutor {
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        self.calls
+            .lock()
+            .expect("recording calls lock")
+            .push(invocation.clone());
+        let is_yes = invocation.args.iter().any(|a| a == "--yes");
+        let cmd = invocation
+            .args
+            .iter()
+            .find(|a| !a.starts_with('-') && *a != "json")
+            .cloned()
+            .unwrap_or_default();
+        if !is_yes && matches!(cmd.as_str(), "sources" | "rollback" | "install" | "update") {
+            on_event(EventEnvelope::now(Event::ConfirmRequired {
+                action: cmd.clone(),
+                source: "flatpak".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: format!("{cmd} preview"),
+                changes: vec![PlannedChange {
+                    action: cmd,
+                    name: "target".to_owned(),
+                    version: None,
+                    source: "flatpak".to_owned(),
+                }],
+            }));
+        }
+        on_event(EventEnvelope::now(Event::Done {
+            ok: true,
+            exit_code: 0,
+            staged: false,
+            reboot_required: false,
+            summary: Some("Done".to_owned()),
+        }));
+        Ok(Box::new(ScriptedDummyHandle))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_m4_slice3_slice5_ux_remediations(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-m4");
+    let _ = fs::create_dir_all(&icon_dir);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(RecordingExecutor {
+            calls: Arc::clone(&calls),
+        }),
+        SchedulerConfig::default(),
+    ));
+    let mut model = seed_demo_model(&icon_dir);
+    // Add a COPR repo row to Browse so we can verify R-22 ("Enable Repo")
+    let copr_browse = TaskId(801);
+    model.begin_browse_search("lazygit", Some(copr_browse));
+    model.ingest_events(&[
+        SchedulerEvent::Item {
+            task_id: copr_browse,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: "atim/lazygit".to_owned(),
+                version: None,
+                source: "copr".to_owned(),
+                installed: false,
+                summary: Some("Terminal UI for git commands".to_owned()),
+            })
+            .expect("copr pkg"),
+        },
+        SchedulerEvent::Finished {
+            task_id: copr_browse,
+            state: TaskState::Succeeded,
+            exit_code: 0,
+            staged: false,
+            reboot_required: false,
+            summary: None,
+        },
+    ]);
+
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m4-config.toml")),
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1280, 800);
+    win.present();
+    flush_events(12);
+
+    // R-06: Zero "(s)" substrings across all 6 tabs
+    for tab in [
+        ViewTab::Dashboard,
+        ViewTab::Browse,
+        ViewTab::Installed,
+        ViewTab::Updates,
+        ViewTab::Sources,
+        ViewTab::Activity,
+    ] {
+        controller.emit(AppMsg::SelectTab(tab));
+        flush_events(8);
+        let mut lbls = Vec::new();
+        collect_all_labels(controller.widgets().content_stack.upcast_ref(), &mut lbls);
+        assert!(
+            lbls.iter().all(|l| !l.contains("(s)")),
+            "R-06: found forbidden '(s)' copy on {tab:?}: {lbls:?}"
+        );
+    }
+
+    // R-22 + R-17: Browse COPR owner/project row shows "Enable Repo", collapsed subtitle_lines=2, expanded detail subtitle_selectable=true
+    controller.emit(AppMsg::SelectTab(ViewTab::Browse));
+    flush_events(8);
+    assert!(
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Enable Repo")
+            .is_some(),
+        "R-22: COPR owner/project Browse hit must label CTA button 'Enable Repo'"
+    );
+    let copr_exp = find_first_expander_row(controller.widgets().content_box.upcast_ref())
+        .expect("Browse ExpanderRow");
+    assert_eq!(
+        copr_exp.subtitle_lines(),
+        2,
+        "R-17: collapsed ExpanderRow must cap subtitle_lines at 2"
+    );
+    let desc_row = find_action_row_by_title(copr_exp.upcast_ref(), "Description")
+        .expect("expanded Description ActionRow");
+    assert!(
+        desc_row.is_subtitle_selectable(),
+        "R-17: expanded detail rows must have subtitle_selectable(true)"
+    );
+
+    // R-31 + R-19 + R-36: SearchBar stop-search clears text without hiding SearchBar; dropdowns have .rpmx-btn; live filter re-search
+    assert!(
+        controller
+            .widgets()
+            .source_dropdown
+            .has_css_class("rpmx-btn"),
+        "R-19: source_dropdown must carry .rpmx-btn"
+    );
+    assert!(
+        controller
+            .widgets()
+            .list_sort_dropdown
+            .has_css_class("rpmx-btn"),
+        "R-19: list_sort_dropdown must carry .rpmx-btn"
+    );
+    let pill_btn = controller
+        .widgets()
+        .pill_label
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("pill_btn");
+    assert_eq!(
+        pill_btn.tooltip_text().as_deref(),
+        Some("Open Task Centre"),
+        "R-19: pill_btn must set tooltip_text('Open Task Centre')"
+    );
+    assert_eq!(pill_btn.margin_top(), 6);
+    assert_eq!(pill_btn.margin_bottom(), 10);
+
+    calls.lock().expect("calls lock").clear();
+    controller.widgets().search_entry.set_text("ripgrep");
+    flush_events(4);
+    controller.widgets().provides_toggle.set_active(true);
+    flush_events(10);
+    assert!(
+        calls
+            .lock()
+            .expect("calls lock")
+            .iter()
+            .any(|c| c.args.contains(&"--provides".to_owned())
+                && c.args.contains(&"ripgrep".to_owned())),
+        "R-36: toggling Match Files with non-empty search_entry must re-dispatch Search"
+    );
+    controller
+        .widgets()
+        .search_entry
+        .emit_by_name::<()>("stop-search", &[]);
+    flush_events(8);
+    assert_eq!(controller.widgets().search_entry.text().as_str(), "");
+    assert!(
+        controller.widgets().search_bar.is_visible()
+            && controller.widgets().search_bar.is_search_mode(),
+        "R-31: stop-search on Browse must clear text without hiding search_bar"
+    );
+
+    // R-26: Selecting Browse category chip and pressing F5 (RefreshActiveTab) does NOT invoke CLI search "Category: ..."
+    calls.lock().expect("calls lock").clear();
+    controller.emit(AppMsg::SelectBrowseCategory("Development".to_owned()));
+    flush_events(8);
+    assert_eq!(
+        controller.model().state().active_browse_category(),
+        Some("Development")
+    );
+    controller.emit(AppMsg::RefreshActiveTab);
+    flush_events(10);
+    assert!(
+        calls
+            .lock()
+            .expect("calls lock")
+            .iter()
+            .all(|c| !c.args.iter().any(|a| a.starts_with("Category:"))),
+        "R-26: F5 on category Browse view must not spawn CLI search 'Category: ...'"
+    );
+    assert_eq!(controller.model().state().browse_total_items(), 1);
+
+    // R-31 on list_filter_entry (Updates) + R-08 ("Manage Ignored" opens Preferences onto "updates")
+    controller.emit(AppMsg::SelectTab(ViewTab::Updates));
+    flush_events(8);
+    controller.widgets().list_filter_entry.set_text("ripgrep");
+    flush_events(6);
+    controller
+        .widgets()
+        .list_filter_entry
+        .emit_by_name::<()>("stop-search", &[]);
+    flush_events(8);
+    assert_eq!(controller.widgets().list_filter_entry.text().as_str(), "");
+    assert!(
+        controller.widgets().list_filter_bar.is_visible()
+            && controller.widgets().list_filter_bar.is_search_mode(),
+        "R-31: stop-search on Updates filter must clear text without hiding list_filter_bar"
+    );
+    let manage_ign_btn = find_button_by_label(
+        controller.widgets().content_box.upcast_ref(),
+        "Manage Ignored",
+    )
+    .expect("Manage Ignored button");
+    manage_ign_btn.emit_clicked();
+    flush_events(10);
+    let prefs_dlg = win
+        .visible_dialog()
+        .and_then(|d| d.downcast::<adw::PreferencesDialog>().ok())
+        .expect("PreferencesDialog opened from Manage Ignored");
+    assert_eq!(
+        prefs_dlg.visible_page_name().as_deref(),
+        Some("updates"),
+        "R-08: Manage Ignored must open Preferences onto 'updates' page"
+    );
+    prefs_dlg.close();
+    flush_events(6);
+
+    // R-16 + R-05 + R-23 + R-27: Sources priority rows have 0 duplicate source_pill, humanized provider labels, positional SourceAdd URI, FlatpakUser lock
+    controller.emit(AppMsg::SelectTab(ViewTab::Sources));
+    flush_events(8);
+    let dup_src_pills = find_all_matching(
+        controller
+            .widgets()
+            .sources_widgets
+            .priority_slot
+            .upcast_ref(),
+        |w| {
+            w.css_classes()
+                .iter()
+                .any(|c| c.as_str().starts_with("rpmx-src-"))
+        },
+    );
+    assert!(
+        dup_src_pills.is_empty(),
+        "R-16: desktop Sources priority rows must not append duplicate source_pill"
+    );
+    let src_combo = find_combo_row_by_title(
+        controller.widgets().content_box.upcast_ref(),
+        "Source Provider",
+    )
+    .expect("Source Provider ComboRow");
+    let combo_items = src_combo
+        .model()
+        .and_then(|m| m.downcast::<gtk::StringList>().ok())
+        .expect("StringList model");
+    assert_eq!(
+        combo_items.string(0).as_deref(),
+        Some("Fedora COPR"),
+        "R-05: Source Provider item 0 must be 'Fedora COPR'"
+    );
+    assert_eq!(
+        combo_items.string(1).as_deref(),
+        Some("openSUSE OBS"),
+        "R-05: Source Provider item 1 must be 'openSUSE OBS'"
+    );
+
+    calls.lock().expect("calls lock").clear();
+    controller.emit(AppMsg::SourceAdd {
+        from: "flatpak".to_owned(),
+        name: "flathub".to_owned(),
+        uri: Some("https://dl.flathub.org/repo/flathub.flatpakrepo".to_owned()),
+    });
+    flush_events(12);
+    if let Some(d) = win.visible_dialog() {
+        d.close();
+        flush_events(8);
+    }
+    let add_calls = calls.lock().expect("calls lock").clone();
+    let src_add_inv = add_calls
+        .iter()
+        .find(|c| c.args.windows(2).any(|w| w == ["sources", "add"]))
+        .expect("recorded sources add invocation");
+    assert!(
+        !src_add_inv.args.iter().any(|a| a == "--uri"),
+        "R-23: SourceAdd must pass positional URI without invalid '--uri' flag: {:?}",
+        src_add_inv.args
+    );
+    assert_eq!(
+        src_add_inv.args.last().map(String::as_str),
+        Some("https://dl.flathub.org/repo/flathub.flatpakrepo")
+    );
+    let src_add_task = scheduler
+        .snapshot()
+        .tasks
+        .into_iter()
+        .find(|t| t.label == "Add source flathub")
+        .expect("Add source flathub task");
+    assert_eq!(
+        src_add_task.locks,
+        vec![ResourceLock::FlatpakUser],
+        "R-27: Flatpak user/ask SourceAdd must lock FlatpakUser rather than NativeSystem"
+    );
+
+    // R-29: ScopeSetting::Ask rollback omits --user / --system so confirmation sheet governs scope
+    calls.lock().expect("calls lock").clear();
+    controller.emit(AppMsg::Rollback {
+        source: "tarball".to_owned(),
+        tx_id: "9".to_owned(),
+    });
+    flush_events(12);
+    if let Some(d) = win.visible_dialog() {
+        d.close();
+        flush_events(8);
+    }
+    let rb_calls = calls.lock().expect("calls lock").clone();
+    let rb_inv = rb_calls
+        .iter()
+        .find(|c| c.args.iter().any(|a| a == "rollback"))
+        .expect("recorded rollback invocation");
+    assert!(
+        !rb_inv.args.iter().any(|a| a == "--user" || a == "--system"),
+        "R-29: handle_rollback with ScopeSetting::Ask must omit --user/--system: {:?}",
+        rb_inv.args
+    );
+
+    // R-32 + R-36: All 6 nav_list rows expose AccessibleProperty::Label (+ Updates count) and Ctrl+R shortcut registered
+    for idx in 0..6 {
+        let row = controller
+            .widgets()
+            .nav_list
+            .row_at_index(idx)
+            .expect("nav_list row");
+        assert_eq!(row.accessible_role(), gtk::AccessibleRole::ListItem);
+    }
+    let controllers = win.observe_controllers();
+    let mut triggers = Vec::new();
+    for i in 0..controllers.n_items() {
+        if let Some(obj) = controllers.item(i)
+            && let Ok(sc) = obj.downcast::<gtk::ShortcutController>()
+        {
+            for j in 0..sc.n_items() {
+                if let Some(s_obj) = sc.item(j)
+                    && let Ok(shortcut) = s_obj.downcast::<gtk::Shortcut>()
+                    && let Some(trig) = shortcut.trigger()
+                {
+                    triggers.push(trig.to_string());
+                }
+            }
+        }
+    }
+    assert!(
+        triggers.iter().any(|t| t == "<Control>r"),
+        "R-36: ShortcutController must bind <Primary>r (<Control>r), got {triggers:?}"
+    );
+
+    win.close();
+    controller.detach_runtime();
+
+    // R-30 + R-29 + R-27: Empty Sources/History CTAs, Error hint in banner, Polkit banner dedup, and Roll Back lock gating
+    let gate = Arc::new(DelayedGate {
+        pair: std::sync::Mutex::new((false, false)),
+        cv: std::sync::Condvar::new(),
+    });
+    let lock_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(DelayedSearchExecutor(Arc::clone(&gate))),
+        SchedulerConfig::default(),
+    ));
+    let _held_fp = lock_sched.submit(TaskRequest::direct(
+        "Active Flatpak op".to_owned(),
+        CommandInvocation {
+            program: "rpmx".into(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "search".into(),
+                "x".into(),
+            ],
+            env: Vec::new(),
+        },
+        vec![ResourceLock::FlatpakUser],
+        false,
+    ));
+    let mut empty_model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let empty_src_tid = TaskId(950);
+    empty_model.set_active_sources_task(Some(empty_src_tid));
+    let empty_hist_tid = TaskId(951);
+    empty_model.set_active_history_task(Some(empty_hist_tid));
+    empty_model.ingest_events(&[
+        SchedulerEvent::Finished {
+            task_id: empty_src_tid,
+            state: TaskState::Succeeded,
+            exit_code: 0,
+            staged: false,
+            reboot_required: false,
+            summary: None,
+        },
+        SchedulerEvent::Finished {
+            task_id: empty_hist_tid,
+            state: TaskState::Succeeded,
+            exit_code: 0,
+            staged: false,
+            reboot_required: false,
+            summary: None,
+        },
+    ]);
+    empty_model.set_error_banner(
+        "mirror_down",
+        "Mirror unreachable",
+        Some("Check network connectivity.".to_owned()),
+    );
+    empty_model.set_tab(ViewTab::Sources);
+    let mut empty_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(empty_model),
+            scheduler: Some(Arc::clone(&lock_sched)),
+            initial_tab: Some(ViewTab::Sources),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let empty_win = empty_ctrl.widgets().window.clone();
+    empty_win.set_default_size(1024, 720);
+    empty_win.present();
+    flush_events(10);
+
+    // Error banner surfaces hint
+    let err_banner_title = empty_ctrl.widgets().banner.title().to_string();
+    assert!(
+        err_banner_title.contains("Mirror unreachable")
+            && err_banner_title.contains("Check network connectivity."),
+        "R-29: UiBanner::Error must surface hint in banner title: {err_banner_title}"
+    );
+    assert!(
+        find_button_by_label(empty_ctrl.widgets().content_box.upcast_ref(), "Refresh").is_some(),
+        "R-30: empty Configured Repositories must offer Refresh button"
+    );
+    assert!(
+        empty_ctrl.widgets().sources_widgets.add_btn.is_sensitive(),
+        "R-27: Add Source (Fedora COPR) must remain available when only FlatpakUser lock is held"
+    );
+    empty_ctrl
+        .widgets()
+        .sources_widgets
+        .src_combo
+        .set_selected(2);
+    flush_events(4);
+    assert!(
+        !empty_ctrl.widgets().sources_widgets.add_btn.is_sensitive(),
+        "R-27: switching Source Provider to Flatpak must lock-gate Add Source while FlatpakUser is held"
+    );
+
+    empty_ctrl.emit(AppMsg::SelectTab(ViewTab::Activity));
+    flush_events(8);
+    assert!(
+        find_status_title(
+            empty_ctrl.widgets().content_box.upcast_ref(),
+            "Transaction History"
+        ),
+        "R-06: Activity history group title must be 'Transaction History'"
+    );
+    assert!(
+        find_button_by_label(
+            empty_ctrl.widgets().content_box.upcast_ref(),
+            "Load History"
+        )
+        .is_some(),
+        "R-30: empty Transaction History must offer 'Load History' button"
+    );
+
+    {
+        let mut st = gate.pair.lock().expect("gate lock");
+        st.0 = true;
+        gate.cv.notify_all();
+    }
+    flush_events(8);
+    empty_win.close();
+    empty_ctrl.detach_runtime();
+
+    // Verify Roll Back button is disabled when matching lock is held
+    let rb_gate = Arc::new(DelayedGate {
+        pair: std::sync::Mutex::new((false, false)),
+        cv: std::sync::Condvar::new(),
+    });
+    let rb_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(DelayedSearchExecutor(Arc::clone(&rb_gate))),
+        SchedulerConfig::default(),
+    ));
+    let _held_fp2 = rb_sched.submit(TaskRequest::direct(
+        "Busy Flatpak task".to_owned(),
+        CommandInvocation {
+            program: "rpmx".into(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "search".into(),
+                "x".into(),
+            ],
+            env: Vec::new(),
+        },
+        vec![ResourceLock::FlatpakUser],
+        false,
+    ));
+    let mut rb_model = seed_demo_model(&base_dir.join("icons-m4"));
+    rb_model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: TaskId(990),
+        state: TaskState::ElevationDenied,
+        exit_code: 12,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Polkit authorization was cancelled.".to_owned()),
+    }]);
+    rb_model.set_tab(ViewTab::Activity);
+    let mut rb_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(rb_model),
+            scheduler: Some(Arc::clone(&rb_sched)),
+            initial_tab: Some(ViewTab::Activity),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let rb_win = rb_ctrl.widgets().window.clone();
+    rb_win.present();
+    flush_events(10);
+    let polkit_title = rb_ctrl.widgets().banner.title().to_string();
+    assert_eq!(
+        polkit_title
+            .to_ascii_lowercase()
+            .matches("cancelled")
+            .count(),
+        1,
+        "R-30: Polkit PermissionDenied banner must not duplicate 'cancelled': {polkit_title}"
+    );
+    let locked_rb_btn =
+        find_button_by_label(rb_ctrl.widgets().content_box.upcast_ref(), "Roll Back")
+            .expect("Activity Roll Back button");
+    assert!(
+        !locked_rb_btn.is_sensitive(),
+        "R-27: Roll Back button must be disabled when its resource lock (FlatpakUser) is held"
+    );
+    {
+        let mut st = rb_gate.pair.lock().expect("rb_gate lock");
+        st.0 = true;
+        rb_gate.cv.notify_all();
+    }
+    flush_events(8);
+    rb_win.close();
+    rb_ctrl.detach_runtime();
 }
 
 fn find_all_matching<F>(root: &gtk::Widget, pred: F) -> Vec<gtk::Widget>

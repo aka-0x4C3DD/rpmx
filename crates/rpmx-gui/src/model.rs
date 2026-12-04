@@ -14,8 +14,8 @@ use rpmx_core::diagnostics::{
 use rpmx_core::distro::DistroInfo;
 use rpmx_core::events::unix_now_secs;
 use rpmx_core::scheduler::{
-    ConfirmOverrides, ConfirmPlan, PlanDelta, ResourceLock, SchedulerEvent, SchedulerSnapshot,
-    ScopeChoice, TaskId, TaskState,
+    CommandInvocation, ConfirmOverrides, ConfirmPlan, PlanDelta, ResourceLock, SchedulerEvent,
+    SchedulerSnapshot, ScopeChoice, TaskId, TaskState,
 };
 
 use crate::bridge::{CliBridge, infer_locks_for_action};
@@ -414,7 +414,7 @@ pub const PREFERENCE_DESCRIPTORS: &[PreferenceDescriptor] = &[
     PreferenceDescriptor {
         key: "sources.priority",
         title: "Source Priority Order",
-        subtitle: "Resolution precedence when installing or searching without --from",
+        subtitle: "Resolution precedence when installing or searching across sources",
         page: PreferencesPageId::Sources,
     },
     PreferenceDescriptor {
@@ -1100,6 +1100,7 @@ pub struct GuiModel {
     last_browse_query: Option<String>,
     last_browse_provides: bool,
     last_browse_source: Option<String>,
+    active_browse_category: Option<String>,
     browse_has_searched: bool,
     browse_items: Vec<PackageSummary>,
     browse_page: usize,
@@ -1179,6 +1180,7 @@ impl GuiModel {
             last_browse_query: None,
             last_browse_provides: false,
             last_browse_source: None,
+            active_browse_category: None,
             browse_has_searched: false,
             browse_items: Vec::new(),
             browse_page: 0,
@@ -1257,7 +1259,63 @@ impl GuiModel {
     /// Clears transient `--offline` mode for this session and updates the banner.
     pub fn clear_transient_offline(&mut self) {
         self.transient_offline = false;
+        let _ = fs::remove_file(local_cache_root().join("transient-offline-config.toml"));
         self.dismiss_banner();
+    }
+
+    /// Builds a JSON-streaming [`CommandInvocation`], attaching a transient offline config when effective offline is active.
+    #[must_use]
+    pub fn invocation(&self, cli_args: &[&str]) -> Option<CommandInvocation> {
+        self.invocation_with_cache_root(cli_args, &local_cache_root())
+    }
+
+    /// Builds a JSON-streaming [`CommandInvocation`] from owned strings, attaching a transient offline config when effective offline is active.
+    #[must_use]
+    pub fn invocation_strings(&self, cli_args: &[String]) -> Option<CommandInvocation> {
+        self.invocation_strings_with_cache_root(cli_args, &local_cache_root())
+    }
+
+    /// Testable [`GuiModel::invocation`] writing any transient offline config under `cache_root`.
+    #[must_use]
+    pub fn invocation_with_cache_root(
+        &self,
+        cli_args: &[&str],
+        cache_root: &Path,
+    ) -> Option<CommandInvocation> {
+        let owned: Vec<String> = cli_args.iter().map(|s| (*s).to_owned()).collect();
+        self.invocation_strings_with_cache_root(&owned, cache_root)
+    }
+
+    /// Testable [`GuiModel::invocation_strings`] writing any transient offline config under `cache_root`.
+    #[must_use]
+    pub fn invocation_strings_with_cache_root(
+        &self,
+        cli_args: &[String],
+        cache_root: &Path,
+    ) -> Option<CommandInvocation> {
+        let mut inv = self.bridge.invocation_strings(cli_args)?;
+        if self.is_effective_offline() {
+            // shortcut: propagates transient offline via RPMX_CONFIG file in user cache; switch to CLI --offline flag once rpmx CLI adds global --offline.
+            let mut tmp = self.config.clone();
+            tmp.offline = true;
+            let path = cache_root.join("transient-offline-config.toml");
+            if tmp.save_to(&path).is_ok() {
+                let path_str = path.to_string_lossy().into_owned();
+                match self.bridge {
+                    CliBridge::Direct { .. } => {
+                        inv.env.retain(|(k, _)| k != "RPMX_CONFIG");
+                        inv.env.push(("RPMX_CONFIG".to_owned(), path_str));
+                    }
+                    CliBridge::FlatpakHost => {
+                        let env_arg = format!("--env=RPMX_CONFIG={path_str}");
+                        let pos = inv.args.iter().position(|a| a == "rpmx").unwrap_or(1);
+                        inv.args.insert(pos, env_arg);
+                    }
+                    CliBridge::MissingHostCli => {}
+                }
+            }
+        }
+        Some(inv)
     }
 
     /// Sets an explicit error banner without overwriting higher-priority host CLI errors.
@@ -1387,7 +1445,10 @@ impl GuiModel {
             self.banner = UiBanner::MissingHostCli;
         } else if self.config.offline || self.transient_offline {
             self.banner = UiBanner::Offline;
-        } else if matches!(self.banner, UiBanner::Offline) {
+        } else if matches!(self.banner, UiBanner::Offline)
+            || (!self.config.updates.ask_for_reboot
+                && matches!(self.banner, UiBanner::RebootRequired { .. }))
+        {
             self.banner = UiBanner::None;
         }
     }
@@ -1403,6 +1464,7 @@ impl GuiModel {
         source: Option<String>,
         id: Option<TaskId>,
     ) {
+        self.active_browse_category = None;
         self.last_browse_query = Some(query.trim().to_owned());
         self.last_browse_provides = provides;
         self.last_browse_source = source;
@@ -1412,6 +1474,7 @@ impl GuiModel {
     }
 
     pub fn clear_browse_search(&mut self) {
+        self.active_browse_category = None;
         self.last_browse_query = None;
         self.last_browse_provides = false;
         self.last_browse_source = None;
@@ -1425,13 +1488,15 @@ impl GuiModel {
 
     /// Populates Browse locally from `AppStreamCatalog` items matching `category`.
     pub fn select_browse_category(&mut self, category: &str) {
+        let cat_clean = category.trim();
         let installed_names: HashSet<String> = self
             .raw_installed_items
             .iter()
             .map(|p| p.name.to_ascii_lowercase())
             .collect();
         self.active_browse_task = None;
-        self.last_browse_query = Some(format!("Category: {category}"));
+        self.active_browse_category = Some(cat_clean.to_owned());
+        self.last_browse_query = Some(format!("Category: {cat_clean}"));
         self.last_browse_provides = false;
         self.last_browse_source = None;
         self.browse_has_searched = true;
@@ -1440,7 +1505,7 @@ impl GuiModel {
         self.browse_page = 0;
         self.browse_items = self
             .catalog
-            .components_in_category(category)
+            .components_in_category(cat_clean)
             .into_iter()
             .map(|comp| {
                 let target = comp.pkgname.clone().unwrap_or_else(|| comp.id.clone());
@@ -1485,6 +1550,11 @@ impl GuiModel {
     #[must_use]
     pub fn last_browse_source(&self) -> Option<&str> {
         self.last_browse_source.as_deref()
+    }
+
+    #[must_use]
+    pub fn active_browse_category(&self) -> Option<&str> {
+        self.active_browse_category.as_deref()
     }
 
     #[must_use]
@@ -1974,7 +2044,7 @@ impl GuiModel {
             self.record_view_error_if_absent(task_id, &fallback);
         }
         match state {
-            TaskState::RebootRequired => {
+            TaskState::RebootRequired if self.config.updates.ask_for_reboot => {
                 self.banner = UiBanner::RebootRequired {
                     summary: summary
                         .unwrap_or("Restart required to apply staged updates.")
@@ -1984,18 +2054,20 @@ impl GuiModel {
             TaskState::ElevationDenied => {
                 self.banner = UiBanner::PermissionDenied {
                     message: summary
-                        .unwrap_or("Polkit authorization was cancelled or denied.")
+                        .unwrap_or(
+                            "Administrator authorization is required to complete this action.",
+                        )
                         .to_owned(),
                 };
             }
-            TaskState::Succeeded if reboot_required => {
+            TaskState::Succeeded if reboot_required && self.config.updates.ask_for_reboot => {
                 self.banner = UiBanner::RebootRequired {
                     summary: summary
                         .unwrap_or("Restart required to finish operation.")
                         .to_owned(),
                 };
             }
-            TaskState::Succeeded => {
+            TaskState::Succeeded | TaskState::RebootRequired => {
                 let is_query = self.is_query_task(task_id);
                 if is_query
                     && matches!(self.banner, UiBanner::Error { ref code, .. } if code != "config_save_failed")

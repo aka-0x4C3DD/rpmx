@@ -26,7 +26,7 @@ use rpmx_core::scheduler::{
 use crate::bridge::{detect_cli_bridge, infer_locks_for_action};
 use crate::catalog::{
     AppStreamCatalog, IconResolution, default_icon_cache_dirs, load_default_catalog,
-    resolve_cached_or_policy, spawn_remote_icon_downloads, user_icon_cache_dir,
+    resolve_cached_or_effective, spawn_remote_icon_downloads, user_icon_cache_dir,
 };
 use crate::model::{
     GuiLaunchOptions, GuiModel, MAX_CONCURRENT_ICON_DOWNLOADS, PackageSortOrder, TwoStepRepoTrust,
@@ -77,6 +77,7 @@ pub struct AppInit {
 pub enum AppMsg {
     SelectTab(ViewTab),
     OpenPreferences,
+    OpenPreferencesPage(&'static str),
     OpenAbout,
     OpenShortcuts,
     OpenTaskCentre,
@@ -259,6 +260,10 @@ impl pages::PageCallbacks for UiCallbacks {
 
     fn on_open_preferences(&self) {
         let _ = self.0.send(AppMsg::OpenPreferences);
+    }
+
+    fn on_manage_ignored(&self) {
+        let _ = self.0.send(AppMsg::OpenPreferencesPage("updates"));
     }
 
     fn on_select_tab(&self, tab: ViewTab) {
@@ -553,6 +558,9 @@ impl Component for AppModel {
             }
             AppCmd::CatalogLoaded(catalog) => {
                 self.model.set_catalog(catalog);
+                if let Some(cat) = self.model.active_browse_category().map(str::to_owned) {
+                    self.model.select_browse_category(&cat);
+                }
                 if self.model.tab() == ViewTab::Browse {
                     self.content_dirty = true;
                 }
@@ -569,6 +577,7 @@ impl Component for AppModel {
             &snap,
         );
         sync_nav_badges(
+            &widgets.nav_list,
             &widgets.nav_updates_badge,
             &widgets.nav_activity_badge,
             &self.model,
@@ -647,7 +656,9 @@ impl Component for AppModel {
                     &cb,
                 );
             }
-            ViewTab::Activity => pages::populate_activity(&widgets.content_box, &self.model, &cb),
+            ViewTab::Activity => {
+                pages::populate_activity(&widgets.content_box, &self.model, &snap, &cb);
+            }
         }
         sync_content_stack(
             &widgets.content_stack,
@@ -705,6 +716,7 @@ impl Component for AppModel {
                 &snap,
             );
             sync_nav_badges(
+                &widgets.nav_list,
                 &widgets.nav_updates_badge,
                 &widgets.nav_activity_badge,
                 &self.model,
@@ -762,6 +774,7 @@ impl Component for AppModel {
                 &snap,
             );
             sync_nav_badges(
+                &widgets.nav_list,
                 &widgets.nav_updates_badge,
                 &widgets.nav_activity_badge,
                 &self.model,
@@ -851,7 +864,7 @@ impl AppModel {
     }
 
     fn dispatch_query(&mut self, label: &str, args: &[&str], kind: QueryKind) {
-        let Some(inv) = self.model.bridge().invocation(args) else {
+        let Some(inv) = self.model.invocation(args) else {
             return;
         };
         let id = self.scheduler.submit(TaskRequest::direct(
@@ -881,8 +894,8 @@ impl AppModel {
         apply_args: &[String],
         locks: Vec<ResourceLock>,
     ) -> Option<TaskId> {
-        let plan_inv = self.model.bridge().invocation_strings(plan_args)?;
-        let apply_inv = self.model.bridge().invocation_strings(apply_args)?;
+        let plan_inv = self.model.invocation_strings(plan_args)?;
+        let apply_inv = self.model.invocation_strings(apply_args)?;
         let id = self.scheduler.submit(TaskRequest::two_phase(
             label.to_owned(),
             plan_inv,
@@ -962,15 +975,19 @@ impl AppModel {
     }
 
     fn maybe_fetch_remote_icons(&self) {
-        let cfg = self.model.config();
-        if self.model.is_effective_offline() || !cfg.downloads.icons {
+        if self.model.is_effective_offline() || !self.model.config().downloads.icons {
             return;
         }
+        let force_offline = self.model.is_effective_offline();
         let mut urls = Vec::new();
         for pkg in self.model.browse_visible_page() {
             if let Some(comp) = self.model.catalog().find_for_package(&pkg.name)
-                && let IconResolution::RemoteDownload(url) =
-                    resolve_cached_or_policy(comp, &self.icon_cache_dirs, cfg)
+                && let IconResolution::RemoteDownload(url) = resolve_cached_or_effective(
+                    comp,
+                    &self.icon_cache_dirs,
+                    self.model.config(),
+                    force_offline,
+                )
                 && !urls.contains(&url)
             {
                 urls.push(url);
@@ -1244,17 +1261,10 @@ impl AppModel {
                 }
             }
             AppMsg::OpenPreferences => {
-                let cfg = self.model.config().clone();
-                let input_tx = self.sender.input_sender().clone();
-                dialogs::present_preferences_dialog_with_path(
-                    root,
-                    &cfg,
-                    self.model.distro(),
-                    self.config_path.clone(),
-                    move |new_cfg| {
-                        let _ = input_tx.send(AppMsg::ApplySavedConfig(Box::new(new_cfg)));
-                    },
-                );
+                self.open_preferences_dialog(root, None);
+            }
+            AppMsg::OpenPreferencesPage(page) => {
+                self.open_preferences_dialog(root, Some(page));
             }
             AppMsg::OpenAbout => dialogs::present_about_dialog(root),
             AppMsg::OpenShortcuts => dialogs::present_shortcuts_dialog(root),
@@ -1339,7 +1349,7 @@ impl AppModel {
                     args.push(src.clone());
                 }
                 args.push(q.clone());
-                if let Some(inv) = self.model.bridge().invocation_strings(&args) {
+                if let Some(inv) = self.model.invocation_strings(&args) {
                     if let Some(prev_id) = self.model.active_browse_task() {
                         let _ = self.scheduler.cancel(prev_id);
                     }
@@ -1383,17 +1393,7 @@ impl AppModel {
                 }
             }
             AppMsg::RetryBrowse => {
-                if !self.model.is_browse_loading()
-                    && let Some(q) = self.model.last_browse_query().map(str::to_owned)
-                {
-                    let provides = self.model.last_browse_provides();
-                    let source = self.model.last_browse_source().map(str::to_owned);
-                    let _ = self.sender.input_sender().send(AppMsg::Search {
-                        query: q,
-                        provides,
-                        source,
-                    });
-                }
+                self.refresh_or_retry_browse();
             }
             AppMsg::BrowsePage(p) => {
                 self.model.set_browse_page(p);
@@ -1493,17 +1493,7 @@ impl AppModel {
                     }
                 }
                 ViewTab::Browse => {
-                    if !self.model.is_browse_loading()
-                        && let Some(q) = self.model.last_browse_query().map(str::to_owned)
-                    {
-                        let provides = self.model.last_browse_provides();
-                        let source = self.model.last_browse_source().map(str::to_owned);
-                        let _ = self.sender.input_sender().send(AppMsg::Search {
-                            query: q,
-                            provides,
-                            source,
-                        });
-                    }
+                    self.refresh_or_retry_browse();
                 }
             },
             AppMsg::Install { source, pkg, repo } => {
@@ -1591,21 +1581,22 @@ impl AppModel {
                     "sources".into(),
                     "add".into(),
                     "--from".into(),
-                    from,
+                    from.clone(),
                     name.clone(),
                 ];
                 if let Some(u) = uri {
-                    plan.push("--uri".into());
                     plan.push(u);
                 }
                 let mut apply = vec!["--yes".into()];
                 apply.extend(plan.iter().cloned());
-                let _ = self.dispatch_two_phase(
-                    &format!("Add source {name}"),
-                    &plan,
-                    &apply,
-                    vec![ResourceLock::NativeSystem],
+                let locks = infer_locks_for_action(
+                    &from,
+                    self.model.config().flatpak_scope_setting,
+                    self.model.config().tarball_scope_setting,
+                    &name,
                 );
+                let _ =
+                    self.dispatch_two_phase(&format!("Add source {name}"), &plan, &apply, locks);
             }
             AppMsg::SourceEnable { from, id } => {
                 let plan = vec![
@@ -1711,6 +1702,42 @@ impl AppModel {
         &self.scheduler
     }
 
+    fn open_preferences_dialog(&self, root: &adw::ApplicationWindow, page_name: Option<&str>) {
+        let cfg = self.model.config().clone();
+        let input_tx = self.sender.input_sender().clone();
+        let dlg = dialogs::present_preferences_dialog_with_path(
+            root,
+            &cfg,
+            self.model.distro(),
+            self.config_path.clone(),
+            move |new_cfg| {
+                let _ = input_tx.send(AppMsg::ApplySavedConfig(Box::new(new_cfg)));
+            },
+        );
+        if let Some(page) = page_name {
+            dlg.set_visible_page_name(page);
+        }
+    }
+
+    fn refresh_or_retry_browse(&mut self) {
+        if self.model.is_browse_loading() {
+            return;
+        }
+        if let Some(cat) = self.model.active_browse_category().map(str::to_owned) {
+            self.model.select_browse_category(&cat);
+            self.content_dirty = true;
+            self.maybe_fetch_remote_icons();
+        } else if let Some(q) = self.model.last_browse_query().map(str::to_owned) {
+            let provides = self.model.last_browse_provides();
+            let source = self.model.last_browse_source().map(str::to_owned);
+            let _ = self.sender.input_sender().send(AppMsg::Search {
+                query: q,
+                provides,
+                source,
+            });
+        }
+    }
+
     fn handle_install(&mut self, source: String, pkg: String, repo: Option<&str>) {
         let cfg = self.model.config().clone();
         if let Some(repo_id) = repo
@@ -1805,13 +1832,16 @@ impl AppModel {
         );
         let mut plan = vec!["rollback".into(), "--from".into(), provider_from.to_owned()];
         match provider_from {
-            "flatpak" => plan.push(cfg.effective_flatpak_scope().flag().to_owned()),
-            "tarball" => plan.push(match cfg.tarball_scope_setting {
-                rpmx_core::config::ScopeSetting::System => "--system".into(),
-                rpmx_core::config::ScopeSetting::User | rpmx_core::config::ScopeSetting::Ask => {
-                    "--user".into()
-                }
-            }),
+            "flatpak" => match cfg.flatpak_scope_setting {
+                rpmx_core::config::ScopeSetting::User => plan.push("--user".into()),
+                rpmx_core::config::ScopeSetting::System => plan.push("--system".into()),
+                rpmx_core::config::ScopeSetting::Ask => {}
+            },
+            "tarball" => match cfg.tarball_scope_setting {
+                rpmx_core::config::ScopeSetting::User => plan.push("--user".into()),
+                rpmx_core::config::ScopeSetting::System => plan.push("--system".into()),
+                rpmx_core::config::ScopeSetting::Ask => {}
+            },
             _ => {}
         }
         plan.push(tx_id.to_owned());
@@ -1925,15 +1955,27 @@ impl AppModel {
     }
 }
 
+fn register_app_accels(app: &gtk::Application) {
+    app.set_accels_for_action("win.preferences", &["<Primary>comma"]);
+    app.set_accels_for_action(
+        "win.shortcuts",
+        &["<Primary>question", "<Primary><Shift>slash"],
+    );
+    app.set_accels_for_action("win.refresh", &["F5", "<Primary>r"]);
+    app.set_accels_for_action("win.open-local", &["<Primary>o"]);
+    app.set_accels_for_action("win.focus-search", &["<Primary>f"]);
+    app.set_accels_for_action("win.quit", &["<Primary>q"]);
+}
+
 fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::HeaderBar {
     let header_bar = adw::HeaderBar::new();
     header_bar.add_css_class("rpmx-content-header");
     let menu_model = gio::Menu::new();
-    menu_model.append(Some("Task Centre"), Some("win.tasks"));
-    menu_model.append(Some("Preferences"), Some("win.preferences"));
-    menu_model.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
-    menu_model.append(Some("Report Issue or Feedback"), Some("win.feedback"));
-    menu_model.append(Some("About YAPA"), Some("win.about"));
+    menu_model.append(Some("_Task Centre"), Some("win.tasks"));
+    menu_model.append(Some("_Preferences"), Some("win.preferences"));
+    menu_model.append(Some("_Keyboard Shortcuts"), Some("win.shortcuts"));
+    menu_model.append(Some("_Report Issue or Feedback"), Some("win.feedback"));
+    menu_model.append(Some("_About YAPA"), Some("win.about"));
 
     let menu_btn = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
@@ -1943,12 +1985,16 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
         .build();
     menu_btn.update_property(&[gtk::accessible::Property::Label("Main menu")]);
 
-    let actions: [(&str, u8); 5] = [
+    let actions: [(&str, u8); 9] = [
         ("tasks", 0),
         ("preferences", 1),
         ("shortcuts", 2),
         ("feedback", 3),
         ("about", 4),
+        ("refresh", 5),
+        ("open-local", 6),
+        ("focus-search", 7),
+        ("quit", 8),
     ];
     for (name, kind) in actions {
         let act = gio::SimpleAction::new(name, None);
@@ -1959,12 +2005,24 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
                 1 => AppMsg::OpenPreferences,
                 2 => AppMsg::OpenShortcuts,
                 3 => AppMsg::OpenFeedback,
-                _ => AppMsg::OpenAbout,
+                4 => AppMsg::OpenAbout,
+                5 => AppMsg::RefreshActiveTab,
+                6 => AppMsg::OpenLocalFileChooser,
+                7 => AppMsg::FocusSearch,
+                _ => AppMsg::QuitApp,
             };
             let _ = t.send(msg);
         });
         root.add_action(&act);
     }
+    if let Some(app) = root.application() {
+        register_app_accels(&app);
+    }
+    root.connect_application_notify(|win| {
+        if let Some(app) = win.application() {
+            register_app_accels(&app);
+        }
+    });
 
     header_bar.pack_end(&menu_btn);
     header_bar
@@ -1978,9 +2036,18 @@ fn build_search_widgets() -> (
     gtk::DropDown,
 ) {
     let search_bar = gtk::SearchBar::new();
+    search_bar.connect_search_mode_enabled_notify(|bar| {
+        if bar.is_visible() && !bar.is_search_mode() {
+            bar.set_search_mode(true);
+        }
+    });
     let search_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(12)
+        .margin_end(12)
         .build();
     let search_entry = gtk::SearchEntry::builder()
         .hexpand(true)
@@ -2013,6 +2080,7 @@ fn build_search_widgets() -> (
     ];
     let source_model = gtk::StringList::new(&source_items);
     let source_dropdown = gtk::DropDown::new(Some(source_model), gtk::Expression::NONE);
+    source_dropdown.add_css_class("rpmx-btn");
     source_dropdown.set_tooltip_text(Some("Filter search results by package source"));
     source_dropdown.update_property(&[gtk::accessible::Property::Label("Filter by source")]);
 
@@ -2050,7 +2118,7 @@ fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox, gtk::Label, gtk::
         .visible(false)
         .build();
 
-    for (title, icon_name, tab) in TABS {
+    for (idx, (title, icon_name, tab)) in TABS.into_iter().enumerate() {
         let row_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(10)
@@ -2078,6 +2146,9 @@ fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox, gtk::Label, gtk::
             row_box.append(&nav_activity_badge);
         }
         nav_list.append(&row_box);
+        if let Some(row) = nav_list.row_at_index(i32::try_from(idx).unwrap_or(0)) {
+            row.update_property(&[gtk::accessible::Property::Label(title)]);
+        }
     }
 
     let brand_box = gtk::Box::builder()
@@ -2121,9 +2192,18 @@ fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox, gtk::Label, gtk::
 
 fn build_list_filter_bar() -> (gtk::SearchBar, gtk::Box, gtk::SearchEntry, gtk::DropDown) {
     let search_bar = gtk::SearchBar::builder().visible(false).build();
+    search_bar.connect_search_mode_enabled_notify(|bar| {
+        if bar.is_visible() && !bar.is_search_mode() {
+            bar.set_search_mode(true);
+        }
+    });
     let bar = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(12)
+        .margin_end(12)
         .build();
     let entry = gtk::SearchEntry::builder()
         .hexpand(true)
@@ -2133,6 +2213,8 @@ fn build_list_filter_bar() -> (gtk::SearchBar, gtk::Box, gtk::SearchEntry, gtk::
     entry.update_property(&[gtk::accessible::Property::Label("Filter listed packages")]);
     let sort_model = gtk::StringList::new(&["Sort: Name (A–Z)", "Sort: Source"]);
     let sort_dd = gtk::DropDown::new(Some(sort_model), gtk::Expression::NONE);
+    sort_dd.add_css_class("rpmx-btn");
+    sort_dd.set_tooltip_text(Some("Sort listed packages"));
     sort_dd.update_property(&[gtk::accessible::Property::Label("Sort package list")]);
     bar.append(&entry);
     bar.append(&sort_dd);
@@ -2308,10 +2390,11 @@ fn build_progress_pill() -> (
 ) {
     let pill_revealer = gtk::Revealer::new();
     let pill_btn = gtk::Button::builder()
-        .margin_top(4)
-        .margin_bottom(8)
+        .margin_top(6)
+        .margin_bottom(10)
         .margin_start(12)
         .margin_end(12)
+        .tooltip_text("Open Task Centre")
         .build();
     pill_btn.add_css_class("rpmx-pill");
     pill_btn.update_property(&[gtk::accessible::Property::Label("Open Task Centre")]);
@@ -2386,52 +2469,16 @@ fn wire_shell_events(
         }
     });
 
-    let search_tx = tx.clone();
-    let pt = provides_toggle.clone();
-    let sd = source_dropdown.clone();
-    search_entry.connect_activate(move |entry| {
-        let query = entry.text().to_string();
-        let src = selected_source_filter(&sd);
-        let _ = search_tx.send(AppMsg::Search {
-            query,
-            provides: pt.is_active(),
-            source: src,
-        });
-    });
-
-    let sc_tx = tx.clone();
-    let sc_sync = Rc::clone(syncing_search_entry);
-    search_entry.connect_search_changed(move |entry| {
-        if sc_sync.get() {
-            return;
-        }
-        if entry.text().trim().is_empty() {
-            let _ = sc_tx.send(AppMsg::ClearSearchIfSearched);
-        }
-    });
-
-    let lf_tx = tx.clone();
-    let filter_sync = Rc::clone(syncing_list_bar);
-    list_filter_entry.connect_search_changed(move |entry| {
-        if filter_sync.get() {
-            return;
-        }
-        let _ = lf_tx.send(AppMsg::ListFilterInput(entry.text().to_string()));
-    });
-
-    let ls_tx = tx.clone();
-    let sort_sync = Rc::clone(syncing_list_bar);
-    list_sort_dropdown.connect_selected_notify(move |dd| {
-        if sort_sync.get() {
-            return;
-        }
-        let order = if dd.selected() == 1 {
-            PackageSortOrder::SourceThenName
-        } else {
-            PackageSortOrder::NameAsc
-        };
-        let _ = ls_tx.send(AppMsg::ListSortInput(order));
-    });
+    wire_search_and_filter_events(
+        search_entry,
+        syncing_search_entry,
+        provides_toggle,
+        source_dropdown,
+        list_filter_entry,
+        list_sort_dropdown,
+        syncing_list_bar,
+        tx,
+    );
 
     let b_tx = tx.clone();
     banner.connect_button_clicked(move |_| {
@@ -2457,13 +2504,146 @@ fn wire_shell_events(
     root.add_controller(drop_target);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn wire_search_and_filter_events(
+    search_entry: &gtk::SearchEntry,
+    syncing_search_entry: &Rc<Cell<bool>>,
+    provides_toggle: &gtk::ToggleButton,
+    source_dropdown: &gtk::DropDown,
+    list_filter_entry: &gtk::SearchEntry,
+    list_sort_dropdown: &gtk::DropDown,
+    syncing_list_bar: &Rc<Cell<bool>>,
+    tx: &Sender<AppMsg>,
+) {
+    let search_tx = tx.clone();
+    let pt = provides_toggle.clone();
+    let sd = source_dropdown.clone();
+    search_entry.connect_activate(move |entry| {
+        let query = entry.text().to_string();
+        let src = selected_source_filter(&sd);
+        let _ = search_tx.send(AppMsg::Search {
+            query,
+            provides: pt.is_active(),
+            source: src,
+        });
+    });
+
+    {
+        let toggle_tx = tx.clone();
+        let entry_ref = search_entry.clone();
+        let dropdown_ref = source_dropdown.clone();
+        let sync_flag = Rc::clone(syncing_search_entry);
+        provides_toggle.connect_toggled(move |btn| {
+            if sync_flag.get() {
+                return;
+            }
+            let query = entry_ref.text().trim().to_owned();
+            if !query.is_empty() {
+                let _ = toggle_tx.send(AppMsg::Search {
+                    query,
+                    provides: btn.is_active(),
+                    source: selected_source_filter(&dropdown_ref),
+                });
+            }
+        });
+    }
+    {
+        let drop_tx = tx.clone();
+        let entry_ref = search_entry.clone();
+        let toggle_ref = provides_toggle.clone();
+        let sync_flag = Rc::clone(syncing_search_entry);
+        source_dropdown.connect_selected_notify(move |dd| {
+            if sync_flag.get() {
+                return;
+            }
+            let query = entry_ref.text().trim().to_owned();
+            if !query.is_empty() {
+                let _ = drop_tx.send(AppMsg::Search {
+                    query,
+                    provides: toggle_ref.is_active(),
+                    source: selected_source_filter(dd),
+                });
+            }
+        });
+    }
+
+    let sc_tx = tx.clone();
+    let sc_sync = Rc::clone(syncing_search_entry);
+    search_entry.connect_search_changed(move |entry| {
+        if sc_sync.get() {
+            return;
+        }
+        if entry.text().trim().is_empty() {
+            let _ = sc_tx.send(AppMsg::ClearSearchIfSearched);
+        }
+    });
+
+    let stop_search_tx = tx.clone();
+    search_entry.connect_stop_search(move |entry| {
+        if !entry.text().is_empty() {
+            entry.set_text("");
+        }
+        let _ = stop_search_tx.send(AppMsg::ClearSearchIfSearched);
+    });
+    install_escape_stop_search_guard(search_entry);
+
+    let lf_tx = tx.clone();
+    let filter_sync = Rc::clone(syncing_list_bar);
+    list_filter_entry.connect_search_changed(move |entry| {
+        if filter_sync.get() {
+            return;
+        }
+        let _ = lf_tx.send(AppMsg::ListFilterInput(entry.text().to_string()));
+    });
+    list_filter_entry.connect_stop_search(|entry| {
+        if !entry.text().is_empty() {
+            entry.set_text("");
+        }
+    });
+    install_escape_stop_search_guard(list_filter_entry);
+
+    let ls_tx = tx.clone();
+    let sort_sync = Rc::clone(syncing_list_bar);
+    list_sort_dropdown.connect_selected_notify(move |dd| {
+        if sort_sync.get() {
+            return;
+        }
+        let order = if dd.selected() == 1 {
+            PackageSortOrder::SourceThenName
+        } else {
+            PackageSortOrder::NameAsc
+        };
+        let _ = ls_tx.send(AppMsg::ListSortInput(order));
+    });
+}
+
+fn install_escape_stop_search_guard(entry: &gtk::SearchEntry) {
+    let key_ctrl = gtk::EventControllerKey::new();
+    key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let entry_ref = entry.clone();
+    key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+        let active_mods = mods
+            & (gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SHIFT_MASK
+                | gdk::ModifierType::SUPER_MASK);
+        if key == gdk::Key::Escape && active_mods.is_empty() {
+            entry_ref.emit_by_name::<()>("stop-search", &[]);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    entry.add_controller(key_ctrl);
+}
+
 fn install_shortcuts(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) {
     let ctrl = gtk::ShortcutController::new();
     ctrl.set_scope(gtk::ShortcutScope::Local);
-    let pairs: [(&str, u8); 13] = [
+    let pairs: [(&str, u8); 14] = [
         ("<Primary>f", 0),
         ("<Primary>comma", 1),
         ("F5", 2),
+        ("<Primary>r", 2),
         ("<Primary>o", 3),
         ("<Primary>question", 4),
         ("<Primary><Shift>slash", 4),
@@ -2549,6 +2729,7 @@ const fn tab_title(tab: ViewTab) -> &'static str {
 }
 
 fn sync_nav_badges(
+    nav_list: &gtk::ListBox,
     updates_badge: &gtk::Label,
     activity_badge: &gtk::Label,
     model: &GuiModel,
@@ -2557,21 +2738,37 @@ fn sync_nav_badges(
     let upd_count = model.updates_items().len();
     updates_badge.set_visible(upd_count > 0);
     if upd_count > 0 {
-        updates_badge.set_text(&upd_count.to_string());
-        updates_badge.update_property(&[gtk::accessible::Property::Label(&format!(
+        let pending_txt = format!(
             "{upd_count} pending {}",
             if upd_count == 1 { "update" } else { "updates" }
-        ))]);
+        );
+        updates_badge.set_text(&upd_count.to_string());
+        updates_badge.update_property(&[gtk::accessible::Property::Label(&pending_txt)]);
+        if let Some(row) = nav_list.row_at_index(3) {
+            row.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Updates, {pending_txt}"
+            ))]);
+        }
+    } else if let Some(row) = nav_list.row_at_index(3) {
+        row.update_property(&[gtk::accessible::Property::Label("Updates")]);
     }
 
     let active_tasks = snap.tasks.iter().filter(|t| !t.state.is_terminal()).count();
     activity_badge.set_visible(active_tasks > 0);
     if active_tasks > 0 {
-        activity_badge.set_text(&active_tasks.to_string());
-        activity_badge.update_property(&[gtk::accessible::Property::Label(&format!(
+        let active_txt = format!(
             "{active_tasks} active {}",
             if active_tasks == 1 { "task" } else { "tasks" }
-        ))]);
+        );
+        activity_badge.set_text(&active_tasks.to_string());
+        activity_badge.update_property(&[gtk::accessible::Property::Label(&active_txt)]);
+        if let Some(row) = nav_list.row_at_index(5) {
+            row.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Activity, {active_txt}"
+            ))]);
+        }
+    } else if let Some(row) = nav_list.row_at_index(5) {
+        row.update_property(&[gtk::accessible::Property::Label("Activity")]);
     }
 }
 
@@ -2643,11 +2840,32 @@ fn sync_banner(widget: &adw::Banner, model: &GuiModel) {
             widget.set_revealed(true);
         }
         UiBanner::PermissionDenied { message } => {
-            widget.set_title(&format!("Authorization Cancelled: {message}"));
+            let lower = message.to_ascii_lowercase();
+            let title = if lower.contains("cancelled") || lower.contains("denied") {
+                message.clone()
+            } else {
+                format!("Authorization Cancelled: {message}")
+            };
+            widget.set_title(&title);
             widget.set_button_label(Some("Dismiss"));
             widget.set_revealed(true);
         }
-        UiBanner::Error { message, .. } | UiBanner::Success { message } => {
+        UiBanner::Error { message, hint, .. } => {
+            let title = match hint.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                Some(h) if !message.contains(h) => {
+                    if message.ends_with('.') || message.ends_with('!') || message.ends_with('?') {
+                        format!("{message} {h}")
+                    } else {
+                        format!("{message}. {h}")
+                    }
+                }
+                _ => message.clone(),
+            };
+            widget.set_title(&title);
+            widget.set_button_label(Some("Dismiss"));
+            widget.set_revealed(true);
+        }
+        UiBanner::Success { message } => {
             widget.set_title(message);
             widget.set_button_label(Some("Dismiss"));
             widget.set_revealed(true);
@@ -2730,7 +2948,7 @@ fn restore_focus_after_rebuild(
         && w.is_visible()
         && w.is_sensitive()
     {
-        if !w.has_focus() {
+        if !w.is_focus() {
             let _ = w.grab_focus();
         }
         return;

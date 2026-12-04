@@ -757,7 +757,7 @@ printf '{"event":"v1","ts":"2026-12-02T00:00:00Z","type":"done","ok":true,"exit_
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("1 update(s) available."));
+    assert!(stdout.contains("1 update available."));
     assert!(cache_dir.join("rpmx/updates-check.json").is_file());
 
     // Failing check must propagate non-zero exit without claiming up-to-date or poisoning cache.
@@ -798,6 +798,52 @@ exit 11
         "failed check must not write cache marker"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn headless_offline_check_updates_propagates_rpmx_config() {
+    use std::process::Command;
+
+    let dir = temp_dir("offline-check-updates");
+    let offline_cli = dir.join("rpmx-offline-check");
+    let offline_cache = dir.join("offline-cache");
+    fs::create_dir_all(&offline_cache).expect("mkdir offline cache");
+    fs::write(
+        &offline_cli,
+        r#"#!/bin/sh
+if [ -z "$RPMX_CONFIG" ] || ! grep -q "offline = true" "$RPMX_CONFIG"; then
+  echo "missing offline=true in RPMX_CONFIG=$RPMX_CONFIG" >&2
+  exit 42
+fi
+printf '{"event":"v1","ts":"2026-12-02T00:00:00Z","type":"start","command":"list","dry_run":false,"elevated":false}\n'
+printf '{"event":"v1","ts":"2026-12-02T00:00:00Z","type":"item","kind":"package","data":{"name":"ripgrep","version":"14.1.1","source":"native","installed":false,"summary":"fast grep"}}\n'
+printf '{"event":"v1","ts":"2026-12-02T00:00:00Z","type":"done","ok":true,"exit_code":0,"staged":false,"reboot_required":false}\n'
+"#,
+    )
+    .expect("write offline mock cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&offline_cli, fs::Permissions::from_mode(0o755))
+            .expect("chmod offline mock cli");
+    }
+    let off_out = Command::new(env!("CARGO_BIN_EXE_rpmx-gui"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("RPMX_CONFIG")
+        .env("RPMX_CLI_BIN", &offline_cli)
+        .env("XDG_CACHE_HOME", &offline_cache)
+        .args(["--offline", "--check-updates"])
+        .output()
+        .expect("run rpmx-gui --offline --check-updates");
+    assert!(
+        off_out.status.success(),
+        "offline check-updates must pass RPMX_CONFIG with offline=true: stderr={}",
+        String::from_utf8_lossy(&off_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&off_out.stdout).contains("1 update available."));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2241,4 +2287,160 @@ fn activity_log_state_transition_uses_unicode_arrow() {
         log.contains("→") && !log.contains("->"),
         "activity log state transition must use '→': {log}"
     );
+}
+
+#[test]
+fn offline_invocation_attaches_transient_config_for_direct_and_flatpak_without_mutating_config() {
+    let dir = temp_dir("offline-inv");
+    let mut model = GuiModel::new_with_startup(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+        None,
+        true,
+    );
+    assert!(model.is_effective_offline());
+    assert!(!model.config().offline);
+
+    let direct_inv = model
+        .invocation_with_cache_root(&["search", "ripgrep"], &dir)
+        .expect("direct offline invocation");
+    let expected_cfg_path = dir.join("transient-offline-config.toml");
+    assert!(expected_cfg_path.is_file());
+    let written = fs::read_to_string(&expected_cfg_path).expect("read transient config");
+    assert!(written.contains("offline = true"));
+    assert!(
+        direct_inv
+            .env
+            .iter()
+            .any(|(k, v)| k == "RPMX_CONFIG" && Path::new(v) == expected_cfg_path),
+        "Direct offline invocation must attach RPMX_CONFIG env: {:?}",
+        direct_inv.env
+    );
+
+    let flatpak_model =
+        GuiModel::new_with_startup(RpmxConfig::default(), CliBridge::FlatpakHost, None, true);
+    let fp_inv = flatpak_model
+        .invocation_with_cache_root(&["list", "--updates"], &dir)
+        .expect("flatpak offline invocation");
+    let expected_arg = format!("--env=RPMX_CONFIG={}", expected_cfg_path.display());
+    let env_pos = fp_inv
+        .args
+        .iter()
+        .position(|a| a == &expected_arg)
+        .expect("FlatpakHost must pass --env=RPMX_CONFIG=...");
+    let rpmx_pos = fp_inv
+        .args
+        .iter()
+        .position(|a| a == "rpmx")
+        .expect("FlatpakHost args must include rpmx");
+    assert!(
+        env_pos < rpmx_pos,
+        "--env=RPMX_CONFIG must precede 'rpmx' in flatpak-spawn args: {:?}",
+        fp_inv.args
+    );
+
+    model.clear_transient_offline();
+    let online_inv = model
+        .invocation_with_cache_root(&["search", "ripgrep"], &dir)
+        .expect("online invocation");
+    assert!(
+        online_inv.env.iter().all(|(k, _)| k != "RPMX_CONFIG"),
+        "online invocation after Go Online must not inject transient RPMX_CONFIG"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn active_browse_category_tracks_selection_and_resets_on_search_or_clear() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    assert_eq!(model.active_browse_category(), None);
+
+    model.select_browse_category("Development");
+    assert_eq!(model.active_browse_category(), Some("Development"));
+
+    model.begin_browse_search_with_opts(
+        "ripgrep",
+        true,
+        Some("native".to_owned()),
+        Some(TaskId(401)),
+    );
+    assert_eq!(
+        model.active_browse_category(),
+        None,
+        "starting a CLI search must clear active_browse_category"
+    );
+
+    model.select_browse_category("Internet");
+    assert_eq!(model.active_browse_category(), Some("Internet"));
+    model.clear_browse_search();
+    assert_eq!(
+        model.active_browse_category(),
+        None,
+        "clearing browse search must reset active_browse_category"
+    );
+}
+
+#[test]
+fn reboot_banner_honors_ask_for_reboot_and_polkit_denial_avoids_duplicate_cancelled() {
+    let mut cfg = RpmxConfig::default();
+    cfg.updates.ask_for_reboot = false;
+    let mut model = GuiModel::new(
+        cfg,
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: TaskId(501),
+        state: TaskState::RebootRequired,
+        exit_code: 0,
+        staged: true,
+        reboot_required: true,
+        summary: Some("Staged deployment ready".to_owned()),
+    }]);
+    assert!(
+        !matches!(model.banner(), UiBanner::RebootRequired { .. }),
+        "updates.ask_for_reboot = false must suppress RebootRequired banner (got {:?})",
+        model.banner()
+    );
+
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: TaskId(502),
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: true,
+        summary: Some("Kernel updated".to_owned()),
+    }]);
+    assert!(
+        !matches!(model.banner(), UiBanner::RebootRequired { .. }),
+        "updates.ask_for_reboot = false must suppress Succeeded+reboot_required banner"
+    );
+
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: TaskId(503),
+        state: TaskState::ElevationDenied,
+        exit_code: 12,
+        staged: false,
+        reboot_required: false,
+        summary: None,
+    }]);
+    match model.banner() {
+        UiBanner::PermissionDenied { message } => {
+            assert!(
+                !message.to_ascii_lowercase().contains("cancelled"),
+                "default PermissionDenied message must not duplicate 'cancelled': {message}"
+            );
+        }
+        other => panic!("expected PermissionDenied, got {other:?}"),
+    }
 }
