@@ -14,8 +14,9 @@ use crate::adapter::{
 };
 use crate::config::DownloadAccelerator;
 use crate::source::{
-    AppImagePaths, AppImageProvider, SourceProvider, TarballPaths, TarballProvider,
-    appimage::resolve_appimage_paths, encode_query_component, tarball::resolve_tarball_paths,
+    AppImagePaths, AppImageProvider, SourceProvider, TarballPaths, TarballProvider, UserXdgDirs,
+    appimage::resolve_appimage_paths, encode_query_component, resolve_user_xdg_dirs,
+    tarball::resolve_tarball_paths,
 };
 use crate::state::{StateScope, StateStore};
 
@@ -85,6 +86,7 @@ pub fn normalize_github_repo(raw: &str) -> Result<String, BackendError> {
 /// [`TarballProvider`] and [`AppImageProvider`] handlers.
 pub struct GithubReleasesProvider<'r> {
     paths: GithubReleasePaths,
+    xdg_dirs: UserXdgDirs,
     expected_sha256: Option<String>,
     accelerator: DownloadAccelerator,
     parallel_downloads: u8,
@@ -98,6 +100,7 @@ impl<'r> GithubReleasesProvider<'r> {
     pub fn from_env(expected_sha256: Option<String>, runner: &'r dyn CommandRunner) -> Self {
         Self {
             paths: resolve_github_release_paths(),
+            xdg_dirs: resolve_user_xdg_dirs(),
             expected_sha256,
             accelerator: DownloadAccelerator::Auto,
             parallel_downloads: 5,
@@ -115,6 +118,10 @@ impl<'r> GithubReleasesProvider<'r> {
     ) -> Self {
         Self {
             paths,
+            xdg_dirs: UserXdgDirs {
+                data_home: None,
+                cache_home: None,
+            },
             expected_sha256,
             accelerator: DownloadAccelerator::Auto,
             parallel_downloads: 5,
@@ -122,6 +129,20 @@ impl<'r> GithubReleasesProvider<'r> {
             max_backups: 5,
             runner,
         }
+    }
+
+    /// Configures optional XDG data/cache directories (primarily for deterministic tests).
+    #[must_use]
+    pub fn with_xdg_dirs(
+        mut self,
+        data_home: Option<PathBuf>,
+        cache_home: Option<PathBuf>,
+    ) -> Self {
+        self.xdg_dirs = UserXdgDirs {
+            data_home,
+            cache_home,
+        };
+        self
     }
 
     /// Configures archive download accelerator and concurrency limit.
@@ -163,6 +184,10 @@ impl<'r> GithubReleasesProvider<'r> {
             self.runner,
         )
         .with_source_id("github-releases")
+        .with_xdg_dirs(
+            self.xdg_dirs.data_home.clone(),
+            self.xdg_dirs.cache_home.clone(),
+        )
         .with_accelerator(self.accelerator, self.parallel_downloads)
         .with_backup_policy(self.backup_on_overwrite, self.max_backups)
     }
@@ -176,6 +201,10 @@ impl<'r> GithubReleasesProvider<'r> {
             },
             false,
             self.runner,
+        )
+        .with_xdg_dirs(
+            self.xdg_dirs.data_home.clone(),
+            self.xdg_dirs.cache_home.clone(),
         )
         .with_backup_policy(self.backup_on_overwrite, self.max_backups)
     }
@@ -210,6 +239,10 @@ impl SourceProvider for GithubReleasesProvider<'_> {
 
     fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
         false
+    }
+
+    fn supports_delete_data(&self) -> bool {
+        true
     }
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
@@ -336,10 +369,12 @@ impl SourceProvider for GithubReleasesProvider<'_> {
                     changes,
                 })
             }
-            MutatingOp::Remove { pkg } => {
+            MutatingOp::Remove { pkg, delete_data } => {
                 let repo = normalize_github_repo(pkg)?;
-                self.tarball_delegate()
-                    .plan(&MutatingOp::Remove { pkg: repo })
+                self.tarball_delegate().plan(&MutatingOp::Remove {
+                    pkg: repo,
+                    delete_data: *delete_data,
+                })
             }
             MutatingOp::Rollback { .. } => self.tarball_delegate().plan(op),
             _ => Err(BackendError::UnsupportedOp(format!(
@@ -361,10 +396,12 @@ impl SourceProvider for GithubReleasesProvider<'_> {
                 let release = self.fetch_latest_release(&repo)?;
                 self.install_release(&repo, &release, op)
             }
-            MutatingOp::Remove { pkg } => {
+            MutatingOp::Remove { pkg, delete_data } => {
                 let repo = normalize_github_repo(pkg)?;
-                self.tarball_delegate()
-                    .apply(&MutatingOp::Remove { pkg: repo })
+                self.tarball_delegate().apply(&MutatingOp::Remove {
+                    pkg: repo,
+                    delete_data: *delete_data,
+                })
             }
             MutatingOp::Rollback { .. } => self.tarball_delegate().apply(op),
             _ => Err(BackendError::UnsupportedOp(format!(

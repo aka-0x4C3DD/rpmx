@@ -3,8 +3,8 @@
 use crate::adapter::zypper::{ZypperAdapter, suse_history};
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRunner, DistroAdapter, HistoryRecord, ListFilter,
-    MutatingOp, PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
-    upgrade_summary, validate_op,
+    MutatingOp, PackageDetails, PackageSummary, RepoSource, op_action_and_changes,
+    reject_delete_data_if_requested, run_checked, upgrade_summary, validate_op,
 };
 use crate::distro::{PackageManager, UpgradeMode};
 
@@ -43,7 +43,7 @@ impl<'r> TransactionalUpdateAdapter<'r> {
                     target.clone(),
                 ]);
             }
-            MutatingOp::Remove { pkg } => {
+            MutatingOp::Remove { pkg, .. } => {
                 args.extend([
                     "pkg".to_owned(),
                     "remove".to_owned(),
@@ -118,6 +118,7 @@ impl DistroAdapter for TransactionalUpdateAdapter<'_> {
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
+        reject_delete_data_if_requested(op, self.backend().as_str())?;
         if matches!(op, MutatingOp::Rollback { .. }) {
             let (_action, summary, changes) = op_action_and_changes(op, "native");
             return Ok(ActionOutcome {
@@ -138,6 +139,7 @@ impl DistroAdapter for TransactionalUpdateAdapter<'_> {
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
+        reject_delete_data_if_requested(op, self.backend().as_str())?;
         let args = self.build_apply_args(op)?;
         let _ = run_checked(self.runner, "transactional-update", &args, true)?;
         let (_action, base_summary, changes) = op_action_and_changes(op, "native");

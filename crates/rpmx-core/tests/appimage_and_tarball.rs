@@ -171,6 +171,7 @@ fn appimage_installs_lists_generates_desktop_updates_and_removes() {
     let _ = no_updater
         .apply(&MutatingOp::Remove {
             pkg: "MyTool-1.0".to_owned(),
+            delete_data: false,
         })
         .expect("remove appimage");
     assert!(!installed_bin.exists());
@@ -277,6 +278,7 @@ fn tarball_verifies_sha256_installs_fhs_records_sqlite_and_cleans_on_remove() {
     let _ = provider
         .apply(&MutatingOp::Remove {
             pkg: "mycli-2.0".to_owned(),
+            delete_data: false,
         })
         .expect("remove tarball");
 
@@ -342,6 +344,7 @@ fn tarball_installs_single_binary_and_rejects_source_and_traversal() {
     let _ = provider
         .apply(&MutatingOp::Remove {
             pkg: "solo-0.9".to_owned(),
+            delete_data: false,
         })
         .expect("remove solo");
     assert!(!paths.prefix.join("bin/solo").exists());
@@ -520,6 +523,7 @@ fn appimage_backups_only_on_overwrite_or_remove_and_restores_on_rollback() {
     provider
         .apply(&MutatingOp::Remove {
             pkg: "ToolX".to_owned(),
+            delete_data: false,
         })
         .expect("remove appimage");
     assert!(!app_dir.join("ToolX.AppImage").exists());
@@ -612,6 +616,7 @@ fn tarball_backups_only_on_overwrite_or_remove_and_restores_manifest() {
     provider
         .apply(&MutatingOp::Remove {
             pkg: "demo".to_owned(),
+            delete_data: false,
         })
         .expect("remove demo");
     assert!(!paths.prefix.join("bin/demo").exists());
@@ -619,6 +624,320 @@ fn tarball_backups_only_on_overwrite_or_remove_and_restores_manifest() {
         .apply(&MutatingOp::Rollback { tx_id: None })
         .expect("rollback remove");
     assert!(paths.prefix.join("bin/demo").is_file());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_delete_data_is_opt_in_scoped_and_protects_xdg_and_symlinks() {
+    let base = temp_dir("rpmx-ai-xdg-clean");
+    let data_home = base.join("xdg-data");
+    let cache_home = base.join("xdg-cache");
+    let paths = AppImagePaths {
+        appimages_dir: base.join("appimages"),
+        applications_dir: base.join("applications"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home.clone()));
+    assert!(provider.supports_delete_data());
+
+    let stage = base.join("stage");
+    fs::create_dir_all(&stage).expect("stage");
+
+    let install_one = |name: &str| {
+        let src = stage.join(format!("{name}.AppImage"));
+        fs::write(&src, b"\x7fELF-appimage").expect("write appimage");
+        provider
+            .apply(&MutatingOp::Install {
+                target: src.to_string_lossy().into_owned(),
+            })
+            .expect("install appimage");
+    };
+
+    // Protected XDG directories & unrelated app dirs
+    fs::create_dir_all(data_home.join("rpmx/backups")).expect("rpmx");
+    fs::create_dir_all(data_home.join("applications")).expect("applications");
+    fs::create_dir_all(data_home.join("icons")).expect("icons");
+    fs::create_dir_all(data_home.join("OtherApp")).expect("other data");
+    fs::write(data_home.join("OtherApp/keep.txt"), "keep").expect("keep");
+    fs::create_dir_all(cache_home.join("OtherApp")).expect("other cache");
+
+    // 1. Default delete_data: false preserves app XDG data/cache
+    install_one("KeepApp-1.0");
+    fs::create_dir_all(data_home.join("KeepApp")).expect("keepapp data");
+    fs::create_dir_all(cache_home.join("KeepApp")).expect("keepapp cache");
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "KeepApp-1.0".to_owned(),
+            delete_data: false,
+        })
+        .expect("default remove");
+    assert!(data_home.join("KeepApp").is_dir());
+    assert!(cache_home.join("KeepApp").is_dir());
+
+    // 2. Opt-in delete_data: true removes multi-word stripped dir (MyNotes-1.0 -> MyNotes, NOT My)
+    install_one("My-Notes-1.0");
+    fs::create_dir_all(data_home.join("My-Notes")).expect("mynotes data");
+    fs::create_dir_all(cache_home.join("My-Notes")).expect("mynotes cache");
+    fs::create_dir_all(data_home.join("My")).expect("unrelated My prefix dir");
+    let plan_keep = provider
+        .plan(&MutatingOp::Remove {
+            pkg: "My-Notes-1.0".to_owned(),
+            delete_data: false,
+        })
+        .expect("plan false");
+    let plan_del = provider
+        .plan(&MutatingOp::Remove {
+            pkg: "My-Notes-1.0".to_owned(),
+            delete_data: true,
+        })
+        .expect("plan true");
+    assert_eq!(plan_keep.changes, plan_del.changes);
+    assert_ne!(plan_keep.summary, plan_del.summary);
+
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "My-Notes-1.0".to_owned(),
+            delete_data: true,
+        })
+        .expect("delete_data remove");
+    assert!(!data_home.join("My-Notes").exists());
+    assert!(!cache_home.join("My-Notes").exists());
+    assert!(
+        data_home.join("My").is_dir(),
+        "must never split('-').next()"
+    );
+    assert!(data_home.join("OtherApp/keep.txt").is_file());
+    assert!(data_home.join("rpmx/backups").is_dir());
+    assert!(data_home.join("applications").is_dir());
+    assert!(data_home.join("icons").is_dir());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_delete_data_protects_generic_and_reserved_xdg_names() {
+    let base = temp_dir("rpmx-ai-xdg-prot");
+    let data_home = base.join("xdg-data");
+    let cache_home = base.join("xdg-cache");
+    let paths = AppImagePaths {
+        appimages_dir: base.join("appimages"),
+        applications_dir: base.join("applications"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths, false, &runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home));
+
+    let stage = base.join("stage");
+    fs::create_dir_all(&stage).expect("stage");
+    fs::create_dir_all(data_home.join("icons")).expect("icons");
+    fs::create_dir_all(data_home.join("app")).expect("generic app dir");
+    for name in ["icons", "app"] {
+        let src = stage.join(format!("{name}.AppImage"));
+        fs::write(&src, b"\x7fELF-appimage").expect("write appimage");
+        provider
+            .apply(&MutatingOp::Install {
+                target: src.to_string_lossy().into_owned(),
+            })
+            .expect("install appimage");
+        provider
+            .apply(&MutatingOp::Remove {
+                pkg: name.to_owned(),
+                delete_data: true,
+            })
+            .expect("remove appimage");
+    }
+    assert!(
+        data_home.join("icons").is_dir(),
+        "icons XDG dir must stay intact"
+    );
+    assert!(
+        data_home.join("app").is_dir(),
+        "generic app dir must stay intact"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_delete_data_rejects_symlinks_and_avoids_tmp_fallback() {
+    let base = temp_dir("rpmx-ai-xdg-sym");
+    let data_home = base.join("xdg-data");
+    let cache_home = base.join("xdg-cache");
+    let paths = AppImagePaths {
+        appimages_dir: base.join("appimages"),
+        applications_dir: base.join("applications"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home));
+
+    let stage = base.join("stage");
+    fs::create_dir_all(&stage).expect("stage");
+    fs::create_dir_all(&data_home).expect("data_home");
+    let install_one = |name: &str| {
+        let src = stage.join(format!("{name}.AppImage"));
+        fs::write(&src, b"\x7fELF-appimage").expect("write appimage");
+        provider
+            .apply(&MutatingOp::Install {
+                target: src.to_string_lossy().into_owned(),
+            })
+            .expect("install appimage");
+    };
+
+    #[cfg(unix)]
+    {
+        let outside = base.join("outside-secret");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("secret.txt"), "do-not-delete").expect("secret");
+        install_one("TrapApp");
+        std::os::unix::fs::symlink(&outside, data_home.join("TrapApp")).expect("symlink trap");
+
+        let trap_op = MutatingOp::Remove {
+            pkg: "TrapApp".to_owned(),
+            delete_data: true,
+        };
+        assert!(matches!(
+            provider.plan(&trap_op),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(matches!(
+            provider.apply(&trap_op),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(outside.join("secret.txt").is_file());
+        assert!(paths.appimages_dir.join("TrapApp.AppImage").is_file());
+    }
+
+    // No /tmp fallback when xdg_dirs are None
+    let no_xdg_provider = AppImageProvider::with_paths(paths, false, &runner);
+    install_one("NoFallbackApp");
+    no_xdg_provider
+        .apply(&MutatingOp::Remove {
+            pkg: "NoFallbackApp".to_owned(),
+            delete_data: true,
+        })
+        .expect("remove with None xdg_dirs succeeds cleanly");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_delete_data_user_only_scoped_and_symlink_safe() {
+    let base = temp_dir("rpmx-tar-xdg-clean");
+    let data_home = base.join("xdg-data");
+    let cache_home = base.join("xdg-cache");
+    let paths = TarballPaths {
+        prefix: base.join("prefix"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+
+    let sys_provider =
+        TarballProvider::with_paths(StateScope::System, paths.clone(), None, &runner);
+    assert!(!sys_provider.supports_delete_data());
+    assert!(matches!(
+        sys_provider.plan(&MutatingOp::Remove {
+            pkg: "anything".to_owned(),
+            delete_data: true,
+        }),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        sys_provider.apply(&MutatingOp::Remove {
+            pkg: "anything".to_owned(),
+            delete_data: true,
+        }),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+
+    let user_provider = TarballProvider::with_paths(StateScope::User, paths.clone(), None, &runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home.clone()));
+    assert!(user_provider.supports_delete_data());
+
+    let src_root = base.join("stage/my-cli-2.0/bin");
+    fs::create_dir_all(&src_root).expect("mkdir bin");
+    let bin_src = src_root.join("my-cli");
+    fs::write(&bin_src, "#!/bin/sh\necho ok\n").expect("write bin");
+    #[cfg(unix)]
+    fs::set_permissions(&bin_src, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    let archive = base.join("my-cli-2.0.tar.gz");
+    let _ = build_tar_gz(&base.join("stage"), &archive);
+
+    // Install and test delete_data: false preserves XDG dirs
+    user_provider
+        .apply(&MutatingOp::Install {
+            target: archive.to_string_lossy().into_owned(),
+        })
+        .expect("install");
+    fs::create_dir_all(data_home.join("my-cli")).expect("data");
+    fs::create_dir_all(cache_home.join("my-cli")).expect("cache");
+    fs::create_dir_all(data_home.join("unrelated")).expect("unrelated");
+    user_provider
+        .apply(&MutatingOp::Remove {
+            pkg: "my-cli-2.0".to_owned(),
+            delete_data: false,
+        })
+        .expect("default remove");
+    assert!(data_home.join("my-cli").is_dir());
+    assert!(cache_home.join("my-cli").is_dir());
+
+    // Re-install and test symlink trap aborts before deleting managed binary
+    user_provider
+        .apply(&MutatingOp::Install {
+            target: archive.to_string_lossy().into_owned(),
+        })
+        .expect("reinstall");
+    #[cfg(unix)]
+    {
+        let outside = base.join("outside-tar");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("keep.txt"), "keep").expect("keep");
+        let _ = fs::remove_dir_all(cache_home.join("my-cli"));
+        std::os::unix::fs::symlink(&outside, cache_home.join("my-cli")).expect("symlink trap");
+        assert!(matches!(
+            user_provider.apply(&MutatingOp::Remove {
+                pkg: "my-cli-2.0".to_owned(),
+                delete_data: true,
+            }),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(paths.prefix.join("bin/my-cli").is_file());
+        assert!(outside.join("keep.txt").is_file());
+        let _ = fs::remove_file(cache_home.join("my-cli"));
+        fs::create_dir_all(cache_home.join("my-cli")).expect("real cache dir");
+    }
+
+    // Opt-in delete_data: true cleans XDG data & cache for my-cli while preserving unrelated
+    user_provider
+        .apply(&MutatingOp::Remove {
+            pkg: "my-cli-2.0".to_owned(),
+            delete_data: true,
+        })
+        .expect("delete_data remove");
+    assert!(!paths.prefix.join("bin/my-cli").exists());
+    assert!(!data_home.join("my-cli").exists());
+    assert!(!cache_home.join("my-cli").exists());
+    assert!(data_home.join("unrelated").is_dir());
 
     let _ = fs::remove_dir_all(&base);
 }

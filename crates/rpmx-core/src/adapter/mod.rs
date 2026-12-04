@@ -431,7 +431,7 @@ pub enum ListFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MutatingOp {
     Install { target: String },
-    Remove { pkg: String },
+    Remove { pkg: String, delete_data: bool },
     Update { pkg: Option<String> },
     Upgrade,
     SourceAdd { name: String, uri: Option<String> },
@@ -766,6 +766,24 @@ pub fn resolve_elevated_backend_in(
     )))
 }
 
+pub(crate) fn reject_delete_data_if_requested(
+    op: &MutatingOp,
+    backend: &str,
+) -> Result<(), BackendError> {
+    if matches!(
+        op,
+        MutatingOp::Remove {
+            delete_data: true,
+            ..
+        }
+    ) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "`{backend}` does not support `--delete-data` user data/cache removal"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_op(op: &MutatingOp) -> Result<(), BackendError> {
     match op {
         MutatingOp::Install { target } => {
@@ -782,7 +800,7 @@ pub(crate) fn validate_op(op: &MutatingOp) -> Result<(), BackendError> {
                 )));
             }
         }
-        MutatingOp::Remove { pkg } | MutatingOp::Update { pkg: Some(pkg) } => {
+        MutatingOp::Remove { pkg, .. } | MutatingOp::Update { pkg: Some(pkg) } => {
             validate_non_flag(pkg, "package name")?;
         }
         MutatingOp::Update { pkg: None }
@@ -942,9 +960,13 @@ pub(crate) fn op_action_and_changes(
                 source: source.to_owned(),
             }],
         ),
-        MutatingOp::Remove { pkg } => (
+        MutatingOp::Remove { pkg, delete_data } => (
             "remove".to_owned(),
-            format!("Remove {pkg}"),
+            if *delete_data {
+                format!("Remove {pkg} and user data/cache")
+            } else {
+                format!("Remove {pkg}")
+            },
             vec![PlannedChange {
                 action: "remove".to_owned(),
                 name: pkg.clone(),

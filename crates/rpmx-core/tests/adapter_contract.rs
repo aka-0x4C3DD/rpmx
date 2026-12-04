@@ -550,6 +550,7 @@ fn rpm_ostree_install_remove_rollback_plan_avoids_privileged_update_deployment()
     let remove_plan = adapter
         .plan(&MutatingOp::Remove {
             pkg: "vim".to_owned(),
+            delete_data: false,
         })
         .expect("unprivileged remove plan");
     assert!(remove_plan.staged);
@@ -779,6 +780,7 @@ fn contract_all_backends_reject_leading_dash_option_injection_and_control_chars(
             },
             MutatingOp::Remove {
                 pkg: "-rf".to_owned(),
+                delete_data: false,
             },
             MutatingOp::Update {
                 pkg: Some("pkg\n--evil".to_owned()),

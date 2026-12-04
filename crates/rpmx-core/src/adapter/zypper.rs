@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
     ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
-    looks_like_not_found, op_action_and_changes, run_checked, upgrade_summary, validate_non_flag,
-    validate_op, validate_query,
+    looks_like_not_found, op_action_and_changes, reject_delete_data_if_requested, run_checked,
+    upgrade_summary, validate_non_flag, validate_op, validate_query,
 };
 use crate::distro::{PackageManager, UpgradeMode};
 use crate::events::PlannedChange;
@@ -90,7 +90,7 @@ impl<'r> ZypperAdapter<'r> {
                 }
                 args.push(target.clone());
             }
-            MutatingOp::Remove { pkg } => {
+            MutatingOp::Remove { pkg, .. } => {
                 args.push("rm".to_owned());
                 if dry_run {
                     args.push("--dry-run".to_owned());
@@ -221,6 +221,7 @@ impl DistroAdapter for ZypperAdapter<'_> {
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
+        reject_delete_data_if_requested(op, self.backend().as_str())?;
         if let MutatingOp::Rollback { tx_id } = op {
             let range = resolve_snapper_undo_range(self.runner, tx_id.as_deref())?;
             return Ok(ActionOutcome {
@@ -260,6 +261,7 @@ impl DistroAdapter for ZypperAdapter<'_> {
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
+        reject_delete_data_if_requested(op, self.backend().as_str())?;
         if let MutatingOp::Rollback { tx_id } = op {
             let range = resolve_snapper_undo_range(self.runner, tx_id.as_deref())?;
             let _ = run_checked(

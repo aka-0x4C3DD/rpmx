@@ -85,8 +85,39 @@ pub struct CommandInvocation {
     pub env: Vec<(String, String)>,
 }
 
+fn remove_subcommand_pos(args: &[String]) -> Option<usize> {
+    let mut idx = 0;
+    if args.len() >= 2 && args[0] == "--host" && (args[1] == "rpmx" || args[1].ends_with("/rpmx")) {
+        idx = 2;
+    }
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--output" {
+            idx += 2;
+        } else if arg.starts_with("--output=")
+            || matches!(
+                arg,
+                "-y" | "--yes"
+                    | "--dry-run"
+                    | "-v"
+                    | "--verbose"
+                    | "--user"
+                    | "--system"
+                    | "--elevated-worker"
+            )
+        {
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return None;
+        } else {
+            return (arg == "remove").then_some(idx);
+        }
+    }
+    None
+}
+
 impl CommandInvocation {
-    fn apply_overrides(&self, overrides: &ConfirmOverrides) -> Self {
+    fn apply_overrides(&self, overrides: &ConfirmOverrides, delete_data: bool) -> Self {
         let mut args = self.args.clone();
         if let Some(scope) = overrides.scope {
             args.retain(|a| a != "--user" && a != "--system");
@@ -129,6 +160,15 @@ impl CommandInvocation {
             } else {
                 args.push("--sha256".to_owned());
                 args.push(hex.clone());
+            }
+        }
+        if delete_data && let Some(pos) = remove_subcommand_pos(&args) {
+            let already_present = args[pos + 1..]
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == "--delete-data");
+            if !already_present {
+                args.insert(pos + 1, "--delete-data".to_owned());
             }
         }
         Self {
@@ -899,6 +939,19 @@ impl ExecutionScheduler {
         task_id: TaskId,
         overrides: &ConfirmOverrides,
     ) -> Result<(), SchedulerError> {
+        self.confirm_with_options(task_id, overrides, false)
+    }
+
+    /// Confirms an `AwaitingConfirmation` task with optional scope/`--sha256` overrides and `--delete-data`.
+    ///
+    /// # Errors
+    /// Returns [`SchedulerError`] if `task_id` does not exist or is not awaiting confirmation.
+    pub fn confirm_with_options(
+        &self,
+        task_id: TaskId,
+        overrides: &ConfirmOverrides,
+        delete_data: bool,
+    ) -> Result<(), SchedulerError> {
         let events = {
             let mut inner = lock_unpoisoned(&self.engine.inner);
             let task = inner
@@ -924,9 +977,9 @@ impl ExecutionScheduler {
                 task.requires_elevation = plan.requires_elevation;
             }
             if let Some(ref mut p_inv) = task.plan_inv {
-                *p_inv = p_inv.apply_overrides(overrides);
+                *p_inv = p_inv.apply_overrides(overrides, delete_data);
             }
-            task.apply_inv = task.apply_inv.apply_overrides(overrides);
+            task.apply_inv = task.apply_inv.apply_overrides(overrides, delete_data);
             task.step = TaskStep::RevalidateAndApply;
             task.state = TaskState::Queued;
             inner.queue_order.push(task_id);
@@ -1454,5 +1507,80 @@ fn run_worker_grant(engine: &Arc<SharedEngine>, grant: DispatchGrant) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_overrides_appends_delete_data_only_on_remove_and_is_idempotent() {
+        let base = CommandInvocation {
+            program: "flatpak-spawn".to_owned(),
+            args: vec![
+                "--host".to_owned(),
+                "rpmx".to_owned(),
+                "--output".to_owned(),
+                "json".to_owned(),
+                "--yes".to_owned(),
+                "remove".to_owned(),
+                "--from".to_owned(),
+                "flatpak".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        let once = base.apply_overrides(&ConfirmOverrides::default(), true);
+        let pos = once
+            .args
+            .iter()
+            .position(|a| a == "remove")
+            .expect("remove subcommand");
+        assert_eq!(
+            once.args.get(pos + 1).map(String::as_str),
+            Some("--delete-data")
+        );
+
+        let twice = once.apply_overrides(&ConfirmOverrides::default(), true);
+        assert_eq!(
+            twice.args.iter().filter(|a| *a == "--delete-data").count(),
+            1,
+            "must not duplicate --delete-data: {:?}",
+            twice.args
+        );
+
+        let sources_remove = CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".to_owned(),
+                "json".to_owned(),
+                "sources".to_owned(),
+                "remove".to_owned(),
+                "--from".to_owned(),
+                "copr".to_owned(),
+                "foo/bar".to_owned(),
+            ],
+            env: Vec::new(),
+        }
+        .apply_overrides(&ConfirmOverrides::default(), true);
+        assert!(
+            !sources_remove.args.iter().any(|a| a == "--delete-data"),
+            "must never insert --delete-data on `sources remove`: {:?}",
+            sources_remove.args
+        );
+
+        let install = CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".to_owned(),
+                "json".to_owned(),
+                "install".to_owned(),
+                "ripgrep".to_owned(),
+            ],
+            env: Vec::new(),
+        }
+        .apply_overrides(&ConfirmOverrides::default(), true);
+        assert!(!install.args.iter().any(|a| a == "--delete-data"));
     }
 }

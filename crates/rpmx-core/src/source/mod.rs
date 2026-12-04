@@ -43,6 +43,11 @@ pub trait SourceProvider {
     /// Returns `true` when applying `op` requires root/`pkexec` privilege elevation.
     fn requires_elevation_for(&self, op: &MutatingOp) -> bool;
 
+    /// Returns `true` when this provider supports opt-in per-app user data/cache deletion.
+    fn supports_delete_data(&self) -> bool {
+        false
+    }
+
     /// Searches packages exposed by this source.
     ///
     /// # Errors
@@ -134,10 +139,12 @@ impl SourceProvider for NativeSourceProvider<'_> {
     }
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        crate::adapter::reject_delete_data_if_requested(op, self.id())?;
         self.0.plan(op)
     }
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        crate::adapter::reject_delete_data_if_requested(op, self.id())?;
         self.0.apply(op)
     }
 }
@@ -290,4 +297,327 @@ pub(crate) fn verified_backup_dir(
         )));
     }
     Ok(path)
+}
+
+#[cfg(any(
+    feature = "provider-flatpak",
+    feature = "provider-appimage",
+    feature = "provider-tarball"
+))]
+pub(crate) fn ensure_unprivileged_for_data_cleanup() -> Result<(), BackendError> {
+    let has_pkexec_uid = std::env::var_os("PKEXEC_UID").is_some_and(|v| !v.is_empty());
+    if crate::adapter::is_effective_root() || has_pkexec_uid {
+        return Err(BackendError::UnsupportedOp(
+            "refusing user data/cache deletion while running as root or under pkexec".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UserXdgDirs {
+    pub data_home: Option<std::path::PathBuf>,
+    pub cache_home: Option<std::path::PathBuf>,
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn resolve_user_xdg_dirs() -> UserXdgDirs {
+    if ensure_unprivileged_for_data_cleanup().is_err() {
+        return UserXdgDirs::default();
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+    let cache_home = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.as_ref().map(|h| h.join(".cache")));
+    UserXdgDirs {
+        data_home,
+        cache_home,
+    }
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn is_safe_xdg_app_dir_name(name: &str) -> bool {
+    const PROTECTED_XDG_DIRS: &[&str] = &[
+        "rpmx",
+        "applications",
+        "icons",
+        "flatpak",
+        "mime",
+        "pixmaps",
+        "desktop-directories",
+        "trash",
+        "gvfs-metadata",
+        "keyrings",
+        "dbus-1",
+        "fonts",
+        "themes",
+        "sounds",
+        "wayland",
+        "xorg",
+        "fontconfig",
+        "mesa_shader_cache",
+        "shader_cache",
+        "thumbnails",
+        "cargo",
+        "rustup",
+        "pip",
+        "systemd",
+        "pulse",
+        "pipewire",
+        "gnupg",
+        "ssh",
+        "pki",
+        "ca-certificates",
+        "mozilla",
+        "chromium",
+        "google-chrome",
+    ];
+    const GENERIC_NAMES: &[&str] = &[
+        "app",
+        "bin",
+        "cli",
+        "client",
+        "config",
+        "data",
+        "cache",
+        "desktop",
+        "doc",
+        "docs",
+        "download",
+        "downloads",
+        "files",
+        "gui",
+        "home",
+        "lib",
+        "lib64",
+        "linux",
+        "local",
+        "opt",
+        "pkg",
+        "release",
+        "releases",
+        "root",
+        "server",
+        "share",
+        "src",
+        "state",
+        "sys",
+        "system",
+        "temp",
+        "tmp",
+        "tool",
+        "tools",
+        "user",
+        "usr",
+        "var",
+        "web",
+    ];
+
+    if name.len() < 2
+        || name.starts_with('-')
+        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+        || safe_single_component(name, "XDG app directory").is_err()
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    !PROTECTED_XDG_DIRS.contains(&lower.as_str()) && !GENERIC_NAMES.contains(&lower.as_str())
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn strip_version_and_arch_suffix(raw: &str) -> &str {
+    const PLATFORM_TOKENS: &[&str] = &[
+        "-unknown-linux-gnu",
+        "-unknown-linux-musl",
+        "-pc-linux-gnu",
+        "-linux-gnu",
+        "-linux-musl",
+        "-linux",
+        "-gnu",
+        "-musl",
+        "-x86_64",
+        "-amd64",
+        "-aarch64",
+        "-arm64",
+        "-i686",
+        "-riscv64",
+        "-ppc64le",
+        "-s390x",
+    ];
+    let mut cur = raw.trim();
+    loop {
+        let lower = cur.to_ascii_lowercase();
+        if let Some(tok) = PLATFORM_TOKENS.iter().find(|t| lower.ends_with(*t)) {
+            cur = &cur[..cur.len() - tok.len()];
+            continue;
+        }
+        if let Some((head, tail)) = cur.rsplit_once('-') {
+            let ver = tail
+                .strip_prefix('v')
+                .or_else(|| tail.strip_prefix('V'))
+                .unwrap_or(tail);
+            if !head.is_empty()
+                && !ver.is_empty()
+                && ver.as_bytes()[0].is_ascii_digit()
+                && ver.contains('.')
+                && ver
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'+')
+            {
+                cur = head;
+                continue;
+            }
+        }
+        break;
+    }
+    cur
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn xdg_candidates_for_name(raw: &str, is_github_repo: bool) -> Vec<String> {
+    let base = if is_github_repo {
+        let Some((_owner, repo)) = raw.split_once('/') else {
+            return Vec::new();
+        };
+        repo
+    } else {
+        raw
+    };
+    let stripped = strip_version_and_arch_suffix(base);
+    let base_lower = base.to_ascii_lowercase();
+    let stripped_lower = stripped.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for cand in [base, stripped, base_lower.as_str(), stripped_lower.as_str()] {
+        if is_safe_xdg_app_dir_name(cand) && !out.iter().any(|existing| existing == cand) {
+            out.push(cand.to_owned());
+        }
+    }
+    out
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn collect_verified_xdg_targets(
+    xdg_dirs: &UserXdgDirs,
+    candidates: &[String],
+) -> Result<Vec<std::path::PathBuf>, BackendError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut targets = Vec::new();
+    for base_dir in [&xdg_dirs.data_home, &xdg_dirs.cache_home]
+        .into_iter()
+        .flatten()
+    {
+        if !base_dir.is_absolute() {
+            return Err(BackendError::UnsupportedOp(format!(
+                "refusing relative XDG directory `{}`",
+                base_dir.display()
+            )));
+        }
+        let base_meta = match std::fs::symlink_metadata(base_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(BackendError::Io(format!(
+                    "failed inspecting XDG base `{}`: {err}",
+                    base_dir.display()
+                )));
+            }
+        };
+        if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+            return Err(BackendError::UnsupportedOp(format!(
+                "refusing symlinked or non-directory XDG base `{}`",
+                base_dir.display()
+            )));
+        }
+        let canon_base = std::fs::canonicalize(base_dir).map_err(|err| {
+            BackendError::Io(format!(
+                "failed canonicalizing XDG base `{}`: {err}",
+                base_dir.display()
+            ))
+        })?;
+        for cand in candidates {
+            if !is_safe_xdg_app_dir_name(cand) {
+                continue;
+            }
+            let target = base_dir.join(cand);
+            if target.parent() != Some(base_dir.as_path()) {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "XDG target `{}` escapes `{}`",
+                    target.display(),
+                    base_dir.display()
+                )));
+            }
+            let meta = match std::fs::symlink_metadata(&target) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(BackendError::Io(format!(
+                        "failed inspecting XDG target `{}`: {err}",
+                        target.display()
+                    )));
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "refusing symlinked or non-directory XDG path `{}`",
+                    target.display()
+                )));
+            }
+            let canon_target = std::fs::canonicalize(&target).map_err(|err| {
+                BackendError::Io(format!(
+                    "failed canonicalizing XDG target `{}`: {err}",
+                    target.display()
+                ))
+            })?;
+            if canon_target.parent() != Some(canon_base.as_path())
+                || !canon_target.starts_with(&canon_base)
+            {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "XDG target `{}` escapes `{}`",
+                    canon_target.display(),
+                    canon_base.display()
+                )));
+            }
+            targets.push(target);
+        }
+    }
+    Ok(targets)
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn preflight_user_xdg_dirs(
+    xdg_dirs: &UserXdgDirs,
+    candidates: &[String],
+) -> Result<(), BackendError> {
+    let _ = collect_verified_xdg_targets(xdg_dirs, candidates)?;
+    Ok(())
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn cleanup_user_xdg_dirs(
+    xdg_dirs: &UserXdgDirs,
+    candidates: &[String],
+) -> Result<usize, BackendError> {
+    let targets = collect_verified_xdg_targets(xdg_dirs, candidates)?;
+    for target in &targets {
+        std::fs::remove_dir_all(target).map_err(|err| {
+            BackendError::Io(format!(
+                "failed removing XDG directory `{}`: {err}",
+                target.display()
+            ))
+        })?;
+    }
+    Ok(targets.len())
 }

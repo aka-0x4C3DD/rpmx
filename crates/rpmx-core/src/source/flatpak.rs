@@ -51,6 +51,18 @@ impl<'r> FlatpakProvider<'r> {
         }
     }
 
+    fn validate_delete_data(&self, delete_data: bool) -> Result<(), BackendError> {
+        if !delete_data {
+            return Ok(());
+        }
+        if self.scope != FlatpakScope::User {
+            return Err(BackendError::UnsupportedOp(
+                "flatpak `--delete-data` is only supported for `--user` installations".to_owned(),
+            ));
+        }
+        crate::source::ensure_unprivileged_for_data_cleanup()
+    }
+
     fn scoped_args(&self, extra: &[&str]) -> Vec<String> {
         let mut args = Vec::with_capacity(1 + extra.len());
         args.push(self.scope.flag().to_owned());
@@ -121,6 +133,10 @@ impl SourceProvider for FlatpakProvider<'_> {
 
     fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
         self.scope == FlatpakScope::System
+    }
+
+    fn supports_delete_data(&self) -> bool {
+        self.scope == FlatpakScope::User
     }
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
@@ -249,7 +265,8 @@ impl SourceProvider for FlatpakProvider<'_> {
                     )));
                 }
             }
-            MutatingOp::Remove { pkg } => {
+            MutatingOp::Remove { pkg, delete_data } => {
+                self.validate_delete_data(*delete_data)?;
                 let installed = self.list(ListFilter::Installed)?;
                 if !installed.iter().any(|p| p.name.eq_ignore_ascii_case(pkg)) {
                     return Err(BackendError::NotFound(pkg.clone()));
@@ -317,13 +334,17 @@ impl SourceProvider for FlatpakProvider<'_> {
                 }
                 args.push(target.clone());
             }
-            MutatingOp::Remove { pkg } => {
+            MutatingOp::Remove { pkg, delete_data } => {
+                self.validate_delete_data(*delete_data)?;
                 args.extend([
                     "uninstall".to_owned(),
                     "--noninteractive".to_owned(),
                     "-y".to_owned(),
-                    pkg.clone(),
                 ]);
+                if *delete_data {
+                    args.push("--delete-data".to_owned());
+                }
+                args.push(pkg.clone());
             }
             MutatingOp::Update { pkg } => {
                 args.extend([

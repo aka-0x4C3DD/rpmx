@@ -809,6 +809,18 @@ fn elevated_worker_rejects_untrusted_commands_flags_and_user_scope() {
             "tarball",
             "-rf",
         ],
+        vec![
+            "--output",
+            "json",
+            "--elevated-worker",
+            "--system",
+            "--yes",
+            "remove",
+            "--from",
+            "tarball",
+            "--delete-data",
+            "foo",
+        ],
     ] {
         let out = run_rpmx(&mock.dir, &[], &bad_args);
         assert_eq!(
@@ -1917,4 +1929,391 @@ fi
     assert_eq!(lines[1]["type"], "item");
     assert_eq!(lines[1]["data"]["source"], "github-releases");
     assert_eq!(lines[1]["data"]["name"], "acme/demo");
+}
+
+#[cfg(feature = "provider-flatpak")]
+fn setup_flatpak_delete_data_mock() -> (MockEnv, PathBuf, PathBuf, PathBuf) {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    mock.write_script(
+        "flatpak",
+        r#"
+echo "$@" >> "$(dirname "$0")/flatpak.log"
+case "$2" in
+  list) printf 'org.example.App\tExample App\t1.0\tExample\n' ;;
+esac
+exit 0
+"#,
+    );
+    let cfg_path = mock.dir.join("rpmx.toml");
+    fs::write(&cfg_path, "[flatpak]\nscope = \"user\"\n").expect("cfg");
+    let user_db = mock.dir.join("user.db");
+    let sys_db = mock.dir.join("sys.db");
+    (mock, cfg_path, user_db, sys_db)
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn cli_flatpak_remove_default_vs_delete_data() {
+    let (mock, cfg_path, user_db, sys_db) = setup_flatpak_delete_data_mock();
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let user_db_s = user_db.to_string_lossy().into_owned();
+    let sys_db_s = sys_db.to_string_lossy().into_owned();
+    let env_vars = [
+        ("RPMX_CONFIG", cfg_s.as_str()),
+        ("RPMX_USER_STATE_DB", user_db_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db_s.as_str()),
+    ];
+
+    let default_args = [
+        "--output",
+        "json",
+        "--yes",
+        "--user",
+        "remove",
+        "--from",
+        "flatpak",
+        "org.example.App",
+    ];
+    assert_eq!(
+        run_rpmx(&mock.dir, &env_vars, &default_args).status.code(),
+        Some(0)
+    );
+
+    let plan_args = [
+        "--output",
+        "json",
+        "--user",
+        "remove",
+        "--delete-data",
+        "--from",
+        "flatpak",
+        "org.example.App",
+    ];
+    let plan_del = run_rpmx(&mock.dir, &env_vars, &plan_args);
+    assert_eq!(plan_del.status.code(), Some(10));
+    let plan_events = parse_ndjson(&plan_del.stdout);
+    assert_eq!(plan_events[1]["type"], "confirm-required");
+    assert!(
+        plan_events[1]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("data")),
+        "expected summary to mention data removal: {:?}",
+        plan_events[1]
+    );
+
+    let apply_args = [
+        "--output",
+        "json",
+        "--yes",
+        "--user",
+        "remove",
+        "--delete-data",
+        "--from",
+        "flatpak",
+        "org.example.App",
+    ];
+    assert_eq!(
+        run_rpmx(&mock.dir, &env_vars, &apply_args).status.code(),
+        Some(0)
+    );
+
+    let fp_log = fs::read_to_string(mock.dir.join("flatpak.log")).expect("flatpak log");
+    let uninstall_lines: Vec<&str> = fp_log.lines().filter(|l| l.contains("uninstall")).collect();
+    assert_eq!(uninstall_lines.len(), 2, "{fp_log}");
+    assert!(
+        !uninstall_lines[0].contains("--delete-data") && !uninstall_lines[0].contains("--unused")
+    );
+    assert!(
+        uninstall_lines[1].contains("--delete-data") && !uninstall_lines[1].contains("--unused")
+    );
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn cli_flatpak_system_remove_rejects_delete_data() {
+    let (mock, cfg_path, user_db, sys_db) = setup_flatpak_delete_data_mock();
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let user_db_s = user_db.to_string_lossy().into_owned();
+    let sys_db_s = sys_db.to_string_lossy().into_owned();
+    let env_vars = [
+        ("RPMX_CONFIG", cfg_s.as_str()),
+        ("RPMX_USER_STATE_DB", user_db_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db_s.as_str()),
+    ];
+    let sys_del = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "--system",
+            "remove",
+            "--delete-data",
+            "--from",
+            "flatpak",
+            "org.example.App",
+        ],
+    );
+    assert_eq!(sys_del.status.code(), Some(1));
+    assert!(
+        parse_ndjson(&sys_del.stdout)
+            .iter()
+            .any(|v| v["type"] == "error" && v["code"] == "unsupported_operation")
+    );
+}
+
+#[cfg(feature = "provider-appimage")]
+fn setup_appimage_cli_env(
+    mock: &MockEnv,
+) -> (
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+) {
+    mock.write_script("dnf5", "exit 0");
+    let (data_home, cache_home) = (mock.dir.join("xdg-data"), mock.dir.join("xdg-cache"));
+    let (appimages_dir, applications_dir) =
+        (mock.dir.join("appimages"), mock.dir.join("applications"));
+    let (user_db, sys_db) = (mock.dir.join("user.db"), mock.dir.join("sys.db"));
+    fs::create_dir_all(&data_home).expect("data_home");
+    fs::create_dir_all(&cache_home).expect("cache_home");
+    fs::create_dir_all(&appimages_dir).expect("appimages");
+    fs::create_dir_all(&applications_dir).expect("applications");
+    let ai_src = mock.dir.join("DemoApp.AppImage");
+    fs::write(&ai_src, b"\x7fELF-demo").expect("write ai");
+    (
+        data_home,
+        cache_home,
+        appimages_dir,
+        applications_dir,
+        user_db,
+        sys_db,
+        ai_src,
+    )
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn cli_appimage_delete_data_default_vs_opt_in() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let (data_home, cache_home, appimages_dir, applications_dir, user_db, sys_db, ai_src) =
+        setup_appimage_cli_env(&mock);
+    let (dh, ch, aid, apd, udb, sdb) = (
+        data_home.to_string_lossy().into_owned(),
+        cache_home.to_string_lossy().into_owned(),
+        appimages_dir.to_string_lossy().into_owned(),
+        applications_dir.to_string_lossy().into_owned(),
+        user_db.to_string_lossy().into_owned(),
+        sys_db.to_string_lossy().into_owned(),
+    );
+    let env_vars = [
+        ("XDG_DATA_HOME", dh.as_str()),
+        ("XDG_CACHE_HOME", ch.as_str()),
+        ("RPMX_APPIMAGE_DIR", aid.as_str()),
+        ("RPMX_APPLICATIONS_DIR", apd.as_str()),
+        ("RPMX_USER_STATE_DB", udb.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sdb.as_str()),
+    ];
+    let ai_s = ai_src.to_string_lossy().into_owned();
+    let install_args = [
+        "--output", "json", "--yes", "install", "--from", "appimage", &ai_s,
+    ];
+    assert_eq!(
+        run_rpmx(&mock.dir, &env_vars, &install_args).status.code(),
+        Some(0)
+    );
+
+    fs::create_dir_all(data_home.join("DemoApp")).expect("demo data");
+    fs::create_dir_all(cache_home.join("DemoApp")).expect("demo cache");
+    fs::create_dir_all(data_home.join("OtherApp")).expect("other data");
+
+    let rm_default = [
+        "--output", "json", "--yes", "remove", "--from", "appimage", "DemoApp",
+    ];
+    assert_eq!(
+        run_rpmx(&mock.dir, &env_vars, &rm_default).status.code(),
+        Some(0)
+    );
+    assert!(data_home.join("DemoApp").is_dir() && cache_home.join("DemoApp").is_dir());
+
+    assert_eq!(
+        run_rpmx(&mock.dir, &env_vars, &install_args).status.code(),
+        Some(0)
+    );
+    let rm_del = [
+        "--output",
+        "json",
+        "--yes",
+        "remove",
+        "--from",
+        "appimage",
+        "--delete-data",
+        "DemoApp",
+    ];
+    assert_eq!(
+        run_rpmx(&mock.dir, &env_vars, &rm_del).status.code(),
+        Some(0)
+    );
+    assert!(!data_home.join("DemoApp").exists() && !cache_home.join("DemoApp").exists());
+    assert!(data_home.join("OtherApp").is_dir());
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn cli_appimage_delete_data_refuses_under_root_pkexec() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let (data_home, cache_home, appimages_dir, applications_dir, user_db, sys_db, ai_src) =
+        setup_appimage_cli_env(&mock);
+    let (dh, ch, aid, apd, udb, sdb) = (
+        data_home.to_string_lossy().into_owned(),
+        cache_home.to_string_lossy().into_owned(),
+        appimages_dir.to_string_lossy().into_owned(),
+        applications_dir.to_string_lossy().into_owned(),
+        user_db.to_string_lossy().into_owned(),
+        sys_db.to_string_lossy().into_owned(),
+    );
+    let env_vars = [
+        ("XDG_DATA_HOME", dh.as_str()),
+        ("XDG_CACHE_HOME", ch.as_str()),
+        ("RPMX_APPIMAGE_DIR", aid.as_str()),
+        ("RPMX_APPLICATIONS_DIR", apd.as_str()),
+        ("RPMX_USER_STATE_DB", udb.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sdb.as_str()),
+    ];
+    let ai_s = ai_src.to_string_lossy().into_owned();
+    let install_args = [
+        "--output", "json", "--yes", "install", "--from", "appimage", &ai_s,
+    ];
+    assert_eq!(
+        run_rpmx(&mock.dir, &env_vars, &install_args).status.code(),
+        Some(0)
+    );
+    fs::create_dir_all(data_home.join("DemoApp")).expect("demo data");
+
+    let pkexec_env = [
+        env_vars[0],
+        env_vars[1],
+        env_vars[2],
+        env_vars[3],
+        env_vars[4],
+        env_vars[5],
+        ("RPMX_ASSUME_ROOT", "1"),
+        ("PKEXEC_UID", "1000"),
+    ];
+    let rm_del = [
+        "--output",
+        "json",
+        "--yes",
+        "remove",
+        "--from",
+        "appimage",
+        "--delete-data",
+        "DemoApp",
+    ];
+    let refusal = run_rpmx(&mock.dir, &pkexec_env, &rm_del);
+    assert_eq!(refusal.status.code(), Some(1));
+    assert!(data_home.join("DemoApp").is_dir());
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn cli_tarball_and_native_delete_data_behavior_and_refusals() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    write_mock_tarball_tools(&mock);
+    let (data_home, cache_home) = (mock.dir.join("xdg-data"), mock.dir.join("xdg-cache"));
+    let user_prefix = mock.dir.join("user-prefix");
+    let (user_db, sys_db) = (mock.dir.join("user.db"), mock.dir.join("sys.db"));
+    fs::create_dir_all(&data_home).expect("data_home");
+    fs::create_dir_all(&cache_home).expect("cache_home");
+
+    let env_vars = [
+        ("XDG_DATA_HOME", data_home.to_str().expect("utf8")),
+        ("XDG_CACHE_HOME", cache_home.to_str().expect("utf8")),
+        ("RPMX_USER_PREFIX", user_prefix.to_str().expect("utf8")),
+        ("RPMX_USER_STATE_DB", user_db.to_str().expect("utf8")),
+        ("RPMX_SYSTEM_STATE_DB", sys_db.to_str().expect("utf8")),
+    ];
+
+    let (tar_path, _) = build_mock_tarball(&mock.dir);
+    let tar_s = tar_path.to_string_lossy().into_owned();
+    assert_eq!(
+        run_rpmx(
+            &mock.dir,
+            &env_vars,
+            &[
+                "--output", "json", "--user", "--yes", "install", "--from", "tarball", &tar_s
+            ]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    fs::create_dir_all(data_home.join("demotool")).expect("tar data");
+    fs::create_dir_all(cache_home.join("demotool")).expect("tar cache");
+    assert_eq!(
+        run_rpmx(
+            &mock.dir,
+            &env_vars,
+            &[
+                "--output",
+                "json",
+                "--user",
+                "--yes",
+                "remove",
+                "--from",
+                "tarball",
+                "--delete-data",
+                "demotool-1.0"
+            ]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert!(!data_home.join("demotool").exists() && !cache_home.join("demotool").exists());
+
+    let sys_tar_refusal = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "--system",
+            "--yes",
+            "remove",
+            "--from",
+            "tarball",
+            "--delete-data",
+            "demotool",
+        ],
+    );
+    assert_eq!(sys_tar_refusal.status.code(), Some(1));
+    assert!(!mock.dir.join("pkexec.log").exists());
+
+    let native_refusal = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--from",
+            "native",
+            "--delete-data",
+            "ripgrep",
+        ],
+    );
+    assert_eq!(native_refusal.status.code(), Some(1));
+    assert!(
+        parse_ndjson(&native_refusal.stdout)
+            .iter()
+            .any(|v| v["type"] == "error" && v["code"] == "unsupported_operation")
+    );
 }

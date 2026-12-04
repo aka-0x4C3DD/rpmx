@@ -383,6 +383,7 @@ fn flatpak_system_provider_requires_elevation_for_mutations() {
     let provider = FlatpakProvider::new(FlatpakScope::System, &runner);
     let op = MutatingOp::Remove {
         pkg: "com.example.App".to_owned(),
+        delete_data: false,
     };
     assert!(provider.requires_elevation_for(&op));
     let _ = provider.apply(&op).expect("system uninstall");
@@ -691,4 +692,159 @@ fn config_includes_v0_2_stretch_sources_in_priority() {
     assert!(cfg.is_enabled("github-releases"));
     assert!(cfg.ordered_enabled_sources().contains(&"cargo-binstall"));
     assert!(cfg.ordered_enabled_sources().contains(&"github-releases"));
+}
+
+#[test]
+fn native_and_repo_providers_reject_delete_data_and_report_unsupported() {
+    use rpmx_core::adapter::DistroAdapter as _;
+    use rpmx_core::source::SourceProvider as _;
+
+    struct NoopRunner;
+    impl rpmx_core::adapter::CommandRunner for NoopRunner {
+        fn run(
+            &self,
+            _req: &rpmx_core::adapter::CommandRequest,
+        ) -> Result<rpmx_core::adapter::CommandOutput, rpmx_core::adapter::BackendError> {
+            panic!("should reject delete_data before spawning backend");
+        }
+    }
+
+    let runner = NoopRunner;
+    let adapter = rpmx_core::adapter::DnfAdapter::new(true, &runner);
+    let native = rpmx_core::source::NativeSourceProvider(&adapter);
+    assert!(!native.supports_delete_data());
+
+    let bad_remove = rpmx_core::adapter::MutatingOp::Remove {
+        pkg: "ripgrep".to_owned(),
+        delete_data: true,
+    };
+    assert!(matches!(
+        adapter.plan(&bad_remove),
+        Err(rpmx_core::adapter::BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        adapter.apply(&bad_remove),
+        Err(rpmx_core::adapter::BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        native.plan(&bad_remove),
+        Err(rpmx_core::adapter::BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        native.apply(&bad_remove),
+        Err(rpmx_core::adapter::BackendError::UnsupportedOp(_))
+    ));
+
+    #[cfg(feature = "provider-copr")]
+    {
+        let copr = rpmx_core::source::CoprProvider::new(true, &runner);
+        assert!(!copr.supports_delete_data());
+        assert!(matches!(
+            copr.plan(&bad_remove),
+            Err(rpmx_core::adapter::BackendError::UnsupportedOp(_))
+        ));
+    }
+
+    #[cfg(feature = "provider-obs")]
+    {
+        let obs = rpmx_core::source::ObsProvider::new("openSUSE_Tumbleweed", &runner);
+        assert!(!obs.supports_delete_data());
+        assert!(matches!(
+            obs.plan(&bad_remove),
+            Err(rpmx_core::adapter::BackendError::UnsupportedOp(_))
+        ));
+    }
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_delete_data_supports_user_only_passes_flag_without_unused_and_preserves_plan_changes() {
+    let user_runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &["--user", "list", "--app"],
+            expect_elevate: Some(false),
+            output: ok("com.example.App\tExample\t1.0\tApp\n"),
+        },
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &["--user", "list", "--app"],
+            expect_elevate: Some(false),
+            output: ok("com.example.App\tExample\t1.0\tApp\n"),
+        },
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &[
+                "--user",
+                "uninstall",
+                "--noninteractive",
+                "-y",
+                "com.example.App",
+            ],
+            expect_elevate: Some(false),
+            output: ok(""),
+        },
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &[
+                "--user",
+                "uninstall",
+                "--noninteractive",
+                "-y",
+                "--delete-data",
+                "com.example.App",
+            ],
+            expect_elevate: Some(false),
+            output: ok(""),
+        },
+    ]);
+
+    let user_fp = FlatpakProvider::new(FlatpakScope::User, &user_runner);
+    assert!(user_fp.supports_delete_data());
+
+    let default_op = MutatingOp::Remove {
+        pkg: "com.example.App".to_owned(),
+        delete_data: false,
+    };
+    let delete_op = MutatingOp::Remove {
+        pkg: "com.example.App".to_owned(),
+        delete_data: true,
+    };
+
+    let plan_default = user_fp.plan(&default_op).expect("plan default");
+    let plan_delete = user_fp.plan(&delete_op).expect("plan delete_data");
+    assert_eq!(plan_default.changes, plan_delete.changes);
+    assert_ne!(plan_default.summary, plan_delete.summary);
+
+    user_fp.apply(&default_op).expect("apply default");
+    user_fp.apply(&delete_op).expect("apply delete_data");
+
+    let calls = user_runner.calls();
+    assert!(
+        !calls[2]
+            .args
+            .iter()
+            .any(|a| a == "--delete-data" || a == "--unused"),
+        "default flatpak uninstall must not pass --delete-data or --unused: {:?}",
+        calls[2].args
+    );
+    assert!(
+        calls[3].args.iter().any(|a| a == "--delete-data")
+            && !calls[3].args.iter().any(|a| a == "--unused"),
+        "opt-in flatpak uninstall must pass --delete-data and never --unused: {:?}",
+        calls[3].args
+    );
+
+    let sys_runner = StubRunner::new(vec![]);
+    let sys_fp = FlatpakProvider::new(FlatpakScope::System, &sys_runner);
+    assert!(!sys_fp.supports_delete_data());
+    assert!(matches!(
+        sys_fp.plan(&delete_op),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        sys_fp.apply(&delete_op),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert_eq!(sys_runner.calls(), []);
 }

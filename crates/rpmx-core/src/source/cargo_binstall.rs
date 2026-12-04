@@ -294,8 +294,13 @@ fn extract_validated_targets(
     installed: &[(String, String)],
 ) -> Result<Vec<String>, BackendError> {
     match op {
+        MutatingOp::Remove {
+            delete_data: true, ..
+        } => Err(BackendError::UnsupportedOp(
+            "`cargo-binstall` does not support `--delete-data` user data/cache removal".to_owned(),
+        )),
         MutatingOp::Install { target: pkg }
-        | MutatingOp::Remove { pkg }
+        | MutatingOp::Remove { pkg, .. }
         | MutatingOp::Update { pkg: Some(pkg) } => Ok(vec![validate_crate_name(pkg)?]),
         MutatingOp::Update { pkg: None } => {
             if installed.is_empty() {

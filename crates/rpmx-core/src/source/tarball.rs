@@ -18,8 +18,9 @@ use crate::config::DownloadAccelerator;
 use crate::distro::is_binary_available;
 use crate::events::{PlannedChange, unix_now_secs};
 use crate::source::{
-    SourceProvider, copy_regular_file_no_symlinks, parse_rollback_id, safe_single_component,
-    verified_backup_dir,
+    SourceProvider, UserXdgDirs, cleanup_user_xdg_dirs, copy_regular_file_no_symlinks,
+    ensure_unprivileged_for_data_cleanup, parse_rollback_id, preflight_user_xdg_dirs,
+    resolve_user_xdg_dirs, safe_single_component, verified_backup_dir, xdg_candidates_for_name,
 };
 use crate::state::{
     InstalledFileEntry, InstalledTarball, NewJournalEntry, StatePaths, StateScope, StateStore,
@@ -78,6 +79,7 @@ pub struct TarballProvider<'r> {
     scope: StateScope,
     source_id: &'static str,
     paths: TarballPaths,
+    xdg_dirs: UserXdgDirs,
     expected_sha256: Option<String>,
     accelerator: DownloadAccelerator,
     parallel_downloads: u8,
@@ -93,10 +95,16 @@ impl<'r> TarballProvider<'r> {
         expected_sha256: Option<String>,
         runner: &'r dyn CommandRunner,
     ) -> Self {
+        let xdg_dirs = if scope == StateScope::User {
+            resolve_user_xdg_dirs()
+        } else {
+            UserXdgDirs::default()
+        };
         Self {
             scope,
             source_id: "tarball",
             paths: resolve_tarball_paths(scope),
+            xdg_dirs,
             expected_sha256,
             accelerator: DownloadAccelerator::Auto,
             parallel_downloads: 5,
@@ -117,6 +125,10 @@ impl<'r> TarballProvider<'r> {
             scope,
             source_id: "tarball",
             paths,
+            xdg_dirs: UserXdgDirs {
+                data_home: None,
+                cache_home: None,
+            },
             expected_sha256,
             accelerator: DownloadAccelerator::Auto,
             parallel_downloads: 5,
@@ -130,6 +142,20 @@ impl<'r> TarballProvider<'r> {
     #[must_use]
     pub(crate) const fn with_source_id(mut self, source_id: &'static str) -> Self {
         self.source_id = source_id;
+        self
+    }
+
+    /// Configures optional XDG data/cache directories (primarily for deterministic tests).
+    #[must_use]
+    pub fn with_xdg_dirs(
+        mut self,
+        data_home: Option<PathBuf>,
+        cache_home: Option<PathBuf>,
+    ) -> Self {
+        self.xdg_dirs = UserXdgDirs {
+            data_home,
+            cache_home,
+        };
         self
     }
 
@@ -268,6 +294,10 @@ impl SourceProvider for TarballProvider<'_> {
         self.scope == StateScope::System
     }
 
+    fn supports_delete_data(&self) -> bool {
+        self.scope == StateScope::User
+    }
+
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         validate_query(query)?;
         let needle = query.trim().to_ascii_lowercase();
@@ -390,18 +420,40 @@ impl SourceProvider for TarballProvider<'_> {
                     changes,
                 })
             }
-            MutatingOp::Remove { pkg } => {
+            MutatingOp::Remove { pkg, delete_data } => {
+                if *delete_data {
+                    if self.scope != StateScope::User {
+                        return Err(BackendError::UnsupportedOp(format!(
+                            "`{}` `--delete-data` is only supported for user-scope installations",
+                            self.source_id
+                        )));
+                    }
+                    ensure_unprivileged_for_data_cleanup()?;
+                }
                 let Some((row, _)) = self
                     .state_store()
                     .find_manifest_for_source(self.scope, self.source_id, pkg)?
                 else {
                     return Err(BackendError::NotFound(pkg.clone()));
                 };
+                if *delete_data {
+                    let candidates =
+                        xdg_candidates_for_name(&row.name, self.source_id == "github-releases");
+                    preflight_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
+                }
                 let (_action, _, changes) = op_action_and_changes(op, self.source_id);
+                let summary = if *delete_data {
+                    format!(
+                        "Remove tarball {} from {} and user data/cache",
+                        row.name, row.prefix
+                    )
+                } else {
+                    format!("Remove tarball {} from {}", row.name, row.prefix)
+                };
                 Ok(ActionOutcome {
                     staged: false,
                     reboot_required: false,
-                    summary: format!("Remove tarball {} from {}", row.name, row.prefix),
+                    summary,
                     changes,
                 })
             }
@@ -435,7 +487,7 @@ impl SourceProvider for TarballProvider<'_> {
         validate_op(op)?;
         match op {
             MutatingOp::Install { target } => self.apply_install(target, op),
-            MutatingOp::Remove { pkg } => self.apply_remove(pkg, op),
+            MutatingOp::Remove { pkg, delete_data } => self.apply_remove(pkg, *delete_data, op),
             MutatingOp::Rollback { tx_id } => self.apply_rollback(tx_id.as_deref()),
             _ => Err(BackendError::UnsupportedOp(
                 "tarball provider supports install, remove, and rollback of prebuilt binary/FHS archives"
@@ -651,11 +703,32 @@ impl TarballProvider<'_> {
         })
     }
 
-    fn apply_remove(&self, pkg: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+    fn apply_remove(
+        &self,
+        pkg: &str,
+        delete_data: bool,
+        op: &MutatingOp,
+    ) -> Result<ActionOutcome, BackendError> {
+        if delete_data {
+            if self.scope != StateScope::User {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "`{}` `--delete-data` is only supported for user-scope installations",
+                    self.source_id
+                )));
+            }
+            ensure_unprivileged_for_data_cleanup()?;
+        }
         let store = self.state_store();
         let Some((row, files)) = store.find_manifest_for_source(self.scope, self.source_id, pkg)?
         else {
             return Err(BackendError::NotFound(pkg.to_owned()));
+        };
+        let candidates = if delete_data {
+            let cands = xdg_candidates_for_name(&row.name, self.source_id == "github-releases");
+            preflight_user_xdg_dirs(&self.xdg_dirs, &cands)?;
+            cands
+        } else {
+            Vec::new()
         };
         self.save_tarball_backup(&store, &row, &files, "remove")?;
 
@@ -663,6 +736,11 @@ impl TarballProvider<'_> {
         remove_managed_files(prefix, &files)?;
 
         store.remove_manifest_for_source(self.scope, self.source_id, &row.name)?;
+        let cleaned_dirs = if delete_data {
+            cleanup_user_xdg_dirs(&self.xdg_dirs, &candidates)?
+        } else {
+            0
+        };
         let _ = store.record_history(
             self.scope,
             self.source_id,
@@ -672,15 +750,25 @@ impl TarballProvider<'_> {
         );
 
         let (_action, _, changes) = op_action_and_changes(op, self.source_id);
-        Ok(ActionOutcome {
-            staged: false,
-            reboot_required: false,
-            summary: format!(
+        let summary = if delete_data {
+            format!(
+                "Removed {} {} ({} file(s), {cleaned_dirs} user data/cache dir(s))",
+                self.source_id,
+                row.name,
+                files.len()
+            )
+        } else {
+            format!(
                 "Removed {} {} ({} file(s))",
                 self.source_id,
                 row.name,
                 files.len()
-            ),
+            )
+        };
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary,
             changes,
         })
     }

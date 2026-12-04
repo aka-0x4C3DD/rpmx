@@ -7,8 +7,8 @@ use serde_json::Value;
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
     ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
-    op_action_and_changes, query_rpm_whatprovides, run_checked, validate_non_flag, validate_op,
-    validate_query,
+    op_action_and_changes, query_rpm_whatprovides, reject_delete_data_if_requested, run_checked,
+    validate_non_flag, validate_op, validate_query,
 };
 use crate::distro::PackageManager;
 
@@ -35,7 +35,7 @@ impl<'r> RpmOstreeAdapter<'r> {
             MutatingOp::Install { target } => {
                 vec!["install".to_owned(), "-y".to_owned(), target.clone()]
             }
-            MutatingOp::Remove { pkg } => {
+            MutatingOp::Remove { pkg, .. } => {
                 vec!["uninstall".to_owned(), "-y".to_owned(), pkg.clone()]
             }
             MutatingOp::Update { pkg: Some(pkg) } => {
@@ -226,6 +226,7 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
+        reject_delete_data_if_requested(op, self.backend().as_str())?;
         let args = Self::build_mutating_args(op, true)?;
         // `rpm-ostree install/uninstall --dry-run` requires privileged D-Bus `UpdateDeployment`;
         // keep phase-1 planning unprivileged like `Rollback` and run `upgrade --preview` only for upgrades.
@@ -243,6 +244,7 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
+        reject_delete_data_if_requested(op, self.backend().as_str())?;
         let args = Self::build_mutating_args(op, false)?;
         let _ = run_checked(self.runner, "rpm-ostree", &args, true)?;
         let (_action, summary, changes) = op_action_and_changes(op, "native");

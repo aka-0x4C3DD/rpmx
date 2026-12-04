@@ -1172,3 +1172,99 @@ fn subprocess_executor_forwards_stderr_lines_as_warnings() {
         "expected stderr warning in scheduler events: {events:?}"
     );
 }
+
+fn flatpak_remove_inv(extra: &[&str]) -> CommandInvocation {
+    let mut args = vec!["--output".to_owned(), "json".to_owned()];
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    args.extend(["remove", "--from", "flatpak", "org.example.App"].map(str::to_owned));
+    CommandInvocation {
+        program: "rpmx".to_owned(),
+        args,
+        env: Vec::new(),
+    }
+}
+
+#[test]
+fn confirm_with_options_delete_data_revalidates_without_false_plan_drift() {
+    let seen_yes_args: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let change = planned_pkg("org.example.App", "1.0");
+    let inner = MockExecutor::new(vec![
+        scripted_plan(
+            "remove",
+            "Remove org.example.App (flatpak user)",
+            false,
+            vec![change.clone()],
+        ),
+        scripted_plan(
+            "--delete-data",
+            "Remove org.example.App and user data/cache (flatpak user)",
+            false,
+            vec![change],
+        ),
+        ScriptedStep {
+            match_arg: "--yes".to_owned(),
+            gate: None,
+            events: vec![Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Removed org.example.App".to_owned()),
+            }],
+            exit_code: 0,
+            wait_for_cancel: false,
+        },
+    ]);
+
+    let scheduler = ExecutionScheduler::new(
+        Arc::new(CaptureExecutor {
+            inner,
+            seen: Arc::clone(&seen_yes_args),
+        }),
+        SchedulerConfig::default(),
+    );
+    let rx = scheduler.subscribe();
+    let tid = scheduler.submit(TaskRequest::two_phase(
+        "remove app".to_owned(),
+        flatpak_remove_inv(&[]),
+        flatpak_remove_inv(&["--yes"]),
+        vec![ResourceLock::FlatpakUser],
+        true,
+    ));
+
+    loop {
+        if let SchedulerEvent::PlanReady { task_id, delta, .. } = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial plan")
+            && task_id == tid
+        {
+            assert!(delta.is_none());
+            break;
+        }
+    }
+
+    scheduler
+        .confirm_with_options(tid, &ConfirmOverrides::default(), true)
+        .expect("confirm with delete_data=true");
+
+    let events = wait_until_terminal(&rx, 1);
+    assert!(
+        !events.iter().any(
+            |e| matches!(e, SchedulerEvent::PlanReady { task_id, delta: Some(_), .. } if *task_id == tid)
+        ),
+        "toggling delete_data must not trigger false PlanDelta drift re-prompt: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            SchedulerEvent::Finished { task_id, state: TaskState::Succeeded, .. } if *task_id == tid
+        )),
+        "expected task to succeed: {events:?}"
+    );
+
+    let captured = seen_yes_args.lock().expect("lock args").clone();
+    assert!(
+        captured.iter().any(|a| a == "--delete-data"),
+        "expected --delete-data in apply invocation: {captured:?}"
+    );
+}

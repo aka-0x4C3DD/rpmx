@@ -212,6 +212,7 @@ fn cargo_binstall_searches_inspects_lists_installs_updates_and_removes() {
     provider
         .apply(&MutatingOp::Remove {
             pkg: "bat".to_owned(),
+            delete_data: false,
         })
         .expect("cargo uninstall");
 
@@ -368,9 +369,104 @@ fn github_releases_normalizes_repos_installs_verified_tarball_and_removes() {
     provider
         .apply(&MutatingOp::Remove {
             pkg: "acme/mygh".to_owned(),
+            delete_data: false,
         })
         .expect("gh remove");
     assert!(!base.join("prefix/bin/mygh").exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-cargo-binstall")]
+#[test]
+fn cargo_binstall_reports_no_delete_data_and_rejects_delete_data_remove() {
+    let base = temp_dir("rpmx-cargo-no-del");
+    let paths = CargoBinstallPaths {
+        cargo_home: base.join("cargo-home"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = MockRunner::new(vec![]);
+    let provider = CargoBinstallProvider::with_paths(paths, &runner);
+    assert!(!provider.supports_delete_data());
+    let op = MutatingOp::Remove {
+        pkg: "bat".to_owned(),
+        delete_data: true,
+    };
+    assert!(matches!(
+        provider.plan(&op),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        provider.apply(&op),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert_eq!(runner.calls(), []);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-github-releases")]
+#[test]
+fn github_releases_delete_data_uses_repo_only_and_never_touches_owner_or_generic_dirs() {
+    let base = temp_dir("rpmx-gh-xdg-del");
+    let data_home = base.join("xdg-data");
+    let cache_home = base.join("xdg-cache");
+    let (paths, archive, real_sha, _search_json, release_json) = setup_gh_fixture(&base);
+    let runner = MockRunner::new(vec![ok(&release_json), ok("")])
+        .with_download_fixture("mygh-1.2", archive.clone());
+
+    let provider = GithubReleasesProvider::with_paths(paths.clone(), Some(real_sha), &runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home.clone()));
+    assert!(provider.supports_delete_data());
+
+    provider
+        .apply(&MutatingOp::Install {
+            target: "acme/mygh".to_owned(),
+        })
+        .expect("gh install");
+
+    fs::create_dir_all(data_home.join("acme")).expect("owner dir");
+    fs::create_dir_all(data_home.join("mygh")).expect("repo data");
+    fs::create_dir_all(cache_home.join("mygh")).expect("repo cache");
+
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "acme/mygh".to_owned(),
+            delete_data: true,
+        })
+        .expect("gh remove --delete-data");
+
+    assert!(
+        data_home.join("acme").is_dir(),
+        "must never delete owner directory"
+    );
+    assert!(!data_home.join("mygh").exists());
+    assert!(!cache_home.join("mygh").exists());
+
+    // Generic repo name `acme/app` must never touch `$XDG_DATA_HOME/app`
+    let generic_release = release_json.replace("acme/mygh", "acme/app");
+    let gen_runner = MockRunner::new(vec![ok(&generic_release), ok("")])
+        .with_download_fixture("mygh-1.2", archive);
+    let gen_provider = GithubReleasesProvider::with_paths(paths, None, &gen_runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home));
+    gen_provider
+        .apply(&MutatingOp::Install {
+            target: "acme/app".to_owned(),
+        })
+        .expect("install generic repo");
+    fs::create_dir_all(data_home.join("app")).expect("generic app dir");
+    gen_provider
+        .apply(&MutatingOp::Remove {
+            pkg: "acme/app".to_owned(),
+            delete_data: true,
+        })
+        .expect("remove generic repo");
+    assert!(
+        data_home.join("app").is_dir(),
+        "generic `app` XDG directory must never be deleted"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }

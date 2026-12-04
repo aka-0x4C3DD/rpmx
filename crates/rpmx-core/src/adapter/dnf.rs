@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
     ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
-    looks_like_not_found, op_action_and_changes, query_rpm_whatprovides, run_checked,
-    strip_rpm_arch, validate_non_flag, validate_op, validate_query,
+    looks_like_not_found, op_action_and_changes, query_rpm_whatprovides,
+    reject_delete_data_if_requested, run_checked, strip_rpm_arch, validate_non_flag, validate_op,
+    validate_query,
 };
 use crate::distro::PackageManager;
 
@@ -79,7 +80,7 @@ impl<'r> DnfAdapter<'r> {
         }
         let args = match op {
             MutatingOp::Install { target } => vec!["install", confirm_flag, target.as_str()],
-            MutatingOp::Remove { pkg } => vec!["remove", confirm_flag, pkg.as_str()],
+            MutatingOp::Remove { pkg, .. } => vec!["remove", confirm_flag, pkg.as_str()],
             MutatingOp::Update { pkg: Some(pkg) } => {
                 vec!["upgrade", confirm_flag, pkg.as_str()]
             }
@@ -289,6 +290,7 @@ impl DistroAdapter for DnfAdapter<'_> {
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
+        reject_delete_data_if_requested(op, self.backend().as_str())?;
         let args = self.build_mutating_args(op, true)?;
         let out = self.runner.run(&CommandRequest {
             program: self.program().to_owned(),
@@ -328,6 +330,7 @@ impl DistroAdapter for DnfAdapter<'_> {
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
+        reject_delete_data_if_requested(op, self.backend().as_str())?;
         let args = self.build_mutating_args(op, false)?;
         let _out = run_checked(self.runner, self.program(), &args, true)?;
         let (_action, summary, changes) = op_action_and_changes(op, "native");

@@ -14,8 +14,9 @@ use crate::adapter::{
 use crate::distro::is_binary_available;
 use crate::events::{PlannedChange, unix_now_secs};
 use crate::source::{
-    SourceProvider, copy_regular_file_no_symlinks, parse_rollback_id, safe_single_component,
-    verified_backup_dir,
+    SourceProvider, UserXdgDirs, cleanup_user_xdg_dirs, copy_regular_file_no_symlinks,
+    ensure_unprivileged_for_data_cleanup, parse_rollback_id, preflight_user_xdg_dirs,
+    resolve_user_xdg_dirs, safe_single_component, verified_backup_dir, xdg_candidates_for_name,
 };
 use crate::state::{
     JournalEntry, NewJournalEntry, StatePaths, StateScope, StateStore, resolve_state_paths,
@@ -61,6 +62,7 @@ pub fn resolve_appimage_paths() -> AppImagePaths {
 /// User-scoped `AppImage` provider (`~/.local/share/rpmx/appimages`).
 pub struct AppImageProvider<'r> {
     paths: AppImagePaths,
+    xdg_dirs: UserXdgDirs,
     has_updater: bool,
     backup_on_overwrite: bool,
     max_backups: usize,
@@ -72,6 +74,7 @@ impl<'r> AppImageProvider<'r> {
     pub fn from_env(runner: &'r dyn CommandRunner) -> Self {
         Self {
             paths: resolve_appimage_paths(),
+            xdg_dirs: resolve_user_xdg_dirs(),
             has_updater: is_binary_available("AppImageUpdate"),
             backup_on_overwrite: true,
             max_backups: 5,
@@ -87,11 +90,29 @@ impl<'r> AppImageProvider<'r> {
     ) -> Self {
         Self {
             paths,
+            xdg_dirs: UserXdgDirs {
+                data_home: None,
+                cache_home: None,
+            },
             has_updater,
             backup_on_overwrite: true,
             max_backups: 5,
             runner,
         }
+    }
+
+    /// Configures optional XDG data/cache directories (primarily for deterministic tests).
+    #[must_use]
+    pub fn with_xdg_dirs(
+        mut self,
+        data_home: Option<PathBuf>,
+        cache_home: Option<PathBuf>,
+    ) -> Self {
+        self.xdg_dirs = UserXdgDirs {
+            data_home,
+            cache_home,
+        };
+        self
     }
 
     /// Configures backup retention when overwriting or removing existing `AppImage` files.
@@ -155,6 +176,10 @@ impl SourceProvider for AppImageProvider<'_> {
 
     fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
         false
+    }
+
+    fn supports_delete_data(&self) -> bool {
+        true
     }
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
@@ -270,15 +295,25 @@ impl SourceProvider for AppImageProvider<'_> {
                     changes,
                 })
             }
-            MutatingOp::Remove { pkg } => {
+            MutatingOp::Remove { pkg, delete_data } => {
                 let (id, _) = self
                     .find_installed(pkg)
                     .ok_or_else(|| BackendError::NotFound(pkg.clone()))?;
+                if *delete_data {
+                    ensure_unprivileged_for_data_cleanup()?;
+                    let candidates = xdg_candidates_for_name(&id, false);
+                    preflight_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
+                }
                 let (_action, _, changes) = op_action_and_changes(op, "appimage");
+                let summary = if *delete_data {
+                    format!("Remove AppImage {id} and user data/cache")
+                } else {
+                    format!("Remove AppImage {id}")
+                };
                 Ok(ActionOutcome {
                     staged: false,
                     reboot_required: false,
-                    summary: format!("Remove AppImage {id}"),
+                    summary,
                     changes,
                 })
             }
@@ -326,7 +361,7 @@ impl SourceProvider for AppImageProvider<'_> {
         validate_op(op)?;
         match op {
             MutatingOp::Install { target } => self.apply_install(target, op),
-            MutatingOp::Remove { pkg } => self.apply_remove(pkg, op),
+            MutatingOp::Remove { pkg, delete_data } => self.apply_remove(pkg, *delete_data, op),
             MutatingOp::Update { pkg } => self.apply_update(pkg.as_deref(), op),
             MutatingOp::Rollback { tx_id } => self.apply_rollback(tx_id.as_deref()),
             _ => Err(BackendError::UnsupportedOp(
@@ -557,10 +592,23 @@ impl AppImageProvider<'_> {
         })
     }
 
-    fn apply_remove(&self, pkg: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+    fn apply_remove(
+        &self,
+        pkg: &str,
+        delete_data: bool,
+        op: &MutatingOp,
+    ) -> Result<ActionOutcome, BackendError> {
         let (id, bin_path) = self
             .find_installed(pkg)
             .ok_or_else(|| BackendError::NotFound(pkg.to_owned()))?;
+        let candidates = if delete_data {
+            ensure_unprivileged_for_data_cleanup()?;
+            let cands = xdg_candidates_for_name(&id, false);
+            preflight_user_xdg_dirs(&self.xdg_dirs, &cands)?;
+            cands
+        } else {
+            Vec::new()
+        };
         let desktop = self.desktop_path(&id);
         let prev_origin = read_desktop_field(&desktop, "X-Rpmx-Origin");
         self.save_backup(
@@ -575,12 +623,22 @@ impl AppImageProvider<'_> {
         if desktop.is_file() {
             let _ = fs::remove_file(desktop);
         }
+        let cleaned_dirs = if delete_data {
+            cleanup_user_xdg_dirs(&self.xdg_dirs, &candidates)?
+        } else {
+            0
+        };
         self.record_history_best_effort(&format!("remove {id}"), None);
         let (_action, _, changes) = op_action_and_changes(op, "appimage");
+        let summary = if delete_data {
+            format!("Removed AppImage {id} (cleaned {cleaned_dirs} user data/cache dir(s))")
+        } else {
+            format!("Removed AppImage {id}")
+        };
         Ok(ActionOutcome {
             staged: false,
             reboot_required: false,
-            summary: format!("Removed AppImage {id}"),
+            summary,
             changes,
         })
     }

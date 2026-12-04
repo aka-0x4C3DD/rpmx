@@ -171,6 +171,9 @@ enum Command {
         /// Limit removal to a specific source.
         #[arg(long)]
         from: Option<String>,
+        /// Also remove user application data and cache directories where supported.
+        #[arg(long)]
+        delete_data: bool,
     },
     /// Update specific package(s) or refresh metadata and update.
     Update {
@@ -700,7 +703,16 @@ fn build_elevated_worker_args(cli: &Cli, op: &MutatingOp) -> Result<Vec<String>,
                 };
             args.push(forwarded_target);
         }
-        MutatingOp::Remove { pkg } => {
+        MutatingOp::Remove { pkg, delete_data } => {
+            if *delete_data {
+                return Err(emit_failure(
+                    cli.output,
+                    ExitCode::CliUsage,
+                    "invalid_elevation_op",
+                    "`--delete-data` cannot be forwarded to an elevated worker.",
+                    None,
+                ));
+            }
             args.extend([
                 "remove".to_owned(),
                 "--from".to_owned(),
@@ -1118,7 +1130,7 @@ fn resolve_mutating_provider<'a>(
                 }
             }
         }
-        MutatingOp::Remove { pkg } | MutatingOp::Update { pkg: Some(pkg) } => {
+        MutatingOp::Remove { pkg, .. } | MutatingOp::Update { pkg: Some(pkg) } => {
             for provider in providers {
                 if provider.info(pkg).is_ok_and(|d| d.installed) {
                     return *provider;
@@ -1181,6 +1193,32 @@ fn run_routed_mutation(
                 provider.id()
             )),
         );
+    }
+    if matches!(
+        op,
+        MutatingOp::Remove {
+            delete_data: true,
+            ..
+        }
+    ) {
+        if !provider.supports_delete_data() {
+            return fail_backend(
+                ctx.cli.output,
+                &BackendError::UnsupportedOp(format!(
+                    "source `{}` does not support `--delete-data` in this scope",
+                    provider.id()
+                )),
+            );
+        }
+        if ctx.cli.system && provider.id() != "flatpak" {
+            return fail_backend(
+                ctx.cli.output,
+                &BackendError::UnsupportedOp(format!(
+                    "`--delete-data` cannot be used with `--system` for `{}`",
+                    provider.id()
+                )),
+            );
+        }
     }
     run_mutating(ctx, provider, op, action)
 }
@@ -1311,10 +1349,17 @@ fn dispatch_provider_command(ctx: &DispatchCtx<'_>) -> ExitCode {
             },
             "install",
         ),
-        Command::Remove { pkg, from } => run_routed_mutation(
+        Command::Remove {
+            pkg,
+            from,
+            delete_data,
+        } => run_routed_mutation(
             ctx,
             from.as_deref(),
-            &MutatingOp::Remove { pkg: pkg.clone() },
+            &MutatingOp::Remove {
+                pkg: pkg.clone(),
+                delete_data: *delete_data,
+            },
             "remove",
         ),
         Command::Update { pkg, from } => run_routed_mutation(
@@ -1345,14 +1390,21 @@ fn dispatch_provider_command(ctx: &DispatchCtx<'_>) -> ExitCode {
     }
 }
 
+fn worker_usage_err(output: OutputFormat, msg: &str) -> ExitCode {
+    emit_failure(
+        output,
+        ExitCode::CliUsage,
+        "invalid_elevated_worker",
+        msg,
+        None,
+    )
+}
+
 fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), ExitCode> {
     if !cli.yes || cli.dry_run || cli.user || !cli.system {
-        return Err(emit_failure(
+        return Err(worker_usage_err(
             cli.output,
-            ExitCode::CliUsage,
-            "invalid_elevated_worker",
             "`--elevated-worker` requires `--system --yes` and forbids `--user` or `--dry-run`.",
-            None,
         ));
     }
     let (op, from, sha256) = match &cli.command {
@@ -1362,23 +1414,14 @@ fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), E
             sha256,
         } => {
             if let Err(err) = validate_non_flag(target, "install target") {
-                return Err(emit_failure(
-                    cli.output,
-                    ExitCode::CliUsage,
-                    "invalid_elevated_worker",
-                    &err.to_string(),
-                    None,
-                ));
+                return Err(worker_usage_err(cli.output, &err.to_string()));
             }
             if let Some(hex) = sha256.as_deref() {
                 let trimmed = hex.trim();
                 if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(emit_failure(
+                    return Err(worker_usage_err(
                         cli.output,
-                        ExitCode::CliUsage,
-                        "invalid_elevated_worker",
                         "Invalid `--sha256` checksum supplied to `--elevated-worker`.",
-                        None,
                     ));
                 }
             }
@@ -1390,18 +1433,25 @@ fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), E
                 sha256.clone(),
             )
         }
-        Command::Remove { pkg, from } => {
-            if let Err(err) = validate_non_flag(pkg, "package name") {
-                return Err(emit_failure(
+        Command::Remove {
+            pkg,
+            from,
+            delete_data,
+        } => {
+            if *delete_data {
+                return Err(worker_usage_err(
                     cli.output,
-                    ExitCode::CliUsage,
-                    "invalid_elevated_worker",
-                    &err.to_string(),
-                    None,
+                    "`--elevated-worker` forbids `--delete-data`.",
                 ));
             }
+            if let Err(err) = validate_non_flag(pkg, "package name") {
+                return Err(worker_usage_err(cli.output, &err.to_string()));
+            }
             (
-                MutatingOp::Remove { pkg: pkg.clone() },
+                MutatingOp::Remove {
+                    pkg: pkg.clone(),
+                    delete_data: false,
+                },
                 from.as_deref(),
                 None,
             )
@@ -1410,13 +1460,7 @@ fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), E
             if let Some(id) = tx_id.as_deref()
                 && let Err(err) = validate_non_flag(id, "transaction ID")
             {
-                return Err(emit_failure(
-                    cli.output,
-                    ExitCode::CliUsage,
-                    "invalid_elevated_worker",
-                    &err.to_string(),
-                    None,
-                ));
+                return Err(worker_usage_err(cli.output, &err.to_string()));
             }
             (
                 MutatingOp::Rollback {
@@ -1427,23 +1471,17 @@ fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), E
             )
         }
         _ => {
-            return Err(emit_failure(
+            return Err(worker_usage_err(
                 cli.output,
-                ExitCode::CliUsage,
-                "invalid_elevated_worker",
                 "`--elevated-worker` permits only `install`, `remove`, and `rollback` operations.",
-                None,
             ));
         }
     };
 
     if !from.is_some_and(|s| s.eq_ignore_ascii_case("tarball")) {
-        return Err(emit_failure(
+        return Err(worker_usage_err(
             cli.output,
-            ExitCode::CliUsage,
-            "invalid_elevated_worker",
             "`--elevated-worker` strictly requires `--from tarball`.",
-            None,
         ));
     }
 
@@ -1925,5 +1963,35 @@ mod tests {
         assert_eq!(cli.output, OutputFormat::Json);
         assert!(cli.yes);
         assert!(matches!(cli.command, Command::Install { .. }));
+    }
+
+    #[test]
+    fn parses_remove_with_and_without_delete_data_only_on_remove() {
+        let default_rm =
+            Cli::try_parse_from(["rpmx", "remove", "DemoApp"]).expect("parse default remove");
+        assert!(matches!(
+            default_rm.command,
+            Command::Remove {
+                pkg,
+                from: None,
+                delete_data: false
+            } if pkg == "DemoApp"
+        ));
+
+        let optin_rm = Cli::try_parse_from(["rpmx", "remove", "--delete-data", "DemoApp"])
+            .expect("parse --delete-data remove");
+        assert!(matches!(
+            optin_rm.command,
+            Command::Remove {
+                pkg,
+                from: None,
+                delete_data: true
+            } if pkg == "DemoApp"
+        ));
+
+        assert!(
+            Cli::try_parse_from(["rpmx", "install", "--delete-data", "DemoApp"]).is_err(),
+            "--delete-data must only be valid on `remove`"
+        );
     }
 }

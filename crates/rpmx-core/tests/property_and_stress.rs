@@ -321,6 +321,7 @@ fn stress_5000_file_tarbomb_validates_installs_and_removes_cleanly() {
     let removed = provider
         .apply(&MutatingOp::Remove {
             pkg: "tool-5k-1.0".to_owned(),
+            delete_data: false,
         })
         .expect("remove 5k-file tarball");
     assert!(removed.summary.contains("5000"), "{}", removed.summary);
