@@ -2853,3 +2853,33 @@ fn confirmation_delete_data_wires_confirm_with_options_into_scheduler_invocation
         }
     }
 }
+
+#[test]
+fn confirmation_draft_normalizes_source_and_action_for_sha256_requirement() {
+    let mut cfg = RpmxConfig::default();
+    cfg.security.require_sha256 = true;
+
+    let plan = ConfirmPlan {
+        action: " Install ".to_owned(),
+        source: " Tarball ".to_owned(),
+        requires_elevation: false,
+        reboot_required: false,
+        summary: "Install helix 25.01".to_owned(),
+        changes: vec![PlannedChange {
+            action: "install".to_owned(),
+            name: "helix".to_owned(),
+            version: Some("25.01".to_owned()),
+            source: "tarball".to_owned(),
+        }],
+    };
+
+    let draft = ConfirmationDraft::from_plan(TaskId(42), plan, None, &cfg);
+    assert!(
+        draft.requires_sha256,
+        "unnormalized source/action tarball install must require SHA256 when policy enabled"
+    );
+    assert!(
+        draft.validate_before_confirm().is_err(),
+        "tarball install missing SHA256 must fail validation even with unnormalized action/source"
+    );
+}

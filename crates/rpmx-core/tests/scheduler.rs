@@ -1268,3 +1268,144 @@ fn confirm_with_options_delete_data_revalidates_without_false_plan_drift() {
         "expected --delete-data in apply invocation: {captured:?}"
     );
 }
+
+struct RecordingExecutor {
+    inner: Arc<MockExecutor>,
+    recorded: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl CommandExecutor for RecordingExecutor {
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        self.recorded
+            .lock()
+            .expect("recorded args lock")
+            .push(invocation.args.clone());
+        self.inner.spawn(invocation, on_event)
+    }
+}
+
+fn wait_plan_ready(
+    rx: &std::sync::mpsc::Receiver<SchedulerEvent>,
+    tid: rpmx_core::scheduler::TaskId,
+    label: &str,
+) -> Option<rpmx_core::scheduler::PlanDelta> {
+    loop {
+        if let SchedulerEvent::PlanReady { task_id, delta, .. } =
+            rx.recv_timeout(Duration::from_secs(2)).expect(label)
+            && task_id == tid
+        {
+            return delta;
+        }
+    }
+}
+
+#[test]
+fn confirm_with_options_delete_data_does_not_leak_after_plan_delta_reprompt() {
+    let recorded_args: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let initial_pkg = planned_pkg("org.example.App", "1.0");
+    let drifted_pkgs = vec![
+        initial_pkg.clone(),
+        planned_pkg("org.example.App.Locale", "1.0"),
+    ];
+    let inner = MockExecutor::new(vec![
+        scripted_plan(
+            "remove",
+            "Remove org.example.App (flatpak user)",
+            false,
+            vec![initial_pkg],
+        ),
+        scripted_plan(
+            "--delete-data",
+            "Remove org.example.App + Locale and user data/cache",
+            false,
+            drifted_pkgs.clone(),
+        ),
+        scripted_plan(
+            "remove",
+            "Remove org.example.App + Locale (preserve data)",
+            false,
+            drifted_pkgs,
+        ),
+        ScriptedStep {
+            match_arg: "--yes".to_owned(),
+            gate: None,
+            events: vec![Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Removed org.example.App".to_owned()),
+            }],
+            exit_code: 0,
+            wait_for_cancel: false,
+        },
+    ]);
+
+    let scheduler = ExecutionScheduler::new(
+        Arc::new(RecordingExecutor {
+            inner,
+            recorded: Arc::clone(&recorded_args),
+        }),
+        SchedulerConfig::default(),
+    );
+    let rx = scheduler.subscribe();
+    let tid = scheduler.submit(TaskRequest::two_phase(
+        "remove app with reprompt".to_owned(),
+        flatpak_remove_inv(&[]),
+        flatpak_remove_inv(&["--yes"]),
+        vec![ResourceLock::FlatpakUser],
+        true,
+    ));
+
+    assert!(wait_plan_ready(&rx, tid, "initial plan").is_none());
+
+    // Attempt 1: opt in to --delete-data; revalidation drifts and triggers PlanDelta reprompt.
+    scheduler
+        .confirm_with_options(tid, &ConfirmOverrides::default(), true)
+        .expect("confirm attempt 1 with delete_data=true");
+
+    let delta = wait_plan_ready(&rx, tid, "reprompt plan delta")
+        .expect("drifted plan must produce PlanDelta reprompt");
+    assert_eq!(delta.added.len(), 1);
+    assert_eq!(delta.added[0].name, "org.example.App.Locale");
+
+    // Attempt 2: user leaves delete_data unchecked (false); neither plan_inv nor apply_inv may leak --delete-data.
+    scheduler
+        .confirm_with_options(tid, &ConfirmOverrides::default(), false)
+        .expect("confirm attempt 2 with delete_data=false");
+
+    let events = wait_until_terminal(&rx, 1);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            SchedulerEvent::Finished { task_id, state: TaskState::Succeeded, .. } if *task_id == tid
+        )),
+        "expected task to succeed after attempt 2: {events:?}"
+    );
+
+    let recorded = recorded_args.lock().expect("read recorded args").clone();
+    assert_eq!(
+        recorded.len(),
+        4,
+        "expected 4 invocations (initial plan, attempt 1 revalidation, attempt 2 revalidation, attempt 2 apply): {recorded:?}"
+    );
+    assert!(
+        recorded[1].iter().any(|a| a == "--delete-data"),
+        "attempt 1 revalidation should have included --delete-data: {:?}",
+        recorded[1]
+    );
+    assert!(
+        !recorded[2].iter().any(|a| a == "--delete-data"),
+        "attempt 2 plan_inv revalidation leaked --delete-data: {:?}",
+        recorded[2]
+    );
+    assert!(
+        !recorded[3].iter().any(|a| a == "--delete-data"),
+        "attempt 2 apply_inv leaked --delete-data: {:?}",
+        recorded[3]
+    );
+}

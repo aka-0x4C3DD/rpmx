@@ -85,25 +85,46 @@ pub struct CommandInvocation {
     pub env: Vec<(String, String)>,
 }
 
-fn remove_subcommand_pos(args: &[String]) -> Option<usize> {
-    let mut idx = 0;
-    if args.len() >= 2 && args[0] == "--host" && (args[1] == "rpmx" || args[1].ends_with("/rpmx")) {
-        idx = 2;
+fn rpmx_arg_start(args: &[String]) -> usize {
+    if args.first().map(String::as_str) != Some("--host") {
+        return 0;
     }
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(
+            arg,
+            "--env" | "--directory" | "--forward-fd" | "--expose-fd" | "--env-fd"
+        ) {
+            if i + 1 < args.len() {
+                i += 2;
+            } else {
+                return 0;
+            }
+        } else if arg.starts_with('-') {
+            i += 1;
+        } else if arg == "rpmx" || arg.ends_with("/rpmx") {
+            return i + 1;
+        } else {
+            return 0;
+        }
+    }
+    0
+}
+
+fn remove_subcommand_pos(args: &[String]) -> Option<usize> {
+    let mut idx = rpmx_arg_start(args);
     while idx < args.len() {
         let arg = args[idx].as_str();
         if arg == "--output" {
             idx += 2;
         } else if arg.starts_with("--output=")
+            || arg.strip_prefix('-').is_some_and(|rest| {
+                !rest.is_empty() && rest.bytes().all(|b| matches!(b, b'y' | b'v'))
+            })
             || matches!(
                 arg,
-                "-y" | "--yes"
-                    | "--dry-run"
-                    | "-v"
-                    | "--verbose"
-                    | "--user"
-                    | "--system"
-                    | "--elevated-worker"
+                "--yes" | "--dry-run" | "--verbose" | "--user" | "--system" | "--elevated-worker"
             )
         {
             idx += 1;
@@ -120,25 +141,40 @@ impl CommandInvocation {
     fn apply_overrides(&self, overrides: &ConfirmOverrides, delete_data: bool) -> Self {
         let mut args = self.args.clone();
         if let Some(scope) = overrides.scope {
-            args.retain(|a| a != "--user" && a != "--system");
-            let flag = match scope {
-                ScopeChoice::User => "--user",
-                ScopeChoice::System => "--system",
-            };
-            let insert_pos = args
-                .iter()
-                .position(|a| a == "--output")
-                .filter(|&i| i + 1 < args.len())
-                .map(|i| i + 2)
-                .or_else(|| {
-                    args.windows(2)
-                        .position(|w| {
-                            w[0] == "--host" && (w[1] == "rpmx" || w[1].ends_with("/rpmx"))
-                        })
-                        .map(|i| i + 2)
-                })
-                .unwrap_or(0);
-            args.insert(insert_pos, flag.to_owned());
+            let rpmx_start = rpmx_arg_start(&args);
+            if args.first().map(String::as_str) != Some("--host") || rpmx_start > 0 {
+                let mut flags_end = args[rpmx_start..]
+                    .iter()
+                    .position(|a| a == "--")
+                    .map_or(args.len(), |offset| rpmx_start + offset);
+                let mut idx = rpmx_start;
+                while idx < flags_end {
+                    if args[idx] == "--user" || args[idx] == "--system" {
+                        args.remove(idx);
+                        flags_end -= 1;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                let flag = match scope {
+                    ScopeChoice::User => "--user",
+                    ScopeChoice::System => "--system",
+                };
+                let insert_pos = args[rpmx_start..flags_end]
+                    .iter()
+                    .position(|a| a == "--output" || a.starts_with("--output="))
+                    .map_or(rpmx_start, |rel| {
+                        let pos = rpmx_start + rel;
+                        if args[pos] == "--output" && pos + 1 < flags_end {
+                            pos + 2
+                        } else if args[pos].starts_with("--output=") {
+                            pos + 1
+                        } else {
+                            rpmx_start
+                        }
+                    });
+                args.insert(insert_pos, flag.to_owned());
+            }
         }
         if let Some(ref hex) = overrides.sha256 {
             let mut idx = 0;
@@ -162,13 +198,28 @@ impl CommandInvocation {
                 args.push(hex.clone());
             }
         }
-        if delete_data && let Some(pos) = remove_subcommand_pos(&args) {
-            let already_present = args[pos + 1..]
+        if let Some(pos) = remove_subcommand_pos(&args) {
+            let mut flags_end = args[pos + 1..]
                 .iter()
-                .take_while(|a| a.as_str() != "--")
-                .any(|a| a == "--delete-data");
-            if !already_present {
-                args.insert(pos + 1, "--delete-data".to_owned());
+                .position(|a| a == "--")
+                .map_or(args.len(), |offset| pos + 1 + offset);
+            if delete_data {
+                let already_present = args[pos + 1..flags_end]
+                    .iter()
+                    .any(|a| a == "--delete-data");
+                if !already_present {
+                    args.insert(pos + 1, "--delete-data".to_owned());
+                }
+            } else {
+                let mut idx = pos + 1;
+                while idx < flags_end {
+                    if args[idx] == "--delete-data" {
+                        args.remove(idx);
+                        flags_end -= 1;
+                    } else {
+                        idx += 1;
+                    }
+                }
             }
         }
         Self {
@@ -1582,5 +1633,441 @@ mod tests {
         }
         .apply_overrides(&ConfirmOverrides::default(), true);
         assert!(!install.args.iter().any(|a| a == "--delete-data"));
+    }
+
+    #[test]
+    fn apply_overrides_strips_delete_data_before_double_dash_and_handles_host_env_wrapper() {
+        let base = CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".to_owned(),
+                "json".to_owned(),
+                "remove".to_owned(),
+                "--from".to_owned(),
+                "flatpak".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        let with_flag = base.apply_overrides(&ConfirmOverrides::default(), true);
+        assert!(with_flag.args.iter().any(|a| a == "--delete-data"));
+
+        let stripped = with_flag.apply_overrides(&ConfirmOverrides::default(), false);
+        assert!(
+            !stripped.args.iter().any(|a| a == "--delete-data"),
+            "apply_overrides(..., false) must strip --delete-data: {:?}",
+            stripped.args
+        );
+
+        let multi = CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".to_owned(),
+                "json".to_owned(),
+                "remove".to_owned(),
+                "--delete-data".to_owned(),
+                "--from".to_owned(),
+                "flatpak".to_owned(),
+                "--delete-data".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        }
+        .apply_overrides(&ConfirmOverrides::default(), false);
+        assert!(
+            !multi.args.iter().any(|a| a == "--delete-data"),
+            "all --delete-data flags before `--` must be stripped: {:?}",
+            multi.args
+        );
+
+        let double_dash = CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".to_owned(),
+                "json".to_owned(),
+                "remove".to_owned(),
+                "--".to_owned(),
+                "--delete-data".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        let dd_false = double_dash.apply_overrides(&ConfirmOverrides::default(), false);
+        assert_eq!(
+            dd_false.args,
+            vec!["--output", "json", "remove", "--", "--delete-data"],
+            "positional `--delete-data` after `--` must be preserved when false"
+        );
+        let dd_true = double_dash.apply_overrides(&ConfirmOverrides::default(), true);
+        assert_eq!(
+            dd_true.args,
+            vec![
+                "--output",
+                "json",
+                "remove",
+                "--delete-data",
+                "--",
+                "--delete-data"
+            ],
+            "flag `--delete-data` must be inserted before `--` when true"
+        );
+
+        let host_env_args = [
+            "--host".to_owned(),
+            "--env=RPMX_CONFIG=/tmp/c.toml".to_owned(),
+            "rpmx".to_owned(),
+            "--output".to_owned(),
+            "json".to_owned(),
+            "remove".to_owned(),
+            "--from".to_owned(),
+            "flatpak".to_owned(),
+            "org.example.App".to_owned(),
+        ];
+        assert_eq!(remove_subcommand_pos(&host_env_args), Some(5));
+        let host_env_inv = CommandInvocation {
+            program: "flatpak-spawn".to_owned(),
+            args: host_env_args.to_vec(),
+            env: Vec::new(),
+        }
+        .apply_overrides(&ConfirmOverrides::default(), true);
+        assert_eq!(
+            host_env_inv.args.get(6).map(String::as_str),
+            Some("--delete-data"),
+            "expected --delete-data after `remove` under flatpak-spawn --host --env=...: {:?}",
+            host_env_inv.args
+        );
+    }
+
+    #[test]
+    fn apply_overrides_scope_places_user_after_rpmx_with_equals_output_under_host_env() {
+        let inv = CommandInvocation {
+            program: "flatpak-spawn".to_owned(),
+            args: vec![
+                "--host".to_owned(),
+                "--env=RPMX_CONFIG=/tmp/c.toml".to_owned(),
+                "rpmx".to_owned(),
+                "--output=json".to_owned(),
+                "remove".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        let overrides = ConfirmOverrides {
+            scope: Some(ScopeChoice::User),
+            ..Default::default()
+        };
+        let updated = inv.apply_overrides(&overrides, true);
+        assert_eq!(
+            updated.args,
+            vec![
+                "--host",
+                "--env=RPMX_CONFIG=/tmp/c.toml",
+                "rpmx",
+                "--output=json",
+                "--user",
+                "remove",
+                "--delete-data",
+                "org.example.App",
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_overrides_scope_places_user_after_rpmx_without_output_under_host_env() {
+        let inv = CommandInvocation {
+            program: "flatpak-spawn".to_owned(),
+            args: vec![
+                "--host".to_owned(),
+                "--env=RPMX_CONFIG=/tmp/c.toml".to_owned(),
+                "rpmx".to_owned(),
+                "remove".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        let overrides = ConfirmOverrides {
+            scope: Some(ScopeChoice::User),
+            ..Default::default()
+        };
+        let updated = inv.apply_overrides(&overrides, true);
+        assert_eq!(
+            updated.args,
+            vec![
+                "--host",
+                "--env=RPMX_CONFIG=/tmp/c.toml",
+                "rpmx",
+                "--user",
+                "remove",
+                "--delete-data",
+                "org.example.App",
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_subcommand_pos_ignores_host_wrapper_flag_ending_in_rpmx() {
+        let inv = CommandInvocation {
+            program: "flatpak-spawn".to_owned(),
+            args: vec![
+                "--host".to_owned(),
+                "--env=PATH=/usr/bin/rpmx".to_owned(),
+                "rpmx".to_owned(),
+                "--output".to_owned(),
+                "json".to_owned(),
+                "remove".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        let overrides = ConfirmOverrides {
+            scope: Some(ScopeChoice::User),
+            ..Default::default()
+        };
+        let updated = inv.apply_overrides(&overrides, true);
+        assert_eq!(
+            updated.args,
+            vec![
+                "--host",
+                "--env=PATH=/usr/bin/rpmx",
+                "rpmx",
+                "--output",
+                "json",
+                "--user",
+                "remove",
+                "--delete-data",
+                "org.example.App",
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_overrides_handles_combined_short_flags_and_preserves_scope_flags_after_double_dash() {
+        for cluster in ["-yv", "-vy"] {
+            let inv = CommandInvocation {
+                program: "rpmx".to_owned(),
+                args: vec![
+                    "--output".to_owned(),
+                    "json".to_owned(),
+                    cluster.to_owned(),
+                    "remove".to_owned(),
+                    "org.example.App".to_owned(),
+                ],
+                env: Vec::new(),
+            };
+            let updated = inv.apply_overrides(&ConfirmOverrides::default(), true);
+            assert_eq!(
+                updated.args,
+                vec![
+                    "--output",
+                    "json",
+                    cluster,
+                    "remove",
+                    "--delete-data",
+                    "org.example.App",
+                ]
+            );
+        }
+
+        let inv_double_dash_user = CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".to_owned(),
+                "json".to_owned(),
+                "--yes".to_owned(),
+                "remove".to_owned(),
+                "--".to_owned(),
+                "--user".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        let updated_sys = inv_double_dash_user.apply_overrides(
+            &ConfirmOverrides {
+                scope: Some(ScopeChoice::System),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(
+            updated_sys.args,
+            vec![
+                "--output", "json", "--system", "--yes", "remove", "--", "--user",
+            ]
+        );
+
+        let inv_double_dash_system = CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".to_owned(),
+                "json".to_owned(),
+                "--user".to_owned(),
+                "remove".to_owned(),
+                "--".to_owned(),
+                "--system".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        let updated_user = inv_double_dash_system.apply_overrides(
+            &ConfirmOverrides {
+                scope: Some(ScopeChoice::User),
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(
+            updated_user.args,
+            vec!["--output", "json", "--user", "remove", "--", "--system"]
+        );
+    }
+
+    #[test]
+    fn apply_overrides_handles_two_token_host_wrapper_with_equals_output() {
+        let inv = CommandInvocation {
+            program: "flatpak-spawn".to_owned(),
+            args: vec![
+                "--host".to_owned(),
+                "--env".to_owned(),
+                "RPMX_CONFIG=/tmp/c.toml".to_owned(),
+                "rpmx".to_owned(),
+                "--output=json".to_owned(),
+                "remove".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        let updated = inv.apply_overrides(
+            &ConfirmOverrides {
+                scope: Some(ScopeChoice::User),
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(
+            updated.args,
+            vec![
+                "--host",
+                "--env",
+                "RPMX_CONFIG=/tmp/c.toml",
+                "rpmx",
+                "--output=json",
+                "--user",
+                "remove",
+                "--delete-data",
+                "org.example.App",
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_overrides_handles_two_token_host_wrapper_without_output() {
+        let inv = CommandInvocation {
+            program: "flatpak-spawn".to_owned(),
+            args: vec![
+                "--host".to_owned(),
+                "--env".to_owned(),
+                "RPMX_CONFIG=/tmp/c.toml".to_owned(),
+                "rpmx".to_owned(),
+                "remove".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        let updated = inv.apply_overrides(
+            &ConfirmOverrides {
+                scope: Some(ScopeChoice::User),
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(
+            updated.args,
+            vec![
+                "--host",
+                "--env",
+                "RPMX_CONFIG=/tmp/c.toml",
+                "rpmx",
+                "--user",
+                "remove",
+                "--delete-data",
+                "org.example.App",
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_overrides_skips_scope_and_delete_data_when_host_wrapper_lacks_rpmx() {
+        for pkg in ["org.example.App", "rpmx"] {
+            let inv = CommandInvocation {
+                program: "flatpak-spawn".to_owned(),
+                args: vec![
+                    "--host".to_owned(),
+                    "--env=RPMX_CONFIG=/tmp/c.toml".to_owned(),
+                    "remove".to_owned(),
+                    pkg.to_owned(),
+                ],
+                env: Vec::new(),
+            };
+            let updated = inv.apply_overrides(
+                &ConfirmOverrides {
+                    scope: Some(ScopeChoice::User),
+                    ..Default::default()
+                },
+                true,
+            );
+            assert_eq!(
+                updated.args,
+                vec!["--host", "--env=RPMX_CONFIG=/tmp/c.toml", "remove", pkg]
+            );
+        }
+
+        let truncated_env = CommandInvocation {
+            program: "flatpak-spawn".to_owned(),
+            args: vec!["--host".to_owned(), "--env".to_owned()],
+            env: Vec::new(),
+        };
+        assert_eq!(
+            truncated_env
+                .apply_overrides(
+                    &ConfirmOverrides {
+                        scope: Some(ScopeChoice::User),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .args,
+            vec!["--host", "--env"]
+        );
+
+        let with_dir = CommandInvocation {
+            program: "flatpak-spawn".to_owned(),
+            args: vec![
+                "--host".to_owned(),
+                "--directory".to_owned(),
+                "/tmp".to_owned(),
+                "rpmx".to_owned(),
+                "remove".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        assert_eq!(
+            with_dir
+                .apply_overrides(
+                    &ConfirmOverrides {
+                        scope: Some(ScopeChoice::System),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .args,
+            vec![
+                "--host",
+                "--directory",
+                "/tmp",
+                "rpmx",
+                "--system",
+                "remove",
+                "--delete-data",
+                "org.example.App",
+            ]
+        );
     }
 }

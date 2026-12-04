@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use relm4::adw::prelude::*;
 use relm4::gtk::{glib, graphene, gsk};
@@ -91,6 +91,19 @@ fn flush_events(rounds: usize) {
     }
     while ctx.pending() {
         ctx.iteration(false);
+    }
+}
+
+fn wait_for_condition(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        flush_events(2);
+        if predicate() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
     }
 }
 
@@ -679,7 +692,11 @@ fn run_widget_checks() {
     }
 
     win.set_default_size(320, 700);
-    flush_events(18);
+    let _ = wait_for_condition(Duration::from_secs(3), || {
+        controller.widgets().split_view.is_collapsed()
+            && controller.widgets().split_view.shows_content()
+            && win.width() <= 360
+    });
     assert!(
         controller.widgets().split_view.is_collapsed(),
         "sidebar must collapse under 720sp breakpoint at 320px width"
@@ -5173,7 +5190,26 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
             (740, 700, true, scale_dpi > 96 * 1024),
         ] {
             win.set_default_size(w, h);
-            flush_events(20);
+            let expected_layout = if expect_collapsed {
+                rpmx_gui::model::LayoutMode::Compact
+            } else {
+                rpmx_gui::model::LayoutMode::Desktop
+            };
+            let _ = wait_for_condition(Duration::from_secs(3), || {
+                let grid_ready = find_first_grid(controller.widgets().content_box.upcast_ref())
+                    .is_some_and(|g| {
+                        let target_cell = if expect_2x2 {
+                            g.child_at(1, 1)
+                        } else {
+                            g.child_at(3, 0)
+                        };
+                        target_cell.is_some_and(|c| c.width() > 0 && c.height() > 0)
+                    });
+                win.width() == w
+                    && controller.widgets().split_view.is_collapsed() == expect_collapsed
+                    && controller.model().state().layout() == expected_layout
+                    && grid_ready
+            });
             assert_eq!(
                 controller.widgets().split_view.is_collapsed(),
                 expect_collapsed,

@@ -257,8 +257,9 @@ impl ConfirmationDraft {
             _ if plan.requires_elevation => ScopeSetting::System,
             _ => ScopeSetting::User,
         };
-        let requires_sha256 =
-            src == "tarball" && plan.action == "install" && config.security.require_sha256;
+        let requires_sha256 = src == "tarball"
+            && plan.action.trim().eq_ignore_ascii_case("install")
+            && config.security.require_sha256;
 
         Self {
             task_id,
