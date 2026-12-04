@@ -1,8 +1,10 @@
 #![cfg(feature = "gtk")]
 
+use std::cell::Cell;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -16,11 +18,11 @@ use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
 use rpmx_core::events::{Event, EventEnvelope, PlannedChange};
 use rpmx_core::scheduler::{
     CancelHandle, CommandExecutor, CommandInvocation, ConfirmPlan, ExecutionScheduler, PlanDelta,
-    RunningCommand, SchedulerConfig, SchedulerEvent, TaskId,
+    ResourceLock, RunningCommand, SchedulerConfig, SchedulerEvent, TaskId, TaskRequest, TaskState,
 };
 use rpmx_gui::bridge::CliBridge;
 use rpmx_gui::catalog::{AppStreamCatalog, AppStreamComponent};
-use rpmx_gui::model::{ConfirmationDraft, GuiModel, ViewTab};
+use rpmx_gui::model::{ConfirmationDraft, GuiModel, UiBanner, ViewTab};
 use rpmx_gui::ui::{AppInit, AppModel, AppMsg, dialogs};
 
 struct ScriptedDummyHandle;
@@ -128,6 +130,11 @@ fn find_button_by_label(root: &gtk::Widget, target: &str) -> Option<gtk::Button>
 fn find_status_title(root: &gtk::Widget, target: &str) -> bool {
     if let Ok(st) = root.clone().downcast::<adw::StatusPage>()
         && st.title() == target
+    {
+        return true;
+    }
+    if let Ok(pg) = root.clone().downcast::<adw::PreferencesGroup>()
+        && pg.title() == target
     {
         return true;
     }
@@ -580,8 +587,11 @@ fn run_widget_checks() {
     controller.emit(AppMsg::ClearSearch);
     flush_events(10);
     assert!(
-        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Development")
-            .is_some(),
+        find_button_by_label(
+            controller.widgets().content_stack.upcast_ref(),
+            "Development"
+        )
+        .is_some(),
         "expected AppStream category suggestion button on Day-1 Browse page"
     );
     if let Some(ref sd) = shots_dir {
@@ -636,7 +646,7 @@ fn run_widget_checks() {
     flush_events(15);
     assert!(
         find_status_title(
-            controller.widgets().content_box.upcast_ref(),
+            controller.widgets().content_stack.upcast_ref(),
             "No Packages Matched"
         ),
         "expected distinct 'No Packages Matched' StatusPage"
@@ -774,7 +784,7 @@ fn run_widget_checks() {
         dlg.close();
     }
     flush_events(8);
-    let prefs = dialogs::present_preferences_dialog(&win, &cfg_snap, |_| {});
+    let prefs = dialogs::present_preferences_dialog(&win, &cfg_snap, None, |_| {});
     flush_events(12);
     assert!(
         find_button_by_label(prefs.upcast_ref(), "Save Configuration").is_none(),
@@ -849,15 +859,1781 @@ fn run_widget_checks() {
     }
     dialogs::present_task_centre_dialog(&win, &scheduler);
     flush_events(8);
+    if let Some(d) = win.visible_dialog() {
+        d.close();
+        flush_events(4);
+    }
     dialogs::present_feedback_dialog(&win, &cfg_snap);
     flush_events(8);
+    if let Some(d) = win.visible_dialog() {
+        d.close();
+        flush_events(4);
+    }
     dialogs::present_shortcuts_dialog(&win);
     flush_events(8);
+    if let Some(d) = win.visible_dialog() {
+        d.close();
+        flush_events(4);
+    }
     verify_timer_row_error_propagation();
+    verify_m1_ux_audit_regressions(&dir);
+    verify_m2_polish_regressions(&dir);
+    verify_m2_r2_regressions(&dir);
+    verify_m3_r1_remediations(&dir);
 
     win.close();
     controller.detach_runtime();
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn find_widget_by_name(root: &gtk::Widget, target: &str) -> Option<gtk::Widget> {
+    if root.widget_name() == target {
+        return Some(root.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_widget_by_name(&c, target) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn find_toolbar_view(root: &gtk::Widget) -> Option<adw::ToolbarView> {
+    if let Ok(tv) = root.clone().downcast::<adw::ToolbarView>() {
+        return Some(tv);
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_toolbar_view(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn find_entry_row_by_title(root: &gtk::Widget, title: &str) -> Option<adw::EntryRow> {
+    if let Ok(row) = root.clone().downcast::<adw::EntryRow>()
+        && row.title() == title
+    {
+        return Some(row);
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_entry_row_by_title(&c, title) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn find_entry_inner_text(entry: &adw::EntryRow) -> Option<gtk::Text> {
+    fn find_gtk_text(w: &gtk::Widget) -> Option<gtk::Text> {
+        if let Ok(t) = w.clone().downcast::<gtk::Text>() {
+            return Some(t);
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            if let Some(found) = find_gtk_text(&c) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+    find_gtk_text(entry.upcast_ref())
+}
+
+fn activate_entry_row(entry: &adw::EntryRow) {
+    if let Some(txt) = find_entry_inner_text(entry) {
+        txt.emit_activate();
+    } else {
+        entry.emit_by_name::<()>("entry-activated", &[]);
+    }
+}
+
+fn find_first_expander_row(root: &gtk::Widget) -> Option<adw::ExpanderRow> {
+    if let Ok(row) = root.clone().downcast::<adw::ExpanderRow>() {
+        return Some(row);
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_first_expander_row(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn find_text_view(root: &gtk::Widget) -> Option<gtk::TextView> {
+    if let Ok(tv) = root.clone().downcast::<gtk::TextView>() {
+        return Some(tv);
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_text_view(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+struct TwoPhaseMockExecutor;
+impl CommandExecutor for TwoPhaseMockExecutor {
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        let is_yes = invocation.args.iter().any(|a| a == "--yes");
+        let action = invocation
+            .args
+            .iter()
+            .find(|a| !a.starts_with('-') && *a != "json")
+            .cloned()
+            .unwrap_or_else(|| "install".to_owned());
+        if !is_yes
+            && matches!(
+                action.as_str(),
+                "install" | "remove" | "update" | "rollback"
+            )
+        {
+            on_event(EventEnvelope::now(Event::ConfirmRequired {
+                action: action.clone(),
+                source: "native".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: format!("{action} preview"),
+                changes: vec![PlannedChange {
+                    action,
+                    name: "demo".to_owned(),
+                    version: Some("1.0".to_owned()),
+                    source: "native".to_owned(),
+                }],
+            }));
+            on_event(EventEnvelope::now(Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Preview complete".to_owned()),
+            }));
+        } else {
+            on_event(EventEnvelope::now(Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Completed".to_owned()),
+            }));
+        }
+        Ok(Box::new(ScriptedDummyHandle))
+    }
+}
+
+struct FailingHandle;
+impl RunningCommand for FailingHandle {
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+        Arc::new(DummyHandleCancel)
+    }
+
+    fn wait(self: Box<Self>) -> Result<i32, String> {
+        Ok(1)
+    }
+}
+
+struct FailingQueryExecutor;
+impl CommandExecutor for FailingQueryExecutor {
+    fn spawn(
+        &self,
+        _invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        on_event(EventEnvelope::now(Event::Error {
+            code: "network_unreachable".to_owned(),
+            message: "Network unreachable".to_owned(),
+            hint: None,
+        }));
+        on_event(EventEnvelope::now(Event::Done {
+            ok: false,
+            exit_code: 1,
+            staged: false,
+            reboot_required: false,
+            summary: Some("Failed".to_owned()),
+        }));
+        Ok(Box::new(FailingHandle))
+    }
+}
+
+struct DelayedGate {
+    pair: std::sync::Mutex<(bool, bool)>,
+    cv: std::sync::Condvar,
+}
+
+struct DelayedCancel(Arc<DelayedGate>);
+impl CancelHandle for DelayedCancel {
+    fn cancel(&self) {
+        let mut st = self.0.pair.lock().expect("gate lock");
+        st.1 = true;
+        self.0.cv.notify_all();
+    }
+}
+
+struct DelayedHandle {
+    gate: Arc<DelayedGate>,
+    emit_stale: Box<dyn FnMut(EventEnvelope) + Send>,
+}
+impl RunningCommand for DelayedHandle {
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+        Arc::new(DelayedCancel(Arc::clone(&self.gate)))
+    }
+
+    fn wait(mut self: Box<Self>) -> Result<i32, String> {
+        let mut st = self.gate.pair.lock().expect("gate lock");
+        while !st.0 && !st.1 {
+            let (next, timeout) = self
+                .gate
+                .cv
+                .wait_timeout(st, Duration::from_secs(3))
+                .expect("gate wait");
+            st = next;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        let cancelled = st.1;
+        drop(st);
+
+        (self.emit_stale)(EventEnvelope::now(Event::Item {
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: "ripgrep".to_owned(),
+                version: Some("14.1.0".to_owned()),
+                source: "native".to_owned(),
+                installed: false,
+                summary: Some("Fast line-oriented search tool".to_owned()),
+            })
+            .expect("pkg"),
+        }));
+        (self.emit_stale)(EventEnvelope::now(Event::Done {
+            ok: !cancelled,
+            exit_code: if cancelled { 130 } else { 0 },
+            staged: false,
+            reboot_required: false,
+            summary: Some("Listed 1 result(s)".to_owned()),
+        }));
+        Ok(if cancelled { 130 } else { 0 })
+    }
+}
+
+struct DelayedSearchExecutor(Arc<DelayedGate>);
+impl CommandExecutor for DelayedSearchExecutor {
+    fn spawn(
+        &self,
+        _invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        on_event(EventEnvelope::now(Event::Start {
+            command: "search".to_owned(),
+            dry_run: false,
+            elevated: false,
+        }));
+        Ok(Box::new(DelayedHandle {
+            gate: Arc::clone(&self.0),
+            emit_stale: on_event,
+        }))
+    }
+}
+
+fn verify_m1_ux_audit_regressions(base_dir: &Path) {
+    verify_f1_f6_f10_confirmation_and_task_centre(base_dir);
+    verify_f2_per_view_errors_and_dismissible_banner();
+    verify_f2_updates_error_not_masked_by_active_filter();
+    verify_f3_sources_entry_focus_preserved_across_rebuild(base_dir);
+    verify_f7_clear_search_ignores_stale_inflight_results();
+    verify_f7_superseded_search_cancels_and_never_triggers_mutation_refresh();
+    verify_f9_config_save_error_rollback(base_dir);
+    verify_f3_f5_f7_f8_f9_f10_shell_flows(base_dir);
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_f1_f6_f10_confirmation_and_task_centre(_base_dir: &Path) {
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(TwoPhaseMockExecutor),
+        SchedulerConfig::default(),
+    ));
+    let win = adw::ApplicationWindow::builder()
+        .title("Test Window")
+        .default_width(1024)
+        .default_height(720)
+        .build();
+    win.present();
+    flush_events(10);
+
+    // F1 + F10: Closing Confirmation dialog via dlg.close() cancels awaiting task & frees lock.
+    let tid = scheduler.submit(TaskRequest::two_phase(
+        "Remove demo".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "remove".into(),
+                "demo".into(),
+            ],
+            env: Vec::new(),
+        },
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "--yes".into(),
+                "remove".into(),
+                "demo".into(),
+            ],
+            env: Vec::new(),
+        },
+        vec![ResourceLock::NativeSystem],
+        false,
+    ));
+    for _ in 0..30 {
+        flush_events(3);
+        if scheduler
+            .snapshot()
+            .tasks
+            .iter()
+            .any(|t| t.id == tid && t.state == TaskState::AwaitingConfirmation)
+        {
+            break;
+        }
+    }
+    let done_flag = Rc::new(Cell::new(None));
+    let done_ref = Rc::clone(&done_flag);
+    let draft = ConfirmationDraft::from_plan(
+        tid,
+        ConfirmPlan {
+            action: "remove".to_owned(),
+            source: "native".to_owned(),
+            requires_elevation: false,
+            reboot_required: false,
+            summary: "Remove demo".to_owned(),
+            changes: (0..18)
+                .map(|i| PlannedChange {
+                    action: "remove".to_owned(),
+                    name: format!("pkg-{i}"),
+                    version: Some("1.0".to_owned()),
+                    source: "native".to_owned(),
+                })
+                .collect(),
+        },
+        None,
+        &RpmxConfig::default(),
+    );
+    dialogs::present_confirmation_dialog(&win, &draft, &scheduler, move |confirmed| {
+        done_ref.set(Some(confirmed));
+    });
+    flush_events(10);
+
+    let dlg = win.visible_dialog().expect("confirmation dialog visible");
+    let rm_btn = find_button_by_label(dlg.upcast_ref(), "Remove")
+        .expect("F10: expected 'Remove' action verb on Confirmation dialog");
+    assert!(
+        rm_btn.has_css_class("destructive-action"),
+        "F10: destructive remove action must have .destructive-action"
+    );
+    let mut dlg_labels = Vec::new();
+    collect_all_labels(dlg.upcast_ref(), &mut dlg_labels);
+    assert!(
+        dlg_labels.iter().any(|l| l == "and 3 more changes"),
+        "F10: expected overflow row 'and 3 more changes': {dlg_labels:?}"
+    );
+    let tv = find_toolbar_view(dlg.upcast_ref()).expect("ToolbarView in confirmation dialog");
+    assert_eq!(tv.top_bar_style(), adw::ToolbarStyle::Raised);
+    assert_eq!(tv.bottom_bar_style(), adw::ToolbarStyle::Raised);
+
+    dlg.close();
+    for _ in 0..30 {
+        flush_events(3);
+        if win.visible_dialog().is_none() {
+            break;
+        }
+    }
+    let snap = scheduler.snapshot();
+    assert!(
+        snap.held_locks.is_empty(),
+        "F1: closing dialog must release held locks"
+    );
+    assert!(
+        snap.tasks
+            .iter()
+            .any(|t| t.id == tid && t.state == TaskState::Cancelled),
+        "F1: closing confirmation dialog must cancel awaiting task"
+    );
+    assert_eq!(done_flag.get(), Some(false));
+
+    // F10: Roll Back destructive verb
+    let rb_tid = scheduler.submit(TaskRequest::two_phase(
+        "Rollback #7".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "rollback".into(),
+                "7".into(),
+            ],
+            env: Vec::new(),
+        },
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "--yes".into(),
+                "rollback".into(),
+                "7".into(),
+            ],
+            env: Vec::new(),
+        },
+        vec![ResourceLock::NativeSystem],
+        false,
+    ));
+    for _ in 0..30 {
+        flush_events(3);
+        if scheduler
+            .snapshot()
+            .tasks
+            .iter()
+            .any(|t| t.id == rb_tid && t.state == TaskState::AwaitingConfirmation)
+        {
+            break;
+        }
+    }
+    let rb_draft = ConfirmationDraft::from_plan(
+        rb_tid,
+        ConfirmPlan {
+            action: "rollback".to_owned(),
+            source: "native".to_owned(),
+            requires_elevation: false,
+            reboot_required: false,
+            summary: "Rollback #7".to_owned(),
+            changes: vec![PlannedChange {
+                action: "rollback".to_owned(),
+                name: "txn-7".to_owned(),
+                version: None,
+                source: "native".to_owned(),
+            }],
+        },
+        None,
+        &RpmxConfig::default(),
+    );
+    dialogs::present_confirmation_dialog(&win, &rb_draft, &scheduler, |_| {});
+    flush_events(10);
+    let rb_dlg = win.visible_dialog().expect("rollback confirmation visible");
+    let rollback_btn = find_button_by_label(rb_dlg.upcast_ref(), "Roll Back")
+        .expect("F10: expected 'Roll Back' action verb");
+    assert!(rollback_btn.has_css_class("destructive-action"));
+    rb_dlg.close();
+    for _ in 0..30 {
+        flush_events(3);
+        if win.visible_dialog().is_none() {
+            break;
+        }
+    }
+
+    // F10: sha_row Enter validation + valid Enter submit
+    let sha_tid = scheduler.submit(TaskRequest::two_phase(
+        "Install tarball".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "install".into(),
+                "tool.tar.zst".into(),
+            ],
+            env: Vec::new(),
+        },
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "--yes".into(),
+                "install".into(),
+                "tool.tar.zst".into(),
+            ],
+            env: Vec::new(),
+        },
+        vec![ResourceLock::TarballTarget("tool.tar.zst".to_owned())],
+        false,
+    ));
+    for _ in 0..30 {
+        flush_events(3);
+        if scheduler
+            .snapshot()
+            .tasks
+            .iter()
+            .any(|t| t.id == sha_tid && t.state == TaskState::AwaitingConfirmation)
+        {
+            break;
+        }
+    }
+    let mut sec_cfg = RpmxConfig::default();
+    sec_cfg.security.require_sha256 = true;
+    let sha_draft = ConfirmationDraft::from_plan(
+        sha_tid,
+        ConfirmPlan {
+            action: "install".to_owned(),
+            source: "tarball".to_owned(),
+            requires_elevation: false,
+            reboot_required: false,
+            summary: "Install tool.tar.zst".to_owned(),
+            changes: vec![PlannedChange {
+                action: "install".to_owned(),
+                name: "tool.tar.zst".to_owned(),
+                version: Some("1.0".to_owned()),
+                source: "tarball".to_owned(),
+            }],
+        },
+        None,
+        &sec_cfg,
+    );
+    let sha_done = Rc::new(Cell::new(None));
+    let sha_done_ref = Rc::clone(&sha_done);
+    dialogs::present_confirmation_dialog(&win, &sha_draft, &scheduler, move |c| {
+        sha_done_ref.set(Some(c));
+    });
+    flush_events(10);
+    let sha_dlg = win.visible_dialog().expect("tarball confirmation visible");
+    let sha_row = find_entry_row_by_title(sha_dlg.upcast_ref(), "SHA256 Checksum (Required)")
+        .expect("sha_row in tarball confirmation");
+    sha_row.set_text("bad");
+    activate_entry_row(&sha_row);
+    flush_events(6);
+    assert!(win.visible_dialog().is_some());
+    sha_row.set_text(&"a".repeat(64));
+    activate_entry_row(&sha_row);
+    for _ in 0..30 {
+        flush_events(3);
+        if win.visible_dialog().is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        sha_done.get(),
+        Some(true),
+        "F10: pressing Enter in sha_row must submit valid confirmation"
+    );
+    assert!(
+        win.visible_dialog().is_none(),
+        "confirmation dialog should close after valid Enter submit"
+    );
+
+    // F6: Concurrent confirmation queue presents second dialog when first closes
+    let mut q_model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let t1 = scheduler.submit(TaskRequest::two_phase(
+        "Update git".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "update".into(),
+                "git".into(),
+            ],
+            env: Vec::new(),
+        },
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "--yes".into(),
+                "update".into(),
+                "git".into(),
+            ],
+            env: Vec::new(),
+        },
+        vec![ResourceLock::NativeSystem],
+        false,
+    ));
+    let t2 = scheduler.submit(TaskRequest::two_phase(
+        "Update krita".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "update".into(),
+                "krita".into(),
+            ],
+            env: Vec::new(),
+        },
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "--yes".into(),
+                "update".into(),
+                "krita".into(),
+            ],
+            env: Vec::new(),
+        },
+        vec![ResourceLock::AppImageTarget("krita".to_owned())],
+        false,
+    ));
+    for _ in 0..40 {
+        flush_events(3);
+        let snap = scheduler.snapshot();
+        let ready1 = snap
+            .tasks
+            .iter()
+            .any(|t| t.id == t1 && t.state == TaskState::AwaitingConfirmation);
+        let ready2 = snap
+            .tasks
+            .iter()
+            .any(|t| t.id == t2 && t.state == TaskState::AwaitingConfirmation);
+        if ready1 && ready2 {
+            break;
+        }
+    }
+    q_model.ingest_events(&[
+        SchedulerEvent::PlanReady {
+            task_id: t1,
+            plan: ConfirmPlan {
+                action: "update".to_owned(),
+                source: "native".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: "Update git".to_owned(),
+                changes: vec![PlannedChange {
+                    action: "update".to_owned(),
+                    name: "git".to_owned(),
+                    version: Some("2.49".to_owned()),
+                    source: "native".to_owned(),
+                }],
+            },
+            delta: None,
+        },
+        SchedulerEvent::PlanReady {
+            task_id: t2,
+            plan: ConfirmPlan {
+                action: "update".to_owned(),
+                source: "appimage".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: "Update krita".to_owned(),
+                changes: vec![PlannedChange {
+                    action: "update".to_owned(),
+                    name: "krita".to_owned(),
+                    version: Some("5.2".to_owned()),
+                    source: "appimage".to_owned(),
+                }],
+            },
+            delta: None,
+        },
+    ]);
+    let mut app_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(q_model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let app_win = app_ctrl.widgets().window.clone();
+    app_win.present();
+    flush_events(10);
+    app_ctrl.emit(AppMsg::RefreshAfterConfirm);
+    flush_events(10);
+    let first_dlg = app_win.visible_dialog().expect("first confirmation dialog");
+    first_dlg.close();
+    for _ in 0..35 {
+        flush_events(3);
+        if app_win.visible_dialog().is_some() {
+            break;
+        }
+    }
+    assert!(
+        app_win.visible_dialog().is_some(),
+        "F6: second queued confirmation dialog must appear after first closes"
+    );
+    let second_dlg = app_win
+        .visible_dialog()
+        .expect("second confirmation dialog");
+    second_dlg.close();
+    for _ in 0..30 {
+        flush_events(3);
+        if app_win.visible_dialog().is_none() {
+            break;
+        }
+    }
+    app_win.close();
+    app_ctrl.detach_runtime();
+
+    // F9: Task Centre Cancel updates in place without closing
+    let gate = Arc::new(DelayedGate {
+        pair: std::sync::Mutex::new((false, false)),
+        cv: std::sync::Condvar::new(),
+    });
+    let delayed_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(DelayedSearchExecutor(Arc::clone(&gate))),
+        SchedulerConfig::default(),
+    ));
+    let _slow_tid = delayed_sched.submit(TaskRequest::direct(
+        "Slow search".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "search".into(),
+                "rg".into(),
+            ],
+            env: Vec::new(),
+        },
+        Vec::new(),
+        false,
+    ));
+    flush_events(8);
+    dialogs::present_task_centre_dialog(&win, &delayed_sched);
+    flush_events(8);
+    let tc_dlg = win.visible_dialog().expect("Task Centre visible");
+    let cancel_btn =
+        find_button_by_label(tc_dlg.upcast_ref(), "Cancel").expect("Task Centre Cancel button");
+    cancel_btn.emit_clicked();
+    flush_events(14);
+    assert!(
+        win.visible_dialog().is_some(),
+        "F9: Task Centre must remain open and update in place after Cancel"
+    );
+    let mut tc_labels = Vec::new();
+    collect_all_labels(tc_dlg.upcast_ref(), &mut tc_labels);
+    assert!(
+        tc_labels.iter().any(|l| l.contains("Cancelled")),
+        "F9: Task Centre row must show Cancelled after Cancel: {tc_labels:?}"
+    );
+    tc_dlg.close();
+    flush_events(8);
+    win.close();
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_f2_per_view_errors_and_dismissible_banner() {
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(FailingQueryExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    model.set_tab(ViewTab::Updates);
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            initial_tab: Some(ViewTab::Updates),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    win.present();
+    flush_events(10);
+
+    controller.emit(AppMsg::CheckUpdates);
+    flush_events(15);
+    assert!(
+        !find_status_title(
+            controller.widgets().content_stack.upcast_ref(),
+            "System Is Up to Date"
+        ),
+        "F2: failed update check must NEVER display 'System Is Up to Date'"
+    );
+    assert!(
+        find_status_title(
+            controller.widgets().content_stack.upcast_ref(),
+            "Could Not Check for Updates"
+        ),
+        "F2: failed update check must show error StatusPage"
+    );
+    assert!(
+        find_button_by_label(controller.widgets().content_stack.upcast_ref(), "Try Again")
+            .is_some(),
+        "F2: error StatusPage must include Try Again button"
+    );
+    assert!(controller.widgets().banner.is_revealed());
+    assert_eq!(
+        controller.widgets().banner.button_label().as_deref(),
+        Some("Dismiss"),
+        "F2: UiBanner::Error button must be 'Dismiss'"
+    );
+    controller.emit(AppMsg::BannerAction);
+    flush_events(6);
+    assert!(
+        !controller.widgets().banner.is_revealed(),
+        "F2: BannerAction on UiBanner::Error must dismiss banner"
+    );
+
+    for (tab, msg, title) in [
+        (
+            ViewTab::Installed,
+            Some(AppMsg::RefreshInstalled),
+            "Could Not Load Installed Packages",
+        ),
+        (
+            ViewTab::Browse,
+            Some(AppMsg::Search {
+                query: "ripgrep".to_owned(),
+                provides: false,
+                source: None,
+            }),
+            "Search Failed",
+        ),
+        (
+            ViewTab::Sources,
+            Some(AppMsg::RefreshSources),
+            "Could Not Load Sources",
+        ),
+        (
+            ViewTab::Activity,
+            Some(AppMsg::RefreshHistory),
+            "Could Not Load Activity History",
+        ),
+    ] {
+        controller.emit(AppMsg::SelectTab(tab));
+        if let Some(m) = msg {
+            controller.emit(m);
+        }
+        flush_events(15);
+        assert!(
+            find_status_title(controller.widgets().content_stack.upcast_ref(), title),
+            "F2: expected error StatusPage '{title}'"
+        );
+        assert!(
+            find_button_by_label(controller.widgets().content_stack.upcast_ref(), "Try Again")
+                .is_some(),
+            "F2: expected Try Again button on {title}"
+        );
+    }
+
+    win.close();
+    controller.detach_runtime();
+}
+
+fn verify_f2_updates_error_not_masked_by_active_filter() {
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(FailingQueryExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let upd_id = TaskId(601);
+    model.set_active_updates_task(Some(upd_id));
+    model.ingest_events(&[
+        SchedulerEvent::Error {
+            task_id: upd_id,
+            code: "network_unreachable".to_owned(),
+            message: "Network unreachable".to_owned(),
+            hint: None,
+        },
+        SchedulerEvent::Finished {
+            task_id: upd_id,
+            state: TaskState::Failed,
+            exit_code: 1,
+            staged: false,
+            reboot_required: false,
+            summary: Some("Failed".to_owned()),
+        },
+    ]);
+    model.set_updates_filter("mesa");
+    model.set_tab(ViewTab::Updates);
+
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(scheduler),
+            initial_tab: Some(ViewTab::Updates),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    win.present();
+    flush_events(10);
+
+    assert!(
+        find_status_title(
+            controller.widgets().content_stack.upcast_ref(),
+            "Could Not Check for Updates"
+        ),
+        "F2: Updates error with non-empty filter must still render 'Could Not Check for Updates'"
+    );
+    assert!(
+        !find_status_title(
+            controller.widgets().content_stack.upcast_ref(),
+            "No Matching Updates"
+        ),
+        "F2: Updates error must never be masked by 'No Matching Updates'"
+    );
+    assert!(
+        find_button_by_label(controller.widgets().content_stack.upcast_ref(), "Try Again")
+            .is_some(),
+        "F2: Updates error with active filter must include 'Try Again' button"
+    );
+
+    win.close();
+    controller.detach_runtime();
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_f3_sources_entry_focus_preserved_across_rebuild(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-sources-focus");
+    let _ = fs::create_dir_all(&icon_dir);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut model = seed_demo_model(&icon_dir);
+    model.set_tab(ViewTab::Sources);
+
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(scheduler),
+            initial_tab: Some(ViewTab::Sources),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("sources-focus-config.toml")),
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    win.present();
+    flush_events(12);
+
+    let name_entry = find_widget_by_name(
+        controller.widgets().content_box.upcast_ref(),
+        "sources-name-entry",
+    )
+    .and_then(|w| w.downcast::<adw::EntryRow>().ok())
+    .expect("Sources name_entry");
+    let name_text = find_entry_inner_text(&name_entry).expect("name_entry inner GtkText");
+    name_text.grab_focus();
+    name_entry.set_text("atim/lazygit");
+    flush_events(6);
+    assert!(
+        name_text.has_focus(),
+        "precondition: Sources name_entry inner GtkText must be focused"
+    );
+
+    controller.emit(AppMsg::RefreshSources);
+    flush_events(12);
+    assert!(
+        name_text.has_focus(),
+        "F3: Sources name_entry must retain has_focus() across F5 rebuilds without jumping into AdwComboRow popover"
+    );
+
+    controller.emit(AppMsg::MoveSourcePriority { index: 0, delta: 1 });
+    flush_events(10);
+    assert!(
+        name_text.has_focus(),
+        "F3: Sources name_entry must retain has_focus() across priority move rebuilds"
+    );
+
+    let uri_entry = find_widget_by_name(
+        controller.widgets().content_box.upcast_ref(),
+        "sources-uri-entry",
+    )
+    .and_then(|w| w.downcast::<adw::EntryRow>().ok())
+    .expect("Sources uri_entry");
+    let uri_text = find_entry_inner_text(&uri_entry).expect("uri_entry inner GtkText");
+    uri_text.grab_focus();
+    uri_entry.set_text("https://example.com");
+    flush_events(6);
+    assert!(
+        uri_text.has_focus(),
+        "precondition: Sources uri_entry inner GtkText must be focused"
+    );
+
+    controller.emit(AppMsg::RefreshSources);
+    flush_events(12);
+    assert!(
+        uri_text.has_focus(),
+        "F3: Sources uri_entry must retain has_focus() across F5 rebuilds without jumping into AdwComboRow popover"
+    );
+
+    controller.emit(AppMsg::MoveSourcePriority {
+        index: 1,
+        delta: -1,
+    });
+    flush_events(10);
+    assert!(
+        uri_text.has_focus(),
+        "F3: Sources uri_entry must retain has_focus() across priority move rebuilds"
+    );
+
+    let dn0 = find_widget_by_name(controller.widgets().content_box.upcast_ref(), "prio-dn:0")
+        .expect("prio-dn:0");
+    dn0.grab_focus();
+    flush_events(4);
+    dn0.downcast::<gtk::Button>()
+        .expect("prio-dn:0 gtk::Button")
+        .emit_clicked();
+    flush_events(10);
+    let moved_dn = gtk::prelude::RootExt::focus(&win)
+        .map(|w| w.widget_name().to_string())
+        .unwrap_or_default();
+    assert_eq!(
+        moved_dn, "prio-dn:1",
+        "F3: focus must follow moved priority row (got '{moved_dn}')"
+    );
+
+    let up1 = find_widget_by_name(controller.widgets().content_box.upcast_ref(), "prio-up:1")
+        .expect("prio-up:1");
+    up1.grab_focus();
+    flush_events(4);
+    up1.downcast::<gtk::Button>()
+        .expect("prio-up:1 gtk::Button")
+        .emit_clicked();
+    flush_events(10);
+    let moved_up = gtk::prelude::RootExt::focus(&win)
+        .map(|w| w.widget_name().to_string())
+        .unwrap_or_default();
+    assert_eq!(
+        moved_up, "prio-dn:0",
+        "F3: prio-up:1 move to index 0 must focus prio-dn:0 (got '{moved_up}')"
+    );
+
+    win.close();
+    controller.detach_runtime();
+}
+
+fn verify_f7_clear_search_ignores_stale_inflight_results() {
+    use std::sync::{Condvar, Mutex};
+
+    let gate = Arc::new(DelayedGate {
+        pair: Mutex::new((false, false)),
+        cv: Condvar::new(),
+    });
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(DelayedSearchExecutor(Arc::clone(&gate))),
+        SchedulerConfig::default(),
+    ));
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let mut catalog = AppStreamCatalog::default();
+    catalog.insert_components(vec![AppStreamComponent {
+        id: "org.example.Demo".to_owned(),
+        pkgname: Some("demo".to_owned()),
+        name: "Demo".to_owned(),
+        summary: Some("Demo tool".to_owned()),
+        categories: vec!["Development".to_owned()],
+        ..Default::default()
+    }]);
+    model.set_catalog(catalog);
+    model.set_tab(ViewTab::Browse);
+
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            initial_tab: Some(ViewTab::Browse),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    win.present();
+    flush_events(10);
+
+    controller.widgets().search_entry.set_text("ripgrep");
+    controller.emit(AppMsg::Search {
+        query: "ripgrep".to_owned(),
+        provides: false,
+        source: None,
+    });
+    for _ in 0..30 {
+        flush_events(2);
+        if controller.model().state().is_browse_loading() {
+            break;
+        }
+    }
+    assert!(
+        controller.model().state().is_browse_loading(),
+        "precondition: search task should be in-flight"
+    );
+
+    // Clear via search_entry (triggers ClearSearchIfSearched).
+    controller.widgets().search_entry.set_text("");
+    flush_events(6);
+    assert!(
+        find_status_title(
+            controller.widgets().content_stack.upcast_ref(),
+            "Browse and Search Packages"
+        ),
+        "clearing search should immediately restore Day-1 Browse chips"
+    );
+
+    // Release delayed search task if it wasn't cancelled yet, then flush events.
+    {
+        let mut st = gate.pair.lock().expect("gate lock");
+        st.0 = true;
+        gate.cv.notify_all();
+    }
+    flush_events(20);
+
+    assert_eq!(
+        controller.model().state().browse_total_items(),
+        0,
+        "F7: stale in-flight search items must not repopulate Browse after clear"
+    );
+    assert!(
+        !controller.model().state().browse_has_searched(),
+        "F7: browse_has_searched must remain false after stale search finishes"
+    );
+    assert!(
+        find_status_title(
+            controller.widgets().content_stack.upcast_ref(),
+            "Browse and Search Packages"
+        ),
+        "F7: Day-1 Browse chips must remain intact after stale search completes"
+    );
+    assert!(
+        find_button_by_label(
+            controller.widgets().content_stack.upcast_ref(),
+            "Development"
+        )
+        .is_some(),
+        "F7: Day-1 category chip must still be rendered"
+    );
+
+    win.close();
+    controller.detach_runtime();
+}
+
+fn verify_f7_superseded_search_cancels_and_never_triggers_mutation_refresh() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    let gate = Arc::new(RaceGate {
+        release_first: Mutex::new(false),
+        cv: Condvar::new(),
+        first_cancelled: AtomicBool::new(false),
+        spawns: AtomicUsize::new(0),
+    });
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(RaceSearchExecutor(Arc::clone(&gate))),
+        SchedulerConfig::default(),
+    ));
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    model.set_tab(ViewTab::Browse);
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            initial_tab: Some(ViewTab::Browse),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    win.present();
+    flush_events(10);
+
+    controller.emit(AppMsg::Search {
+        query: "ripgrep".to_owned(),
+        provides: false,
+        source: None,
+    });
+    flush_events(6);
+    controller.emit(AppMsg::Search {
+        query: "fd".to_owned(),
+        provides: false,
+        source: None,
+    });
+    flush_events(8);
+
+    assert!(
+        gate.first_cancelled.load(Ordering::SeqCst),
+        "F7: superseding search must cancel prior active_browse_task"
+    );
+
+    {
+        let mut rel = gate.release_first.lock().expect("race lock");
+        *rel = true;
+        gate.cv.notify_all();
+    }
+    flush_events(20);
+
+    let tasks = scheduler.snapshot().tasks;
+    assert!(
+        !tasks.iter().any(|t| t.label == "Check updates"),
+        "F7: superseded search finishing Succeeded must NOT trigger refresh_lists_after_mutation"
+    );
+    assert_eq!(
+        controller.model().state().banner(),
+        &UiBanner::None,
+        "F7: superseded search must not set Success banner"
+    );
+
+    win.close();
+    controller.detach_runtime();
+}
+
+struct RaceGate {
+    release_first: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+    first_cancelled: std::sync::atomic::AtomicBool,
+    spawns: std::sync::atomic::AtomicUsize,
+}
+
+struct RaceCancel(Arc<RaceGate>, bool);
+impl CancelHandle for RaceCancel {
+    fn cancel(&self) {
+        if self.1 {
+            self.0
+                .first_cancelled
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+struct RaceHandle {
+    gate: Arc<RaceGate>,
+    is_first: bool,
+    emit: Box<dyn FnMut(EventEnvelope) + Send>,
+}
+impl RunningCommand for RaceHandle {
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+        Arc::new(RaceCancel(Arc::clone(&self.gate), self.is_first))
+    }
+
+    fn wait(mut self: Box<Self>) -> Result<i32, String> {
+        if self.is_first {
+            let mut rel = self.gate.release_first.lock().expect("race lock");
+            while !*rel {
+                let (next, to) = self
+                    .gate
+                    .cv
+                    .wait_timeout(rel, Duration::from_secs(3))
+                    .expect("race wait");
+                rel = next;
+                if to.timed_out() {
+                    break;
+                }
+            }
+        }
+        (self.emit)(EventEnvelope::now(Event::Done {
+            ok: true,
+            exit_code: 0,
+            staged: false,
+            reboot_required: false,
+            summary: Some(if self.is_first {
+                "Listed 6 result(s)".to_owned()
+            } else {
+                "Listed 1 result(s)".to_owned()
+            }),
+        }));
+        Ok(0)
+    }
+}
+
+struct RaceSearchExecutor(Arc<RaceGate>);
+impl CommandExecutor for RaceSearchExecutor {
+    fn spawn(
+        &self,
+        _invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        let idx = self
+            .0
+            .spawns
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        on_event(EventEnvelope::now(Event::Start {
+            command: "search".to_owned(),
+            dry_run: false,
+            elevated: false,
+        }));
+        Ok(Box::new(RaceHandle {
+            gate: Arc::clone(&self.0),
+            is_first: idx == 0,
+            emit: on_event,
+        }))
+    }
+}
+
+fn verify_f9_config_save_error_rollback(base_dir: &Path) {
+    let blocker = base_dir.join("unwritable-config-parent");
+    fs::write(&blocker, b"not-a-directory").expect("write config blocker file");
+    let unwritable_cfg = blocker.join("config.toml");
+
+    let icon_dir = base_dir.join("icons-save-err");
+    let _ = fs::create_dir_all(&icon_dir);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut model = seed_demo_model(&icon_dir);
+    model.set_tab(ViewTab::Sources);
+    let initial_priority = model.config().priority.clone();
+    let initial_ignored = model.config().updates.ignored.clone();
+
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(scheduler),
+            initial_tab: Some(ViewTab::Sources),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(unwritable_cfg),
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    win.present();
+    flush_events(12);
+
+    // 1. MoveSourcePriority save failure rolls back order, shows error banner, keeps focus at index 0.
+    let dn0 = find_widget_by_name(controller.widgets().content_box.upcast_ref(), "prio-dn:0")
+        .expect("prio-dn:0 button");
+    dn0.grab_focus();
+    flush_events(4);
+    dn0.downcast::<gtk::Button>()
+        .expect("prio-dn:0 button")
+        .emit_clicked();
+    flush_events(10);
+
+    assert_eq!(
+        controller.model().state().config().priority,
+        initial_priority,
+        "F9: failed config save must roll back MoveSourcePriority"
+    );
+    assert!(
+        controller.widgets().banner.is_revealed(),
+        "F9: failed config save must reveal error banner"
+    );
+    assert!(
+        matches!(
+            controller.model().state().banner(),
+            UiBanner::Error { code, .. } if code == "config_save_failed"
+        ),
+        "F9: expected config_save_failed banner on MoveSourcePriority error"
+    );
+    let focused_after_err = gtk::prelude::RootExt::focus(&win)
+        .map(|w| w.widget_name().to_string())
+        .unwrap_or_default();
+    assert_eq!(
+        focused_after_err, "prio-dn:0",
+        "F3/F9: failed MoveSourcePriority must keep focus at original index (got '{focused_after_err}')"
+    );
+
+    // Dismiss banner, switch to Updates, and verify IgnoreUpdate save failure rolls back too.
+    controller.emit(AppMsg::BannerAction);
+    controller.emit(AppMsg::SelectTab(ViewTab::Updates));
+    flush_events(10);
+    let before_updates = controller.model().state().updates_items().len();
+    controller.emit(AppMsg::IgnoreUpdate("ripgrep".to_owned()));
+    flush_events(10);
+    assert_eq!(
+        controller.model().state().config().updates.ignored,
+        initial_ignored,
+        "F9: failed config save must roll back IgnoreUpdate"
+    );
+    assert_eq!(
+        controller.model().state().updates_items().len(),
+        before_updates,
+        "F9: failed IgnoreUpdate must not drop update from visible list"
+    );
+    assert!(
+        matches!(
+            controller.model().state().banner(),
+            UiBanner::Error { code, .. } if code == "config_save_failed"
+        ),
+        "F9: expected config_save_failed banner on IgnoreUpdate error"
+    );
+
+    win.close();
+    controller.detach_runtime();
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_f3_f5_f7_f8_f9_f10_shell_flows(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-shell");
+    let _ = fs::create_dir_all(&icon_dir);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+
+    // F8 + F9: unqueried Dashboard displays '—' & does not show 'Up to Date', transient --offline shows 'Go Online'
+    let fresh_model = GuiModel::new_with_startup(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+        None,
+        true,
+    );
+    let mut fresh_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(fresh_model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let fresh_win = fresh_ctrl.widgets().window.clone();
+    fresh_win.set_default_size(1024, 720);
+    fresh_win.present();
+    flush_events(10);
+    let mut fresh_labels = Vec::new();
+    collect_all_labels(
+        fresh_ctrl.widgets().content_box.upcast_ref(),
+        &mut fresh_labels,
+    );
+    assert!(
+        !fresh_labels.iter().any(|l| l == "Up to Date"),
+        "F8: unqueried Dashboard must not show 'Up to Date': {fresh_labels:?}"
+    );
+    assert!(
+        fresh_labels.iter().any(|l| l == "—"),
+        "F8: unqueried Dashboard must display '—': {fresh_labels:?}"
+    );
+    assert_eq!(
+        fresh_ctrl.widgets().banner.button_label().as_deref(),
+        Some("Go Online")
+    );
+    fresh_ctrl.emit(AppMsg::BannerAction);
+    flush_events(6);
+    assert!(!fresh_ctrl.widgets().banner.is_revealed());
+    fresh_win.close();
+    fresh_ctrl.detach_runtime();
+
+    // Shell flows with seeded model + isolated config_path
+    let mut model = seed_demo_model(&icon_dir);
+    let hist_id = TaskId(77);
+    model.set_active_history_task(Some(hist_id));
+    let many_history: Vec<SchedulerEvent> = (0..45)
+        .map(|i| SchedulerEvent::Item {
+            task_id: hist_id,
+            kind: "history-entry".to_owned(),
+            data: serde_json::to_value(HistoryRecord {
+                id: format!("h-{i}"),
+                timestamp: Some("2026-12-03 02:00".to_owned()),
+                command: format!("install pkg-{i}"),
+                summary: Some(format!("Installed pkg-{i}")),
+                source: None,
+                rollback_id: None,
+            })
+            .expect("hist"),
+        })
+        .collect();
+    model.ingest_events(&many_history);
+
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("shell-flows-config.toml")),
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    win.present();
+    flush_events(12);
+
+    // F9: Installed exposes Refresh button
+    controller.emit(AppMsg::SelectTab(ViewTab::Installed));
+    flush_events(8);
+    assert!(
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Refresh").is_some(),
+        "F9: populated Installed page must expose Refresh button"
+    );
+
+    // F7: Browse results expose Clear button, and clearing search_entry returns to Day-1
+    controller.emit(AppMsg::SelectTab(ViewTab::Browse));
+    flush_events(8);
+    assert!(
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Clear").is_some(),
+        "F7: Browse results must have Clear button"
+    );
+    controller.widgets().search_entry.set_text("pkg");
+    flush_events(4);
+    controller.widgets().search_entry.set_text("");
+    flush_events(8);
+    assert!(
+        !controller.model().state().browse_has_searched(),
+        "F7: clearing search_entry to empty must return to Day-1 Browse state"
+    );
+
+    // F3: Updates ExpanderRow expanded state survives background detect event; ignore focus preserved; Check Again disabled while loading
+    controller.emit(AppMsg::SelectTab(ViewTab::Updates));
+    flush_events(8);
+    let exp = find_first_expander_row(controller.widgets().content_box.upcast_ref())
+        .expect("ExpanderRow on Updates");
+    exp.set_expanded(true);
+    flush_events(4);
+    assert!(exp.is_expanded());
+    let _ = scheduler.submit(TaskRequest::direct(
+        "Background detect".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec!["--output".into(), "json".into(), "detect".into()],
+            env: Vec::new(),
+        },
+        Vec::new(),
+        false,
+    ));
+    flush_events(12);
+    let exp_after = find_first_expander_row(controller.widgets().content_box.upcast_ref())
+        .expect("ExpanderRow on Updates after background event");
+    assert!(
+        exp_after.is_expanded(),
+        "F3: ExpanderRow expanded state must survive unrelated background events"
+    );
+
+    let ign0 = find_widget_by_name(
+        controller.widgets().content_box.upcast_ref(),
+        "ignore-btn:0",
+    )
+    .expect("ignore-btn:0 on Updates");
+    ign0.grab_focus();
+    flush_events(4);
+    ign0.downcast::<gtk::Button>()
+        .expect("ignore-btn:0 button")
+        .emit_clicked();
+    flush_events(10);
+    let focused_ign = gtk::prelude::RootExt::focus(&win)
+        .map(|w| w.widget_name().to_string())
+        .unwrap_or_default();
+    assert_eq!(
+        focused_ign, "ignore-btn:0",
+        "F3: focus must remain on next ignore button after ignoring a row"
+    );
+
+    let gate = Arc::new(DelayedGate {
+        pair: std::sync::Mutex::new((false, false)),
+        cv: std::sync::Condvar::new(),
+    });
+    let slow_upd_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(DelayedSearchExecutor(Arc::clone(&gate))),
+        SchedulerConfig::default(),
+    ));
+    let mut loading_model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    loading_model.set_tab(ViewTab::Dashboard);
+    let mut loading_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(loading_model),
+            scheduler: Some(Arc::clone(&slow_upd_sched)),
+            initial_tab: Some(ViewTab::Dashboard),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let loading_win = loading_ctrl.widgets().window.clone();
+    loading_win.present();
+    flush_events(8);
+    loading_ctrl.emit(AppMsg::CheckUpdates);
+    flush_events(6);
+    let chk_btn = find_button_by_label(
+        loading_ctrl.widgets().content_box.upcast_ref(),
+        "Check Updates",
+    )
+    .expect("Dashboard Check Updates button");
+    assert!(
+        !chk_btn.is_sensitive(),
+        "F9: Check Updates must be disabled while updates are loading"
+    );
+    {
+        let mut st = gate.pair.lock().expect("gate lock");
+        st.0 = true;
+        gate.cv.notify_all();
+    }
+    flush_events(10);
+    loading_win.close();
+    loading_ctrl.detach_runtime();
+
+    // F3 + F10: Sources form input survives background events, Enter submits, prio-dn:0 exists
+    controller.emit(AppMsg::SelectTab(ViewTab::Sources));
+    flush_events(8);
+    let src_name = find_widget_by_name(
+        controller.widgets().content_box.upcast_ref(),
+        "sources-name-entry",
+    )
+    .and_then(|w| w.downcast::<adw::EntryRow>().ok())
+    .expect("Sources name_entry");
+    src_name.set_text("atim/lazygit");
+    let _ = scheduler.submit(TaskRequest::direct(
+        "Background detect sources".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec!["--output".into(), "json".into(), "detect".into()],
+            env: Vec::new(),
+        },
+        Vec::new(),
+        false,
+    ));
+    flush_events(12);
+    assert_eq!(
+        src_name.text().as_str(),
+        "atim/lazygit",
+        "F3: Sources form input must survive background scheduler events"
+    );
+    assert!(
+        find_widget_by_name(controller.widgets().content_box.upcast_ref(), "prio-dn:0").is_some(),
+        "F3: priority button must have deterministic widget_name 'prio-dn:0'"
+    );
+    activate_entry_row(&src_name);
+    flush_events(12);
+    assert!(
+        scheduler
+            .snapshot()
+            .tasks
+            .iter()
+            .any(|t| t.label.contains("Add source")),
+        "F10: pressing Enter in Sources name_entry must submit Add source task"
+    );
+
+    // F9: Activity empty placeholder + >40 truncation + Diagnostics & Feedback label
+    controller.emit(AppMsg::SelectTab(ViewTab::Activity));
+    flush_events(8);
+    assert!(
+        find_button_by_label(
+            controller.widgets().content_box.upcast_ref(),
+            "Diagnostics & Feedback…"
+        )
+        .is_some(),
+        "F9: Activity diagnostics button label must match Feedback dialog"
+    );
+    let mut act_trunc_labels = Vec::new();
+    collect_all_labels(
+        controller.widgets().content_box.upcast_ref(),
+        &mut act_trunc_labels,
+    );
+    assert!(
+        act_trunc_labels
+            .iter()
+            .any(|l| l.contains("Showing most recent 40 of 45")),
+        "F9: Activity history > 40 must show truncation indicator: {act_trunc_labels:?}"
+    );
+    let act_tv =
+        find_text_view(controller.widgets().content_box.upcast_ref()).expect("Activity TextView");
+    let buf = act_tv.buffer();
+    let txt = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+    assert!(
+        !txt.trim().is_empty(),
+        "F9: Activity log view should not be blank when empty"
+    );
+
+    // F9: Enable Timer with interval=0 shows validation hint instead of clamping
+    let zero_interval = adw::SpinRow::with_range(0.0, 1440.0, 15.0);
+    zero_interval.set_value(0.0);
+    let timer_row = dialogs::build_timer_row(&zero_interval);
+    flush_events(8);
+    let enable_btn =
+        find_button_by_label(timer_row.upcast_ref(), "Enable Timer").expect("Enable Timer btn");
+    enable_btn.set_sensitive(true);
+    enable_btn.emit_clicked();
+    flush_events(4);
+    let timer_sub = timer_row.subtitle().unwrap_or_default().to_string();
+    assert!(
+        timer_sub.contains("Check Interval is 0"),
+        "F9: Enable Timer with interval=0 must show validation hint instead of clamping: {timer_sub}"
+    );
+
+    // F5: Collapsed 360x700 sidebar does not yank on background events, activating selected row opens content
+    win.set_default_size(360, 700);
+    flush_events(16);
+    assert!(controller.widgets().split_view.is_collapsed());
+    controller.widgets().split_view.set_show_content(false);
+    flush_events(6);
+    assert!(
+        !controller.widgets().split_view.shows_content(),
+        "precondition: set_show_content(false) should show sidebar"
+    );
+    let _ = scheduler.submit(TaskRequest::direct(
+        "Background check mobile".to_owned(),
+        CommandInvocation {
+            program: "rpmx".into(),
+            args: vec!["--output".into(), "json".into(), "detect".into()],
+            env: Vec::new(),
+        },
+        Vec::new(),
+        false,
+    ));
+    flush_events(12);
+    assert!(
+        !controller.widgets().split_view.shows_content(),
+        "F5: background events must NOT yank mobile user off sidebar"
+    );
+    let selected_row = controller
+        .widgets()
+        .nav_list
+        .selected_row()
+        .expect("selected nav row");
+    selected_row.emit_activate();
+    flush_events(8);
+    assert!(
+        controller.widgets().split_view.shows_content(),
+        "F5: activating already-selected sidebar row must reveal content"
+    );
+
+    win.close();
+    controller.detach_runtime();
 }
 
 fn verify_timer_row_error_propagation() {
@@ -918,6 +2694,1676 @@ fn verify_timer_row_error_propagation() {
     );
     assert_eq!(row.subtitle().as_deref(), Some("Unsupported environment"));
     assert!(!install_btn.is_sensitive());
+}
+
+fn has_flowbox_descendant(root: &gtk::Widget) -> bool {
+    if root.is::<gtk::FlowBox>() {
+        return true;
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if has_flowbox_descendant(&c) {
+            return true;
+        }
+        child = c.next_sibling();
+    }
+    false
+}
+
+fn find_action_row_by_title(root: &gtk::Widget, title: &str) -> Option<adw::ActionRow> {
+    if let Ok(row) = root.clone().downcast::<adw::ActionRow>()
+        && row.title() == title
+    {
+        return Some(row);
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_action_row_by_title(&c, title) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn has_scrolled_ancestor(widget: &gtk::Widget) -> bool {
+    let mut cur = widget.parent();
+    while let Some(p) = cur {
+        if p.is::<gtk::ScrolledWindow>() {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn has_clamp_ancestor(widget: &gtk::Widget, max_size: i32) -> bool {
+    let mut cur = widget.parent();
+    while let Some(p) = cur {
+        if let Ok(clamp) = p.clone().downcast::<adw::Clamp>()
+            && clamp.maximum_size() == max_size
+        {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+fn find_first_status_page(root: &gtk::Widget) -> Option<adw::StatusPage> {
+    if let Ok(sp) = root.clone().downcast::<adw::StatusPage>() {
+        return Some(sp);
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_first_status_page(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn find_first_scrolled_window(root: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
+    if let Ok(sw) = root.clone().downcast::<gtk::ScrolledWindow>() {
+        return Some(sw);
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_first_scrolled_window(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn find_first_grid(root: &gtk::Widget) -> Option<gtk::Grid> {
+    if let Ok(g) = root.clone().downcast::<gtk::Grid>() {
+        return Some(g);
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_first_grid(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_m2_polish_regressions(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-m2");
+    let _ = fs::create_dir_all(&icon_dir);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let model = seed_demo_model(&icon_dir);
+
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m2-config.toml")),
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    win.present();
+    flush_events(12);
+
+    // F11 + F15: Dashboard has zero FlowBox, Clamp(860), activatable Mirror Policy row, pill margins
+    assert!(
+        !has_flowbox_descendant(win.upcast_ref()),
+        "F11: Dashboard must not use gtk::FlowBox"
+    );
+    assert!(
+        has_clamp_ancestor(controller.widgets().content_box.upcast_ref(), 860),
+        "F15: content_box must be wrapped in adw::Clamp(maximum_size=860)"
+    );
+    let mirror_row = find_action_row_by_title(
+        controller.widgets().content_box.upcast_ref(),
+        "Mirror Policy & Resolution Order",
+    )
+    .expect("Mirror Policy row");
+    assert!(
+        mirror_row.activatable_widget().is_some(),
+        "F11: single-action Mirror Policy row must set activatable_widget"
+    );
+    let pill_btn = controller
+        .widgets()
+        .pill_label
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("pill_btn");
+    assert_eq!(
+        pill_btn.margin_start(),
+        12,
+        "F15: pill_btn must have 12px outer start margin"
+    );
+
+    // F16 + F18: Installed has no destructive-action on Remove, list_filter_bar is GtkSearchBar, Ctrl+F stays on Installed
+    controller.emit(AppMsg::SelectTab(ViewTab::Installed));
+    flush_events(10);
+    let rm_btn = find_button_by_label(controller.widgets().content_box.upcast_ref(), "Remove")
+        .expect("Installed Remove button");
+    assert!(
+        !rm_btn.has_css_class("destructive-action"),
+        "F16: Installed per-row Remove buttons must not use .destructive-action"
+    );
+    assert!(
+        controller
+            .widgets()
+            .list_filter_bar
+            .upcast_ref::<gtk::Widget>()
+            .is::<gtk::SearchBar>(),
+        "F15: list_filter_bar must be a gtk::SearchBar"
+    );
+    controller.emit(AppMsg::FocusSearch);
+    flush_events(8);
+    assert_eq!(
+        controller.model().state().tab(),
+        ViewTab::Installed,
+        "F18: Ctrl+F on populated Installed must keep focus on Installed filter"
+    );
+
+    // F16: ExpanderRow suffix order [SourcePill] [Action]
+    let exp = find_first_expander_row(controller.widgets().content_box.upcast_ref())
+        .expect("Installed ExpanderRow");
+    let source_pill = find_all_matching(exp.upcast_ref(), |w| w.has_css_class("rpmx-pill-tag"))
+        .into_iter()
+        .next()
+        .expect("source_pill inside ExpanderRow");
+    let (_, pill_bounds) = source_pill
+        .compute_bounds(&exp)
+        .map(|b| (true, b))
+        .expect("pill bounds");
+    let (_, btn_bounds) = rm_btn
+        .compute_bounds(&exp)
+        .map(|b| (true, b))
+        .expect("rm_btn bounds");
+    assert!(
+        pill_bounds.x() < btn_bounds.x(),
+        "F16: source_pill (x={}) must appear to the left of action button (x={})",
+        pill_bounds.x(),
+        btn_bounds.x()
+    );
+
+    // F12 + F17: Sources tooltips, Presentation role on decorative icons, provider placeholders & error clear on edit
+    controller.emit(AppMsg::SelectTab(ViewTab::Sources));
+    flush_events(10);
+    for idx in 0..7 {
+        let dn = find_widget_by_name(
+            controller.widgets().content_box.upcast_ref(),
+            &format!("prio-dn:{idx}"),
+        )
+        .expect("prio-dn button");
+        let tip = dn
+            .tooltip_text()
+            .expect("F12: prio-dn button must have tooltip_text");
+        assert!(
+            tip.starts_with("Move "),
+            "unexpected prio-dn tooltip: {tip}"
+        );
+    }
+    let up1 = find_widget_by_name(controller.widgets().content_box.upcast_ref(), "prio-up:1")
+        .expect("prio-up:1");
+    assert!(
+        up1.tooltip_text()
+            .is_some_and(|t| t.starts_with("Move ") && t.ends_with(" up")),
+        "F12: prio-up button must have human tooltip"
+    );
+    let icon_frames = find_all_matching(controller.widgets().content_box.upcast_ref(), |w| {
+        w.has_css_class("rpmx-icon-frame")
+    });
+    assert_ne!(icon_frames, [] as [gtk::Widget; 0]);
+    for frame in icon_frames {
+        let img = frame.first_child().expect("icon inside rpmx-icon-frame");
+        assert_eq!(
+            img.accessible_role(),
+            gtk::AccessibleRole::Presentation,
+            "F12: decorative icon_frame image must have AccessibleRole::Presentation"
+        );
+    }
+
+    // F17: Add Repository switches provider description/title & clears .error on edit
+    let src_combo = find_all_matching(controller.widgets().content_box.upcast_ref(), |w| {
+        w.is::<adw::ComboRow>()
+    })
+    .into_iter()
+    .find_map(|w| w.downcast::<adw::ComboRow>().ok())
+    .expect("Add Repository Source Provider ComboRow");
+    src_combo.set_selected(2); // Flatpak
+    flush_events(4);
+    let src_name_row = find_widget_by_name(
+        controller.widgets().content_box.upcast_ref(),
+        "sources-name-entry",
+    )
+    .and_then(|w| w.downcast::<adw::EntryRow>().ok())
+    .expect("sources-name-entry");
+    assert_eq!(
+        src_name_row.title(),
+        "Flatpak Remote Name",
+        "F17: Add Repository must update field title for Flatpak"
+    );
+    let add_src_btn =
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Add Source")
+            .expect("Add Source button");
+    add_src_btn.emit_clicked();
+    flush_events(4);
+    assert!(
+        src_name_row.has_css_class("error"),
+        "F12: empty Add Repository submit must mark EntryRow with .error"
+    );
+    src_name_row.set_text("flathub");
+    flush_events(4);
+    assert!(
+        !src_name_row.has_css_class("error"),
+        "F12: editing sources-name-entry must clear .error CSS class"
+    );
+
+    // F11 + F14: Browse zero-results StatusPage has NO ScrolledWindow ancestor and no FlowBox
+    controller.emit(AppMsg::SelectTab(ViewTab::Browse));
+    controller.emit(AppMsg::ClearSearch);
+    flush_events(10);
+    assert!(
+        !has_flowbox_descendant(win.upcast_ref()),
+        "F11: Day-1 Browse category cards must not use gtk::FlowBox"
+    );
+    let sp = find_first_status_page(controller.widgets().content_stack.upcast_ref())
+        .expect("Day-1 Browse StatusPage");
+    assert!(
+        !has_scrolled_ancestor(sp.upcast_ref()),
+        "F14: full-page adw::StatusPage must not be nested inside GtkScrolledWindow"
+    );
+    let dev_chip = find_button_by_label(
+        controller.widgets().content_stack.upcast_ref(),
+        "Development",
+    )
+    .expect("Development category chip");
+    let cat_icon = find_all_matching(
+        dev_chip.upcast_ref(),
+        glib::object::ObjectExt::is::<gtk::Image>,
+    )
+    .into_iter()
+    .next()
+    .expect("category card icon");
+    assert_eq!(
+        cat_icon.accessible_role(),
+        gtk::AccessibleRole::Presentation,
+        "F12: category card icon must be Presentation"
+    );
+
+    // F15 + F18: Updates filter bar visible when populated; Ctrl+F keeps Updates filter focused; Ctrl+F on Dashboard switches to Browse
+    controller.emit(AppMsg::SelectTab(ViewTab::Updates));
+    flush_events(10);
+    assert!(
+        controller.widgets().list_filter_bar.is_visible()
+            && controller.widgets().list_filter_bar.is_search_mode(),
+        "F15: list_filter_bar must be visible & in search_mode on populated Updates"
+    );
+    let upd_exp = find_first_expander_row(controller.widgets().content_box.upcast_ref())
+        .expect("Updates ExpanderRow");
+    let upd_pill = find_all_matching(upd_exp.upcast_ref(), |w| w.has_css_class("rpmx-pill-tag"))
+        .into_iter()
+        .next()
+        .expect("source_pill in Updates ExpanderRow");
+    let ign_btn = find_button_by_label(upd_exp.upcast_ref(), "Ignore").expect("Ignore button");
+    assert!(
+        upd_pill.compute_bounds(&upd_exp).expect("b1").x()
+            < ign_btn.compute_bounds(&upd_exp).expect("b2").x(),
+        "F16: Updates ExpanderRow must place source_pill before action buttons"
+    );
+    controller.emit(AppMsg::FocusSearch);
+    flush_events(8);
+    assert_eq!(
+        controller.model().state().tab(),
+        ViewTab::Updates,
+        "F18: Ctrl+F on populated Updates must stay on Updates"
+    );
+    let lf_text = find_all_matching(controller.widgets().list_filter_bar.upcast_ref(), |w| {
+        w.is::<gtk::Text>()
+    })
+    .into_iter()
+    .next()
+    .expect("list_filter_entry GtkText");
+    assert!(
+        lf_text.has_focus(),
+        "F18: Ctrl+F on populated Updates must focus list_filter_entry"
+    );
+
+    // F18: Ctrl+F on Dashboard switches to Browse and focuses search_entry
+    controller.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    flush_events(8);
+    controller.emit(AppMsg::FocusSearch);
+    flush_events(8);
+    assert_eq!(
+        controller.model().state().tab(),
+        ViewTab::Browse,
+        "F18: Ctrl+F on Dashboard must switch to Browse"
+    );
+    let se_text = find_all_matching(controller.widgets().search_bar.upcast_ref(), |w| {
+        w.is::<gtk::Text>()
+    })
+    .into_iter()
+    .next()
+    .expect("search_entry GtkText");
+    assert!(
+        se_text.has_focus(),
+        "F18: Ctrl+F on Dashboard must focus search_entry after switching to Browse"
+    );
+
+    // F11: Activity informational row is not focusable and has no FlowBox
+    controller.emit(AppMsg::SelectTab(ViewTab::Activity));
+    flush_events(8);
+    assert!(
+        !has_flowbox_descendant(win.upcast_ref()),
+        "F11: Activity action bar must not use gtk::FlowBox"
+    );
+
+    // F16 + F15: Compact 320x700 switches Dashboard stat strip to 2x2 gtk::Grid & shrinks pill_progress
+    controller.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    win.set_default_size(320, 700);
+    flush_events(18);
+    let grid = find_first_grid(controller.widgets().content_box.upcast_ref())
+        .expect("Dashboard stat strip must use gtk::Grid");
+    let cell = grid.child_at(1, 1);
+    assert!(
+        cell.is_some(),
+        "F16: Compact Dashboard stat strip must arrange cells in 2x2 grid (cell (1,1) present)"
+    );
+    assert!(
+        controller.widgets().pill_progress.width_request() < 110,
+        "F15: Compact mode must shrink pill_progress width_request ({})",
+        controller.widgets().pill_progress.width_request()
+    );
+    controller.emit(AppMsg::SelectTab(ViewTab::Sources));
+    flush_events(10);
+    let (src_min_w, _, _, _) = controller
+        .widgets()
+        .content_box
+        .measure(gtk::Orientation::Horizontal, -1);
+    assert!(
+        src_min_w <= 320,
+        "F16: Compact Sources min width {src_min_w} exceeds 320px"
+    );
+
+    // F17 + F12: 4-page Preferences, openSUSE Sage swatch sync, Default button sensitivity, Ignored error clear on edit
+    win.set_default_size(1024, 720);
+    flush_events(10);
+    let mut cfg_snap = controller.model().state().config().clone();
+    cfg_snap.ui.accent_color = None;
+    cfg_snap.appimage.dir = None;
+    let opensuse = DistroInfo {
+        id: "opensuse-tumbleweed".to_owned(),
+        family: DistroFamily::OpenSuse,
+        variant: None,
+        pretty_name: "openSUSE Tumbleweed".to_owned(),
+        version_id: None,
+        is_immutable: false,
+        package_manager: PackageManager::Zypper,
+        upgrade_mode: UpgradeMode::Dup,
+        supports_rollback: true,
+    };
+    let prefs = dialogs::present_preferences_dialog(&win, &cfg_snap, Some(&opensuse), |_| {});
+    flush_events(12);
+    prefs.set_visible_page_name("appearance");
+    flush_events(6);
+    let default_btns = find_all_matching(prefs.upcast_ref(), |w| {
+        w.clone()
+            .downcast::<gtk::Button>()
+            .is_ok_and(|b| b.label().as_deref() == Some("Default"))
+    });
+    assert_eq!(default_btns.len(), 2, "expected 2 Default reset buttons");
+    assert!(
+        default_btns.iter().all(|b| !b.is_sensitive()),
+        "F17: Default buttons must be insensitive when accent_color/appimage.dir are None"
+    );
+    let accent_swatch = find_all_matching(
+        prefs.upcast_ref(),
+        glib::object::ObjectExt::is::<gtk::ColorDialogButton>,
+    )
+    .into_iter()
+    .find_map(|w| w.downcast::<gtk::ColorDialogButton>().ok())
+    .expect("ColorDialogButton");
+    let rgba = accent_swatch.rgba();
+    assert!(
+        rgba.green() > rgba.blue(),
+        "F17: openSUSE DistroInfo must sync swatch to Sage green (r={}, g={}, b={})",
+        rgba.red(),
+        rgba.green(),
+        rgba.blue()
+    );
+    let prio_dn_pref = find_widget_by_name(prefs.upcast_ref(), "prio-dn:0")
+        .expect("prio-dn:0 in Preferences -> Sources");
+    assert!(
+        prio_dn_pref.tooltip_text().is_some(),
+        "F12: Preferences priority buttons must have tooltip_text"
+    );
+    let ign_entry = find_entry_row_by_title(prefs.upcast_ref(), "Add Package Name to Ignore")
+        .expect("Ignored entry row");
+    let ign_add = find_button_by_label(ign_entry.upcast_ref(), "Add").expect("Ignored Add btn");
+    ign_add.emit_clicked();
+    flush_events(4);
+    assert!(
+        ign_entry.has_css_class("error"),
+        "F12: empty Ignored submit must add .error CSS class"
+    );
+    ign_entry.set_text("vim");
+    flush_events(4);
+    assert!(
+        !ign_entry.has_css_class("error"),
+        "F12: editing ignored_add_entry must clear .error CSS class"
+    );
+    prefs.close();
+    flush_events(6);
+
+    // F17: Feedback uses ScrolledWindow + ToolbarStyle::Raised bottom bar; Shortcuts uses adw::Dialog
+    dialogs::present_feedback_dialog(&win, &cfg_snap);
+    flush_events(8);
+    let fb_dlg = win.visible_dialog().expect("Feedback dialog");
+    assert!(
+        find_first_scrolled_window(fb_dlg.upcast_ref()).is_some(),
+        "F17: Feedback dialog must wrap content in gtk::ScrolledWindow"
+    );
+    let fb_tv = find_toolbar_view(fb_dlg.upcast_ref()).expect("Feedback ToolbarView");
+    assert_eq!(
+        fb_tv.bottom_bar_style(),
+        adw::ToolbarStyle::Raised,
+        "F17: Feedback dialog must use ToolbarStyle::Raised bottom bar"
+    );
+    fb_dlg.close();
+    flush_events(6);
+
+    dialogs::present_shortcuts_dialog(&win);
+    flush_events(8);
+    let sc_dlg = win.visible_dialog().expect("Shortcuts adw::Dialog");
+    let mut sc_labels = Vec::new();
+    collect_all_labels(sc_dlg.upcast_ref(), &mut sc_labels);
+    assert!(
+        sc_labels.iter().any(|l| l.contains("Alt+1")),
+        "F18: Shortcuts dialog must list Alt+1 – 6: {sc_labels:?}"
+    );
+    sc_dlg.close();
+    flush_events(6);
+
+    // F14 + F15: Empty Task Centre has no ScrolledWindow around StatusPage; empty Installed hides list_filter_bar
+    let empty_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    dialogs::present_task_centre_dialog(&win, &empty_sched);
+    flush_events(6);
+    let tc_empty_dlg = win.visible_dialog().expect("empty Task Centre");
+    let tc_sp =
+        find_first_status_page(tc_empty_dlg.upcast_ref()).expect("empty Task Centre StatusPage");
+    assert!(
+        !has_scrolled_ancestor(tc_sp.upcast_ref()),
+        "F14: empty Task Centre StatusPage must not be inside GtkScrolledWindow"
+    );
+    tc_empty_dlg.close();
+    flush_events(6);
+
+    // F18: Window ShortcutController contains Alt+1..6 and Ctrl+Shift+slash
+    let controllers = win.observe_controllers();
+    let mut triggers = Vec::new();
+    for i in 0..controllers.n_items() {
+        if let Some(obj) = controllers.item(i)
+            && let Ok(sc) = obj.downcast::<gtk::ShortcutController>()
+        {
+            for j in 0..sc.n_items() {
+                if let Some(s_obj) = sc.item(j)
+                    && let Ok(shortcut) = s_obj.downcast::<gtk::Shortcut>()
+                    && let Some(trig) = shortcut.trigger()
+                {
+                    triggers.push(trig.to_string());
+                }
+            }
+        }
+    }
+    for expected in ["<Alt>1", "<Alt>6", "<Shift><Control>slash"] {
+        assert!(
+            triggers.iter().any(|t| t == expected),
+            "F18: missing shortcut trigger {expected} in {triggers:?}"
+        );
+    }
+
+    win.close();
+    controller.detach_runtime();
+
+    // F15: Empty Installed model hides list_filter_bar and puts StatusPage outside ScrolledWindow
+    let mut empty_model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    empty_model.set_tab(ViewTab::Installed);
+    let mut empty_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(empty_model),
+            scheduler: Some(empty_sched),
+            initial_tab: Some(ViewTab::Installed),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let empty_win = empty_ctrl.widgets().window.clone();
+    empty_win.present();
+    flush_events(8);
+    assert!(
+        !empty_ctrl.widgets().list_filter_bar.is_visible(),
+        "F15: list_filter_bar must be hidden when Installed is unfiltered-empty"
+    );
+    let inst_sp = find_first_status_page(empty_ctrl.widgets().content_stack.upcast_ref())
+        .expect("empty Installed StatusPage");
+    assert!(
+        !has_scrolled_ancestor(inst_sp.upcast_ref()),
+        "F14: empty Installed StatusPage must not be inside GtkScrolledWindow"
+    );
+    empty_win.close();
+    empty_ctrl.detach_runtime();
+}
+
+fn walk_focus_forward(
+    win: &adw::ApplicationWindow,
+    scope: &gtk::Widget,
+    max_steps: usize,
+) -> Vec<gtk::Widget> {
+    gtk::prelude::GtkWindowExt::set_focus(win, None::<&gtk::Widget>);
+    flush_events(4);
+    let mut visited = Vec::new();
+    for _ in 0..max_steps {
+        if !scope.child_focus(gtk::DirectionType::TabForward) {
+            break;
+        }
+        let Some(focused) = gtk::prelude::GtkWindowExt::focus(win) else {
+            break;
+        };
+        if visited.iter().any(|w| w == &focused) {
+            break;
+        }
+        visited.push(focused);
+    }
+    visited
+}
+
+fn find_ancestor_listbox(widget: &gtk::Widget) -> Option<gtk::ListBox> {
+    let mut cur = widget.parent();
+    while let Some(p) = cur {
+        if let Ok(lb) = p.clone().downcast::<gtk::ListBox>() {
+            return Some(lb);
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn find_combo_row_by_title(root: &gtk::Widget, title: &str) -> Option<adw::ComboRow> {
+    if let Ok(row) = root.clone().downcast::<adw::ComboRow>()
+        && row.title() == title
+    {
+        return Some(row);
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_combo_row_by_title(&c, title) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+struct TwoPhaseUpgradeMockExecutor;
+impl CommandExecutor for TwoPhaseUpgradeMockExecutor {
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        let is_yes = invocation.args.iter().any(|a| a == "--yes");
+        let action = invocation
+            .args
+            .iter()
+            .find(|a| !a.starts_with('-') && *a != "json")
+            .cloned()
+            .unwrap_or_else(|| "upgrade".to_owned());
+        if !is_yes && action == "upgrade" {
+            on_event(EventEnvelope::now(Event::ConfirmRequired {
+                action: action.clone(),
+                source: "native".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: "System upgrade preview".to_owned(),
+                changes: vec![PlannedChange {
+                    action,
+                    name: "demo".to_owned(),
+                    version: Some("2.0".to_owned()),
+                    source: "native".to_owned(),
+                }],
+            }));
+            on_event(EventEnvelope::now(Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Preview complete".to_owned()),
+            }));
+        } else {
+            on_event(EventEnvelope::now(Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Completed".to_owned()),
+            }));
+        }
+        Ok(Box::new(ScriptedDummyHandle))
+    }
+}
+
+struct MixedTaskCentreExecutor(Arc<DelayedGate>);
+impl CommandExecutor for MixedTaskCentreExecutor {
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        if invocation.args.iter().any(|a| a == "hold") {
+            on_event(EventEnvelope::now(Event::Start {
+                command: "hold".to_owned(),
+                dry_run: false,
+                elevated: false,
+            }));
+            Ok(Box::new(DelayedHandle {
+                gate: Arc::clone(&self.0),
+                emit_stale: on_event,
+            }))
+        } else {
+            on_event(EventEnvelope::now(Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Done fast".to_owned()),
+            }));
+            Ok(Box::new(ScriptedDummyHandle))
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_m2_r2_regressions(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-m2-r2");
+    let _ = fs::create_dir_all(&icon_dir);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let model = seed_demo_model(&icon_dir);
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m2-r2-config.toml")),
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    win.present();
+    flush_events(12);
+
+    // 1. Defect 2 & 3b: Activity TextView accepts_tab(false) + Tab chain reaches Roll Back
+    controller.emit(AppMsg::SelectTab(ViewTab::Activity));
+    flush_events(10);
+    let act_tv =
+        find_text_view(controller.widgets().content_box.upcast_ref()).expect("Activity TextView");
+    assert!(
+        !act_tv.accepts_tab(),
+        "F11: Activity TextView must set accepts_tab(false) so Tab does not trap"
+    );
+    let rb_btn = find_button_by_label(controller.widgets().content_box.upcast_ref(), "Roll Back")
+        .expect("Activity Roll Back button");
+    let act_focus_chain =
+        walk_focus_forward(&win, controller.widgets().content_stack.upcast_ref(), 48);
+    assert!(
+        act_focus_chain
+            .iter()
+            .any(|w| w == rb_btn.upcast_ref::<gtk::Widget>()),
+        "F11: Tab traversal on Activity must reach Roll Back past TextView and non-rollback history rows"
+    );
+    let hist_lb =
+        find_ancestor_listbox(rb_btn.upcast_ref()).expect("Package and Tarball History GtkListBox");
+    let hist_lb_chain = walk_focus_forward(&win, hist_lb.upcast_ref(), 32);
+    assert!(
+        hist_lb_chain
+            .iter()
+            .any(|w| w == rb_btn.upcast_ref::<gtk::Widget>()),
+        "F11: GtkListBox-scoped Tab traversal on Activity must reach Roll Back past non-rollback rows"
+    );
+
+    // 2. Defect 3a: Sources Configured Repositories Tab chain reaches Enable past User AppImage directory
+    controller.emit(AppMsg::SelectTab(ViewTab::Sources));
+    flush_events(10);
+    let enable_copr_btn =
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Enable")
+            .expect("Disabled COPR Repo Enable button");
+    let cfg_lb = find_ancestor_listbox(enable_copr_btn.upcast_ref())
+        .expect("Configured Repositories GtkListBox");
+    let src_focus_chain = walk_focus_forward(&win, cfg_lb.upcast_ref(), 32);
+    assert!(
+        src_focus_chain
+            .iter()
+            .any(|w| w == enable_copr_btn.upcast_ref::<gtk::Widget>()),
+        "F11: Tab traversal in Configured Repositories must reach Enable past non-toggleable AppImage row"
+    );
+
+    // 3. Defect 3c: Expanded ExpanderRow Tab chain reaches Website LinkButton past informational rows
+    controller.emit(AppMsg::SelectTab(ViewTab::Browse));
+    flush_events(10);
+    let demo_exp = find_widget_by_name(
+        controller.widgets().content_box.upcast_ref(),
+        "pkg-row::native::pkg-000",
+    )
+    .and_then(|w| w.downcast::<adw::ExpanderRow>().ok())
+    .expect("Demo ExpanderRow");
+    demo_exp.set_expanded(true);
+    flush_events(6);
+    let website_btn = find_button_by_label(demo_exp.upcast_ref(), "Website")
+        .expect("Homepage Website LinkButton");
+    let exp_focus_chain =
+        walk_focus_forward(&win, controller.widgets().content_stack.upcast_ref(), 48);
+    assert!(
+        exp_focus_chain
+            .iter()
+            .any(|w| w == website_btn.upcast_ref::<gtk::Widget>()),
+        "F11: Tab traversal inside expanded ExpanderRow must reach Website LinkButton past informational rows"
+    );
+
+    // 4. Defect 3e: Preferences -> Updates visible ignored_err_row does not block Un-ignore button
+    let opensuse = DistroInfo {
+        id: "opensuse-tumbleweed".to_owned(),
+        family: DistroFamily::OpenSuse,
+        variant: None,
+        pretty_name: "openSUSE Tumbleweed".to_owned(),
+        version_id: None,
+        is_immutable: false,
+        package_manager: PackageManager::Zypper,
+        upgrade_mode: UpgradeMode::Dup,
+        supports_rollback: true,
+    };
+    let mut cfg_prefs = controller.model().state().config().clone();
+    cfg_prefs.ui.accent_color = Some("#123456".to_owned());
+    let prefs = dialogs::present_preferences_dialog_with_path(
+        &win,
+        &cfg_prefs,
+        Some(&opensuse),
+        Some(base_dir.join("prefs-r2-ign.toml")),
+        |_| {},
+    );
+    flush_events(10);
+    prefs.set_visible_page_name("updates");
+    flush_events(6);
+    let ign_entry = find_entry_row_by_title(prefs.upcast_ref(), "Add Package Name to Ignore")
+        .expect("Ignored entry row");
+    let ign_add = find_button_by_label(ign_entry.upcast_ref(), "Add").expect("Ignored Add btn");
+    ign_add.emit_clicked();
+    flush_events(4);
+    let unignore_btn =
+        find_button_by_label(prefs.upcast_ref(), "Un-ignore").expect("Un-ignore button");
+    let ign_lb = find_ancestor_listbox(unignore_btn.upcast_ref()).expect("Ignored GtkListBox");
+    let ign_focus_chain = walk_focus_forward(&win, ign_lb.upcast_ref(), 16);
+    assert!(
+        ign_focus_chain
+            .iter()
+            .any(|w| w == unignore_btn.upcast_ref::<gtk::Widget>()),
+        "F11: visible validation error row in Preferences -> Updates must not block Tab to Un-ignore"
+    );
+    prefs.close();
+    flush_events(6);
+
+    win.close();
+    controller.detach_runtime();
+
+    // 5. Defect 4: Active progress pill at 360x700 has pill_progress <= 72 and !pill_label.is_ellipsized()
+    let upg_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(TwoPhaseUpgradeMockExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut upg_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(seed_demo_model(&base_dir.join("icons-m2-r2"))),
+            scheduler: Some(Arc::clone(&upg_sched)),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m2-r2-upg.toml")),
+            ..Default::default()
+        })
+        .detach();
+    let upg_win = upg_ctrl.widgets().window.clone();
+    upg_win.set_default_size(360, 700);
+    upg_win.present();
+    flush_events(16);
+    assert!(upg_ctrl.widgets().split_view.is_collapsed());
+    upg_ctrl.emit(AppMsg::SystemUpgrade);
+    for _ in 0..30 {
+        flush_events(3);
+        if upg_ctrl.widgets().pill_revealer.reveals_child() {
+            break;
+        }
+    }
+    assert!(
+        upg_ctrl.widgets().pill_revealer.reveals_child(),
+        "progress pill must be revealed during active SystemUpgrade"
+    );
+    let (pp_min_w, _, _, _) = upg_ctrl
+        .widgets()
+        .pill_progress
+        .measure(gtk::Orientation::Horizontal, -1);
+    assert!(
+        pp_min_w <= 72,
+        "F15: mobile pill_progress minimum width {pp_min_w} must be <= 72px"
+    );
+    assert!(
+        !upg_ctrl.widgets().pill_label.layout().is_ellipsized(),
+        "F15: mobile progress pill label {:?} must not ellipsize at 360x700",
+        upg_ctrl.widgets().pill_label.text()
+    );
+    if let Some(d) = upg_win.visible_dialog() {
+        d.close();
+        flush_events(6);
+    }
+    upg_win.close();
+    upg_ctrl.detach_runtime();
+
+    // 6. Reviewer Minor Note #1: Updates loading hides list_filter_bar even when updates_filter is non-empty
+    let gate = Arc::new(DelayedGate {
+        pair: std::sync::Mutex::new((false, false)),
+        cv: std::sync::Condvar::new(),
+    });
+    let delayed_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(DelayedSearchExecutor(Arc::clone(&gate))),
+        SchedulerConfig::default(),
+    ));
+    let mut upd_empty_model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    upd_empty_model.set_tab(ViewTab::Updates);
+    let mut filter_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(upd_empty_model),
+            scheduler: Some(delayed_sched),
+            initial_tab: Some(ViewTab::Updates),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m2-r2-upd.toml")),
+            ..Default::default()
+        })
+        .detach();
+    let filter_win = filter_ctrl.widgets().window.clone();
+    filter_win.present();
+    flush_events(8);
+    filter_ctrl.emit(AppMsg::UpdatesFilter("ripgrep".to_owned()));
+    flush_events(6);
+    assert!(
+        filter_ctrl.widgets().list_filter_bar.is_visible(),
+        "precondition: filtered empty Updates shows filter bar before loading"
+    );
+    filter_ctrl.emit(AppMsg::CheckUpdates);
+    flush_events(6);
+    assert!(
+        filter_ctrl.model().state().is_updates_loading(),
+        "precondition: CheckUpdates must put Updates into loading state"
+    );
+    assert!(
+        !filter_ctrl.widgets().list_filter_bar.is_visible(),
+        "list_filter_bar must be hidden while Updates is loading"
+    );
+    {
+        let mut st = gate.pair.lock().expect("gate lock");
+        st.0 = true;
+        gate.cv.notify_all();
+    }
+    flush_events(8);
+    filter_win.close();
+    filter_ctrl.detach_runtime();
+
+    // 7. Defect 1 & Reviewer Minor Note #2: Preferences RefCell re-entrancy + System scheme swatch sync
+    let mut re_model = seed_demo_model(&base_dir.join("icons-m2-r2"));
+    let mut re_cfg = re_model.config().clone();
+    re_cfg.ui.accent_color = Some("#123456".to_owned());
+    re_model.apply_config(re_cfg);
+    re_model.ingest_events(&[SchedulerEvent::Item {
+        task_id: TaskId(10),
+        kind: "distro".to_owned(),
+        data: serde_json::to_value(opensuse).expect("opensuse"),
+    }]);
+    let re_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut re_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(re_model),
+            scheduler: Some(re_sched),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m2-r2-prefs.toml")),
+            ..Default::default()
+        })
+        .detach();
+    let re_win = re_ctrl.widgets().window.clone();
+    re_win.set_default_size(1024, 720);
+    re_win.present();
+    flush_events(10);
+    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::Default);
+    flush_events(6);
+    let system_is_dark = adw::StyleManager::default().is_dark();
+
+    re_ctrl.emit(AppMsg::OpenPreferences);
+    flush_events(10);
+    let app_prefs = re_win
+        .visible_dialog()
+        .and_then(|d| d.downcast::<adw::PreferencesDialog>().ok())
+        .expect("Preferences dialog");
+    app_prefs.set_visible_page_name("appearance");
+    flush_events(6);
+    let cs_combo = find_combo_row_by_title(app_prefs.upcast_ref(), "Color Scheme")
+        .expect("Color Scheme ComboRow");
+    let theme_combo =
+        find_combo_row_by_title(app_prefs.upcast_ref(), "Theme").expect("Theme ComboRow");
+    let accent_swatch = find_all_matching(
+        app_prefs.upcast_ref(),
+        glib::object::ObjectExt::is::<gtk::ColorDialogButton>,
+    )
+    .into_iter()
+    .find_map(|w| w.downcast::<gtk::ColorDialogButton>().ok())
+    .expect("ColorDialogButton");
+    let accent_reset_btn = find_all_matching(app_prefs.upcast_ref(), |w| {
+        w.tooltip_text().as_deref() == Some("Reset custom accent color to theme default")
+    })
+    .into_iter()
+    .find_map(|w| w.downcast::<gtk::Button>().ok())
+    .expect("Accent Default reset button");
+
+    // Switch Color Scheme Light -> Dark -> Theme Catppuccin -> Accent Default reset (must not panic)
+    cs_combo.set_selected(1); // Light
+    flush_events(6);
+    cs_combo.set_selected(2); // Dark
+    flush_events(6);
+    theme_combo.set_selected(5); // Catppuccin Mauve
+    flush_events(6);
+    accent_reset_btn.emit_clicked();
+    flush_events(8);
+    assert!(
+        !accent_reset_btn.is_sensitive(),
+        "F17: Accent Default button must become insensitive after reset"
+    );
+    let cat_rgba = accent_swatch.rgba();
+    assert!(
+        cat_rgba.red() > 0.7 && cat_rgba.blue() > 0.9,
+        "F17: Catppuccin Dark swatch expected ~Mauve (r={}, b={})",
+        cat_rgba.red(),
+        cat_rgba.blue()
+    );
+
+    // Switch Theme back to Distro Auto (openSUSE Sage), pick opposite explicit scheme, then System
+    theme_combo.set_selected(0); // Distro Auto
+    flush_events(6);
+    let opposite_idx = if system_is_dark { 1 } else { 2 };
+    cs_combo.set_selected(opposite_idx);
+    flush_events(8);
+    cs_combo.set_selected(0); // System
+    flush_events(12);
+    assert_eq!(
+        adw::StyleManager::default().is_dark(),
+        system_is_dark,
+        "F17: selecting System must restore StyleManager::is_dark() to host default"
+    );
+    let sys_rgba = accent_swatch.rgba();
+    if system_is_dark {
+        assert!(
+            sys_rgba.green() > 0.8,
+            "F17: System dark Sage swatch expected green > 0.8, got {}",
+            sys_rgba.green()
+        );
+    } else {
+        assert!(
+            sys_rgba.green() < 0.6,
+            "F17: System light Sage swatch expected green < 0.6, got {}",
+            sys_rgba.green()
+        );
+    }
+    app_prefs.close();
+    flush_events(6);
+
+    // 8. Defect 3d: Task Centre terminal task preceding an active task does not block Cancel
+    let tc_gate = Arc::new(DelayedGate {
+        pair: std::sync::Mutex::new((false, false)),
+        cv: std::sync::Condvar::new(),
+    });
+    let tc_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MixedTaskCentreExecutor(Arc::clone(&tc_gate))),
+        SchedulerConfig::default(),
+    ));
+    let _t_hold = tc_sched.submit(TaskRequest::direct(
+        "Active hold task".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec!["hold".to_owned()],
+            env: Vec::new(),
+        },
+        Vec::new(),
+        false,
+    ));
+    let _t_done = tc_sched.submit(TaskRequest::direct(
+        "Finished fast task".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec!["done-fast".to_owned()],
+            env: Vec::new(),
+        },
+        Vec::new(),
+        false,
+    ));
+    for _ in 0..30 {
+        flush_events(3);
+        let snap = tc_sched.snapshot();
+        if snap
+            .tasks
+            .iter()
+            .any(|t| t.label == "Active hold task" && t.state == TaskState::Running)
+            && snap
+                .tasks
+                .iter()
+                .any(|t| t.label == "Finished fast task" && t.state.is_terminal())
+        {
+            break;
+        }
+    }
+    dialogs::present_task_centre_dialog(&re_win, &tc_sched);
+    flush_events(8);
+    let tc_dlg = re_win.visible_dialog().expect("Task Centre dialog");
+    let cancel_btn =
+        find_button_by_label(tc_dlg.upcast_ref(), "Cancel").expect("Task Centre Cancel button");
+    let tc_lb = find_ancestor_listbox(cancel_btn.upcast_ref()).expect("Task Centre GtkListBox");
+    let tc_chain = walk_focus_forward(&re_win, tc_lb.upcast_ref(), 16);
+    assert!(
+        tc_chain
+            .iter()
+            .any(|w| w == cancel_btn.upcast_ref::<gtk::Widget>()),
+        "F11: terminal task row in Task Centre must not block Tab to Cancel"
+    );
+    tc_dlg.close();
+    flush_events(6);
+    {
+        let mut st = tc_gate.pair.lock().expect("tc_gate lock");
+        st.0 = true;
+        tc_gate.cv.notify_all();
+    }
+    flush_events(6);
+
+    re_win.close();
+    re_ctrl.detach_runtime();
+}
+
+fn rgba_contrast_ratio(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> f64 {
+    let lin = |c: u8| -> f64 {
+        let v = f64::from(c) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = |(r, g, b)| 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    let (la, lb) = (lum(fg), lum(bg));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_m3_r1_remediations(base_dir: &Path) {
+    use relm4::gtk::gdk;
+    use rpmx_core::config::{UiColorScheme, UiTheme};
+
+    let icon_dir = base_dir.join("icons-m3-r1");
+    let _ = fs::create_dir_all(&icon_dir);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut model = seed_demo_model(&icon_dir);
+    let mut sys_light_cfg = model.config().clone();
+    sys_light_cfg.ui.theme = UiTheme::System;
+    sys_light_cfg.ui.color_scheme = UiColorScheme::Light;
+    sys_light_cfg.ui.accent_color = None;
+    model.apply_config(sys_light_cfg.clone());
+    model.set_tab(ViewTab::Updates);
+
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            icon_cache_dirs: Some(vec![icon_dir.clone()]),
+            initial_tab: Some(ViewTab::Updates),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m3-r1-config.toml")),
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1280, 800);
+    win.present();
+    flush_events(14);
+
+    // Gap 1: System Adwaita Light selected sidebar badge retains high-contrast foreground
+    assert!(
+        !win.has_css_class("rpmx-custom-accent"),
+        "precondition: UiTheme::System must not attach .rpmx-custom-accent"
+    );
+    let badge_fg = controller.widgets().nav_updates_badge.color();
+    let win_fg = win.color();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let chan = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let badge_rgb = (
+        chan(badge_fg.red()),
+        chan(badge_fg.green()),
+        chan(badge_fg.blue()),
+    );
+    // If host ~/.config/gtk-4.0/gtk.css overrides @window_fg_color to light text even under ForceLight,
+    // use the matching dark row background; otherwise standard Libadwaita Light selected row bg.
+    let sel_bg = if win_fg.red() > 0.5 && win_fg.green() > 0.5 && win_fg.blue() > 0.5 {
+        (58, 58, 62)
+    } else {
+        (235, 235, 237)
+    };
+    let cr = rgba_contrast_ratio(badge_rgb, sel_bg);
+    assert!(
+        !(badge_fg.red() > 0.9 && badge_fg.green() > 0.9 && badge_fg.blue() > 0.9),
+        "Gap 1: System Light selected sidebar badge must not be white (got {badge_rgb:?})"
+    );
+    assert!(
+        cr >= 4.5,
+        "Gap 1: System Light selected sidebar badge contrast {cr:.2} < 4.5 (fg={badge_rgb:?}, bg={sel_bg:?})"
+    );
+
+    // Custom accent preset still switches selected sidebar badge to @accent_fg_color
+    let mut cobalt_cfg = sys_light_cfg;
+    cobalt_cfg.ui.theme = UiTheme::Cobalt;
+    controller.emit(AppMsg::ApplySavedConfig(Box::new(cobalt_cfg)));
+    flush_events(10);
+    assert!(win.has_css_class("rpmx-custom-accent"));
+    let cobalt_badge_fg = controller.widgets().nav_updates_badge.color();
+    assert!(
+        cobalt_badge_fg.red() > 0.9
+            && cobalt_badge_fg.green() > 0.9
+            && cobalt_badge_fg.blue() > 0.9,
+        "Gap 1: Cobalt Light selected sidebar badge should use white @accent_fg_color, got {:?}",
+        (
+            cobalt_badge_fg.red(),
+            cobalt_badge_fg.green(),
+            cobalt_badge_fg.blue()
+        )
+    );
+
+    // Gap 6.2 (pages.rs:889): Updates ignored notice row is not focusable and has activatable_widget
+    let ign_notice_row = find_action_row_by_title(
+        controller.widgets().content_box.upcast_ref(),
+        "1 ignored update is hidden",
+    )
+    .expect("Updates ignored notice ActionRow");
+    assert!(
+        !ign_notice_row.is_focusable(),
+        "Gap 6: Updates ignored notice ActionRow must set focusable=false"
+    );
+    assert!(ign_notice_row.activatable_widget().is_some());
+
+    // Gap 4 (pages.rs:839): Updates filtered empty Clear Filter button is centered
+    controller.emit(AppMsg::UpdatesFilter("no-match-xyz".to_owned()));
+    flush_events(8);
+    let upd_clear = find_button_by_label(
+        controller.widgets().content_stack.upcast_ref(),
+        "Clear Filter",
+    )
+    .expect("Updates Clear Filter button");
+    assert_eq!(
+        upd_clear.halign(),
+        gtk::Align::Center,
+        "Gap 4: Updates Clear Filter button must have halign=Center"
+    );
+    controller.emit(AppMsg::UpdatesFilter(String::new()));
+    flush_events(6);
+
+    // Gap 4 (pages.rs:702): Installed filtered empty Clear Filter button is centered
+    controller.emit(AppMsg::SelectTab(ViewTab::Installed));
+    controller.emit(AppMsg::InstalledFilter("no-match-xyz".to_owned()));
+    flush_events(8);
+    let inst_clear = find_button_by_label(
+        controller.widgets().content_stack.upcast_ref(),
+        "Clear Filter",
+    )
+    .expect("Installed Clear Filter button");
+    assert_eq!(
+        inst_clear.halign(),
+        gtk::Align::Center,
+        "Gap 4: Installed Clear Filter button must have halign=Center"
+    );
+    controller.emit(AppMsg::InstalledFilter(String::new()));
+    flush_events(6);
+
+    // Gap 4 (pages.rs:750): Browse zero-results Clear Search button is centered
+    controller.emit(AppMsg::SelectTab(ViewTab::Browse));
+    controller.emit(AppMsg::Search {
+        query: "no-match-xyz".to_owned(),
+        provides: false,
+        source: None,
+    });
+    flush_events(12);
+    let browse_clear = find_button_by_label(
+        controller.widgets().content_stack.upcast_ref(),
+        "Clear Search",
+    )
+    .expect("Browse Clear Search button");
+    assert_eq!(
+        browse_clear.halign(),
+        gtk::Align::Center,
+        "Gap 4: Browse Clear Search button must have halign=Center"
+    );
+
+    // Gap 2 + Gap 6.2: Sources row suffix order [Source] [Status] [Action], no destructive-action on Remove, submit_row focusable=false
+    controller.emit(AppMsg::SelectTab(ViewTab::Sources));
+    flush_events(10);
+    let submit_row = find_action_row_by_title(
+        controller.widgets().content_box.upcast_ref(),
+        "Verify and Add Repository",
+    )
+    .expect("Sources Verify and Add Repository row");
+    assert!(
+        !submit_row.is_focusable(),
+        "Gap 6: Sources submit_row must set focusable=false"
+    );
+    assert!(submit_row.activatable_widget().is_some());
+
+    let copr_row = find_action_row_by_title(
+        controller.widgets().content_box.upcast_ref(),
+        "Disabled COPR Repo",
+    )
+    .expect("Disabled COPR Repo row");
+    let src_rm_btn = find_button_by_label(copr_row.upcast_ref(), "Remove").expect("Sources Remove");
+    assert!(
+        !src_rm_btn.has_css_class("destructive-action"),
+        "Gap 2: Sources per-row Remove button must not use .destructive-action"
+    );
+    let src_enable_btn =
+        find_button_by_label(copr_row.upcast_ref(), "Enable").expect("Sources Enable");
+    let copr_pill = find_all_matching(copr_row.upcast_ref(), |w| w.has_css_class("rpmx-src-copr"))
+        .into_iter()
+        .next()
+        .expect("COPR source pill");
+    for _ in 0..25 {
+        if copr_pill.width() > 0 && src_rm_btn.width() > 0 {
+            break;
+        }
+        flush_events(2);
+    }
+    let status_pill = find_all_matching(copr_row.upcast_ref(), |w| {
+        w.has_css_class("rpmx-status-muted")
+    })
+    .into_iter()
+    .next()
+    .expect("Disabled status pill");
+    let x_src = copr_pill.compute_bounds(&copr_row).expect("src bounds").x();
+    let x_st = status_pill
+        .compute_bounds(&copr_row)
+        .expect("status bounds")
+        .x();
+    let x_en = src_enable_btn
+        .compute_bounds(&copr_row)
+        .expect("enable bounds")
+        .x();
+    let x_rm = src_rm_btn
+        .compute_bounds(&copr_row)
+        .expect("remove bounds")
+        .x();
+    assert!(
+        x_src < x_st && x_st < x_en && x_en < x_rm,
+        "Gap 2: Sources suffix order must be [Source] [Status] [Enable] [Remove] (got {x_src} < {x_st} < {x_en} < {x_rm})"
+    );
+
+    // Gap 2: Activity row suffix order [Source] [Rollback ready] [Roll Back]
+    controller.emit(AppMsg::SelectTab(ViewTab::Activity));
+    flush_events(10);
+    let act_row = find_action_row_by_title(
+        controller.widgets().content_box.upcast_ref(),
+        "update org.example.App",
+    )
+    .expect("Activity rollback row");
+    let act_src_pill = find_all_matching(act_row.upcast_ref(), |w| {
+        w.has_css_class("rpmx-src-flatpak")
+    })
+    .into_iter()
+    .next()
+    .expect("Activity Flatpak source pill");
+    let act_status_pill =
+        find_all_matching(act_row.upcast_ref(), |w| w.has_css_class("rpmx-status-ok"))
+            .into_iter()
+            .next()
+            .expect("Activity Rollback ready pill");
+    let act_rb_btn =
+        find_button_by_label(act_row.upcast_ref(), "Roll Back").expect("Activity Roll Back btn");
+    for _ in 0..25 {
+        if act_src_pill.width() > 0 && act_rb_btn.width() > 0 {
+            break;
+        }
+        flush_events(2);
+    }
+    let ax_src = act_src_pill
+        .compute_bounds(&act_row)
+        .expect("act src bounds")
+        .x();
+    let ax_st = act_status_pill
+        .compute_bounds(&act_row)
+        .expect("act status bounds")
+        .x();
+    let ax_rb = act_rb_btn
+        .compute_bounds(&act_row)
+        .expect("act rb bounds")
+        .x();
+    assert!(
+        ax_src < ax_st && ax_st < ax_rb,
+        "Gap 2: Activity suffix order must be [Source] [Rollback ready] [Roll Back] (got {ax_src} < {ax_st} < {ax_rb})"
+    );
+
+    // Gap 4 + Gap 6.2 + Gap 6.5: Preferences Reset buttons valign=Center, 6 rows focusable=false, 1-stop Tab in Ignored, failed accent commit keeps subtitle
+    let prefs_cfg = controller.model().state().config().clone();
+    let blocker = base_dir.join("prefs-unwritable-file");
+    fs::write(&blocker, b"not-a-dir").expect("write blocker");
+    let prefs = dialogs::present_preferences_dialog_with_path(
+        &win,
+        &prefs_cfg,
+        None,
+        Some(blocker.join("config.toml")),
+        |_| {},
+    );
+    flush_events(10);
+    for (reset_label, row_title) in [
+        ("Reset Sources to Defaults", "Restore Source Defaults"),
+        (
+            "Reset Appearance to Defaults",
+            "Restore Appearance Defaults",
+        ),
+        ("Reset Updates to Defaults", "Restore Updates Defaults"),
+        ("Reset Advanced to Defaults", "Restore Advanced Defaults"),
+    ] {
+        let btn = find_button_by_label(prefs.upcast_ref(), reset_label)
+            .unwrap_or_else(|| panic!("missing {reset_label}"));
+        assert_eq!(
+            btn.valign(),
+            gtk::Align::Center,
+            "Gap 4: {reset_label} must have valign=Center"
+        );
+        let row = find_action_row_by_title(prefs.upcast_ref(), row_title)
+            .unwrap_or_else(|| panic!("missing {row_title}"));
+        assert!(
+            !row.is_focusable(),
+            "Gap 6: {row_title} must set focusable=false"
+        );
+        assert!(row.activatable_widget().is_some());
+    }
+    let cache_row = find_action_row_by_title(prefs.upcast_ref(), "Local Metadata & Icon Cache")
+        .expect("cache_row");
+    assert!(
+        !cache_row.is_focusable(),
+        "Gap 6: cache_row must set focusable=false"
+    );
+    let ign_row =
+        find_action_row_by_title(prefs.upcast_ref(), "firefox-ignored").expect("ignored row");
+    assert!(
+        !ign_row.is_focusable(),
+        "Gap 6: ignored package ActionRow must set focusable=false"
+    );
+    prefs.set_visible_page_name("updates");
+    flush_events(6);
+    let unignore_btn =
+        find_button_by_label(prefs.upcast_ref(), "Un-ignore").expect("Un-ignore btn");
+    let ign_lb = find_ancestor_listbox(unignore_btn.upcast_ref()).expect("Ignored ListBox");
+    let ign_chain = walk_focus_forward(&win, ign_lb.upcast_ref(), 16);
+    assert!(
+        !ign_chain
+            .iter()
+            .any(glib::object::ObjectExt::is::<adw::ActionRow>),
+        "Gap 6: single-action ActionRows in Ignored list must not be Tab stops"
+    );
+    assert!(
+        ign_chain
+            .iter()
+            .any(|w| w == unignore_btn.upcast_ref::<gtk::Widget>()),
+        "Gap 6: Tab in Ignored list must reach Un-ignore button"
+    );
+
+    // Gap 6.5: Failed accent color commit does not overwrite Custom Accent Color subtitle
+    prefs.set_visible_page_name("appearance");
+    flush_events(6);
+    let accent_row =
+        find_action_row_by_title(prefs.upcast_ref(), "Custom Accent Color").expect("accent_row");
+    let swatch = find_all_matching(
+        prefs.upcast_ref(),
+        glib::object::ObjectExt::is::<gtk::ColorDialogButton>,
+    )
+    .into_iter()
+    .find_map(|w| w.downcast::<gtk::ColorDialogButton>().ok())
+    .expect("ColorDialogButton");
+    swatch.set_rgba(&gdk::RGBA::new(0.9, 0.1, 0.2, 1.0));
+    flush_events(6);
+    let sub_after_fail = accent_row.subtitle().unwrap_or_default().to_string();
+    assert!(
+        !sub_after_fail.contains("Custom override:"),
+        "Gap 6: failed config save must not update accent_row subtitle to '{sub_after_fail}'"
+    );
+    prefs.close();
+    flush_events(6);
+
+    // Gap 6.1: Terminal-only Task Centre does not auto-highlight first terminal row label on open
+    let term_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let _done_task = term_sched.submit(TaskRequest::direct(
+        "Search ripgrep".to_owned(),
+        CommandInvocation {
+            program: "rpmx".into(),
+            args: vec![
+                "--output".into(),
+                "json".into(),
+                "search".into(),
+                "rg".into(),
+            ],
+            env: Vec::new(),
+        },
+        Vec::new(),
+        false,
+    ));
+    for _ in 0..30 {
+        flush_events(2);
+        if term_sched
+            .snapshot()
+            .tasks
+            .iter()
+            .any(|t| t.state.is_terminal())
+        {
+            break;
+        }
+    }
+    dialogs::present_task_centre_dialog(&win, &term_sched);
+    flush_events(8);
+    let tc_dlg = win.visible_dialog().expect("Task Centre visible");
+    let any_selected_label = find_all_matching(tc_dlg.upcast_ref(), |w| {
+        w.clone()
+            .downcast::<gtk::Label>()
+            .is_ok_and(|lbl| lbl.selection_bounds().is_some())
+    });
+    assert!(
+        any_selected_label.is_empty(),
+        "Gap 6: terminal-only Task Centre must not auto-select row label text on open"
+    );
+    tc_dlg.close();
+    flush_events(6);
+
+    // Gap 6.3: AboutDialog resolves a valid fallback icon
+    dialogs::present_about_dialog(&win);
+    flush_events(8);
+    let about_dlg = win
+        .visible_dialog()
+        .and_then(|d| d.downcast::<adw::AboutDialog>().ok())
+        .expect("AboutDialog visible");
+    let about_icon = about_dlg.application_icon();
+    assert!(
+        !about_icon.is_empty(),
+        "Gap 6: AboutDialog must have non-empty application_icon"
+    );
+    about_dlg.close();
+    flush_events(6);
+
+    win.close();
+    controller.detach_runtime();
+
+    // Gap 3: Updates unqueried ("Updates Not Checked") vs queried-empty ("System Is Up to Date")
+    let unq_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut unq_model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    unq_model.set_tab(ViewTab::Updates);
+    let mut unq_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(unq_model),
+            scheduler: Some(unq_sched),
+            initial_tab: Some(ViewTab::Updates),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let unq_win = unq_ctrl.widgets().window.clone();
+    unq_win.set_default_size(1024, 720);
+    unq_win.present();
+    flush_events(10);
+
+    assert!(
+        find_status_title(
+            unq_ctrl.widgets().content_stack.upcast_ref(),
+            "Updates Not Checked"
+        ),
+        "Gap 3: unqueried Updates page must display 'Updates Not Checked'"
+    );
+    assert!(
+        !find_status_title(
+            unq_ctrl.widgets().content_stack.upcast_ref(),
+            "System Is Up to Date"
+        ),
+        "Gap 3: unqueried Updates page must NOT display 'System Is Up to Date'"
+    );
+    let check_updates_btn = find_button_by_label(
+        unq_ctrl.widgets().content_stack.upcast_ref(),
+        "Check Updates",
+    )
+    .expect("Gap 3: unqueried Updates page must have 'Check Updates' button");
+    assert_eq!(
+        check_updates_btn.halign(),
+        gtk::Align::Center,
+        "Gap 4: Check Updates button on StatusPage must have halign=Center"
+    );
+    check_updates_btn.emit_clicked();
+    flush_events(14);
+    assert!(
+        unq_ctrl.model().state().has_queried_updates(),
+        "Gap 3: clicking Check Updates must query updates"
+    );
+    assert!(
+        find_status_title(
+            unq_ctrl.widgets().content_stack.upcast_ref(),
+            "System Is Up to Date"
+        ),
+        "Gap 3: queried empty Updates page must display 'System Is Up to Date'"
+    );
+    unq_win.close();
+    unq_ctrl.detach_runtime();
+
+    // Gap 6.2 (pages.rs:1581): inline_error_group Retry Request row is focusable=false
+    let err_sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(FailingQueryExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut err_model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    err_model.set_tab(ViewTab::Sources);
+    let mut err_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(err_model),
+            scheduler: Some(err_sched),
+            initial_tab: Some(ViewTab::Sources),
+            skip_startup_queries: true,
+            ..Default::default()
+        })
+        .detach();
+    let err_win = err_ctrl.widgets().window.clone();
+    err_win.present();
+    flush_events(8);
+    err_ctrl.emit(AppMsg::RefreshSources);
+    flush_events(14);
+    let retry_row =
+        find_action_row_by_title(err_ctrl.widgets().content_box.upcast_ref(), "Retry Request")
+            .expect("inline_error_group Retry Request row");
+    assert!(
+        !retry_row.is_focusable(),
+        "Gap 6: inline_error_group Retry Request row must set focusable=false"
+    );
+    assert!(retry_row.activatable_widget().is_some());
+    err_win.close();
+    err_ctrl.detach_runtime();
+}
+
+fn find_all_matching<F>(root: &gtk::Widget, pred: F) -> Vec<gtk::Widget>
+where
+    F: Fn(&gtk::Widget) -> bool + Copy,
+{
+    let mut out = Vec::new();
+    if pred(root) {
+        out.push(root.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        out.extend(find_all_matching(&c, pred));
+        child = c.next_sibling();
+    }
+    out
 }
 
 fn main() {

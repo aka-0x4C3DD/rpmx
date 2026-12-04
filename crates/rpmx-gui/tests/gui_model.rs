@@ -23,9 +23,9 @@ use rpmx_gui::model::{
     ActionAvailability, ArtifactKind, ConfirmationDraft, FeedbackDraft, GuiModel, LayoutMode,
     MAX_ACTIVITY_LOG_LINES, PackageSortOrder, PreferencesPageId, TwoStepRepoTrust, UiBanner,
     ViewTab, action_availability_for_locks, classify_local_artifact, clear_local_caches_at,
-    filter_preferences_entries, format_task_state_label, ignore_update_package,
+    filter_preferences_entries, format_task_state_label, ignore_update_package, locks_for_updates,
     measure_cache_bytes_at, move_source_priority, render_systemd_user_units,
-    should_refresh_updates_cache, source_provider_id, source_supports_toggle,
+    should_refresh_updates_cache, source_provider_id, source_supports_toggle, third_party_repo_id,
     toggle_enabled_source, unignore_update_package,
 };
 use rpmx_gui::systemd::{
@@ -1384,10 +1384,23 @@ fn ui_theme_preferences_and_source_presentation_helpers_work() {
     cfg.ui.theme = UiTheme::Nord;
     cfg.ui.surface = UiSurfaceStyle::Vivid;
     cfg.ui.accent_color = Some("#1f883d".to_owned());
-    rpmx_gui::model::reset_preferences_page(&mut cfg, PreferencesPageId::UpdatesAndBehavior);
+    cfg.updates.check_interval = 720;
+    rpmx_gui::model::reset_preferences_page(&mut cfg, PreferencesPageId::Appearance);
     assert_eq!(cfg.ui.theme, UiTheme::Distro);
     assert_eq!(cfg.ui.surface, UiSurfaceStyle::Subtle);
     assert_eq!(cfg.ui.accent_color, None);
+    assert_eq!(
+        cfg.updates.check_interval, 720,
+        "resetting Appearance must not clobber updates settings"
+    );
+    cfg.ui.theme = UiTheme::Cobalt;
+    rpmx_gui::model::reset_preferences_page(&mut cfg, PreferencesPageId::UpdatesAndBehavior);
+    assert_eq!(cfg.updates.check_interval, 360);
+    assert_eq!(
+        cfg.ui.theme,
+        UiTheme::Cobalt,
+        "resetting UpdatesAndBehavior must not clobber UI appearance"
+    );
 
     assert_eq!(rpmx_gui::model::source_badge_label("native"), "Native");
     assert_eq!(rpmx_gui::model::source_badge_label("flatpak"), "Flatpak");
@@ -1469,5 +1482,763 @@ fn soak_25000_package_gui_model_pagination_and_filter_stays_responsive() {
     assert!(
         elapsed < Duration::from_secs(10),
         "25k GUI model soak exceeded budget: {elapsed:?}"
+    );
+}
+
+#[test]
+fn per_view_query_errors_track_and_clear_independently() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+
+    let upd_id = TaskId(101);
+    let inst_id = TaskId(102);
+    let browse_id = TaskId(103);
+    let src_id = TaskId(104);
+    let hist_id = TaskId(105);
+
+    model.set_active_updates_task(Some(upd_id));
+    model.set_active_installed_task(Some(inst_id));
+    model.begin_browse_search("ripgrep", Some(browse_id));
+    model.set_active_sources_task(Some(src_id));
+    model.set_active_history_task(Some(hist_id));
+
+    model.ingest_events(&[
+        SchedulerEvent::Error {
+            task_id: upd_id,
+            code: "network_error".to_owned(),
+            message: "Mirror unreachable".to_owned(),
+            hint: None,
+        },
+        SchedulerEvent::Finished {
+            task_id: upd_id,
+            state: TaskState::Failed,
+            exit_code: 10,
+            staged: false,
+            reboot_required: false,
+            summary: Some("Update metadata failed".to_owned()),
+        },
+        SchedulerEvent::Finished {
+            task_id: inst_id,
+            state: TaskState::Failed,
+            exit_code: 1,
+            staged: false,
+            reboot_required: false,
+            summary: Some("RPM DB locked".to_owned()),
+        },
+        SchedulerEvent::Error {
+            task_id: browse_id,
+            code: "search_err".to_owned(),
+            message: "Search timed out".to_owned(),
+            hint: None,
+        },
+        SchedulerEvent::Finished {
+            task_id: browse_id,
+            state: TaskState::Failed,
+            exit_code: 1,
+            staged: false,
+            reboot_required: false,
+            summary: None,
+        },
+        SchedulerEvent::Finished {
+            task_id: src_id,
+            state: TaskState::Failed,
+            exit_code: 1,
+            staged: false,
+            reboot_required: false,
+            summary: None,
+        },
+        SchedulerEvent::Finished {
+            task_id: hist_id,
+            state: TaskState::Cancelled,
+            exit_code: 130,
+            staged: false,
+            reboot_required: false,
+            summary: None,
+        },
+    ]);
+
+    assert_eq!(model.updates_error(), Some("Mirror unreachable"));
+    assert_eq!(model.installed_error(), Some("RPM DB locked"));
+    assert_eq!(model.browse_error(), Some("Search timed out"));
+    assert!(model.sources_error().is_some());
+    assert!(model.history_error().is_some());
+
+    // Starting a new query on one view clears only that view's error.
+    model.set_active_updates_task(Some(TaskId(106)));
+    assert_eq!(model.updates_error(), None);
+    assert_eq!(model.installed_error(), Some("RPM DB locked"));
+
+    model.clear_browse_search();
+    assert_eq!(model.browse_error(), None);
+
+    model.set_active_installed_task(Some(TaskId(107)));
+    assert_eq!(model.installed_error(), None);
+    model.set_active_sources_task(Some(TaskId(108)));
+    assert_eq!(model.sources_error(), None);
+    model.set_active_history_task(Some(TaskId(109)));
+    assert_eq!(model.history_error(), None);
+
+    model.dismiss_banner();
+    assert_eq!(model.banner(), &UiBanner::None);
+}
+
+#[test]
+fn third_party_repo_id_extracts_copr_and_obs_ids_without_prose() {
+    let copr_pkg = PackageSummary {
+        name: "atim/lazygit".to_owned(),
+        version: None,
+        source: "copr".to_owned(),
+        installed: false,
+        summary: Some("Terminal UI for git commands".to_owned()),
+    };
+    assert_eq!(
+        third_party_repo_id(&copr_pkg).as_deref(),
+        Some("atim/lazygit")
+    );
+
+    let copr_bad = PackageSummary {
+        name: "not a repo".to_owned(),
+        version: None,
+        source: "copr".to_owned(),
+        installed: false,
+        summary: None,
+    };
+    assert_eq!(third_party_repo_id(&copr_bad), None);
+
+    let obs_collection = PackageSummary {
+        name: "lazygit".to_owned(),
+        version: None,
+        source: "obs".to_owned(),
+        installed: false,
+        summary: Some("OBS project devel:tools".to_owned()),
+    };
+    assert_eq!(
+        third_party_repo_id(&obs_collection).as_deref(),
+        Some("devel:tools")
+    );
+
+    let obs_prose = PackageSummary {
+        name: "lazygit".to_owned(),
+        version: Some("0.40".to_owned()),
+        source: "obs".to_owned(),
+        installed: false,
+        summary: Some("A simple terminal UI for git commands".to_owned()),
+    };
+    assert_eq!(third_party_repo_id(&obs_prose), None);
+
+    let native_pkg = PackageSummary {
+        name: "ripgrep".to_owned(),
+        version: Some("14.1".to_owned()),
+        source: "native".to_owned(),
+        installed: false,
+        summary: Some("Fast line-oriented search tool".to_owned()),
+    };
+    assert_eq!(third_party_repo_id(&native_pkg), None);
+}
+
+#[test]
+fn two_step_repo_trust_bound_to_task_id_and_clears_on_failure_or_cancel() {
+    let mut cfg = RpmxConfig::default();
+    cfg.security.confirm_third_party_repos = true;
+    let flow = TwoStepRepoTrust::plan_if_needed("copr", "atim/lazygit", "atim/lazygit", &cfg)
+        .expect("two-step flow");
+
+    let mut model = GuiModel::new(
+        cfg,
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let step1 = TaskId(10);
+    let unrelated = TaskId(11);
+    model.register_two_step(step1, flow.clone());
+    assert!(model.has_pending_two_step(step1));
+
+    // Unrelated task finishing must NOT consume step1's two-step flow.
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: unrelated,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: None,
+    }]);
+    assert!(model.has_pending_two_step(step1));
+    assert!(model.take_ready_two_step(unrelated).is_none());
+
+    // Step 1 failing, cancelling, or authorization-denied must clear it cleanly.
+    for fail_state in [
+        TaskState::Failed,
+        TaskState::Cancelled,
+        TaskState::ElevationDenied,
+    ] {
+        let tid = TaskId(12);
+        model.register_two_step(tid, flow.clone());
+        model.ingest_events(&[SchedulerEvent::Finished {
+            task_id: tid,
+            state: fail_state,
+            exit_code: 1,
+            staged: false,
+            reboot_required: false,
+            summary: None,
+        }]);
+        assert!(!model.has_pending_two_step(tid));
+        assert!(model.take_ready_two_step(tid).is_none());
+    }
+
+    // Step 1 succeeding moves flow into ready_two_steps for that exact TaskId.
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: step1,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Added COPR repo".to_owned()),
+    }]);
+    assert!(!model.has_pending_two_step(step1));
+    assert_eq!(model.take_ready_two_step(step1), Some(flow));
+    assert!(model.take_ready_two_step(step1).is_none());
+}
+
+#[test]
+fn confirmation_queue_preserves_concurrent_drafts_in_fifo_order() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let plan = |summary: &str| ConfirmPlan {
+        action: "update".to_owned(),
+        source: "native".to_owned(),
+        requires_elevation: false,
+        reboot_required: false,
+        summary: summary.to_owned(),
+        changes: vec![PlannedChange {
+            action: "update".to_owned(),
+            name: summary.to_owned(),
+            version: None,
+            source: "native".to_owned(),
+        }],
+    };
+
+    model.ingest_events(&[
+        SchedulerEvent::PlanReady {
+            task_id: TaskId(20),
+            plan: plan("first"),
+            delta: None,
+        },
+        SchedulerEvent::PlanReady {
+            task_id: TaskId(21),
+            plan: plan("second"),
+            delta: None,
+        },
+        SchedulerEvent::PlanReady {
+            task_id: TaskId(22),
+            plan: plan("cancelled"),
+            delta: None,
+        },
+        SchedulerEvent::Finished {
+            task_id: TaskId(22),
+            state: TaskState::Cancelled,
+            exit_code: 130,
+            staged: false,
+            reboot_required: false,
+            summary: None,
+        },
+    ]);
+
+    assert_eq!(model.pending_confirmation_count(), 2);
+    assert_eq!(
+        model.take_pending_confirmation().map(|d| d.task_id),
+        Some(TaskId(20))
+    );
+    assert_eq!(
+        model.take_pending_confirmation().map(|d| d.task_id),
+        Some(TaskId(21))
+    );
+    assert!(model.take_pending_confirmation().is_none());
+}
+
+#[test]
+fn select_browse_category_prefers_native_when_pkgname_present() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let mut catalog = AppStreamCatalog::default();
+    catalog.insert_components(vec![
+        AppStreamComponent {
+            id: "org.mozilla.firefox".to_owned(),
+            pkgname: Some("firefox".to_owned()),
+            name: "Firefox".to_owned(),
+            summary: Some("Web browser".to_owned()),
+            categories: vec!["Internet".to_owned()],
+            ..Default::default()
+        },
+        AppStreamComponent {
+            id: "org.gnome.Calculator".to_owned(),
+            pkgname: None,
+            name: "Calculator".to_owned(),
+            summary: Some("Math tool".to_owned()),
+            categories: vec!["Internet".to_owned()],
+            ..Default::default()
+        },
+    ]);
+    model.set_catalog(catalog);
+    model.select_browse_category("Internet");
+
+    let items = model.browse_visible_page();
+    let firefox = items
+        .iter()
+        .find(|p| p.name == "firefox")
+        .expect("firefox item");
+    assert_eq!(firefox.source, "native");
+
+    let calc = items
+        .iter()
+        .find(|p| p.name == "org.gnome.Calculator")
+        .expect("calculator item");
+    assert_eq!(calc.source, "flatpak");
+}
+
+#[test]
+fn dashboard_queried_flags_distinguish_unqueried_from_zero() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    assert!(!model.has_queried_installed());
+    assert!(!model.has_queried_updates());
+    assert!(!model.has_queried_sources());
+    assert!(!model.has_queried_history());
+
+    // Failing query with 0 items keeps queried false.
+    let fail_upd = TaskId(30);
+    model.set_active_updates_task(Some(fail_upd));
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: fail_upd,
+        state: TaskState::Failed,
+        exit_code: 1,
+        staged: false,
+        reboot_required: false,
+        summary: None,
+    }]);
+    assert!(!model.has_queried_updates());
+
+    // Succeeded query with 0 items sets queried true.
+    let ok_upd = TaskId(31);
+    model.set_active_updates_task(Some(ok_upd));
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: ok_upd,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: None,
+    }]);
+    assert!(model.has_queried_updates());
+
+    // Item arrival sets queried true even without Finished (preserves seed_demo_model).
+    let inst_id = TaskId(32);
+    model.set_active_installed_task(Some(inst_id));
+    model.ingest_events(&[SchedulerEvent::Item {
+        task_id: inst_id,
+        kind: "package".to_owned(),
+        data: serde_json::to_value(PackageSummary {
+            name: "bash".to_owned(),
+            version: Some("5.2".to_owned()),
+            source: "native".to_owned(),
+            installed: true,
+            summary: None,
+        })
+        .expect("pkg"),
+    }]);
+    assert!(model.has_queried_installed());
+}
+
+#[test]
+fn transient_offline_clear_restores_none_banner_without_mutating_config() {
+    let mut model = GuiModel::new_with_startup(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+        None,
+        true,
+    );
+    assert!(model.is_transient_offline());
+    assert!(matches!(model.banner(), UiBanner::Offline));
+
+    model.clear_transient_offline();
+    assert!(!model.is_transient_offline());
+    assert!(!model.is_effective_offline());
+    assert!(!model.config().offline);
+    assert_eq!(model.banner(), &UiBanner::None);
+}
+
+#[test]
+fn locks_for_updates_covers_exact_pending_sources() {
+    let cfg = RpmxConfig {
+        flatpak_scope_setting: ScopeSetting::User,
+        ..Default::default()
+    };
+
+    let flatpak_only = vec![PackageSummary {
+        name: "org.gnome.Calculator".to_owned(),
+        version: Some("47.0".to_owned()),
+        source: "flatpak".to_owned(),
+        installed: true,
+        summary: None,
+    }];
+    assert_eq!(
+        locks_for_updates(&flatpak_only, &cfg),
+        vec![ResourceLock::FlatpakUser]
+    );
+
+    let mixed = vec![
+        flatpak_only[0].clone(),
+        PackageSummary {
+            name: "krita".to_owned(),
+            version: Some("5.2".to_owned()),
+            source: "appimage".to_owned(),
+            installed: true,
+            summary: None,
+        },
+        PackageSummary {
+            name: "ripgrep".to_owned(),
+            version: Some("14.1".to_owned()),
+            source: "native".to_owned(),
+            installed: true,
+            summary: None,
+        },
+    ];
+    let mixed_locks = locks_for_updates(&mixed, &cfg);
+    assert!(mixed_locks.contains(&ResourceLock::FlatpakUser));
+    assert!(mixed_locks.contains(&ResourceLock::AppImageTarget("krita".to_owned())));
+    assert!(mixed_locks.contains(&ResourceLock::NativeSystem));
+
+    let tarball_only = vec![PackageSummary {
+        name: "helix".to_owned(),
+        version: Some("25.01".to_owned()),
+        source: "tarball".to_owned(),
+        installed: true,
+        summary: None,
+    }];
+    assert_eq!(locks_for_updates(&tarball_only, &cfg), Vec::new());
+}
+
+#[test]
+fn clear_browse_search_invalidates_active_task_and_ignores_stale_events() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let stale_id = TaskId(88);
+    model.begin_browse_search("ripgrep", Some(stale_id));
+    assert!(model.is_browse_task(stale_id));
+    assert!(model.is_browse_loading());
+
+    model.clear_browse_search();
+    assert!(
+        !model.is_browse_task(stale_id),
+        "F7: clear_browse_search must clear active_browse_task"
+    );
+    assert!(!model.browse_has_searched());
+    assert!(!model.is_browse_loading());
+
+    model.ingest_events(&[
+        SchedulerEvent::Item {
+            task_id: stale_id,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: "ripgrep".to_owned(),
+                version: Some("14.1".to_owned()),
+                source: "native".to_owned(),
+                installed: false,
+                summary: Some("Stale result".to_owned()),
+            })
+            .expect("pkg"),
+        },
+        SchedulerEvent::Error {
+            task_id: stale_id,
+            code: "cancelled".to_owned(),
+            message: "Stale error".to_owned(),
+            hint: None,
+        },
+        SchedulerEvent::Finished {
+            task_id: stale_id,
+            state: TaskState::Failed,
+            exit_code: 1,
+            staged: false,
+            reboot_required: false,
+            summary: Some("Stale failure".to_owned()),
+        },
+    ]);
+
+    assert_eq!(
+        model.browse_total_items(),
+        0,
+        "F7: stale Item events after clear_browse_search must be ignored"
+    );
+    assert_eq!(
+        model.browse_error(),
+        None,
+        "F7: stale Error/Finished events after clear_browse_search must not set browse_error"
+    );
+    assert!(!model.browse_has_searched());
+    assert!(!model.is_browse_loading());
+}
+
+#[test]
+fn cleared_and_superseded_browse_tasks_stay_query_tasks_until_finished() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+
+    // Case 1: Cleared via clear_browse_search() before TaskState::Succeeded arrives.
+    let cleared_id = TaskId(201);
+    model.begin_browse_search("ripgrep", Some(cleared_id));
+    model.clear_browse_search();
+    assert!(
+        model.is_query_task(cleared_id),
+        "F7: cleared browse task must still be recognized as a query task before Finished"
+    );
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: cleared_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Listed 6 result(s)".to_owned()),
+    }]);
+    assert_eq!(
+        model.banner(),
+        &UiBanner::None,
+        "F7: cleared browse task finishing Succeeded must not set Success banner"
+    );
+    assert!(
+        !model.is_query_task(cleared_id),
+        "F7: cleared browse task must be cleaned up once Finished completes"
+    );
+
+    // Case 2: Cleared via select_browse_category() before TaskState::Succeeded arrives.
+    let category_preempted_id = TaskId(202);
+    model.begin_browse_search("fd", Some(category_preempted_id));
+    model.select_browse_category("Development");
+    assert!(
+        model.is_query_task(category_preempted_id),
+        "F7: category-preempted browse task must remain a query task before Finished"
+    );
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: category_preempted_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Listed 6 result(s)".to_owned()),
+    }]);
+    assert_eq!(model.banner(), &UiBanner::None);
+    assert!(!model.is_query_task(category_preempted_id));
+
+    // Case 3: Superseded by a second search before TaskState::Succeeded arrives for the first.
+    let first_id = TaskId(203);
+    let second_id = TaskId(204);
+    model.begin_browse_search("bat", Some(first_id));
+    model.begin_browse_search("eza", Some(second_id));
+    assert!(
+        model.is_query_task(first_id),
+        "F7: superseded browse task must remain a query task before Finished"
+    );
+    assert!(model.is_query_task(second_id));
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: first_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Listed 6 result(s)".to_owned()),
+    }]);
+    assert_eq!(model.banner(), &UiBanner::None);
+    assert!(
+        model.is_browse_loading(),
+        "F7: stale Finished for superseded task must not clear loading for active search"
+    );
+    assert!(
+        !model.is_query_task(first_id),
+        "F7: superseded browse task must be cleaned up once Finished completes"
+    );
+    assert!(model.is_query_task(second_id));
+}
+
+#[test]
+fn layout_mode_switches_at_720px_boundary_for_compact_stat_grid() {
+    assert_eq!(LayoutMode::for_width(320), LayoutMode::Compact);
+    assert_eq!(LayoutMode::for_width(719), LayoutMode::Compact);
+    assert_eq!(LayoutMode::for_width(720), LayoutMode::Desktop);
+
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    assert_eq!(model.layout(), LayoutMode::Desktop);
+    model.set_width(360);
+    assert_eq!(model.layout(), LayoutMode::Compact);
+    model.set_width(1024);
+    assert_eq!(model.layout(), LayoutMode::Desktop);
+}
+
+#[test]
+fn preferences_descriptors_split_appearance_into_fourth_page() {
+    let pages: std::collections::HashSet<_> = filter_preferences_entries("")
+        .iter()
+        .map(|d| std::mem::discriminant(&d.page))
+        .collect();
+    assert_eq!(
+        pages.len(),
+        4,
+        "Preferences descriptors must cover 4 distinct pages (Sources, Appearance, Updates, Advanced)"
+    );
+    let theme_hits = filter_preferences_entries("ui.theme");
+    assert_eq!(theme_hits.len(), 1);
+    assert_ne!(
+        theme_hits[0].page,
+        PreferencesPageId::UpdatesAndBehavior,
+        "ui.theme must live on Appearance rather than UpdatesAndBehavior"
+    );
+}
+
+#[test]
+fn succeeded_query_clears_stale_query_error_banner_while_preserving_other_banners() {
+    let finished_ok = |task_id: TaskId| SchedulerEvent::Finished {
+        task_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: None,
+    };
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+
+    // 1. Failing search sets UiBanner::Error, then succeeding query clears it.
+    let fail_id = TaskId(301);
+    model.begin_browse_search("fail", Some(fail_id));
+    model.ingest_events(&[
+        SchedulerEvent::Error {
+            task_id: fail_id,
+            code: "search_timeout".to_owned(),
+            message: "Search backend timed out".to_owned(),
+            hint: None,
+        },
+        SchedulerEvent::Finished {
+            task_id: fail_id,
+            state: TaskState::Failed,
+            exit_code: 1,
+            staged: false,
+            reboot_required: false,
+            summary: None,
+        },
+    ]);
+    assert!(matches!(model.banner(), UiBanner::Error { .. }));
+
+    let ok_id = TaskId(302);
+    model.begin_browse_search("empty", Some(ok_id));
+    model.ingest_events(&[finished_ok(ok_id)]);
+    assert_eq!(
+        model.banner(),
+        &UiBanner::None,
+        "succeeding query must dismiss stale query UiBanner::Error"
+    );
+
+    // 2. config_save_failed banner must NOT be cleared by a succeeding query.
+    model.set_error_banner("config_save_failed", "Read-only filesystem", None);
+    let upd_id = TaskId(303);
+    model.set_active_updates_task(Some(upd_id));
+    model.ingest_events(&[finished_ok(upd_id)]);
+    assert!(matches!(
+        model.banner(),
+        UiBanner::Error { code, .. } if code == "config_save_failed"
+    ));
+
+    // 3. RebootRequired banner must NOT be cleared by a succeeding query.
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: TaskId(304),
+        state: TaskState::RebootRequired,
+        exit_code: 0,
+        staged: true,
+        reboot_required: true,
+        summary: Some("Reboot required".to_owned()),
+    }]);
+    let src_id = TaskId(305);
+    model.set_active_sources_task(Some(src_id));
+    model.ingest_events(&[finished_ok(src_id)]);
+    assert!(matches!(model.banner(), UiBanner::RebootRequired { .. }));
+
+    // 4. Offline banner is restored (not erased to None) when a query error is dismissed.
+    model.apply_config(RpmxConfig {
+        offline: true,
+        ..Default::default()
+    });
+    let off_fail = TaskId(306);
+    model.set_active_installed_task(Some(off_fail));
+    model.ingest_events(&[
+        SchedulerEvent::Error {
+            task_id: off_fail,
+            code: "offline_err".to_owned(),
+            message: "Offline".to_owned(),
+            hint: None,
+        },
+        SchedulerEvent::Finished {
+            task_id: off_fail,
+            state: TaskState::Failed,
+            exit_code: 1,
+            staged: false,
+            reboot_required: false,
+            summary: None,
+        },
+    ]);
+    let off_ok = TaskId(307);
+    model.set_active_installed_task(Some(off_ok));
+    model.ingest_events(&[finished_ok(off_ok)]);
+    assert_eq!(model.banner(), &UiBanner::Offline);
+}
+
+#[test]
+fn activity_log_state_transition_uses_unicode_arrow() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    model.ingest_events(&[SchedulerEvent::StateChanged {
+        task_id: TaskId(99),
+        from: TaskState::Queued,
+        to: TaskState::Running,
+    }]);
+    let log = model.activity_logs().back().expect("logged state change");
+    assert!(
+        log.contains("→") && !log.contains("->"),
+        "activity log state transition must use '→': {log}"
     );
 }

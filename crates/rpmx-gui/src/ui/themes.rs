@@ -3,17 +3,31 @@
 //! All hex/alpha color literals are isolated inside this module (`render_token_css`).
 //! Screen builders and [`KIT_CSS`] reference only semantic `@...` tokens and CSS classes.
 
+use std::rc::Rc;
+
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk::{self, gdk};
 use rpmx_core::config::{RpmxConfig, UiColorScheme, UiSurfaceStyle, UiTheme};
 use rpmx_core::distro::{DistroFamily, DistroInfo};
 
+struct ThemeCssInner {
+    display: gdk::Display,
+    tokens: gtk::CssProvider,
+    kit: gtk::CssProvider,
+}
+
+impl Drop for ThemeCssInner {
+    fn drop(&mut self) {
+        gtk::style_context_remove_provider_for_display(&self.display, &self.tokens);
+        gtk::style_context_remove_provider_for_display(&self.display, &self.kit);
+    }
+}
+
 /// Owns display-scoped GTK CSS providers for dynamic `@define-color` tokens and static layout rules.
 #[derive(Clone)]
 pub struct ThemeCssController {
-    tokens: gtk::CssProvider,
-    _kit: gtk::CssProvider,
+    inner: Rc<ThemeCssInner>,
 }
 
 impl ThemeCssController {
@@ -35,7 +49,13 @@ impl ThemeCssController {
             gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
         );
 
-        Self { tokens, _kit: kit }
+        Self {
+            inner: Rc::new(ThemeCssInner {
+                display: display.clone(),
+                tokens,
+                kit,
+            }),
+        }
     }
 
     /// Applies color scheme (when `apply_scheme`), root density/surface classes, and token palette.
@@ -71,7 +91,7 @@ impl ThemeCssController {
         }
         let dark = mgr.is_dark();
         let css = render_token_css(cfg, distro, dark);
-        self.tokens.load_from_string(&css);
+        self.inner.tokens.load_from_string(&css);
     }
 }
 
@@ -105,7 +125,7 @@ pub fn preview_accent_rgb(
             if dark {
                 (98, 160, 234)
             } else {
-                (53, 132, 228)
+                (28, 113, 216)
             }
         }
         UiTheme::Sage => {
@@ -172,9 +192,9 @@ pub fn render_token_css(cfg: &RpmxConfig, distro: Option<&DistroInfo>, dark: boo
     let use_system_accent = matches!(resolved, UiTheme::System) && custom.is_none();
     let vivid = matches!(cfg.ui.surface, UiSurfaceStyle::Vivid);
 
-    let mut css = String::with_capacity(1400);
+    let mut css = String::with_capacity(1600);
     append_accent_and_surface_tokens(&mut css, accent_rgb, use_system_accent, vivid);
-    append_semantic_tokens(&mut css);
+    append_semantic_tokens(&mut css, dark);
     css
 }
 
@@ -201,6 +221,11 @@ fn append_accent_and_surface_tokens(
             css,
             "@define-color accent_color mix({accent_hex}, @window_fg_color, 0.24);"
         );
+        let _ = writeln!(css, ":root {{");
+        let _ = writeln!(css, "  --accent-bg-color: {accent_hex};");
+        let _ = writeln!(css, "  --accent-fg-color: {accent_fg};");
+        let _ = writeln!(css, "  --accent-color: @accent_color;");
+        let _ = writeln!(css, "}}");
         let _ = writeln!(css, "@define-color rpmx_accent @accent_color;");
         let _ = writeln!(css, "@define-color rpmx_accent_bg @accent_bg_color;");
         let _ = writeln!(css, "@define-color rpmx_accent_fg @accent_fg_color;");
@@ -239,53 +264,46 @@ fn append_accent_and_surface_tokens(
     );
 }
 
-fn append_semantic_tokens(css: &mut String) {
+fn append_semantic_tokens(css: &mut String, dark: bool) {
     use std::fmt::Write;
 
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_src_native mix(#3584e4, @window_fg_color, 0.34);"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_src_flatpak mix(#0ea5c6, @window_fg_color, 0.32);"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_src_copr mix(#8b5cf6, @window_fg_color, 0.32);"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_src_obs mix(#26a269, @window_fg_color, 0.32);"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_src_appimage mix(#e66100, @window_fg_color, 0.32);"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_src_tarball mix(#77767b, @window_fg_color, 0.38);"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_src_cargo_binstall mix(#d97706, @window_fg_color, 0.34);"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_src_github_releases mix(#6e7681, @window_fg_color, 0.36);"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_status_ok mix(#26a269, @window_fg_color, 0.34);"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_status_warn mix(#e5a50a, @window_fg_color, 0.32);"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_status_err mix(#e01b24, @window_fg_color, 0.30);"
-    );
+    let tokens: [(&str, &str, &str); 11] = if dark {
+        [
+            ("rpmx_src_native", "#85b6f2", "0.16"),
+            ("rpmx_src_flatpak", "#56d4f0", "0.15"),
+            ("rpmx_src_copr", "#b89aff", "0.15"),
+            ("rpmx_src_obs", "#57e389", "0.15"),
+            ("rpmx_src_appimage", "#ff9950", "0.15"),
+            ("rpmx_src_tarball", "#b5b4ba", "0.15"),
+            ("rpmx_src_cargo_binstall", "#f6b042", "0.15"),
+            ("rpmx_src_github_releases", "#adb5c2", "0.15"),
+            ("rpmx_status_ok", "#57e389", "0.15"),
+            ("rpmx_status_warn", "#f8c44f", "0.15"),
+            ("rpmx_status_err", "#ff9096", "0.18"),
+        ]
+    } else {
+        [
+            ("rpmx_src_native", "#1c71d8", "0.24"),
+            ("rpmx_src_flatpak", "#0b7a94", "0.24"),
+            ("rpmx_src_copr", "#6d3bd6", "0.24"),
+            ("rpmx_src_obs", "#1a7f4e", "0.24"),
+            ("rpmx_src_appimage", "#b84a00", "0.24"),
+            ("rpmx_src_tarball", "#57565b", "0.28"),
+            ("rpmx_src_cargo_binstall", "#9e5200", "0.26"),
+            ("rpmx_src_github_releases", "#4f5660", "0.28"),
+            ("rpmx_status_ok", "#1a7f4e", "0.24"),
+            ("rpmx_status_warn", "#8f5d00", "0.26"),
+            ("rpmx_status_err", "#c01c28", "0.22"),
+        ]
+    };
+
+    for (name, hex, mix_pct) in tokens {
+        let _ = writeln!(
+            css,
+            "@define-color {name} mix({hex}, @window_fg_color, {mix_pct});"
+        );
+    }
+    let _ = writeln!(css, "@define-color rpmx_hero_shadow alpha(#000000, 0.06);");
     let _ = writeln!(
         css,
         "@define-color rpmx_terminal_bg mix(@view_bg_color, @window_bg_color, 0.45);"
@@ -293,20 +311,43 @@ fn append_semantic_tokens(css: &mut String) {
     let _ = writeln!(css, "@define-color rpmx_terminal_fg @view_fg_color;");
 }
 
-fn contrast_fg_for_bg((r, g, b): (u8, u8, u8)) -> &'static str {
-    let luma = u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114;
-    if luma > 146_000 { "#1b1b21" } else { "#ffffff" }
+fn srgb_to_linear(channel: u8) -> f64 {
+    let c = f64::from(channel) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn wcag_relative_luminance((r, g, b): (u8, u8, u8)) -> f64 {
+    0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+}
+
+fn wcag_contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let la = wcag_relative_luminance(a);
+    let lb = wcag_relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn contrast_fg_for_bg(bg: (u8, u8, u8)) -> &'static str {
+    if wcag_contrast_ratio(bg, (27, 27, 33)) >= wcag_contrast_ratio(bg, (255, 255, 255)) {
+        "#1b1b21"
+    } else {
+        "#ffffff"
+    }
 }
 
 /// Static structural CSS primitives referencing only semantic `@...` tokens.
 pub const KIT_CSS: &str = "
+switch > image {
+  font-size: 1rem;
+}
+
 .rpmx-btn {
   border-radius: 8px;
   transition: all 140ms ease;
-}
-button.rpmx-btn:disabled {
-  background-color: alpha(@window_fg_color, 0.06);
-  color: alpha(@window_fg_color, 0.72);
 }
 
 .rpmx-compact row {
@@ -323,13 +364,37 @@ button.rpmx-btn:disabled {
   background-color: @rpmx_header_bg;
 }
 
-.rpmx-custom-accent button.suggested-action {
+.rpmx-custom-accent button.suggested-action:not(:disabled) {
   background-color: @rpmx_accent_bg;
   background-image: none;
   color: @rpmx_accent_fg;
 }
-.rpmx-custom-accent button.suggested-action:hover {
+.rpmx-custom-accent button.suggested-action:not(:disabled):hover {
   background-color: mix(@rpmx_accent_bg, @rpmx_accent_fg, 0.12);
+}
+.rpmx-custom-accent button.suggested-action:not(:disabled):active {
+  background-color: mix(@rpmx_accent_bg, @rpmx_accent_fg, 0.22);
+}
+.rpmx-custom-accent toggle:checked:not(:disabled),
+.rpmx-custom-accent button.toggle:checked:not(:disabled) {
+  background-color: @rpmx_accent_bg;
+  background-image: none;
+  color: @rpmx_accent_fg;
+}
+.rpmx-custom-accent toggle:checked:not(:disabled):hover,
+.rpmx-custom-accent button.toggle:checked:not(:disabled):hover {
+  background-color: mix(@rpmx_accent_bg, @rpmx_accent_fg, 0.12);
+}
+.rpmx-custom-accent toggle:checked:not(:disabled):active,
+.rpmx-custom-accent button.toggle:checked:not(:disabled):active {
+  background-color: mix(@rpmx_accent_bg, @rpmx_accent_fg, 0.22);
+}
+.rpmx-custom-accent progressbar > trough > progress {
+  background-color: @rpmx_accent_bg;
+}
+.rpmx-custom-accent link,
+.rpmx-custom-accent button.link {
+  color: @rpmx_accent;
 }
 .rpmx-custom-accent .rpmx-sidebar-list row:selected {
   background-color: @rpmx_accent_bg;
@@ -337,6 +402,9 @@ button.rpmx-btn:disabled {
 }
 .rpmx-custom-accent switch:checked {
   background-color: @rpmx_accent_bg;
+}
+.rpmx-custom-accent switch:checked:active {
+  background-color: mix(@rpmx_accent_bg, @rpmx_accent_fg, 0.16);
 }
 
 .rpmx-brand-badge {
@@ -351,32 +419,32 @@ button.rpmx-btn:disabled {
   border-radius: 999px;
   padding: 1px 7px;
   min-width: 20px;
-  font-size: 0.78em;
+  font-size: 0.85em;
   font-weight: 500;
 }
 .rpmx-nav-badge-accent {
   background-color: alpha(@rpmx_accent_bg, 0.18);
   border: 1px solid alpha(@rpmx_accent_bg, 0.32);
-  color: @rpmx_accent;
+  color: mix(@rpmx_accent, @window_fg_color, 0.45);
 }
 .rpmx-nav-badge-muted {
   background-color: alpha(@window_fg_color, 0.09);
   border: 1px solid alpha(@window_fg_color, 0.14);
   color: alpha(@window_fg_color, 0.82);
 }
-row:selected .rpmx-nav-badge-accent,
-row:selected .rpmx-nav-badge-muted {
+.rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-accent,
+.rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-muted {
   background-color: alpha(@accent_fg_color, 0.22);
   border-color: alpha(@accent_fg_color, 0.42);
   color: @accent_fg_color;
 }
 
 .rpmx-hero-card {
-  border-radius: 14px;
+  border-radius: 12px;
   padding: 18px;
   border: 1px solid @rpmx_hero_border;
   background-image: linear-gradient(135deg, @rpmx_hero_top, @rpmx_hero_bottom);
-  box-shadow: 0 2px 10px alpha(#000000, 0.06);
+  box-shadow: 0 2px 10px @rpmx_hero_shadow;
 }
 .rpmx-vivid .rpmx-hero-card {
   box-shadow: 0 6px 20px alpha(@rpmx_accent_bg, 0.14);
@@ -423,21 +491,24 @@ button.rpmx-stat-cell:hover {
   color: @rpmx_accent;
 }
 .rpmx-stat-label {
-  font-size: 0.84em;
-  opacity: 0.78;
+  font-size: 0.86em;
+  color: alpha(@window_fg_color, 0.82);
 }
 
 .rpmx-pill {
-  border-radius: 8px;
+  border-radius: 12px;
   background-color: @rpmx_card_tint;
   border: 1px solid @borders;
   padding: 8px 12px;
+}
+.rpmx-pill progressbar > trough {
+  min-width: 0;
 }
 
 .rpmx-pill-tag {
   border-radius: 999px;
   padding: 2px 9px;
-  font-size: 0.78em;
+  font-size: 0.85em;
   font-weight: 500;
   border: 1px solid alpha(@window_fg_color, 0.14);
   background-color: alpha(@window_fg_color, 0.06);
@@ -503,7 +574,7 @@ button.rpmx-stat-cell:hover {
 .rpmx-status-muted {
   background-color: alpha(@window_fg_color, 0.06);
   border-color: alpha(@window_fg_color, 0.14);
-  color: alpha(@window_fg_color, 0.72);
+  color: alpha(@window_fg_color, 0.80);
 }
 
 .rpmx-rank-pill {
@@ -515,7 +586,7 @@ button.rpmx-stat-cell:hover {
 }
 
 .rpmx-icon-frame {
-  border-radius: 10px;
+  border-radius: 8px;
   padding: 6px;
   background-color: alpha(@window_fg_color, 0.05);
   border: 1px solid alpha(@borders, 0.8);
@@ -526,7 +597,7 @@ button.rpmx-stat-cell:hover {
 }
 
 button.rpmx-category-card {
-  border-radius: 8px;
+  border-radius: 12px;
   padding: 10px 14px;
   border: 1px solid @borders;
   background-color: @rpmx_card_tint;
@@ -540,7 +611,7 @@ button.rpmx-category-card:hover {
 }
 
 .rpmx-terminal-card {
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 10px 12px;
   background-color: @rpmx_terminal_bg;
   color: @rpmx_terminal_fg;
@@ -550,6 +621,15 @@ button.rpmx-category-card:hover {
 .rpmx-terminal-text text {
   background-color: transparent;
   color: @rpmx_terminal_fg;
+}
+
+.rpmx-keycap {
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 0.85em;
+  font-weight: 600;
+  border: 1px solid @borders;
+  background-color: alpha(@window_fg_color, 0.06);
 }
 
 .rpmx-vivid row.expander:hover,
@@ -621,5 +701,175 @@ mod tests {
         assert_eq!(contrast_fg_for_bg((26, 95, 180)), "#ffffff");
         assert!(!KIT_CSS.contains("white-space"));
         assert!(!KIT_CSS.contains("cursor:"));
+    }
+
+    fn test_srgb_linear(c: u8) -> f64 {
+        let v = f64::from(c) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn test_luminance((r, g, b): (u8, u8, u8)) -> f64 {
+        0.2126 * test_srgb_linear(r) + 0.7152 * test_srgb_linear(g) + 0.0722 * test_srgb_linear(b)
+    }
+
+    fn test_contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+        let la = test_luminance(a);
+        let lb = test_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), b_frac: f64) -> (u8, u8, u8) {
+        let blend = |x: u8, y: u8| -> u8 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let out = (f64::from(x) * (1.0 - b_frac) + f64::from(y) * b_frac).round() as u8;
+            out
+        };
+        (blend(a.0, b.0), blend(a.1, b.1), blend(a.2, b.2))
+    }
+
+    #[test]
+    fn wcag_contrast_fg_and_all_presets_meet_aa() {
+        assert_eq!(contrast_fg_for_bg((38, 162, 105)), "#1b1b21");
+        for dark in [false, true] {
+            for theme in UiTheme::ALL {
+                let rgb = super::preview_accent_rgb(theme, None, None, dark);
+                let fg_hex = contrast_fg_for_bg(rgb);
+                let fg_rgb = super::parse_hex_rgb(fg_hex).expect("fg hex");
+                let cr = test_contrast_ratio(rgb, fg_rgb);
+                assert!(
+                    cr >= 4.5,
+                    "preset {theme:?} dark={dark} rgb={rgb:?} fg={fg_hex} contrast {cr:.2} < 4.5"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_tokens_meet_wcag_aa_in_light_and_dark() {
+        let tokens = [
+            "rpmx_src_native",
+            "rpmx_src_flatpak",
+            "rpmx_src_copr",
+            "rpmx_src_obs",
+            "rpmx_src_appimage",
+            "rpmx_src_tarball",
+            "rpmx_src_cargo_binstall",
+            "rpmx_src_github_releases",
+            "rpmx_status_ok",
+            "rpmx_status_warn",
+            "rpmx_status_err",
+        ];
+        for (dark, card_bg, fg_rgb) in [
+            (false, (255, 255, 255), (36, 36, 40)),
+            (true, (52, 52, 56), (255, 255, 255)),
+        ] {
+            let css = render_token_css(&RpmxConfig::default(), None, dark);
+            for tok in tokens {
+                let prefix = format!("@define-color {tok} mix(");
+                let line = css
+                    .lines()
+                    .find(|l| l.starts_with(&prefix))
+                    .unwrap_or_else(|| panic!("missing token {tok} for dark={dark}"));
+                let inner = line
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.strip_suffix(");"))
+                    .expect("mix syntax");
+                let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                assert_eq!(parts.len(), 3, "unexpected mix args for {tok}: {line}");
+                let base = super::parse_hex_rgb(parts[0]).expect("base hex");
+                let frac: f64 = parts[2].parse().expect("mix fraction");
+                let fg_effective = mix_rgb(base, fg_rgb, frac);
+                let pill_alpha = if matches!(tok, "rpmx_status_warn" | "rpmx_status_err") {
+                    0.14
+                } else {
+                    0.13
+                };
+                let pill_bg = mix_rgb(card_bg, fg_effective, pill_alpha);
+                let cr = test_contrast_ratio(fg_effective, pill_bg);
+                assert!(
+                    cr >= 4.5,
+                    "token {tok} dark={dark} contrast {cr:.2} < 4.5 (fg={fg_effective:?}, bg={pill_bg:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kit_css_hygiene_radii_and_accent_vars() {
+        assert!(
+            !KIT_CSS.contains('#'),
+            "KIT_CSS must not contain hex literals"
+        );
+        assert!(
+            !KIT_CSS.contains("rpmx-btn:disabled"),
+            "KIT_CSS must not override disabled button text alpha"
+        );
+        assert!(
+            !KIT_CSS.contains("0.78em"),
+            "badges must use >= 0.85em font size"
+        );
+        assert!(
+            !KIT_CSS.contains("border-radius: 14px"),
+            "cards must standardize on 12px radius instead of 14px"
+        );
+        assert!(
+            KIT_CSS.contains("switch > image"),
+            "KIT_CSS must reset switch > image font-size to prevent baseline warnings"
+        );
+        assert!(
+            KIT_CSS.contains(".rpmx-keycap"),
+            "KIT_CSS must define .rpmx-keycap for Shortcuts dialog"
+        );
+
+        let mut cfg = RpmxConfig::default();
+        cfg.ui.theme = UiTheme::System;
+        let sys_css = render_token_css(&cfg, None, false);
+        assert!(!sys_css.contains("--accent-bg-color"));
+
+        cfg.ui.theme = UiTheme::Cobalt;
+        let cobalt_css = render_token_css(&cfg, None, false);
+        assert!(cobalt_css.contains("--accent-bg-color:"));
+        assert!(cobalt_css.contains("--accent-fg-color:"));
+        assert!(cobalt_css.contains("--accent-color:"));
+    }
+
+    #[test]
+    fn system_selected_sidebar_badge_retains_high_contrast_css() {
+        assert!(
+            KIT_CSS.contains(
+                ".rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-accent"
+            ),
+            "selected accent badge override must be scoped under .rpmx-custom-accent .rpmx-sidebar-list"
+        );
+        assert!(
+            KIT_CSS.contains(
+                ".rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-muted"
+            ),
+            "selected muted badge override must be scoped under .rpmx-custom-accent .rpmx-sidebar-list"
+        );
+        assert!(
+            !KIT_CSS.contains("\nrow:selected .rpmx-nav-badge-accent"),
+            "unscoped row:selected .rpmx-nav-badge-accent breaks System Light contrast"
+        );
+        // Verify mixing @rpmx_accent toward @window_fg_color (0.45) keeps System Light/Dark selected badge >= 4.5:1
+        assert!(KIT_CSS.contains("color: mix(@rpmx_accent, @window_fg_color, 0.45);"));
+        for (accent, sel_bg, win_fg) in [
+            ((28, 113, 216), (235, 235, 237), (51, 51, 51)), // GNOME Blue Light
+            ((77, 153, 117), (235, 235, 237), (51, 51, 51)), // GNOME Teal Light
+            ((120, 174, 237), (58, 58, 62), (255, 255, 255)), // GNOME Blue Dark
+            ((77, 153, 117), (58, 58, 62), (255, 255, 255)), // GNOME Teal Dark
+        ] {
+            let fg_eff = mix_rgb(accent, win_fg, 0.45);
+            let cr = test_contrast_ratio(fg_eff, sel_bg);
+            assert!(
+                cr >= 4.5,
+                "System selected badge contrast {cr:.2} < 4.5 for accent={accent:?}"
+            );
+        }
     }
 }

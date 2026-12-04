@@ -1,7 +1,8 @@
-//! Libadwaita dialogs: Task Centre, Confirmation Sheet, 3-page Preferences, Feedback, and About.
+//! Libadwaita dialogs: Task Centre, Confirmation Sheet, 4-page Preferences, Feedback, About, and Shortcuts.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -15,9 +16,11 @@ use rpmx_core::config::{
     UiSurfaceStyle, UiTheme,
 };
 use rpmx_core::diagnostics::IssueTemplate;
+use rpmx_core::distro::DistroInfo;
 use rpmx_core::events::unix_now_secs;
 use rpmx_core::scheduler::{ExecutionScheduler, PlanDelta, ScopeChoice, TaskState};
 
+use super::pages::{build_priority_row_shell, link_entry_error_relation};
 use super::themes::preview_accent_rgb;
 use crate::model::{
     ConfirmationDraft, FeedbackDraft, PreferencesPageId, clear_local_caches, format_bytes_human,
@@ -39,75 +42,142 @@ pub fn present_task_centre_dialog(
         .build();
 
     let toolbar = adw::ToolbarView::new();
+    toolbar.set_top_bar_style(adw::ToolbarStyle::Raised);
     toolbar.add_top_bar(&adw::HeaderBar::new());
+
+    let stack = gtk::Stack::new();
+    let empty_status = adw::StatusPage::builder()
+        .icon_name("object-select-symbolic")
+        .title("No Active Tasks")
+        .description("Queued, awaiting, and completed package tasks appear here.")
+        .build();
+    stack.add_named(&empty_status, Some("empty"));
 
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
-        .margin_top(12)
-        .margin_bottom(12)
-        .margin_start(12)
-        .margin_end(12)
+        .margin_top(16)
+        .margin_bottom(16)
+        .margin_start(16)
+        .margin_end(16)
         .build();
+    let scrolled = gtk::ScrolledWindow::builder().child(&content).build();
+    stack.add_named(&scrolled, Some("list"));
+
+    let first_cancel = rebuild_task_centre_content(&stack, &content, scheduler);
+
+    toolbar.set_content(Some(&stack));
+    dialog.set_child(Some(&toolbar));
+    dialog.present(Some(parent));
+    if let Some(btn) = first_cancel {
+        btn.grab_focus();
+    }
+}
+
+fn rebuild_task_centre_content(
+    stack: &gtk::Stack,
+    content: &gtk::Box,
+    scheduler: &Arc<ExecutionScheduler>,
+) -> Option<gtk::Button> {
+    while let Some(child) = content.first_child() {
+        content.remove(&child);
+    }
 
     let snap = scheduler.snapshot();
     if snap.tasks.is_empty() {
-        content.append(
-            &adw::StatusPage::builder()
-                .icon_name("object-select-symbolic")
-                .title("No Active Tasks")
-                .description("Queued, awaiting, and completed package tasks appear here.")
-                .build(),
-        );
-    } else {
-        let group = adw::PreferencesGroup::builder()
-            .title("Scheduled and Active Operations")
-            .build();
-        for task in snap.tasks.iter().rev().take(20) {
-            let state_label = format_task_state_label(task.state);
-            let subtitle = task.progress_message.as_deref().map_or_else(
-                || state_label.to_owned(),
-                |msg| format!("{state_label} — {msg}"),
-            );
-            let row = adw::ActionRow::builder()
-                .title(&task.label)
-                .subtitle(&subtitle)
-                .use_markup(false)
-                .build();
-            if let Some(pct) = task.progress_percent {
-                let pct_lbl = gtk::Label::new(Some(&format!("{pct:.0}%")));
-                pct_lbl.add_css_class("dim-label");
-                row.add_suffix(&pct_lbl);
-            }
-            if !task.state.is_terminal() {
-                let btn = gtk::Button::with_label("Cancel");
-                btn.add_css_class("rpmx-btn");
-                if task.state == TaskState::RunningNonInterruptible || !task.cancellable {
-                    btn.set_sensitive(false);
-                    btn.set_tooltip_text(Some(
-                        "Transaction is committing cleanly and cannot be interrupted safely.",
-                    ));
-                } else {
-                    let sched = Arc::clone(scheduler);
-                    let id = task.id;
-                    let dlg = dialog.clone();
-                    btn.connect_clicked(move |_| {
-                        let _ = sched.cancel(id);
-                        dlg.close();
-                    });
-                }
-                row.add_suffix(&btn);
-            }
-            group.add(&row);
-        }
-        content.append(&group);
+        stack.set_visible_child_name("empty");
+        return None;
     }
+    stack.set_visible_child_name("list");
 
-    toolbar.set_content(Some(
-        &gtk::ScrolledWindow::builder().child(&content).build(),
-    ));
-    dialog.set_child(Some(&toolbar));
-    dialog.present(Some(parent));
+    let group = adw::PreferencesGroup::builder()
+        .title("Scheduled and Active Operations")
+        .build();
+    let visible_tasks: Vec<_> = snap.tasks.iter().rev().take(20).collect();
+    let mut first_cancel: Option<gtk::Button> = None;
+    for (idx, task) in visible_tasks.iter().enumerate() {
+        let has_cancellable_after = visible_tasks[idx + 1..].iter().any(|t| {
+            !t.state.is_terminal() && t.state != TaskState::RunningNonInterruptible && t.cancellable
+        });
+        let state_label = format_task_state_label(task.state);
+        let subtitle = task.progress_message.as_deref().map_or_else(
+            || state_label.to_owned(),
+            |msg| format!("{state_label} — {msg}"),
+        );
+        let row = adw::ActionRow::builder()
+            .title(&task.label)
+            .subtitle(&subtitle)
+            .use_markup(false)
+            .build();
+        row.set_focusable(false);
+        if let Some(pct) = task.progress_percent {
+            let pct_lbl = gtk::Label::new(Some(&format!("{pct:.0}%")));
+            pct_lbl.add_css_class("dim-label");
+            pct_lbl.set_valign(gtk::Align::Center);
+            row.add_suffix(&pct_lbl);
+        }
+        if task.state.is_terminal() {
+            if has_cancellable_after {
+                row.set_title_selectable(true);
+            }
+        } else {
+            let btn = gtk::Button::with_label("Cancel");
+            btn.add_css_class("rpmx-btn");
+            btn.set_valign(gtk::Align::Center);
+            btn.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Cancel {}",
+                task.label
+            ))]);
+            if task.state == TaskState::RunningNonInterruptible || !task.cancellable {
+                let reason = "Transaction is committing cleanly and cannot be interrupted safely.";
+                btn.set_sensitive(false);
+                btn.set_tooltip_text(Some(reason));
+                btn.update_property(&[gtk::accessible::Property::Description(reason)]);
+                if has_cancellable_after {
+                    row.set_title_selectable(true);
+                }
+            } else {
+                if first_cancel.is_none() {
+                    first_cancel = Some(btn.clone());
+                }
+                let sched = Arc::clone(scheduler);
+                let id = task.id;
+                let stack_ref = stack.clone();
+                let content_ref = content.clone();
+                btn.connect_clicked(move |_| {
+                    let _ = sched.cancel(id);
+                    let _ = rebuild_task_centre_content(&stack_ref, &content_ref, &sched);
+                    let sched2 = Arc::clone(&sched);
+                    let stack2 = stack_ref.clone();
+                    let content2 = content_ref.clone();
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(40), move || {
+                        if stack2.root().is_some() {
+                            let _ = rebuild_task_centre_content(&stack2, &content2, &sched2);
+                        }
+                    });
+                });
+            }
+            row.add_suffix(&btn);
+        }
+        group.add(&row);
+    }
+    content.append(&group);
+    first_cancel
+}
+
+/// Maps a [`ConfirmPlan`] action string to a verb label and destructive flag.
+#[must_use]
+pub fn confirmation_action_style(action: &str) -> (&'static str, bool) {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "remove" | "sources-remove" | "source-remove" => ("Remove", true),
+        "rollback" => ("Roll Back", true),
+        "install" => ("Install", false),
+        "update" => ("Update", false),
+        "upgrade" => ("Upgrade", false),
+        "sources-add" | "source-add" => ("Add Source", false),
+        "sources-disable" | "source-disable" => ("Disable", false),
+        _ => ("Apply", false),
+    }
 }
 
 /// Presents a non-blocking Confirmation sheet supporting `ask` scope toggle, SHA256, and delta diff.
@@ -125,6 +195,8 @@ pub fn present_confirmation_dialog<F>(
         .content_height(460)
         .build();
     let toolbar = adw::ToolbarView::new();
+    toolbar.set_top_bar_style(adw::ToolbarStyle::Raised);
+    toolbar.set_bottom_bar_style(adw::ToolbarStyle::Raised);
     toolbar.add_top_bar(&adw::HeaderBar::new());
     let body = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -141,12 +213,14 @@ pub fn present_confirmation_dialog<F>(
     }
 
     let state = Rc::new(RefCell::new(draft.clone()));
-    let sha_err_lbl = append_confirmation_options(&body, draft, &state);
+    let (sha_err_lbl, sha_err_row, sha_row) = append_confirmation_options(&body, draft, &state);
     let actions = build_confirmation_actions(
         &dialog,
-        draft.task_id,
+        draft,
         &state,
         sha_err_lbl,
+        sha_err_row,
+        sha_row.as_ref(),
         scheduler,
         on_complete,
     );
@@ -171,6 +245,7 @@ fn append_confirmation_summary(body: &gtk::Box, draft: &ConfirmationDraft) {
         ))
         .use_markup(false)
         .build();
+    header.set_focusable(false);
     let header_group = adw::PreferencesGroup::new();
     header_group.add(&header);
     body.append(&header_group);
@@ -180,13 +255,26 @@ fn append_confirmation_summary(body: &gtk::Box, draft: &ConfirmationDraft) {
             .title("Planned Changes")
             .build();
         for ch in draft.plan.changes.iter().take(15) {
-            ch_group.add(
-                &adw::ActionRow::builder()
-                    .title(format!("{} {}", ch.action, ch.name))
-                    .subtitle(ch.version.as_deref().unwrap_or(&ch.source))
-                    .use_markup(false)
-                    .build(),
-            );
+            let row = adw::ActionRow::builder()
+                .title(format!("{} {}", ch.action, ch.name))
+                .subtitle(ch.version.as_deref().unwrap_or(&ch.source))
+                .use_markup(false)
+                .build();
+            row.set_focusable(false);
+            ch_group.add(&row);
+        }
+        if draft.plan.changes.len() > 15 {
+            let remaining = draft.plan.changes.len() - 15;
+            let more_row = adw::ActionRow::builder()
+                .title(format!(
+                    "and {remaining} more {}",
+                    if remaining == 1 { "change" } else { "changes" }
+                ))
+                .use_markup(false)
+                .build();
+            more_row.add_css_class("dim-label");
+            more_row.set_focusable(false);
+            ch_group.add(&more_row);
         }
         body.append(&ch_group);
     }
@@ -198,34 +286,34 @@ fn append_delta_group(body: &gtk::Box, delta: &PlanDelta) {
         .description("System state changed while queued; confirm the updated changes below.")
         .build();
     for ch in &delta.added {
-        delta_group.add(
-            &adw::ActionRow::builder()
-                .title(format!("+ {} {}", ch.action, ch.name))
-                .subtitle(ch.version.as_deref().unwrap_or("latest"))
-                .use_markup(false)
-                .build(),
-        );
+        let row = adw::ActionRow::builder()
+            .title(format!("+ {} {}", ch.action, ch.name))
+            .subtitle(ch.version.as_deref().unwrap_or("latest"))
+            .use_markup(false)
+            .build();
+        row.set_focusable(false);
+        delta_group.add(&row);
     }
     for ch in &delta.removed {
-        delta_group.add(
-            &adw::ActionRow::builder()
-                .title(format!("- {} {}", ch.action, ch.name))
-                .use_markup(false)
-                .build(),
-        );
+        let row = adw::ActionRow::builder()
+            .title(format!("- {} {}", ch.action, ch.name))
+            .use_markup(false)
+            .build();
+        row.set_focusable(false);
+        delta_group.add(&row);
     }
     for (old, new) in &delta.version_changed {
-        delta_group.add(
-            &adw::ActionRow::builder()
-                .title(format!("~ {}", new.name))
-                .subtitle(format!(
-                    "{} -> {}",
-                    old.version.as_deref().unwrap_or("?"),
-                    new.version.as_deref().unwrap_or("?")
-                ))
-                .use_markup(false)
-                .build(),
-        );
+        let row = adw::ActionRow::builder()
+            .title(format!("~ {}", new.name))
+            .subtitle(format!(
+                "{} → {}",
+                old.version.as_deref().unwrap_or("?"),
+                new.version.as_deref().unwrap_or("?")
+            ))
+            .use_markup(false)
+            .build();
+        row.set_focusable(false);
+        delta_group.add(&row);
     }
     body.append(&delta_group);
 }
@@ -234,7 +322,7 @@ fn append_confirmation_options(
     body: &gtk::Box,
     draft: &ConfirmationDraft,
     state: &Rc<RefCell<ConfirmationDraft>>,
-) -> gtk::Label {
+) -> (gtk::Label, adw::PreferencesRow, Option<adw::EntryRow>) {
     let opts_group = adw::PreferencesGroup::new();
     if draft.allow_scope_choice {
         let model = gtk::StringList::new(&["User (~/.local)", "System (/usr/local)"]);
@@ -260,8 +348,19 @@ fn append_confirmation_options(
     let sha_err_lbl = gtk::Label::new(None);
     sha_err_lbl.add_css_class("error");
     sha_err_lbl.set_halign(gtk::Align::Start);
-    sha_err_lbl.set_visible(false);
+    sha_err_lbl.set_margin_top(6);
+    sha_err_lbl.set_margin_bottom(6);
+    sha_err_lbl.set_margin_start(12);
+    sha_err_lbl.set_margin_end(12);
+    sha_err_lbl.set_wrap(true);
+    let sha_err_row = adw::PreferencesRow::builder()
+        .activatable(false)
+        .focusable(false)
+        .visible(false)
+        .child(&sha_err_lbl)
+        .build();
 
+    let mut sha_row_out = None;
     if draft.plan.source == "tarball" && draft.plan.action == "install" {
         let sha_row = adw::EntryRow::builder()
             .title(if draft.requires_sha256 {
@@ -270,24 +369,32 @@ fn append_confirmation_options(
                 "Optional SHA256 Checksum"
             })
             .build();
+        link_entry_error_relation(&sha_row, &sha_err_lbl);
         let st_ref = Rc::clone(state);
+        let err_r = sha_err_row.clone();
         sha_row.connect_changed(move |entry| {
             st_ref.borrow_mut().sha256_hex = entry.text().to_string();
+            entry.remove_css_class("error");
+            err_r.set_visible(false);
         });
         opts_group.add(&sha_row);
+        opts_group.add(&sha_err_row);
+        sha_row_out = Some(sha_row);
     }
     if draft.allow_scope_choice || draft.plan.source == "tarball" {
         body.append(&opts_group);
-        body.append(&sha_err_lbl);
     }
-    sha_err_lbl
+    (sha_err_lbl, sha_err_row, sha_row_out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_confirmation_actions<F>(
     dialog: &adw::Dialog,
-    tid: rpmx_core::scheduler::TaskId,
+    draft: &ConfirmationDraft,
     state: &Rc<RefCell<ConfirmationDraft>>,
     sha_err_lbl: gtk::Label,
+    sha_err_row: adw::PreferencesRow,
+    sha_row: Option<&adw::EntryRow>,
     scheduler: &Arc<ExecutionScheduler>,
     on_complete: F,
 ) -> gtk::Box
@@ -305,40 +412,79 @@ where
         .build();
     let cancel_btn = gtk::Button::with_label("Cancel");
     cancel_btn.add_css_class("rpmx-btn");
-    let confirm_btn = gtk::Button::with_label("Apply");
-    confirm_btn.add_css_class("suggested-action");
+    let (confirm_label, is_destructive) = confirmation_action_style(&draft.plan.action);
+    let confirm_btn = gtk::Button::with_label(confirm_label);
+    confirm_btn.add_css_class(if is_destructive {
+        "destructive-action"
+    } else {
+        "suggested-action"
+    });
     confirm_btn.add_css_class("rpmx-btn");
 
+    let resolved = Rc::new(Cell::new(false));
     let on_done: Rc<dyn Fn(bool)> = Rc::new(on_complete);
+    let tid = draft.task_id;
     {
         let sched = Arc::clone(scheduler);
-        let dlg = dialog.clone();
+        let res = Rc::clone(&resolved);
         let done_cb = Rc::clone(&on_done);
-        cancel_btn.connect_clicked(move |_| {
-            let _ = sched.cancel(tid);
-            dlg.close();
-            done_cb(false);
+        dialog.connect_closed(move |_| {
+            if !res.replace(true) {
+                let _ = sched.cancel(tid);
+                done_cb(false);
+            }
         });
     }
     {
         let sched = Arc::clone(scheduler);
         let dlg = dialog.clone();
+        let res = Rc::clone(&resolved);
+        let done_cb = Rc::clone(&on_done);
+        cancel_btn.connect_clicked(move |_| {
+            if res.replace(true) {
+                return;
+            }
+            let _ = sched.cancel(tid);
+            dlg.close();
+            done_cb(false);
+        });
+    }
+
+    let submit_confirm = {
+        let sched = Arc::clone(scheduler);
+        let dlg = dialog.clone();
+        let res = Rc::clone(&resolved);
         let done_cb = Rc::clone(&on_done);
         let st_ref = Rc::clone(state);
-        confirm_btn.connect_clicked(move |_| {
+        let sr = sha_row.cloned();
+        move || {
             let current = st_ref.borrow();
             match current.validate_before_confirm() {
                 Ok(overrides) => {
+                    if res.replace(true) {
+                        return;
+                    }
                     let _ = sched.confirm(current.task_id, &overrides);
                     dlg.close();
                     done_cb(true);
                 }
                 Err(msg) => {
                     sha_err_lbl.set_text(&msg);
-                    sha_err_lbl.set_visible(true);
+                    sha_err_row.set_visible(true);
+                    if let Some(ref row) = sr {
+                        row.add_css_class("error");
+                        row.grab_focus();
+                    }
                 }
             }
-        });
+        }
+    };
+    {
+        let sub = submit_confirm.clone();
+        confirm_btn.connect_clicked(move |_| sub());
+    }
+    if let Some(row) = sha_row {
+        row.connect_entry_activated(move |_| submit_confirm());
     }
     actions.append(&cancel_btn);
     actions.append(&confirm_btn);
@@ -389,7 +535,7 @@ const KNOWN_PROVIDERS: [(&str, &str, &str); 8] = [
 ];
 
 #[derive(Clone)]
-struct ErrorBannerSet([(adw::Banner, adw::PreferencesGroup); 3]);
+struct ErrorBannerSet([(adw::Banner, adw::PreferencesGroup); 4]);
 
 impl ErrorBannerSet {
     fn show(&self, message: &str) {
@@ -410,6 +556,8 @@ impl ErrorBannerSet {
 
 struct PrefState {
     cfg: RpmxConfig,
+    distro: Option<DistroInfo>,
+    config_path: Option<PathBuf>,
     syncing: bool,
     on_saved: Rc<dyn Fn(RpmxConfig)>,
     banners: ErrorBannerSet,
@@ -417,19 +565,24 @@ struct PrefState {
 }
 
 impl PrefState {
-    fn commit(&mut self, mutate: impl FnOnce(&mut RpmxConfig) -> bool) {
+    fn commit(&mut self, mutate: impl FnOnce(&mut RpmxConfig) -> bool) -> bool {
         if self.syncing {
-            return;
+            return false;
         }
         let mut next = self.cfg.clone();
         if !mutate(&mut next) {
-            return;
+            return false;
         }
-        match next.save() {
-            Ok(_) => {
+        let save_res = match self.config_path {
+            Some(ref path) => next.save_to(path),
+            None => next.save().map(|_| ()),
+        };
+        match save_res {
+            Ok(()) => {
                 self.banners.clear();
                 self.cfg = next.clone();
                 (self.on_saved)(next);
+                true
             }
             Err(err) => {
                 let msg = format!("Could not save configuration: {err}");
@@ -437,6 +590,7 @@ impl PrefState {
                 let toast = adw::Toast::new(&msg);
                 toast.set_use_markup(false);
                 self.dialog.add_toast(toast);
+                false
             }
         }
     }
@@ -455,9 +609,11 @@ struct PrefControls {
     surface: adw::ComboRow,
     accent_row: adw::ActionRow,
     accent_btn: gtk::ColorDialogButton,
+    accent_reset_btn: gtk::Button,
     density: adw::ComboRow,
     browse_suggestions: adw::SwitchRow,
     ai_dir_row: adw::ActionRow,
+    ai_reset_btn: gtk::Button,
     ai_desktop: adw::SwitchRow,
     ai_auto: adw::SwitchRow,
     check_on_startup: adw::SwitchRow,
@@ -472,6 +628,8 @@ struct PrefControls {
     icons: adw::SwitchRow,
     ttl: adw::SpinRow,
     timeout_secs: adw::SpinRow,
+    cache_row: adw::ActionRow,
+    clear_cache_btn: gtk::Button,
     req_sha: adw::SwitchRow,
     trust_repos: adw::SwitchRow,
     auto_snap: adw::SwitchRow,
@@ -483,6 +641,7 @@ struct PrefControls {
 
 impl PrefControls {
     fn sync_from_config(&self, cfg: &RpmxConfig, state: &Rc<RefCell<PrefState>>) {
+        let distro = state.borrow().distro.clone();
         state.borrow_mut().syncing = true;
         for (id, sw) in &self.provider_switches {
             sw.set_active(cfg.is_enabled(id));
@@ -498,11 +657,17 @@ impl PrefControls {
             .set_selected(scheme_to_index(cfg.ui.color_scheme));
         self.theme.set_selected(theme_to_index(cfg.ui.theme));
         self.surface.set_selected(surface_to_index(cfg.ui.surface));
-        sync_accent_controls(&self.accent_row, &self.accent_btn, cfg);
+        sync_accent_controls(
+            &self.accent_row,
+            &self.accent_btn,
+            &self.accent_reset_btn,
+            cfg,
+            distro.as_ref(),
+        );
         self.density.set_selected(density_to_index(cfg.ui.density));
         self.browse_suggestions
             .set_active(cfg.ui.browse_suggestions);
-        sync_appimage_dir_subtitle(&self.ai_dir_row, cfg);
+        sync_appimage_dir_subtitle(&self.ai_dir_row, &self.ai_reset_btn, cfg);
         self.ai_desktop.set_active(cfg.appimage.desktop_entry);
         self.ai_auto.set_active(cfg.appimage.auto_update);
         self.check_on_startup
@@ -523,6 +688,7 @@ impl PrefControls {
         self.ttl.set_value(f64::from(cfg.cache_ttl_minutes));
         self.timeout_secs
             .set_value(f64::from(cfg.network.timeout_secs));
+        sync_cache_row(&self.cache_row, &self.clear_cache_btn);
         self.req_sha.set_active(cfg.security.require_sha256);
         self.trust_repos
             .set_active(cfg.security.confirm_third_party_repos);
@@ -535,10 +701,25 @@ impl PrefControls {
     }
 }
 
-/// Presents the searchable instant-apply 3-page `adw::PreferencesDialog`.
+/// Presents the searchable instant-apply 4-page `adw::PreferencesDialog`.
 pub fn present_preferences_dialog<F>(
     parent: &adw::ApplicationWindow,
     initial_config: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+    on_saved: F,
+) -> adw::PreferencesDialog
+where
+    F: Fn(RpmxConfig) + 'static,
+{
+    present_preferences_dialog_with_path(parent, initial_config, distro, None, on_saved)
+}
+
+/// Presents the searchable instant-apply 4-page `adw::PreferencesDialog` saving to `config_path` when set.
+pub fn present_preferences_dialog_with_path<F>(
+    parent: &adw::ApplicationWindow,
+    initial_config: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+    config_path: Option<PathBuf>,
     on_saved: F,
 ) -> adw::PreferencesDialog
 where
@@ -549,9 +730,10 @@ where
         .search_enabled(true)
         .build();
     let b_src = make_page_banner();
+    let b_app = make_page_banner();
     let b_upd = make_page_banner();
     let b_adv = make_page_banner();
-    let banners = ErrorBannerSet([b_src.clone(), b_upd.clone(), b_adv.clone()]);
+    let banners = ErrorBannerSet([b_src.clone(), b_app.clone(), b_upd.clone(), b_adv.clone()]);
     for (banner, _) in &banners.0 {
         let all = banners.clone();
         banner.connect_button_clicked(move |_| all.clear());
@@ -559,6 +741,8 @@ where
 
     let state = Rc::new(RefCell::new(PrefState {
         cfg: initial_config.clone(),
+        distro: distro.cloned(),
+        config_path,
         syncing: false,
         on_saved: Rc::new(on_saved),
         banners,
@@ -566,6 +750,7 @@ where
     }));
 
     let src_parts = build_sources_page(initial_config, &b_src);
+    let app_parts = build_appearance_page(initial_config, distro, &b_app);
     let upd_parts = build_updates_page(initial_config, &b_upd);
     let adv_parts = build_advanced_page(initial_config, &b_adv);
 
@@ -575,15 +760,17 @@ where
         priority_rows: src_parts.priority_rows,
         fp_scope: upd_parts.widgets.fp_scope,
         tb_scope: upd_parts.widgets.tb_scope,
-        startup_tab: upd_parts.widgets.startup_tab,
-        color_scheme: upd_parts.widgets.color_scheme,
-        theme: upd_parts.widgets.theme,
-        surface: upd_parts.widgets.surface,
-        accent_row: upd_parts.widgets.accent_row,
-        accent_btn: upd_parts.widgets.accent_btn,
-        density: upd_parts.widgets.density,
-        browse_suggestions: upd_parts.widgets.browse_suggestions,
+        startup_tab: app_parts.widgets.startup_tab,
+        color_scheme: app_parts.widgets.color_scheme,
+        theme: app_parts.widgets.theme,
+        surface: app_parts.widgets.surface,
+        accent_row: app_parts.widgets.accent_row,
+        accent_btn: app_parts.widgets.accent_btn,
+        accent_reset_btn: app_parts.widgets.accent_reset_btn.clone(),
+        density: app_parts.widgets.density,
+        browse_suggestions: app_parts.widgets.browse_suggestions,
         ai_dir_row: upd_parts.widgets.ai_dir_row,
+        ai_reset_btn: upd_parts.widgets.ai_reset_btn.clone(),
         ai_desktop: upd_parts.widgets.ai_desktop,
         ai_auto: upd_parts.widgets.ai_auto,
         check_on_startup: upd_parts.widgets.check_on_startup,
@@ -598,6 +785,8 @@ where
         icons: adv_parts.widgets.icons,
         ttl: adv_parts.widgets.ttl,
         timeout_secs: adv_parts.widgets.timeout_secs,
+        cache_row: adv_parts.widgets.cache_row,
+        clear_cache_btn: adv_parts.widgets.clear_cache_btn,
         req_sha: adv_parts.widgets.req_sha,
         trust_repos: adv_parts.widgets.trust_repos,
         auto_snap: adv_parts.widgets.auto_snap,
@@ -607,48 +796,110 @@ where
         log_verb: adv_parts.widgets.log_verb,
     };
 
-    wire_instant_apply(&controls, &state);
-    wire_accent_buttons(
-        &controls.accent_btn,
-        &upd_parts.widgets.accent_reset_btn,
-        &controls.accent_row,
-        &state,
-    );
-    wire_appimage_folder_buttons(
+    wire_all_preferences(
         &dialog,
-        &upd_parts.widgets.ai_choose_btn,
-        &upd_parts.widgets.ai_reset_btn,
-        &controls.ai_dir_row,
+        &controls,
         &state,
-    );
-    wire_ignored_add(
+        &upd_parts.widgets.ai_choose_btn,
         &upd_parts.widgets.ignored_add_entry,
         &upd_parts.widgets.ignored_add_btn,
         &upd_parts.widgets.ignored_err_lbl,
-        &controls,
-        &state,
-    );
-    wire_import_export(
-        &dialog,
+        &upd_parts.widgets.ignored_err_row,
         &adv_parts.export_btn,
         &adv_parts.import_btn,
-        &controls,
-        &state,
+        [
+            (&src_parts.reset_btn, PreferencesPageId::Sources),
+            (&app_parts.reset_btn, PreferencesPageId::Appearance),
+            (&upd_parts.reset_btn, PreferencesPageId::UpdatesAndBehavior),
+            (&adv_parts.reset_btn, PreferencesPageId::Advanced),
+        ],
     );
-    for (btn, page) in [
-        (&src_parts.reset_btn, PreferencesPageId::Sources),
-        (&upd_parts.reset_btn, PreferencesPageId::UpdatesAndBehavior),
-        (&adv_parts.reset_btn, PreferencesPageId::Advanced),
-    ] {
-        wire_section_reset(btn, &state, &controls, page);
-    }
     controls.sync_from_config(initial_config, &state);
+    connect_preferences_dark_notify(&dialog, &controls, &state);
 
     dialog.add(&src_parts.page);
+    dialog.add(&app_parts.page);
     dialog.add(&upd_parts.page);
     dialog.add(&adv_parts.page);
     dialog.present(Some(parent));
     dialog
+}
+
+fn connect_preferences_dark_notify(
+    dialog: &adw::PreferencesDialog,
+    controls: &PrefControls,
+    state: &Rc<RefCell<PrefState>>,
+) {
+    let st_dark = Rc::clone(state);
+    let row_dark = controls.accent_row.clone();
+    let btn_dark = controls.accent_btn.clone();
+    let rst_dark = controls.accent_reset_btn.clone();
+    let dark_handler = adw::StyleManager::default().connect_dark_notify(move |_| {
+        let snapshot = {
+            let mut guard = st_dark.borrow_mut();
+            if guard.syncing {
+                return;
+            }
+            guard.syncing = true;
+            (guard.cfg.clone(), guard.distro.clone())
+        };
+        sync_accent_controls(
+            &row_dark,
+            &btn_dark,
+            &rst_dark,
+            &snapshot.0,
+            snapshot.1.as_ref(),
+        );
+        st_dark.borrow_mut().syncing = false;
+    });
+    let dark_sig = Rc::new(RefCell::new(Some(dark_handler)));
+    dialog.connect_closed(move |_| {
+        if let Some(id) = dark_sig.borrow_mut().take() {
+            adw::StyleManager::default().disconnect(id);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wire_all_preferences(
+    dialog: &adw::PreferencesDialog,
+    controls: &PrefControls,
+    state: &Rc<RefCell<PrefState>>,
+    ai_choose_btn: &gtk::Button,
+    ignored_add_entry: &adw::EntryRow,
+    ignored_add_btn: &gtk::Button,
+    ignored_err_lbl: &gtk::Label,
+    ignored_err_row: &adw::PreferencesRow,
+    export_btn: &gtk::Button,
+    import_btn: &gtk::Button,
+    resets: [(&gtk::Button, PreferencesPageId); 4],
+) {
+    wire_instant_apply(controls, state);
+    wire_accent_buttons(
+        &controls.accent_btn,
+        &controls.accent_reset_btn,
+        &controls.accent_row,
+        state,
+    );
+    wire_appimage_folder_buttons(
+        dialog,
+        ai_choose_btn,
+        &controls.ai_reset_btn,
+        &controls.ai_dir_row,
+        state,
+    );
+    wire_ignored_add(
+        ignored_add_entry,
+        ignored_add_btn,
+        ignored_err_lbl,
+        ignored_err_row,
+        controls,
+        state,
+    );
+    wire_import_export(dialog, export_btn, import_btn, controls, state);
+    for (btn, page) in resets {
+        wire_section_reset(btn, state, controls, page);
+    }
 }
 
 fn make_page_banner() -> (adw::Banner, adw::PreferencesGroup) {
@@ -704,10 +955,13 @@ fn build_sources_page(
 
     let reset_btn = gtk::Button::with_label("Reset Sources to Defaults");
     reset_btn.add_css_class("rpmx-btn");
+    reset_btn.set_valign(gtk::Align::Center);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Source Defaults")
         .build();
+    reset_row.set_focusable(false);
     reset_row.add_suffix(&reset_btn);
+    reset_row.set_activatable_widget(Some(&reset_btn));
     let reset_group = adw::PreferencesGroup::new();
     reset_group.add(&reset_row);
     page.add(&reset_group);
@@ -733,23 +987,7 @@ fn rebuild_priority_rows(
     }
     let len = cfg.priority.len();
     for (idx, src_id) in cfg.priority.iter().enumerate() {
-        let row = adw::ActionRow::builder()
-            .title(src_id)
-            .subtitle(format!("Priority position {}", idx + 1))
-            .use_markup(false)
-            .build();
-        let ctrl_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(4)
-            .valign(gtk::Align::Center)
-            .build();
-        let up = gtk::Button::from_icon_name("go-up-symbolic");
-        up.add_css_class("rpmx-btn");
-        up.set_valign(gtk::Align::Center);
-        up.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Move {src_id} up"
-        ))]);
-        up.set_sensitive(idx > 0);
+        let (row, up, dn) = build_priority_row_shell(idx, len, src_id, false);
         {
             let st = Rc::clone(state);
             let ctrl = controls.clone();
@@ -759,13 +997,6 @@ fn rebuild_priority_rows(
                 rebuild_priority_rows(&ctrl.priority_group, &ctrl.priority_rows, &snap, &st, &ctrl);
             });
         }
-        let dn = gtk::Button::from_icon_name("go-down-symbolic");
-        dn.add_css_class("rpmx-btn");
-        dn.set_valign(gtk::Align::Center);
-        dn.update_property(&[gtk::accessible::Property::Label(&format!(
-            "Move {src_id} down"
-        ))]);
-        dn.set_sensitive(idx + 1 < len);
         {
             let st = Rc::clone(state);
             let ctrl = controls.clone();
@@ -775,26 +1006,54 @@ fn rebuild_priority_rows(
                 rebuild_priority_rows(&ctrl.priority_group, &ctrl.priority_rows, &snap, &st, &ctrl);
             });
         }
-        ctrl_box.append(&up);
-        ctrl_box.append(&dn);
-        row.add_suffix(&ctrl_box);
         group.add(&row);
         rows_ref.borrow_mut().push(row);
+    }
+}
+
+struct AppearancePageParts {
+    page: adw::PreferencesPage,
+    widgets: AppearanceGroupParts,
+    reset_btn: gtk::Button,
+}
+
+fn build_appearance_page(
+    cfg: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+    banner: &(adw::Banner, adw::PreferencesGroup),
+) -> AppearancePageParts {
+    let page = adw::PreferencesPage::builder()
+        .name("appearance")
+        .title("Appearance")
+        .icon_name("applications-graphics-symbolic")
+        .build();
+    page.add(&banner.1);
+
+    let appear = build_appearance_group(cfg, distro);
+    let reset_btn = gtk::Button::with_label("Reset Appearance to Defaults");
+    reset_btn.add_css_class("rpmx-btn");
+    reset_btn.set_valign(gtk::Align::Center);
+    let reset_row = adw::ActionRow::builder()
+        .title("Restore Appearance Defaults")
+        .build();
+    reset_row.set_focusable(false);
+    reset_row.add_suffix(&reset_btn);
+    reset_row.set_activatable_widget(Some(&reset_btn));
+    let reset_group = adw::PreferencesGroup::new();
+    reset_group.add(&reset_row);
+
+    page.add(&appear.group);
+    page.add(&reset_group);
+    AppearancePageParts {
+        page,
+        widgets: appear,
+        reset_btn,
     }
 }
 
 struct UpdatesWidgets {
     fp_scope: adw::ComboRow,
     tb_scope: adw::ComboRow,
-    startup_tab: adw::ComboRow,
-    color_scheme: adw::ComboRow,
-    theme: adw::ComboRow,
-    surface: adw::ComboRow,
-    accent_row: adw::ActionRow,
-    accent_btn: gtk::ColorDialogButton,
-    accent_reset_btn: gtk::Button,
-    density: adw::ComboRow,
-    browse_suggestions: adw::SwitchRow,
     ai_dir_row: adw::ActionRow,
     ai_choose_btn: gtk::Button,
     ai_reset_btn: gtk::Button,
@@ -809,6 +1068,7 @@ struct UpdatesWidgets {
     ignored_add_entry: adw::EntryRow,
     ignored_add_btn: gtk::Button,
     ignored_err_lbl: gtk::Label,
+    ignored_err_row: adw::PreferencesRow,
 }
 
 struct UpdatesPageParts {
@@ -828,7 +1088,6 @@ fn build_updates_page(
         .build();
     page.add(&banner.1);
 
-    let appear = build_appearance_group(cfg);
     let (
         scope_group,
         fp_scope,
@@ -840,19 +1099,21 @@ fn build_updates_page(
         ai_auto,
     ) = build_scopes_appimage_group(cfg);
     let (upd_group, check_on_startup, interval, notif, reboot) = build_schedule_group(cfg);
-    let (ignored_group, ignored_add_entry, ignored_add_btn, ignored_err_lbl) =
+    let (ignored_group, ignored_add_entry, ignored_add_btn, ignored_err_lbl, ignored_err_row) =
         build_ignored_group();
 
-    let reset_btn = gtk::Button::with_label("Reset Behavior to Defaults");
+    let reset_btn = gtk::Button::with_label("Reset Updates to Defaults");
     reset_btn.add_css_class("rpmx-btn");
+    reset_btn.set_valign(gtk::Align::Center);
     let reset_row = adw::ActionRow::builder()
-        .title("Restore Behavior Defaults")
+        .title("Restore Updates Defaults")
         .build();
+    reset_row.set_focusable(false);
     reset_row.add_suffix(&reset_btn);
+    reset_row.set_activatable_widget(Some(&reset_btn));
     let reset_group = adw::PreferencesGroup::new();
     reset_group.add(&reset_row);
 
-    page.add(&appear.group);
     page.add(&scope_group);
     page.add(&upd_group);
     page.add(&ignored_group);
@@ -863,15 +1124,6 @@ fn build_updates_page(
         widgets: UpdatesWidgets {
             fp_scope,
             tb_scope,
-            startup_tab: appear.startup_tab,
-            color_scheme: appear.color_scheme,
-            theme: appear.theme,
-            surface: appear.surface,
-            accent_row: appear.accent_row,
-            accent_btn: appear.accent_btn,
-            accent_reset_btn: appear.accent_reset_btn,
-            density: appear.density,
-            browse_suggestions: appear.browse_suggestions,
             ai_dir_row,
             ai_choose_btn,
             ai_reset_btn,
@@ -886,6 +1138,7 @@ fn build_updates_page(
             ignored_add_entry,
             ignored_add_btn,
             ignored_err_lbl,
+            ignored_err_row,
         },
         reset_btn,
     }
@@ -904,7 +1157,7 @@ struct AppearanceGroupParts {
     browse_suggestions: adw::SwitchRow,
 }
 
-fn build_appearance_group(cfg: &RpmxConfig) -> AppearanceGroupParts {
+fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> AppearanceGroupParts {
     let group = adw::PreferencesGroup::builder()
         .title("Appearance and Startup")
         .build();
@@ -955,6 +1208,10 @@ fn build_appearance_group(cfg: &RpmxConfig) -> AppearanceGroupParts {
     let accent_reset_btn = gtk::Button::with_label("Default");
     accent_reset_btn.add_css_class("rpmx-btn");
     accent_reset_btn.set_valign(gtk::Align::Center);
+    accent_reset_btn.set_tooltip_text(Some("Reset custom accent color to theme default"));
+    accent_reset_btn.update_property(&[gtk::accessible::Property::Label(
+        "Reset custom accent color to theme default",
+    )]);
     let accent_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
@@ -966,8 +1223,9 @@ fn build_appearance_group(cfg: &RpmxConfig) -> AppearanceGroupParts {
         .title("Custom Accent Color")
         .use_markup(false)
         .build();
+    accent_row.set_focusable(false);
     accent_row.add_suffix(&accent_box);
-    sync_accent_controls(&accent_row, &accent_btn, cfg);
+    sync_accent_controls(&accent_row, &accent_btn, &accent_reset_btn, cfg, distro);
 
     let density = adw::ComboRow::builder()
         .title("Layout Density")
@@ -1016,7 +1274,7 @@ fn build_scopes_appimage_group(
     let scope_group = adw::PreferencesGroup::builder()
         .title("Scopes and AppImage Integration")
         .build();
-    let scope_model = gtk::StringList::new(&["user", "system", "ask"]);
+    let scope_model = gtk::StringList::new(&["User (~/.local)", "System", "Ask Every Time"]);
     let fp_scope = adw::ComboRow::builder()
         .title("Flatpak Scope")
         .model(&scope_model)
@@ -1031,7 +1289,7 @@ fn build_scopes_appimage_group(
         .title("AppImage Folder")
         .use_markup(false)
         .build();
-    sync_appimage_dir_subtitle(&ai_dir_row, cfg);
+    ai_dir_row.set_focusable(false);
     let ai_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
@@ -1041,6 +1299,11 @@ fn build_scopes_appimage_group(
     ai_choose_btn.add_css_class("rpmx-btn");
     let ai_reset_btn = gtk::Button::with_label("Default");
     ai_reset_btn.add_css_class("rpmx-btn");
+    ai_reset_btn.set_tooltip_text(Some("Reset AppImage folder to default"));
+    ai_reset_btn.update_property(&[gtk::accessible::Property::Label(
+        "Reset AppImage folder to default",
+    )]);
+    sync_appimage_dir_subtitle(&ai_dir_row, &ai_reset_btn, cfg);
     ai_box.append(&ai_choose_btn);
     ai_box.append(&ai_reset_btn);
     ai_dir_row.add_suffix(&ai_box);
@@ -1089,6 +1352,8 @@ fn build_schedule_group(
         .build();
     let interval = adw::SpinRow::with_range(0.0, 10080.0, 30.0);
     interval.set_title("Check Interval (minutes)");
+    interval
+        .set_subtitle("0 disables background checks; systemd timers require at least 15 minutes");
     interval.set_value(f64::from(cfg.updates.check_interval));
     let notif = adw::SwitchRow::builder()
         .title("Desktop Update Notifications")
@@ -1112,6 +1377,7 @@ fn build_ignored_group() -> (
     adw::EntryRow,
     gtk::Button,
     gtk::Label,
+    adw::PreferencesRow,
 ) {
     let ignored_group = adw::PreferencesGroup::builder()
         .title("Ignored Packages")
@@ -1127,14 +1393,27 @@ fn build_ignored_group() -> (
     let ignored_err_lbl = gtk::Label::new(None);
     ignored_err_lbl.add_css_class("error");
     ignored_err_lbl.set_halign(gtk::Align::Start);
-    ignored_err_lbl.set_visible(false);
+    ignored_err_lbl.set_margin_top(6);
+    ignored_err_lbl.set_margin_bottom(6);
+    ignored_err_lbl.set_margin_start(12);
+    ignored_err_lbl.set_margin_end(12);
+    ignored_err_lbl.set_wrap(true);
+    ignored_err_lbl.set_selectable(true);
+    let ignored_err_row = adw::PreferencesRow::builder()
+        .activatable(false)
+        .focusable(false)
+        .visible(false)
+        .child(&ignored_err_lbl)
+        .build();
+    link_entry_error_relation(&ignored_add_entry, &ignored_err_lbl);
     ignored_group.add(&ignored_add_entry);
-    ignored_group.add(&ignored_err_lbl);
+    ignored_group.add(&ignored_err_row);
     (
         ignored_group,
         ignored_add_entry,
         ignored_add_btn,
         ignored_err_lbl,
+        ignored_err_row,
     )
 }
 
@@ -1154,6 +1433,7 @@ fn rebuild_ignored_rows(
             .subtitle("Use Ignore on any update or add a package name above.")
             .use_markup(false)
             .build();
+        empty.set_focusable(false);
         group.add(&empty);
         rows_ref.borrow_mut().push(empty);
         return;
@@ -1164,9 +1444,13 @@ fn rebuild_ignored_rows(
             .title(pkg)
             .use_markup(false)
             .build();
+        row.set_focusable(false);
         let unignore_btn = gtk::Button::with_label("Un-ignore");
         unignore_btn.add_css_class("rpmx-btn");
         unignore_btn.set_valign(gtk::Align::Center);
+        unignore_btn.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Un-ignore {pkg}"
+        ))]);
         let st = Rc::clone(state);
         let ctrl = controls.clone();
         unignore_btn.connect_clicked(move |_| {
@@ -1176,22 +1460,20 @@ fn rebuild_ignored_rows(
             rebuild_ignored_rows(&ctrl.ignored_group, &ctrl.ignored_rows, &snap, &st, &ctrl);
         });
         row.add_suffix(&unignore_btn);
+        row.set_activatable_widget(Some(&unignore_btn));
         group.add(&row);
         rows_ref.borrow_mut().push(row);
     }
 }
 
-fn sync_appimage_dir_subtitle(row: &adw::ActionRow, cfg: &RpmxConfig) {
-    let sub = cfg
-        .appimage
-        .dir
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map_or_else(
-            || "~/.local/share/rpmx/appimages (Default)".to_owned(),
-            ToOwned::to_owned,
-        );
+fn sync_appimage_dir_subtitle(row: &adw::ActionRow, reset_btn: &gtk::Button, cfg: &RpmxConfig) {
+    let custom = cfg.appimage.dir.as_deref().filter(|s| !s.trim().is_empty());
+    let sub = custom.map_or_else(
+        || "~/.local/share/rpmx/appimages (Default)".to_owned(),
+        ToOwned::to_owned,
+    );
     row.set_subtitle(&sub);
+    reset_btn.set_sensitive(custom.is_some());
 }
 
 /// Updates the Preferences `systemd --user` timer row subtitle and button availability.
@@ -1260,6 +1542,7 @@ pub fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
         .subtitle("Checking timer availability…")
         .use_markup(false)
         .build();
+    systemd_row.set_focusable(false);
     let timer_btns = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
@@ -1320,6 +1603,8 @@ struct AdvWidgets {
     icons: adw::SwitchRow,
     ttl: adw::SpinRow,
     timeout_secs: adw::SpinRow,
+    cache_row: adw::ActionRow,
+    clear_cache_btn: gtk::Button,
     req_sha: adw::SwitchRow,
     trust_repos: adw::SwitchRow,
     auto_snap: adw::SwitchRow,
@@ -1368,7 +1653,7 @@ fn build_advanced_page(
     let parallel = adw::SpinRow::with_range(1.0, 20.0, 1.0);
     parallel.set_title("Parallel Downloads");
     parallel.set_value(f64::from(cfg.downloads.parallel));
-    let accel_model = gtk::StringList::new(&["auto", "curl", "aria2c"]);
+    let accel_model = gtk::StringList::new(&["Auto", "curl", "aria2c"]);
     let accel = adw::ComboRow::builder()
         .title("Download Accelerator")
         .model(&accel_model)
@@ -1397,14 +1682,16 @@ fn build_advanced_page(
         .subtitle(format_cache_subtitle())
         .use_markup(false)
         .build();
+    cache_row.set_focusable(false);
     let clear_btn = gtk::Button::with_label("Clear Cache");
     clear_btn.add_css_class("rpmx-btn");
     clear_btn.set_valign(gtk::Align::Center);
+    sync_cache_row(&cache_row, &clear_btn);
     {
         let cr = cache_row.clone();
         clear_btn.connect_clicked(move |b| match clear_local_caches() {
             Ok(()) => {
-                cr.set_subtitle(&format_cache_subtitle());
+                sync_cache_row(&cr, b);
                 b.set_label("Cleared");
                 b.set_sensitive(false);
             }
@@ -1412,6 +1699,7 @@ fn build_advanced_page(
         });
     }
     cache_row.add_suffix(&clear_btn);
+    cache_row.set_activatable_widget(Some(&clear_btn));
 
     group.add(&offline);
     group.add(&parallel);
@@ -1435,6 +1723,8 @@ fn build_advanced_page(
             icons,
             ttl,
             timeout_secs,
+            cache_row,
+            clear_cache_btn: clear_btn,
             req_sha: sec.req_sha,
             trust_repos: sec.trust_repos,
             auto_snap: sec.auto_snap,
@@ -1449,6 +1739,13 @@ fn build_advanced_page(
     }
 }
 
+fn sync_cache_row(row: &adw::ActionRow, clear_btn: &gtk::Button) {
+    row.set_subtitle(&format_cache_subtitle());
+    clear_btn.set_label("Clear Cache");
+    let has_cache = measure_local_cache_bytes() > 0 || read_updates_cache_timestamp().is_some();
+    clear_btn.set_sensitive(has_cache);
+}
+
 fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gtk::Button) {
     let profile_group = adw::PreferencesGroup::builder()
         .title("Configuration Profile")
@@ -1458,6 +1755,7 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
         .subtitle("Back up settings or migrate between machines cleanly")
         .use_markup(false)
         .build();
+    profile_row.set_focusable(false);
     let profile_btns = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
@@ -1474,10 +1772,13 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
 
     let reset = gtk::Button::with_label("Reset Advanced to Defaults");
     reset.add_css_class("rpmx-btn");
+    reset.set_valign(gtk::Align::Center);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Advanced Defaults")
         .build();
+    reset_row.set_focusable(false);
     reset_row.add_suffix(&reset);
+    reset_row.set_activatable_widget(Some(&reset));
     profile_group.add(&reset_row);
     (profile_group, export_btn, import_btn, reset)
 }
@@ -1552,12 +1853,19 @@ fn wire_timer_action<F>(
     let db = disable_btn.clone();
     let rb = remove_btn.clone();
     trigger.connect_clicked(move |_| {
+        let raw_mins = int_ref.value();
+        if is_install && raw_mins < 1.0 {
+            row_ref.set_subtitle(
+                "Check Interval is 0 (disabled). Set at least 15 minutes to enable the timer.",
+            );
+            return;
+        }
         ib.set_sensitive(false);
         db.set_sensitive(false);
         rb.set_sensitive(false);
         row_ref.set_subtitle("Updating background timer…");
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let mins = int_ref.value().max(15.0) as u32;
+        let mins = raw_mins.max(15.0) as u32;
         let op = if is_install {
             TimerOperation::Install {
                 interval_minutes: mins,
@@ -1642,40 +1950,7 @@ fn wire_instant_apply(c: &PrefControls, st: &Rc<RefCell<PrefState>>) {
     wire_combo(&c.tb_scope, st, |cfg, idx| {
         cfg.tarball_scope_setting = index_to_scope(idx);
     });
-    wire_combo(&c.startup_tab, st, |cfg, idx| {
-        cfg.ui.startup_tab = index_to_startup(idx);
-    });
-    wire_combo(&c.color_scheme, st, |cfg, idx| {
-        cfg.ui.color_scheme = index_to_scheme(idx);
-    });
-    {
-        let st_t = Rc::clone(st);
-        let row_t = c.accent_row.clone();
-        let btn_t = c.accent_btn.clone();
-        c.theme.connect_selected_notify(move |cb| {
-            let idx = cb.selected();
-            let mut guard = st_t.borrow_mut();
-            if guard.syncing {
-                return;
-            }
-            guard.commit(|cfg| {
-                cfg.ui.theme = index_to_theme(idx);
-                true
-            });
-            guard.syncing = true;
-            sync_accent_controls(&row_t, &btn_t, &guard.cfg);
-            guard.syncing = false;
-        });
-    }
-    wire_combo(&c.surface, st, |cfg, idx| {
-        cfg.ui.surface = index_to_surface(idx);
-    });
-    wire_combo(&c.density, st, |cfg, idx| {
-        cfg.ui.density = index_to_density(idx);
-    });
-    wire_switch(&c.browse_suggestions, st, |cfg, v| {
-        cfg.ui.browse_suggestions = v;
-    });
+    wire_appearance_controls(c, st);
     wire_switch(&c.ai_desktop, st, |cfg, v| cfg.appimage.desktop_entry = v);
     wire_switch(&c.ai_auto, st, |cfg, v| cfg.appimage.auto_update = v);
     wire_switch(&c.check_on_startup, st, |cfg, v| {
@@ -1722,6 +1997,67 @@ fn wire_instant_apply(c: &PrefControls, st: &Rc<RefCell<PrefState>>) {
     wire_switch(&c.log_verb, st, |cfg, v| cfg.logs.verbose = v);
 }
 
+fn update_and_sync_accent(
+    state: &Rc<RefCell<PrefState>>,
+    row: &adw::ActionRow,
+    btn: &gtk::ColorDialogButton,
+    reset_btn: &gtk::Button,
+    mutate: impl FnOnce(&mut RpmxConfig) -> bool,
+) {
+    let snapshot = {
+        let mut guard = state.borrow_mut();
+        if guard.syncing {
+            return;
+        }
+        guard.commit(mutate);
+        guard.syncing = true;
+        (guard.cfg.clone(), guard.distro.clone())
+    };
+    sync_accent_controls(row, btn, reset_btn, &snapshot.0, snapshot.1.as_ref());
+    state.borrow_mut().syncing = false;
+}
+
+fn wire_appearance_controls(c: &PrefControls, st: &Rc<RefCell<PrefState>>) {
+    wire_combo(&c.startup_tab, st, |cfg, idx| {
+        cfg.ui.startup_tab = index_to_startup(idx);
+    });
+    {
+        let st_cs = Rc::clone(st);
+        let row_cs = c.accent_row.clone();
+        let btn_cs = c.accent_btn.clone();
+        let rst_cs = c.accent_reset_btn.clone();
+        c.color_scheme.connect_selected_notify(move |cb| {
+            let idx = cb.selected();
+            update_and_sync_accent(&st_cs, &row_cs, &btn_cs, &rst_cs, |cfg| {
+                cfg.ui.color_scheme = index_to_scheme(idx);
+                true
+            });
+        });
+    }
+    {
+        let st_t = Rc::clone(st);
+        let row_t = c.accent_row.clone();
+        let btn_t = c.accent_btn.clone();
+        let rst_t = c.accent_reset_btn.clone();
+        c.theme.connect_selected_notify(move |cb| {
+            let idx = cb.selected();
+            update_and_sync_accent(&st_t, &row_t, &btn_t, &rst_t, |cfg| {
+                cfg.ui.theme = index_to_theme(idx);
+                true
+            });
+        });
+    }
+    wire_combo(&c.surface, st, |cfg, idx| {
+        cfg.ui.surface = index_to_surface(idx);
+    });
+    wire_combo(&c.density, st, |cfg, idx| {
+        cfg.ui.density = index_to_density(idx);
+    });
+    wire_switch(&c.browse_suggestions, st, |cfg, v| {
+        cfg.ui.browse_suggestions = v;
+    });
+}
+
 fn wire_accent_buttons(
     accent_btn: &gtk::ColorDialogButton,
     reset_btn: &gtk::Button,
@@ -1730,25 +2066,36 @@ fn wire_accent_buttons(
 ) {
     let st_pick = Rc::clone(state);
     let row_pick = accent_row.clone();
+    let rst_pick = reset_btn.clone();
     accent_btn.connect_rgba_notify(move |btn| {
         let mut guard = st_pick.borrow_mut();
         if guard.syncing {
             return;
         }
         let hex = rgba_to_hex(&btn.rgba());
-        guard.commit(|cfg| {
+        let committed = guard.commit(|cfg| {
             cfg.ui.accent_color = Some(hex.clone());
             true
         });
-        row_pick.set_subtitle(&format!("Custom override: {hex}"));
+        if committed {
+            row_pick.set_subtitle(&format!("Custom override: {hex}"));
+            rst_pick.set_sensitive(guard.cfg.ui.accent_color.is_some());
+        } else {
+            let cfg_snap = guard.cfg.clone();
+            let distro_snap = guard.distro.clone();
+            guard.syncing = true;
+            drop(guard);
+            sync_accent_controls(&row_pick, btn, &rst_pick, &cfg_snap, distro_snap.as_ref());
+            st_pick.borrow_mut().syncing = false;
+        }
     });
 
     let st_rst = Rc::clone(state);
     let btn_rst = accent_btn.clone();
     let row_rst = accent_row.clone();
+    let rst_self = reset_btn.clone();
     reset_btn.connect_clicked(move |_| {
-        let mut guard = st_rst.borrow_mut();
-        guard.commit(|cfg| {
+        update_and_sync_accent(&st_rst, &row_rst, &btn_rst, &rst_self, |cfg| {
             if cfg.ui.accent_color.is_some() {
                 cfg.ui.accent_color = None;
                 true
@@ -1756,9 +2103,6 @@ fn wire_accent_buttons(
                 false
             }
         });
-        guard.syncing = true;
-        sync_accent_controls(&row_rst, &btn_rst, &guard.cfg);
-        guard.syncing = false;
     });
 }
 
@@ -1771,6 +2115,7 @@ fn wire_appimage_folder_buttons(
 ) {
     let st_pick = Rc::clone(state);
     let row_pick = ai_row.clone();
+    let rst_pick = reset_btn.clone();
     let dlg_pick = dialog.clone();
     choose_btn.connect_clicked(move |_| {
         let fd = gtk::FileDialog::builder()
@@ -1781,6 +2126,7 @@ fn wire_appimage_folder_buttons(
             .and_then(|r| r.downcast::<gtk::Window>().ok());
         let st = Rc::clone(&st_pick);
         let r = row_pick.clone();
+        let rst = rst_pick.clone();
         fd.select_folder(win.as_ref(), gio::Cancellable::NONE, move |res| {
             if let Ok(folder) = res
                 && let Some(path) = folder.path()
@@ -1791,20 +2137,21 @@ fn wire_appimage_folder_buttons(
                     true
                 });
                 let snap = st.borrow().cfg.clone();
-                sync_appimage_dir_subtitle(&r, &snap);
+                sync_appimage_dir_subtitle(&r, &rst, &snap);
             }
         });
     });
 
     let st_rst = Rc::clone(state);
     let row_rst = ai_row.clone();
+    let rst_self = reset_btn.clone();
     reset_btn.connect_clicked(move |_| {
         st_rst.borrow_mut().commit(|cfg| {
             cfg.appimage.dir = None;
             true
         });
         let snap = st_rst.borrow().cfg.clone();
-        sync_appimage_dir_subtitle(&row_rst, &snap);
+        sync_appimage_dir_subtitle(&row_rst, &rst_self, &snap);
     });
 }
 
@@ -1812,19 +2159,29 @@ fn wire_ignored_add(
     entry: &adw::EntryRow,
     add_btn: &gtk::Button,
     err_lbl: &gtk::Label,
+    err_row: &adw::PreferencesRow,
     controls: &PrefControls,
     state: &Rc<RefCell<PrefState>>,
 ) {
+    {
+        let err_r = err_row.clone();
+        entry.connect_changed(move |e| {
+            e.remove_css_class("error");
+            err_r.set_visible(false);
+        });
+    }
     let submit = {
         let e = entry.clone();
         let err = err_lbl.clone();
+        let er = err_row.clone();
         let ctrl = controls.clone();
         let st = Rc::clone(state);
         move || {
             let name = e.text().trim().to_owned();
             if name.is_empty() {
                 err.set_text("Enter a package name to ignore.");
-                err.set_visible(true);
+                er.set_visible(true);
+                e.add_css_class("error");
                 return;
             }
             let added = {
@@ -1834,7 +2191,8 @@ fn wire_ignored_add(
                 guard.cfg.updates.ignored.len() > prev_len
             };
             if added {
-                err.set_visible(false);
+                e.remove_css_class("error");
+                er.set_visible(false);
                 e.set_text("");
                 let snap = st.borrow().cfg.clone();
                 rebuild_ignored_rows(&ctrl.ignored_group, &ctrl.ignored_rows, &snap, &st, &ctrl);
@@ -1847,7 +2205,8 @@ fn wire_ignored_add(
                 .any(|x| x.eq_ignore_ascii_case(&name))
             {
                 err.set_text(&format!("`{name}` is already ignored."));
-                err.set_visible(true);
+                er.set_visible(true);
+                e.add_css_class("error");
             }
         }
     };
@@ -1913,12 +2272,20 @@ fn wire_import_export(
                     .and_then(|raw| RpmxConfig::parse(&raw));
                 match parsed {
                     Ok(loaded) => {
-                        st.borrow_mut().commit(|cfg| {
+                        let saved = st.borrow_mut().commit(|cfg| {
                             *cfg = loaded;
                             true
                         });
                         let snap = st.borrow().cfg.clone();
                         ctrl.sync_from_config(&snap, &st);
+                        if saved {
+                            let toast = adw::Toast::new(&format!(
+                                "Imported config from {}",
+                                path.display()
+                            ));
+                            toast.set_use_markup(false);
+                            st.borrow().dialog.add_toast(toast);
+                        }
                     }
                     Err(err) => st.borrow().banners.show(&format!("Import failed: {err}")),
                 }
@@ -1969,6 +2336,8 @@ pub fn present_feedback_dialog(parent: &adw::ApplicationWindow, config: &RpmxCon
         .content_height(380)
         .build();
     let toolbar = adw::ToolbarView::new();
+    toolbar.set_top_bar_style(adw::ToolbarStyle::Raised);
+    toolbar.set_bottom_bar_style(adw::ToolbarStyle::Raised);
     toolbar.add_top_bar(&adw::HeaderBar::new());
     let box_ui = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -2006,9 +2375,10 @@ pub fn present_feedback_dialog(parent: &adw::ApplicationWindow, config: &RpmxCon
     box_ui.append(&export_status);
 
     wire_feedback_controls(&tmpl_combo, &attach_sw, &draft);
-    append_feedback_buttons(&box_ui, &dialog, config, &draft, export_status);
+    let btns = build_feedback_buttons(&dialog, config, &draft, export_status);
 
-    toolbar.set_content(Some(&box_ui));
+    toolbar.set_content(Some(&gtk::ScrolledWindow::builder().child(&box_ui).build()));
+    toolbar.add_bottom_bar(&btns);
     dialog.set_child(Some(&toolbar));
     dialog.present(Some(parent));
 }
@@ -2036,16 +2406,19 @@ fn wire_feedback_controls(
     });
 }
 
-fn append_feedback_buttons(
-    box_ui: &gtk::Box,
+fn build_feedback_buttons(
     dialog: &adw::Dialog,
     config: &RpmxConfig,
     draft: &Rc<RefCell<FeedbackDraft>>,
     export_status: gtk::Label,
-) {
+) -> gtk::Box {
     let btns = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
+        .margin_top(10)
+        .margin_bottom(12)
+        .margin_start(16)
+        .margin_end(16)
         .halign(gtk::Align::End)
         .build();
     let export_btn = gtk::Button::with_label("Export Redacted Logs");
@@ -2081,14 +2454,29 @@ fn append_feedback_buttons(
 
     btns.append(&export_btn);
     btns.append(&open_btn);
-    box_ui.append(&btns);
+    btns
+}
+
+fn select_about_icon_name(has_icon: impl Fn(&str) -> bool) -> &'static str {
+    [
+        APP_ID,
+        "system-software-install-symbolic",
+        "application-x-executable-symbolic",
+        "package-x-generic-symbolic",
+    ]
+    .into_iter()
+    .find(|name| has_icon(name))
+    .unwrap_or("package-x-generic-symbolic")
 }
 
 /// Presents the Libadwaita `AboutDialog`.
 pub fn present_about_dialog(parent: &adw::ApplicationWindow) {
+    let display = gtk::prelude::WidgetExt::display(parent);
+    let theme = gtk::IconTheme::for_display(&display);
+    let icon_name = select_about_icon_name(|name| theme.has_icon(name));
     let about = adw::AboutDialog::builder()
         .application_name("YAPA")
-        .application_icon(APP_ID)
+        .application_icon(icon_name)
         .developer_name("aka-0x4C3DD")
         .version(env!("CARGO_PKG_VERSION"))
         .website("https://github.com/aka-0x4C3DD/rpmx")
@@ -2099,51 +2487,71 @@ pub fn present_about_dialog(parent: &adw::ApplicationWindow) {
     about.present(Some(parent));
 }
 
-/// Presents a GNOME 48 / GTK4 compatible `ShortcutsWindow` for keyboard navigation.
-#[allow(deprecated)]
+/// Presents a Libadwaita `adw::Dialog` listing all keyboard shortcuts.
 pub fn present_shortcuts_dialog(parent: &adw::ApplicationWindow) {
-    let section = gtk::ShortcutsSection::builder()
-        .section_name("shortcuts")
-        .visible(true)
+    let dialog = adw::Dialog::builder()
+        .title("Keyboard Shortcuts")
+        .content_width(480)
+        .content_height(520)
         .build();
-    let nav_group = gtk::ShortcutsGroup::builder()
+    let toolbar = adw::ToolbarView::new();
+    toolbar.set_top_bar_style(adw::ToolbarStyle::Raised);
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+
+    let body = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(16)
+        .margin_bottom(16)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+
+    let nav_group = adw::PreferencesGroup::builder()
         .title("Navigation and Search")
         .build();
-    for (accel, title) in [
-        ("<Control>f", "Search Packages (Browse)"),
-        ("<Control>o", "Install Local File…"),
+    for (keys, title) in [
+        ("Ctrl+F", "Search Packages or Filter Active List"),
+        ("Alt+1 – 6", "Switch Section Tab"),
+        ("Ctrl+O", "Install Local File…"),
         ("F5", "Refresh Active View"),
     ] {
-        nav_group.add_shortcut(
-            &gtk::ShortcutsShortcut::builder()
-                .accelerator(accel)
-                .title(title)
-                .build(),
-        );
+        nav_group.add(&shortcut_row(keys, title));
     }
-    let app_group = gtk::ShortcutsGroup::builder().title("Application").build();
-    for (accel, title) in [
-        ("<Control>comma", "Open Preferences"),
-        ("<Control>question", "Keyboard Shortcuts"),
-        ("Escape", "Dismiss Dialog"),
-        ("<Control>q", "Quit"),
-    ] {
-        app_group.add_shortcut(
-            &gtk::ShortcutsShortcut::builder()
-                .accelerator(accel)
-                .title(title)
-                .build(),
-        );
-    }
-    section.add_group(&nav_group);
-    section.add_group(&app_group);
 
-    let win = gtk::ShortcutsWindow::builder()
-        .transient_for(parent)
-        .modal(true)
+    let app_group = adw::PreferencesGroup::builder()
+        .title("Application")
         .build();
-    win.add_section(&section);
-    win.present();
+    for (keys, title) in [
+        ("Ctrl+,", "Open Preferences"),
+        ("Ctrl+? / Ctrl+Shift+/", "Keyboard Shortcuts"),
+        ("Esc", "Dismiss Dialog"),
+        ("Ctrl+Q", "Quit"),
+    ] {
+        app_group.add(&shortcut_row(keys, title));
+    }
+
+    body.append(&nav_group);
+    body.append(&app_group);
+    toolbar.set_content(Some(&gtk::ScrolledWindow::builder().child(&body).build()));
+    dialog.set_child(Some(&toolbar));
+    dialog.present(Some(parent));
+}
+
+fn shortcut_row(keys: &str, title: &str) -> adw::ActionRow {
+    let row = adw::ActionRow::builder()
+        .title(title)
+        .use_markup(false)
+        .build();
+    row.set_focusable(false);
+    let keycap = gtk::Label::builder()
+        .label(keys)
+        .css_classes(["rpmx-keycap", "numeric"])
+        .valign(gtk::Align::Center)
+        .use_markup(false)
+        .build();
+    row.add_suffix(&keycap);
+    row
 }
 
 const fn scope_to_index(s: ScopeSetting) -> u32 {
@@ -2239,15 +2647,26 @@ const fn index_to_surface(idx: u32) -> UiSurfaceStyle {
     }
 }
 
-fn sync_accent_controls(row: &adw::ActionRow, btn: &gtk::ColorDialogButton, cfg: &RpmxConfig) {
-    let dark = adw::StyleManager::default().is_dark();
-    let (r, g, b) = preview_accent_rgb(cfg.ui.theme, None, cfg.ui.accent_color.as_deref(), dark);
+fn sync_accent_controls(
+    row: &adw::ActionRow,
+    btn: &gtk::ColorDialogButton,
+    reset_btn: &gtk::Button,
+    cfg: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+) {
+    let dark = match cfg.ui.color_scheme {
+        UiColorScheme::Light => false,
+        UiColorScheme::Dark => true,
+        UiColorScheme::System => adw::StyleManager::default().is_dark(),
+    };
+    let (r, g, b) = preview_accent_rgb(cfg.ui.theme, distro, cfg.ui.accent_color.as_deref(), dark);
     btn.set_rgba(&gdk::RGBA::new(
         f32::from(r) / 255.0,
         f32::from(g) / 255.0,
         f32::from(b) / 255.0,
         1.0,
     ));
+    reset_btn.set_sensitive(cfg.ui.accent_color.is_some());
     if let Some(ref hex) = cfg.ui.accent_color {
         row.set_subtitle(&format!("Custom override: {hex}"));
     } else {
@@ -2264,4 +2683,29 @@ fn rgba_to_hex(rgba: &gdk::RGBA) -> String {
         chan(rgba.green()),
         chan(rgba.blue())
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use rpmx_core::APP_ID;
+
+    use super::select_about_icon_name;
+
+    #[test]
+    fn about_icon_probes_standard_fallbacks_in_order() {
+        assert_eq!(select_about_icon_name(|n| n == APP_ID), APP_ID);
+        assert_eq!(
+            select_about_icon_name(|n| n == "system-software-install-symbolic"
+                || n == "application-x-executable-symbolic"),
+            "system-software-install-symbolic"
+        );
+        assert_eq!(
+            select_about_icon_name(|n| n == "application-x-executable-symbolic"),
+            "application-x-executable-symbolic"
+        );
+        assert_eq!(
+            select_about_icon_name(|n| n == "package-x-generic-symbolic"),
+            "package-x-generic-symbolic"
+        );
+    }
 }
