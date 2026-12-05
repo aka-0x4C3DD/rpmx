@@ -254,6 +254,7 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
         let Some(deployments) = status["deployments"].as_array() else {
             return Ok(Vec::new());
         };
+        let mut seen_rollback_target = false;
         let records = deployments
             .iter()
             .filter_map(|d| {
@@ -269,8 +270,14 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
                 } else {
                     "deployment".to_owned()
                 };
+                let rollback_id = if !booted && !staged && !seen_rollback_target {
+                    seen_rollback_target = true;
+                    Some(id.clone())
+                } else {
+                    None
+                };
                 Some(HistoryRecord {
-                    rollback_id: (!booted && !staged).then(|| id.clone()),
+                    rollback_id,
                     id,
                     timestamp,
                     command,

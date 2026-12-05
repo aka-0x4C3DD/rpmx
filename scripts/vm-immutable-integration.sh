@@ -417,14 +417,7 @@ if [ "$KIND" = "coreos" ]; then
   /usr/local/bin/rpmx --output json list --installed | grep -q 'rpmx-dummy'
   /usr/local/bin/rpmx --output json history > /tmp/ro-hist.ndjson
   grep -q 'deployment' /tmp/ro-hist.ndjson
-  RB_ID="\$(python3 -c '
-import json
-for line in open("/tmp/ro-hist.ndjson"):
-    ev = json.loads(line)
-    if ev.get("kind") == "history-entry" and ev["data"].get("rollback_id"):
-        print(ev["data"]["rollback_id"])
-        break
-')"
+  RB_ID="\$(sed -n '/"kind":"history-entry"/s/.*"rollback_id":"\([^"][^"]*\)".*/\1/p' /tmp/ro-hist.ndjson | head -n 1)"
   [ -n "\$RB_ID" ]
   set +e
   /usr/local/bin/rpmx --output json rollback nonexistent-id > /tmp/ro-rb-miss.ndjson
@@ -456,7 +449,10 @@ grep -q '"ok":true' /tmp/rollback.ndjson
 grep -q '"staged":true' /tmp/rollback.ndjson
 grep -q '"reboot_required":true' /tmp/rollback.ndjson
 if sudo test -f /var/log/rpmx/rpmx.log; then
-  ! sudo grep -q "\$USER" /var/log/rpmx/rpmx.log
+  GUEST_USER="\${USER:-\$(id -un)}"
+  ! sudo grep -qw "\$GUEST_USER" /var/log/rpmx/rpmx.log
+  ! sudo grep -q "/var/home/\$GUEST_USER" /var/log/rpmx/rpmx.log
+  ! sudo grep -q "/home/\$GUEST_USER" /var/log/rpmx/rpmx.log
 fi
 EOF
 

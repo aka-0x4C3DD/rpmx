@@ -494,28 +494,36 @@ pub(crate) fn parse_snapper_rows(csv: &str) -> Vec<SnapperCsvRow> {
     let mut rows = Vec::new();
     let (mut id_col, mut type_col, mut pre_col, mut ts_col, mut sum_col, mut cmd_col) =
         (1_usize, 1_usize, 2_usize, 4_usize, 5_usize, 6_usize);
-    for (idx, line) in csv.lines().enumerate() {
+    let mut header_seen = false;
+    for line in csv.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let cols: Vec<&str> = trimmed.split(',').collect();
-        if idx == 0
-            && cols
-                .iter()
-                .any(|c| matches!(c.trim(), "config" | "number" | "subvolume" | "#"))
-        {
-            let find_col = |names: &[&str]| {
-                cols.iter()
-                    .position(|c| names.iter().any(|n| c.trim().eq_ignore_ascii_case(n)))
-            };
-            id_col = find_col(&["number", "#"]).unwrap_or(1);
-            type_col = find_col(&["type"]).unwrap_or(usize::MAX);
-            pre_col = find_col(&["pre-number", "pre-#", "pre"]).unwrap_or(usize::MAX);
-            ts_col = find_col(&["date", "pre-date"]).unwrap_or(4);
-            sum_col = find_col(&["cleanup"]).unwrap_or(5);
-            cmd_col = find_col(&["description"]).unwrap_or(6);
-            continue;
+        if !header_seen {
+            header_seen = true;
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("number,")
+                || cols.iter().any(|c| {
+                    matches!(
+                        c.trim().to_ascii_lowercase().as_str(),
+                        "config" | "number" | "subvolume" | "#"
+                    )
+                })
+            {
+                let find_col = |names: &[&str]| {
+                    cols.iter()
+                        .position(|c| names.iter().any(|n| c.trim().eq_ignore_ascii_case(n)))
+                };
+                id_col = find_col(&["number", "#"]).unwrap_or(1);
+                type_col = find_col(&["type"]).unwrap_or(usize::MAX);
+                pre_col = find_col(&["pre-number", "pre-#", "pre"]).unwrap_or(usize::MAX);
+                ts_col = find_col(&["date", "pre-date"]).unwrap_or(4);
+                sum_col = find_col(&["cleanup"]).unwrap_or(5);
+                cmd_col = find_col(&["description"]).unwrap_or(6);
+                continue;
+            }
         }
         let Some(id) = cols.get(id_col).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             continue;

@@ -1506,7 +1506,7 @@ fn rpm_ostree_history_marks_staged_and_rollback_ids() {
     assert_eq!(history[1].rollback_id, None);
     assert_eq!(history[2].command, "deployment");
     assert_eq!(history[2].rollback_id.as_deref(), Some("fedora-41-prev"));
-    assert_eq!(history[3].rollback_id.as_deref(), Some("fedora-41-pinned"));
+    assert_eq!(history[3].rollback_id, None);
 }
 
 #[test]
@@ -1935,4 +1935,39 @@ number,type,pre-number,date,user,used-space,cleanup,description,userdata
         );
     }
     assert_eq!(runner.calls().len(), calls_before_invalid);
+}
+
+#[test]
+fn transactional_update_snapper_csv_leading_blank_line_ignores_header_row() {
+    use rpmx_core::adapter::TransactionalUpdateAdapter;
+
+    let csv_with_leading_blank = "\n\
+number,type,pre-number,date,user,used-space,cleanup,description,userdata
+0,single,,,root,,,current,
+";
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv_with_leading_blank),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv_with_leading_blank),
+        },
+    ]);
+
+    let tu = TransactionalUpdateAdapter::new(UpgradeMode::Dup, &runner);
+    let hist = tu.history().expect("history");
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].id, "0");
+    assert_eq!(hist[0].rollback_id, None);
+
+    let err = tu
+        .plan(&MutatingOp::Rollback { tx_id: None })
+        .expect_err("only snapshot 0 after leading blank line must return NotFound");
+    assert!(matches!(err, BackendError::NotFound(_)));
 }
