@@ -76,9 +76,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy -p rpmx-gui --all-targets --features gtk -- -D warnings
-      - run: dbus-run-session -- sh -c "RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a cargo test -p rpmx-gui --features gtk"
+      - run: dbus-run-session -- sh -c "RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' cargo test -p rpmx-gui --features gtk"
       - run: cargo build -p rpmx-gui --features gtk
-      - run: dbus-run-session -- sh -c "GSK_RENDERER=cairo xvfb-run -a target/debug/rpmx-gui --headless-smoke"
+      - run: dbus-run-session -- sh -c "GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' target/debug/rpmx-gui --headless-smoke"
       - run: desktop-file-validate dist/applications/io.github.aka_0x4C3DD.rpmx.desktop
 
   distro-gtk-containers:
@@ -160,7 +160,7 @@ jobs:
       - name: Run full workspace, Xvfb/Wayland GTK, and live systemd user timer tests
         run: |
           cargo test --workspace --all-features
-          RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a cargo test -p rpmx-gui --features gtk --test gtk_widgets
+          RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1440x900x24" cargo test -p rpmx-gui --features gtk --test gtk_widgets
           if command -v systemctl >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
             RPMX_REAL_SYSTEMD_TEST=1 cargo test -p rpmx-gui --features gtk --test gui_model real_systemd_user_timer_and_dbus_integration -- --nocapture
           else

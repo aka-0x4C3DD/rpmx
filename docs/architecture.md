@@ -36,6 +36,7 @@ When running privileged operations via `pkexec`, Linux systems match either Polk
 - System package managers (`dnf`, `dnf5`, `zypper`, `rpm-ostree`, `transactional-update`, `flatpak --system`) elevate directly via `ELEVATED_BACKENDS` resolved inside `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` (never `$PATH`).
 - System-wide tarballs (`/usr/local`) elevate `rpmx` itself once via `io.github.aka_0x4C3DD.rpmx.pkexec` (`--elevated-worker`) so extraction, FHS validation, copy to `/usr/local`, and `/var/lib/rpmx/state.db` recording happen atomically inside one Polkit session.
 - Dismissal or missing `pkexec` (`126`/`127`) maps to `ExitCode::ElevationFailed` (`12`); missing backends map to `ExitCode::NotFound` (`15`); `SIGINT`/`SIGTERM` kills active child processes and maps to `ExitCode::Cancelled` (`14`).
+- Full privilege-boundary, `--elevated-worker`, and opt-in `--delete-data` specifications are documented in [`docs/uninstall-and-elevation-spec.md`](uninstall-and-elevation-spec.md).
 
 ## 3. Split State, Config, and Logs (Zero Root `$HOME` Pollution)
 

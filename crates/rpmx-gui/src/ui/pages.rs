@@ -183,6 +183,7 @@ fn build_dashboard_hero<C: PageCallbacks>(
         .css_classes(["rpmx-hero-title"])
         .xalign(0.0)
         .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .use_markup(false)
         .build();
     let sub_lbl = gtk::Label::builder()
@@ -190,16 +191,23 @@ fn build_dashboard_hero<C: PageCallbacks>(
         .css_classes(["dim-label"])
         .xalign(0.0)
         .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .use_markup(false)
         .build();
 
     let badges = build_hero_status_badges(model, immutable_text, immutable_cls);
+    let compact = model.layout() == LayoutMode::Compact;
     info_col.append(&title_lbl);
     info_col.append(&sub_lbl);
-    info_col.append(&badges);
+    if !compact {
+        info_col.append(&badges);
+    }
     top.append(&emblem);
     top.append(&info_col);
     hero.append(&top);
+    if compact {
+        hero.append(&badges);
+    }
     hero.append(&build_hero_cta_bar(model, snap, cb));
     hero
 }
@@ -436,24 +444,39 @@ fn build_dashboard_sources_and_actions<C: PageCallbacks>(
     bind_row_action_button(&mirror_row, &manage_btn, "Manage Sources");
     group.add(&mirror_row);
 
-    let src_flow = adw::WrapBox::builder()
-        .child_spacing(6)
-        .line_spacing(6)
-        .margin_top(8)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
-    for src in model.config().ordered_enabled_sources() {
-        src_flow.append(&source_pill(src));
+    let enabled_sources = model.config().ordered_enabled_sources();
+    if !enabled_sources.is_empty() {
+        let src_flow = adw::WrapBox::builder()
+            .child_spacing(6)
+            .line_spacing(6)
+            .margin_top(10)
+            .margin_bottom(10)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        let mut a11y_names = Vec::with_capacity(enabled_sources.len());
+        for src in enabled_sources {
+            a11y_names.push(source_badge_label(src));
+            src_flow.append(&source_pill(src));
+        }
+        let src_row = adw::PreferencesRow::builder()
+            .title(format!(
+                "Active source resolution order: {}",
+                a11y_names.join(", ")
+            ))
+            .use_markup(false)
+            .activatable(false)
+            .focusable(false)
+            .selectable(false)
+            .child(&src_flow)
+            .build();
+        group.add(&src_row);
     }
-    group.add(&src_flow);
 
     let tool_flow = adw::WrapBox::builder()
         .child_spacing(8)
         .line_spacing(8)
-        .margin_top(6)
-        .margin_start(12)
-        .margin_end(12)
+        .margin_top(10)
         .build();
 
     let open_btn = styled_button("Install Local File…");
@@ -899,7 +922,6 @@ fn build_browse_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::S
             .child_spacing(8)
             .line_spacing(8)
             .align(0.5)
-            .halign(gtk::Align::Center)
             .build();
         for (cat, count) in chips.into_iter().take(8) {
             let card_box = gtk::Box::builder()
@@ -2041,10 +2063,11 @@ where
     if total_pages <= 1 {
         return;
     }
-    let nav = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .halign(gtk::Align::Center)
+    let nav = adw::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(6)
+        .align(0.5)
+        .justify(adw::JustifyMode::None)
         .build();
     let prev_btn = styled_button("Previous");
     prev_btn.set_widget_name("page-prev");
@@ -2071,6 +2094,10 @@ where
 
 fn styled_button(label: &str) -> gtk::Button {
     let btn = gtk::Button::with_label(label);
+    if let Some(lbl) = btn.child().and_downcast::<gtk::Label>() {
+        lbl.set_wrap(true);
+        lbl.set_justify(gtk::Justification::Center);
+    }
     btn.add_css_class("rpmx-btn");
     btn
 }

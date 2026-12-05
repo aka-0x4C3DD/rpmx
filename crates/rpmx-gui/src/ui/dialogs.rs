@@ -33,15 +33,6 @@ use crate::model::{
 };
 use crate::systemd::{TimerOperation, TimerStatus, apply_timer_operation, query_timer_status};
 
-fn wrapping_suffix_box() -> adw::WrapBox {
-    adw::WrapBox::builder()
-        .child_spacing(6)
-        .line_spacing(6)
-        .align(1.0)
-        .valign(gtk::Align::Center)
-        .build()
-}
-
 fn enable_button_wrap(btn: &gtk::Button) {
     if let Some(lbl) = btn.child().and_then(|c| c.downcast::<gtk::Label>().ok()) {
         lbl.set_wrap(true);
@@ -574,12 +565,10 @@ where
     let actions = adw::WrapBox::builder()
         .child_spacing(8)
         .line_spacing(8)
-        .align(1.0)
         .margin_top(10)
         .margin_bottom(12)
         .margin_start(16)
         .margin_end(16)
-        .halign(gtk::Align::End)
         .build();
     let cancel_btn = gtk::Button::with_label("Cancel");
     cancel_btn.add_css_class("rpmx-btn");
@@ -1515,11 +1504,19 @@ fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> Appe
     accent_reset_btn.add_css_class("rpmx-btn");
     accent_reset_btn.set_valign(gtk::Align::Center);
     accent_reset_btn.set_tooltip_text(Some("Reset custom accent color to theme default"));
-    let accent_box = wrapping_suffix_box();
+    let accent_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Center)
+        .build();
+    enable_button_wrap(&accent_reset_btn);
     accent_box.append(&accent_btn);
     accent_box.append(&accent_reset_btn);
     let accent_row = adw::ActionRow::builder()
         .title("Custom Accent Color")
+        .title_lines(2)
+        .subtitle_lines(2)
         .use_markup(false)
         .build();
     accent_row.set_focusable(false);
@@ -1610,10 +1607,17 @@ fn build_scopes_appimage_group(
     );
     let ai_dir_row = adw::ActionRow::builder()
         .title("AppImage Folder")
+        .title_lines(2)
+        .subtitle_lines(2)
         .use_markup(false)
         .build();
     ai_dir_row.set_focusable(false);
-    let ai_box = wrapping_suffix_box();
+    let ai_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Center)
+        .build();
     let ai_choose_btn = gtk::Button::with_label("Choose Folder…");
     ai_choose_btn.add_css_class("rpmx-btn");
     enable_button_wrap(&ai_choose_btn);
@@ -1624,6 +1628,7 @@ fn build_scopes_appimage_group(
     );
     let ai_reset_btn = gtk::Button::with_label("Default");
     ai_reset_btn.add_css_class("rpmx-btn");
+    enable_button_wrap(&ai_reset_btn);
     ai_reset_btn.set_tooltip_text(Some("Reset AppImage folder to default"));
     set_button_a11y_label(
         &ai_reset_btn,
@@ -1894,12 +1899,23 @@ pub fn apply_timer_ui_status(
 pub fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
     let systemd_row = adw::ActionRow::builder()
         .title("Background Update Check Timer")
+        .title_lines(2)
         .subtitle("Checking timer availability…")
         .subtitle_lines(2)
         .use_markup(false)
         .build();
     systemd_row.set_focusable(false);
-    let timer_btns = wrapping_suffix_box();
+    let timer_btns = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Center)
+        .build();
+    let timer_sub_btns = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .halign(gtk::Align::End)
+        .build();
     let install_btn = gtk::Button::with_label("Enable Timer");
     enable_button_wrap(&install_btn);
     set_button_a11y_label(
@@ -1908,12 +1924,14 @@ pub fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
         Some(systemd_row.upcast_ref()),
     );
     let disable_btn = gtk::Button::with_label("Disable");
+    enable_button_wrap(&disable_btn);
     set_button_a11y_label(
         &disable_btn,
         "Disable background update timer",
         Some(systemd_row.upcast_ref()),
     );
     let remove_btn = gtk::Button::with_label("Remove");
+    enable_button_wrap(&remove_btn);
     set_button_a11y_label(
         &remove_btn,
         "Remove background update timer",
@@ -1923,8 +1941,11 @@ pub fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
     for b in [&install_btn, &disable_btn, &remove_btn] {
         b.add_css_class("rpmx-btn");
         b.set_sensitive(false);
-        timer_btns.append(b);
     }
+    timer_btns.append(&install_btn);
+    timer_sub_btns.append(&disable_btn);
+    timer_sub_btns.append(&remove_btn);
+    timer_btns.append(&timer_sub_btns);
     systemd_row.add_suffix(&timer_btns);
 
     let sync_timer_ui = {
@@ -2156,33 +2177,36 @@ fn sync_cache_row(row: &adw::ActionRow, clear_btn: &gtk::Button) {
 fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gtk::Button) {
     let profile_group =
         new_named_preferences_group("pref-grp-profile", Some("Configuration Profile"), None);
-    let profile_row = adw::ActionRow::builder()
-        .title("Export or Import Settings")
-        .subtitle("Back up settings or migrate between machines cleanly")
+
+    let export_row = adw::ActionRow::builder()
+        .title("Export Settings Profile")
+        .subtitle("Save preferences to a portable configuration file")
+        .title_lines(2)
+        .subtitle_lines(2)
         .use_markup(false)
         .build();
-    profile_row.set_focusable(false);
-    let profile_btns = wrapping_suffix_box();
+    export_row.set_focusable(false);
     let export_btn = gtk::Button::with_label("Export Config…");
     export_btn.add_css_class("rpmx-btn");
+    export_btn.set_valign(gtk::Align::Center);
     enable_button_wrap(&export_btn);
-    set_button_a11y_label(
-        &export_btn,
-        "Export configuration profile",
-        Some(profile_row.upcast_ref()),
-    );
+    bind_row_action_button(&export_row, &export_btn, "Export configuration profile");
+    profile_group.add(&export_row);
+
+    let import_row = adw::ActionRow::builder()
+        .title("Import Settings Profile")
+        .subtitle("Restore preferences from a saved configuration file")
+        .title_lines(2)
+        .subtitle_lines(2)
+        .use_markup(false)
+        .build();
+    import_row.set_focusable(false);
     let import_btn = gtk::Button::with_label("Import Config…");
     import_btn.add_css_class("rpmx-btn");
+    import_btn.set_valign(gtk::Align::Center);
     enable_button_wrap(&import_btn);
-    set_button_a11y_label(
-        &import_btn,
-        "Import configuration profile",
-        Some(profile_row.upcast_ref()),
-    );
-    profile_btns.append(&export_btn);
-    profile_btns.append(&import_btn);
-    profile_row.add_suffix(&profile_btns);
-    profile_group.add(&profile_row);
+    bind_row_action_button(&import_row, &import_btn, "Import configuration profile");
+    profile_group.add(&import_row);
 
     let reset = gtk::Button::with_label("Reset Advanced to Defaults");
     reset.add_css_class("rpmx-btn");
@@ -2190,6 +2214,7 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
     enable_button_wrap(&reset);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Advanced Defaults")
+        .title_lines(2)
         .build();
     reset_row.set_focusable(false);
     bind_row_action_button(&reset_row, &reset, "Reset Advanced to Defaults");
@@ -2883,12 +2908,10 @@ fn build_feedback_buttons(
     let btns = adw::WrapBox::builder()
         .child_spacing(8)
         .line_spacing(8)
-        .align(1.0)
         .margin_top(10)
         .margin_bottom(12)
         .margin_start(16)
         .margin_end(16)
-        .halign(gtk::Align::End)
         .build();
     let export_btn = gtk::Button::with_label("Export Redacted Logs");
     export_btn.add_css_class("rpmx-btn");
@@ -3061,6 +3084,9 @@ fn shortcut_row(keys: &str, title: &str) -> adw::ActionRow {
         .label(keys)
         .css_classes(["rpmx-keycap", "numeric"])
         .valign(gtk::Align::Center)
+        .justify(gtk::Justification::Right)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .use_markup(false)
         .build();
     row.add_suffix(&keycap);

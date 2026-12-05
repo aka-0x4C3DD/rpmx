@@ -25,6 +25,8 @@ Each provider compiles behind an additive feature flag (`default` enables all se
 | `cargo-binstall` | `provider-cargo-binstall` | User-scoped (no `pkexec`, opt-in) | Queries crates.io JSON via `curl`, lists `$CARGO_HOME/.crates2.json`, plans with `--dry-run`, installs/updates via `cargo-binstall`, removes via `cargo uninstall`, and logs transactions to SQLite. |
 | `github-releases` | `provider-github-releases` | User-scoped (no `pkexec`, opt-in) | Normalizes `owner/repo` or `https://github.com/owner/repo`, selects host-arch Linux assets from `github.com`/`objects.githubusercontent.com`, enforces optional `--sha256`, and delegates `.tar.*`/`.AppImage` installs to verified handlers. |
 
+See [`docs/uninstall-and-elevation-spec.md`](uninstall-and-elevation-spec.md) for the opt-in `--delete-data` provider matrix and XDG preservation boundary.
+
 ## 3. Adding or Modifying an Adapter
 
 1. **Input sanitization:** Always call `validate_non_flag(arg, field)` or `validate_query(query)` before building argument vectors, and pass `--` before user-controlled RPM paths/names when supported by the backend.

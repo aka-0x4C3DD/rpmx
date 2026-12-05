@@ -62,9 +62,13 @@ jobs:
       - name: Clippy on MSRV (--all-features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Clippy on MSRV (--no-default-features)
-        run: cargo clippy -p rpmx --no-default-features -- -D warnings
+        run: |
+          cargo clippy -p rpmx --no-default-features -- -D warnings
+          cargo clippy -p rpmx-gui --no-default-features -- -D warnings
       - name: Check tests on MSRV (--all-features)
         run: cargo test --workspace --all-features
+      - name: Check core tests on MSRV (--no-default-features)
+        run: cargo test -p rpmx-core --no-default-features
 
   deny:
     name: Cargo Deny (Licenses, Bans, Sources)
@@ -103,7 +107,7 @@ jobs:
             mkdir -p /tmp/src
             tar -C /work --exclude=target --exclude=.git -cf - . | tar -C /tmp/src -xf -
             cd /tmp/src
-            cargo test --workspace
+            RPMX_ASSUME_ROOT=0 cargo test --workspace
             cargo build -p rpmx
             sh scripts/offline-container-smoke.sh target/debug/rpmx
           '
@@ -132,4 +136,4 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
           systemctl --user is-system-running --wait || systemctl --user status --no-pager -n 0
           RPMX_REAL_SYSTEMD_TEST=1 cargo test -p rpmx-gui --features gtk --test gui_model real_systemd_user_timer_and_dbus_integration -- --nocapture
-          RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a cargo test -p rpmx-gui --features gtk --test gtk_widgets
+          RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1440x900x24" cargo test -p rpmx-gui --features gtk --test gtk_widgets

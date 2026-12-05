@@ -470,3 +470,178 @@ fn github_releases_delete_data_uses_repo_only_and_never_touches_owner_or_generic
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-github-releases")]
+#[test]
+fn github_releases_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs() {
+    let base = temp_dir("rpmx-gh-nonxdg-pres");
+    let data_home = base.join("xdg-data");
+    let cache_home = base.join("xdg-cache");
+    let config_home = base.join("xdg-config");
+    let state_home = base.join("xdg-state");
+    let fake_home = base.join("home");
+    let (paths, archive, real_sha, _search_json, release_json) = setup_gh_fixture(&base);
+
+    let runner =
+        MockRunner::new(vec![ok(&release_json), ok("")]).with_download_fixture("mygh-1.2", archive);
+    let provider = GithubReleasesProvider::with_paths(paths, Some(real_sha), &runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home.clone()));
+
+    provider
+        .apply(&MutatingOp::Install {
+            target: "acme/mygh".to_owned(),
+        })
+        .expect("gh install");
+
+    fs::create_dir_all(data_home.join("mygh")).expect("repo xdg data");
+    fs::create_dir_all(cache_home.join("mygh")).expect("repo xdg cache");
+    fs::create_dir_all(config_home.join("mygh")).expect("repo xdg config");
+    fs::create_dir_all(state_home.join("mygh")).expect("repo xdg state");
+    fs::create_dir_all(fake_home.join(".mygh")).expect("non-xdg dotfolder");
+    fs::create_dir_all(fake_home.join(".ssh")).expect("ssh dotfolder");
+    fs::write(config_home.join("mygh/settings.toml"), "keep = true\n").expect("cfg file");
+    fs::write(state_home.join("mygh/state.log"), "keep\n").expect("state file");
+    fs::write(fake_home.join(".mygh/profile.json"), "{}").expect("dotfolder file");
+    fs::write(fake_home.join(".ssh/id_ed25519"), "key").expect("ssh file");
+
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "acme/mygh".to_owned(),
+            delete_data: true,
+        })
+        .expect("gh remove --delete-data");
+
+    assert!(!data_home.join("mygh").exists());
+    assert!(!cache_home.join("mygh").exists());
+    assert!(config_home.join("mygh/settings.toml").is_file());
+    assert!(state_home.join("mygh/state.log").is_file());
+    assert!(fake_home.join(".mygh/profile.json").is_file());
+    assert!(fake_home.join(".ssh/id_ed25519").is_file());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-github-releases")]
+fn setup_gh_appimage_fixture(base: &Path) -> (GithubReleasePaths, PathBuf, String, String, String) {
+    let appimage_payload = base.join("MyGhApp-1.0-x86_64.AppImage");
+    fs::write(&appimage_payload, b"\x7fELF\x02\x01\x01gh-appimage").expect("write appimage");
+    let sha_out = Command::new("sha256sum")
+        .arg(&appimage_payload)
+        .output()
+        .expect("sha256sum");
+    assert!(sha_out.status.success());
+    let real_sha = String::from_utf8_lossy(&sha_out.stdout)
+        .split_whitespace()
+        .next()
+        .expect("digest")
+        .to_owned();
+
+    let arch_tag = match std::env::consts::ARCH {
+        "aarch64" => "aarch64",
+        _ => "x86_64",
+    };
+    let asset_name = format!("MyGhApp-1.0-{arch_tag}.AppImage");
+    let asset_url =
+        format!("https://github.com/acme/myghapp/releases/download/v1.0.0/{asset_name}");
+    let release_json = format!(
+        r#"{{"tag_name":"v1.0.0","body":"AppImage release.","assets":[{{"name":"{asset_name}","browser_download_url":"{asset_url}"}}]}}"#
+    );
+    let paths = GithubReleasePaths {
+        tarball: TarballPaths {
+            prefix: base.join("prefix"),
+            state: StatePaths {
+                user_db: base.join("user.db"),
+                system_db: base.join("sys.db"),
+            },
+        },
+        appimages_dir: base.join("appimages"),
+        applications_dir: base.join("applications"),
+    };
+    (paths, appimage_payload, real_sha, asset_name, release_json)
+}
+
+#[cfg(feature = "provider-github-releases")]
+#[test]
+fn github_releases_appimage_asset_verifies_sha256_lists_removes_and_rolls_back() {
+    let base = temp_dir("rpmx-gh-appimage-test");
+    let data_home = base.join("xdg-data");
+    let cache_home = base.join("xdg-cache");
+    let (paths, appimage_payload, real_sha, asset_name, release_json) =
+        setup_gh_appimage_fixture(&base);
+
+    // 1. Wrong SHA256 must abort before installing AppImage
+    let bad_runner = MockRunner::new(vec![ok(&release_json), ok("")])
+        .with_download_fixture("MyGhApp-1.0", appimage_payload.clone());
+    let bad_provider =
+        GithubReleasesProvider::with_paths(paths.clone(), Some("0".repeat(64)), &bad_runner);
+    assert!(
+        bad_provider
+            .apply(&MutatingOp::Install {
+                target: "acme/myghapp".to_owned(),
+            })
+            .is_err(),
+        "SHA256 mismatch must abort github-releases AppImage install"
+    );
+    assert!(!paths.appimages_dir.exists());
+
+    // 2. Valid SHA256 installs, lists, reports installed in info(), and removes with --delete-data
+    let runner = MockRunner::new(vec![ok(&release_json), ok(""), ok(&release_json)])
+        .with_download_fixture("MyGhApp-1.0", appimage_payload);
+    let provider = GithubReleasesProvider::with_paths(paths.clone(), Some(real_sha), &runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home.clone()));
+
+    provider
+        .apply(&MutatingOp::Install {
+            target: "acme/myghapp".to_owned(),
+        })
+        .expect("gh appimage install");
+
+    let expected_bin = paths.appimages_dir.join(&asset_name);
+    let stem = asset_name.strip_suffix(".AppImage").expect("appimage ext");
+    let expected_desktop = paths
+        .applications_dir
+        .join(format!("rpmx-appimage-{stem}.desktop"));
+    assert!(expected_bin.is_file());
+    assert!(expected_desktop.is_file());
+    assert_eq!(provider.list(ListFilter::Installed).expect("list").len(), 1);
+    assert!(provider.info("acme/myghapp").expect("info").installed);
+
+    fs::create_dir_all(data_home.join("myghapp")).expect("repo data");
+    fs::create_dir_all(cache_home.join("myghapp")).expect("repo cache");
+    fs::create_dir_all(data_home.join("acme")).expect("owner dir");
+
+    let plan = provider
+        .plan(&MutatingOp::Remove {
+            pkg: "acme/myghapp".to_owned(),
+            delete_data: true,
+        })
+        .expect("plan remove gh appimage");
+    assert!(plan.summary.contains("user data/cache"));
+
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "acme/myghapp".to_owned(),
+            delete_data: true,
+        })
+        .expect("remove gh appimage");
+
+    assert!(!expected_bin.exists());
+    assert!(!expected_desktop.exists());
+    assert!(!data_home.join("myghapp").exists());
+    assert!(!cache_home.join("myghapp").exists());
+    assert!(data_home.join("acme").is_dir());
+    assert_eq!(
+        provider.list(ListFilter::Installed).expect("empty"),
+        Vec::new()
+    );
+
+    // 3. Rollback restores the removed AppImage + desktop entry + manifest
+    provider
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback removed gh appimage");
+    assert!(expected_bin.is_file());
+    assert!(expected_desktop.is_file());
+    assert_eq!(provider.list(ListFilter::Installed).expect("list").len(), 1);
+
+    let _ = fs::remove_dir_all(&base);
+}

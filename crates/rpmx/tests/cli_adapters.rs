@@ -2317,3 +2317,226 @@ fn cli_tarball_and_native_delete_data_behavior_and_refusals() {
             .any(|v| v["type"] == "error" && v["code"] == "unsupported_operation")
     );
 }
+
+#[cfg(all(
+    feature = "provider-appimage",
+    feature = "provider-tarball",
+    feature = "provider-github-releases"
+))]
+fn seed_non_xdg_and_xdg_dirs(
+    home_dir: &Path,
+    data_home: &Path,
+    cache_home: &Path,
+    config_home: &Path,
+    state_home: &Path,
+    names: &[&str],
+) {
+    fs::create_dir_all(home_dir.join(".ssh")).expect("dot ssh");
+    fs::write(home_dir.join(".ssh/id_ed25519"), "key").expect("key");
+    for name in names {
+        fs::create_dir_all(home_dir.join(format!(".{name}"))).expect("dotfolder");
+        fs::write(home_dir.join(format!(".{name}/keep")), "1").expect("keep");
+        fs::create_dir_all(data_home.join(name)).expect("xdg data");
+        fs::create_dir_all(cache_home.join(name)).expect("xdg cache");
+        fs::create_dir_all(config_home.join(name)).expect("xdg config");
+        fs::create_dir_all(state_home.join(name)).expect("xdg state");
+        fs::write(config_home.join(name).join("cfg"), "1").expect("cfg");
+        fs::write(state_home.join(name).join("state"), "1").expect("state");
+    }
+}
+
+#[cfg(all(
+    feature = "provider-appimage",
+    feature = "provider-tarball",
+    feature = "provider-github-releases"
+))]
+fn write_gh_mock_curl(mock: &MockEnv, tar_path_str: &str) {
+    let arch_tag = match std::env::consts::ARCH {
+        "aarch64" => "aarch64-unknown-linux-gnu",
+        _ => "x86_64-unknown-linux-gnu",
+    };
+    mock.write_script(
+        "curl",
+        &format!(
+            r#"
+out_file=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out_file="$2"; shift 2 ;;
+    -H|-A) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+if [ -n "$out_file" ]; then
+  cp "{tar_path_str}" "$out_file"
+elif printf '%s' "$url" | grep -q '/releases/latest'; then
+  printf '{{"tag_name":"v1.0.0","assets":[{{"name":"mygh-1.0-{arch_tag}.tar.gz","browser_download_url":"https://github.com/acme/mygh/releases/download/v1.0.0/mygh-1.0-{arch_tag}.tar.gz"}}]}}'
+fi
+"#
+        ),
+    );
+}
+
+#[cfg(all(
+    feature = "provider-appimage",
+    feature = "provider-tarball",
+    feature = "provider-github-releases"
+))]
+struct NonXdgTestDirs {
+    home: PathBuf,
+    data: PathBuf,
+    cache: PathBuf,
+    config: PathBuf,
+    state: PathBuf,
+    appimage_src: PathBuf,
+    tar_path: PathBuf,
+    sha_hex: String,
+    env: Vec<(&'static str, String)>,
+}
+
+#[cfg(all(
+    feature = "provider-appimage",
+    feature = "provider-tarball",
+    feature = "provider-github-releases"
+))]
+fn setup_non_xdg_cli_env(mock: &MockEnv) -> NonXdgTestDirs {
+    write_mock_tarball_tools(mock);
+    let (data, cache, appimages, apps, user_db, sys_db, appimage_src) =
+        setup_appimage_cli_env(mock);
+    let (home, config, state, prefix) = (
+        mock.dir.join("home"),
+        mock.dir.join("xdg-config"),
+        mock.dir.join("xdg-state"),
+        mock.dir.join("user-prefix"),
+    );
+    let cfg_path = mock.dir.join("rpmx.toml");
+    fs::write(
+        &cfg_path,
+        "[sources]\npriority = [\"native\", \"appimage\", \"tarball\", \"github-releases\"]\nenabled = [\"appimage\", \"tarball\", \"github-releases\"]\n",
+    )
+    .expect("write cfg");
+    let (tar_path, sha_hex) = build_mock_tarball(&mock.dir);
+    write_gh_mock_curl(mock, &tar_path.to_string_lossy());
+    seed_non_xdg_and_xdg_dirs(
+        &home,
+        &data,
+        &cache,
+        &config,
+        &state,
+        &["DemoApp", "demotool", "mygh"],
+    );
+    let env = vec![
+        ("HOME", home.to_string_lossy().into_owned()),
+        ("XDG_DATA_HOME", data.to_string_lossy().into_owned()),
+        ("XDG_CACHE_HOME", cache.to_string_lossy().into_owned()),
+        ("XDG_CONFIG_HOME", config.to_string_lossy().into_owned()),
+        ("XDG_STATE_HOME", state.to_string_lossy().into_owned()),
+        (
+            "RPMX_APPIMAGE_DIR",
+            appimages.to_string_lossy().into_owned(),
+        ),
+        ("RPMX_APPLICATIONS_DIR", apps.to_string_lossy().into_owned()),
+        ("RPMX_USER_PREFIX", prefix.to_string_lossy().into_owned()),
+        ("RPMX_USER_STATE_DB", user_db.to_string_lossy().into_owned()),
+        (
+            "RPMX_SYSTEM_STATE_DB",
+            sys_db.to_string_lossy().into_owned(),
+        ),
+        ("RPMX_CONFIG", cfg_path.to_string_lossy().into_owned()),
+    ];
+    NonXdgTestDirs {
+        home,
+        data,
+        cache,
+        config,
+        state,
+        appimage_src,
+        tar_path,
+        sha_hex,
+        env,
+    }
+}
+
+#[cfg(all(
+    feature = "provider-appimage",
+    feature = "provider-tarball",
+    feature = "provider-github-releases"
+))]
+#[test]
+fn cli_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let ctx = setup_non_xdg_cli_env(&mock);
+    let env_vars: Vec<(&str, &str)> = ctx.env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let appimage_s = ctx.appimage_src.to_string_lossy().into_owned();
+    let tar_s = ctx.tar_path.to_string_lossy().into_owned();
+    let calls: [&[&str]; 6] = [
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "install",
+            "--from",
+            "appimage",
+            &appimage_s,
+        ],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--from",
+            "appimage",
+            "--delete-data",
+            "DemoApp",
+        ],
+        &[
+            "--output", "json", "--user", "--yes", "install", "--from", "tarball", &tar_s,
+        ],
+        &[
+            "--output",
+            "json",
+            "--user",
+            "--yes",
+            "remove",
+            "--from",
+            "tarball",
+            "--delete-data",
+            "demotool-1.0",
+        ],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "install",
+            "--from",
+            "github-releases",
+            "--sha256",
+            &ctx.sha_hex,
+            "acme/mygh",
+        ],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--from",
+            "github-releases",
+            "--delete-data",
+            "acme/mygh",
+        ],
+    ];
+    for args in calls {
+        assert_eq!(run_rpmx(&mock.dir, &env_vars, args).status.code(), Some(0));
+    }
+
+    for name in ["DemoApp", "demotool", "mygh"] {
+        assert!(!ctx.data.join(name).exists());
+        assert!(!ctx.cache.join(name).exists());
+        assert!(ctx.config.join(name).join("cfg").is_file());
+        assert!(ctx.state.join(name).join("state").is_file());
+        assert!(ctx.home.join(format!(".{name}/keep")).is_file());
+    }
+    assert!(ctx.home.join(".ssh/id_ed25519").is_file());
+}

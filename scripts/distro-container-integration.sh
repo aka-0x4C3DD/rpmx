@@ -56,8 +56,8 @@ export CARGO_TARGET_DIR=/tmp/rpmx-target
 cd "$SRC_DIR"
 
 echo "=== 1. Workspace & Xvfb GTK widget tests ($KIND) ==="
-dbus-run-session -- sh -c "RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a cargo test --workspace --all-features $CARGO_OFFLINE"
-cargo test -p rpmx-core --no-default-features $CARGO_OFFLINE
+dbus-run-session -- sh -c "RPMX_ASSUME_ROOT=0 RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' cargo test --workspace --all-features $CARGO_OFFLINE"
+RPMX_ASSUME_ROOT=0 cargo test -p rpmx-core --no-default-features $CARGO_OFFLINE
 cargo build --workspace --all-features $CARGO_OFFLINE
 
 echo "=== 2. Offline smoke suite ($KIND) ==="
@@ -145,6 +145,6 @@ else
 fi
 
 desktop-file-validate dist/applications/io.github.aka_0x4C3DD.rpmx.desktop
-dbus-run-session -- sh -c "GSK_RENDERER=cairo xvfb-run -a /tmp/rpmx-target/debug/rpmx-gui --headless-smoke"
+dbus-run-session -- sh -c "GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' /tmp/rpmx-target/debug/rpmx-gui --headless-smoke"
 /tmp/rpmx-target/debug/rpmx-gui --check-updates
 echo "DISTRO_INTEGRATION_OK:$KIND"

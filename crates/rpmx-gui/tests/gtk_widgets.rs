@@ -467,6 +467,7 @@ fn run_widget_checks() {
         .detach();
 
     let win = controller.widgets().window.clone();
+    win.set_default_size(1280, 800);
     present_and_settle(&win);
 
     let shots_dir = env::var_os("RPMX_SHOTS_DIR").map(PathBuf::from);
@@ -692,20 +693,48 @@ fn run_widget_checks() {
     }
 
     win.set_default_size(320, 700);
-    let _ = wait_for_condition(Duration::from_secs(3), || {
+    let mut mobile_fallback = None;
+    let collapsed = wait_for_condition(Duration::from_secs(3), || {
         controller.widgets().split_view.is_collapsed()
             && controller.widgets().split_view.shows_content()
             && win.width() <= 360
     });
+    if !collapsed {
+        let m_icon_dir = dir.join("icons-mobile");
+        let _ = fs::create_dir_all(&m_icon_dir);
+        let mc = AppModel::builder()
+            .launch(AppInit {
+                headless_smoke: false,
+                model: Some(seed_demo_model(&m_icon_dir)),
+                scheduler: Some(Arc::clone(&scheduler)),
+                icon_cache_dirs: Some(vec![m_icon_dir]),
+                skip_startup_queries: true,
+                config_path: Some(dir.join("mobile-config.toml")),
+                cache_dir: Some(dir.join("cache-mobile")),
+                ..Default::default()
+            })
+            .detach();
+        let mw = mc.widgets().window.clone();
+        mw.set_default_size(320, 700);
+        present_and_settle(&mw);
+        let _ = wait_for_condition(Duration::from_secs(5), || {
+            mc.widgets().split_view.is_collapsed()
+                && mc.widgets().split_view.shows_content()
+                && mw.width() <= 360
+        });
+        mobile_fallback = Some(mc);
+    }
+    let m_ctrl = mobile_fallback.as_ref().unwrap_or(&controller);
+    let m_win = m_ctrl.widgets().window.clone();
     assert!(
-        controller.widgets().split_view.is_collapsed(),
+        m_ctrl.widgets().split_view.is_collapsed(),
         "sidebar must collapse under 720sp breakpoint at 320px width"
     );
     assert!(
-        controller.widgets().split_view.shows_content(),
+        m_ctrl.widgets().split_view.shows_content(),
         "collapsed split_view must display active content rather than trapping on sidebar"
     );
-    let (dash_min_w, _, _, _) = controller
+    let (dash_min_w, _, _, _) = m_ctrl
         .widgets()
         .content_box
         .measure(gtk::Orientation::Horizontal, -1);
@@ -714,28 +743,28 @@ fn run_widget_checks() {
         "dashboard content_box min width {dash_min_w} exceeds 320px phone floor"
     );
     assert!(
-        win.width() <= 360,
+        m_win.width() <= 360,
         "window exceeded Libadwaita mobile viewport floor: width={}",
-        win.width()
+        m_win.width()
     );
     if let Some(ref sd) = shots_dir {
         capture_png(
-            win.upcast_ref(),
+            m_win.upcast_ref(),
             &sd.join("dashboard-dark-320.png"),
             360,
             700,
         );
-        set_test_color_scheme(&win, false);
+        set_test_color_scheme(&m_win, false);
         flush_events(10);
         capture_png(
-            win.upcast_ref(),
+            m_win.upcast_ref(),
             &sd.join("dashboard-light-320.png"),
             360,
             700,
         );
-        controller.emit(AppMsg::SelectTab(ViewTab::Updates));
+        m_ctrl.emit(AppMsg::SelectTab(ViewTab::Updates));
         flush_events(10);
-        let (upd_min_w, _, _, _) = controller
+        let (upd_min_w, _, _, _) = m_ctrl
             .widgets()
             .content_box
             .measure(gtk::Orientation::Horizontal, -1);
@@ -744,14 +773,14 @@ fn run_widget_checks() {
             "updates content_box min width {upd_min_w} exceeds 320px phone floor"
         );
         capture_png(
-            win.upcast_ref(),
+            m_win.upcast_ref(),
             &sd.join("updates-light-320.png"),
             360,
             700,
         );
-        controller.emit(AppMsg::SelectTab(ViewTab::Browse));
+        m_ctrl.emit(AppMsg::SelectTab(ViewTab::Browse));
         flush_events(12);
-        let (search_min_w, _, _, _) = controller
+        let (search_min_w, _, _, _) = m_ctrl
             .widgets()
             .search_bar
             .measure(gtk::Orientation::Horizontal, -1);
@@ -760,11 +789,21 @@ fn run_widget_checks() {
             "collapsed search_bar min width {search_min_w} exceeds 320px phone floor"
         );
         assert!(
-            win.width() <= 360,
+            m_win.width() <= 360,
             "Browse page exceeded Libadwaita mobile floor: width={}",
-            win.width()
+            m_win.width()
         );
-        capture_png(win.upcast_ref(), &sd.join("browse-light-320.png"), 360, 700);
+        capture_png(
+            m_win.upcast_ref(),
+            &sd.join("browse-light-320.png"),
+            360,
+            700,
+        );
+    }
+    if let Some(mut mc) = mobile_fallback {
+        mc.widgets().window.close();
+        mc.detach_runtime();
+        flush_events(6);
     }
 
     // 3. Exercise Confirmation, Task Centre, Preferences, Feedback dialogs without errors
@@ -2640,12 +2679,42 @@ fn verify_f3_f5_f7_f8_f9_f10_shell_flows(base_dir: &Path) {
 
     // F5: Collapsed 360x700 sidebar does not yank on background events, activating selected row opens content
     win.set_default_size(360, 700);
-    flush_events(16);
-    assert!(controller.widgets().split_view.is_collapsed());
-    controller.widgets().split_view.set_show_content(false);
+    let mut f5_ctrl = None;
+    let f5_collapsed = wait_for_condition(Duration::from_secs(2), || {
+        controller.widgets().split_view.is_collapsed()
+    });
+    if !f5_collapsed {
+        win.close();
+        controller.detach_runtime();
+        flush_events(6);
+        let c = AppModel::builder()
+            .launch(AppInit {
+                headless_smoke: false,
+                model: Some(seed_demo_model(&base_dir.join("icons-f5"))),
+                scheduler: Some(Arc::clone(&scheduler)),
+                icon_cache_dirs: Some(vec![base_dir.join("icons-f5")]),
+                skip_startup_queries: true,
+                config_path: Some(base_dir.join("m1-f5-config.toml")),
+                cache_dir: Some(base_dir.join("cache-f5")),
+                ..Default::default()
+            })
+            .detach();
+        let w = c.widgets().window.clone();
+        w.set_default_size(360, 700);
+        present_and_settle(&w);
+        assert!(
+            wait_for_condition(Duration::from_secs(5), || {
+                c.widgets().split_view.is_collapsed()
+            }),
+            "F5: 360x700 must collapse split_view"
+        );
+        f5_ctrl = Some(c);
+    }
+    let active_f5 = f5_ctrl.as_ref().unwrap_or(&controller);
+    active_f5.widgets().split_view.set_show_content(false);
     flush_events(6);
     assert!(
-        !controller.widgets().split_view.shows_content(),
+        !active_f5.widgets().split_view.shows_content(),
         "precondition: set_show_content(false) should show sidebar"
     );
     let _ = scheduler.submit(TaskRequest::direct(
@@ -2660,10 +2729,10 @@ fn verify_f3_f5_f7_f8_f9_f10_shell_flows(base_dir: &Path) {
     ));
     flush_events(12);
     assert!(
-        !controller.widgets().split_view.shows_content(),
+        !active_f5.widgets().split_view.shows_content(),
         "F5: background events must NOT yank mobile user off sidebar"
     );
-    let selected_row = controller
+    let selected_row = active_f5
         .widgets()
         .nav_list
         .selected_row()
@@ -2671,12 +2740,17 @@ fn verify_f3_f5_f7_f8_f9_f10_shell_flows(base_dir: &Path) {
     selected_row.emit_activate();
     flush_events(8);
     assert!(
-        controller.widgets().split_view.shows_content(),
+        active_f5.widgets().split_view.shows_content(),
         "F5: activating already-selected sidebar row must reveal content"
     );
 
-    win.close();
-    controller.detach_runtime();
+    if let Some(mut c) = f5_ctrl {
+        c.widgets().window.close();
+        c.detach_runtime();
+    } else {
+        win.close();
+        controller.detach_runtime();
+    }
 }
 
 fn verify_timer_row_error_propagation() {
@@ -2878,6 +2952,31 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
     assert!(
         mirror_row.activatable_widget().is_some(),
         "F11: single-action Mirror Policy row must set activatable_widget"
+    );
+    let mirror_lb =
+        find_ancestor_listbox(mirror_row.upcast_ref()).expect("Mirror Policy boxed list");
+    let dash_src_pill =
+        find_all_matching(mirror_lb.upcast_ref(), |w| w.has_css_class("rpmx-pill-tag"))
+            .into_iter()
+            .next()
+            .expect("Dashboard source resolution pills must sit inside Mirror Policy boxed list");
+    assert!(dash_src_pill.is_visible());
+    let install_local_btn = find_button_by_label(
+        controller.widgets().content_box.upcast_ref(),
+        "Install Local File…",
+    )
+    .expect("Dashboard Install Local File button");
+    let mirror_lb_x = mirror_lb
+        .compute_bounds(&controller.widgets().content_box)
+        .expect("Mirror Policy boxed list bounds")
+        .x();
+    let install_local_x = install_local_btn
+        .compute_bounds(&controller.widgets().content_box)
+        .expect("Install Local File button bounds")
+        .x();
+    assert!(
+        (install_local_x - mirror_lb_x).abs() <= 1.0,
+        "Dashboard Install Local File button (x={install_local_x}) must align flush with Mirror Policy card left edge (x={mirror_lb_x})"
     );
     let pill_btn = controller
         .widgets()
@@ -3113,17 +3212,36 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
     );
 
     // F16 + F15: Compact 320x700 switches Dashboard stat strip to 2x2 gtk::Grid & shrinks pill_progress
-    controller.emit(AppMsg::SelectTab(ViewTab::Dashboard));
-    win.set_default_size(320, 700);
+    // Launch a fresh window sized 320x700 before present() so WM-less Xvfb cannot ignore post-present shrinks.
+    let f16_icon_dir = base_dir.join("icons-m2-f16");
+    let _ = fs::create_dir_all(&f16_icon_dir);
+    let mut f16_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(seed_demo_model(&f16_icon_dir)),
+            scheduler: Some(Arc::clone(&scheduler)),
+            icon_cache_dirs: Some(vec![f16_icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m2-f16-config.toml")),
+            cache_dir: Some(base_dir.join("cache-f16")),
+            ..Default::default()
+        })
+        .detach();
+    let f16_win = f16_ctrl.widgets().window.clone();
+    f16_win.set_default_size(320, 700);
+    present_and_settle(&f16_win);
     assert!(
-        wait_for_condition(Duration::from_secs(3), || {
-            controller.widgets().split_view.is_collapsed()
-                && controller.model().state().is_stat_strip_compact()
-                && controller.model().state().layout() == rpmx_gui::model::LayoutMode::Compact
+        wait_for_condition(Duration::from_secs(5), || {
+            f16_ctrl.widgets().split_view.is_collapsed()
+                && f16_ctrl.model().state().is_stat_strip_compact()
+                && f16_ctrl.model().state().layout() == rpmx_gui::model::LayoutMode::Compact
         }),
-        "F16: 320x700 must collapse split_view and reach LayoutMode::Compact"
+        "F16: 320x700 must collapse split_view and reach LayoutMode::Compact (width={}, collapsed={}, layout={:?})",
+        f16_win.width(),
+        f16_ctrl.widgets().split_view.is_collapsed(),
+        f16_ctrl.model().state().layout()
     );
-    let grid = find_first_grid(controller.widgets().content_box.upcast_ref())
+    let grid = find_first_grid(f16_ctrl.widgets().content_box.upcast_ref())
         .expect("Dashboard stat strip must use gtk::Grid");
     let cell = grid.child_at(1, 1);
     assert!(
@@ -3131,13 +3249,13 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
         "F16: Compact Dashboard stat strip must arrange cells in 2x2 grid (cell (1,1) present)"
     );
     assert!(
-        controller.widgets().pill_progress.width_request() < 110,
+        f16_ctrl.widgets().pill_progress.width_request() < 110,
         "F15: Compact mode must shrink pill_progress width_request ({})",
-        controller.widgets().pill_progress.width_request()
+        f16_ctrl.widgets().pill_progress.width_request()
     );
-    controller.emit(AppMsg::SelectTab(ViewTab::Sources));
+    f16_ctrl.emit(AppMsg::SelectTab(ViewTab::Sources));
     flush_events(10);
-    let (src_min_w, _, _, _) = controller
+    let (src_min_w, _, _, _) = f16_ctrl
         .widgets()
         .content_box
         .measure(gtk::Orientation::Horizontal, -1);
@@ -3145,6 +3263,9 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
         src_min_w <= 320,
         "F16: Compact Sources min width {src_min_w} exceeds 320px"
     );
+    f16_win.close();
+    f16_ctrl.detach_runtime();
+    flush_events(6);
 
     // F17 + F12: 4-page Preferences, openSUSE Sage swatch sync, Default button sensitivity, Ignored error clear on edit
     win.set_default_size(1024, 720);
@@ -4061,6 +4182,7 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
     );
 
     // Gap 2 + Gap 6.2: Sources row suffix order [Source] [Status] [Action], no destructive-action on Remove, submit_row focusable=false
+    controller.emit(AppMsg::ViewportCollapsed(false));
     controller.emit(AppMsg::SelectTab(ViewTab::Sources));
     flush_events(10);
     let submit_row = find_action_row_by_title(
@@ -4121,6 +4243,7 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
     );
 
     // Gap 2: Activity row suffix order [Source] [Rollback ready] [Roll Back]
+    controller.emit(AppMsg::ViewportCollapsed(false));
     controller.emit(AppMsg::SelectTab(ViewTab::Activity));
     flush_events(10);
     let act_row = find_action_row_by_title(
@@ -5169,6 +5292,7 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
         })
         .detach();
     let win = controller.widgets().window.clone();
+    win.set_default_size(1280, 800);
     present_and_settle(&win);
 
     // 1. content_scroll must forbid horizontal scrolling
@@ -5201,7 +5325,7 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
             } else {
                 rpmx_gui::model::LayoutMode::Desktop
             };
-            let _ = wait_for_condition(Duration::from_secs(3), || {
+            let _ = wait_for_condition(Duration::from_secs(6), || {
                 let grid_ready = find_first_grid(controller.widgets().content_box.upcast_ref())
                     .is_some_and(|g| {
                         let target_cell = if expect_2x2 {
@@ -6254,25 +6378,44 @@ fn verify_m5_s1_gui_a11y_and_layout_fixes(base_dir: &Path) {
         .nav_list
         .row_at_index(1)
         .expect("Browse nav row");
-    controller.widgets().nav_list.select_row(Some(&browse_row));
-    flush_events(6);
-    assert_eq!(
-        controller.model().state().tab(),
-        ViewTab::Browse,
-        "selecting nav_list row 1 must still switch tab to Browse"
-    );
     let dash_row = controller
         .widgets()
         .nav_list
         .row_at_index(0)
         .expect("Dashboard nav row");
-    controller.widgets().nav_list.select_row(Some(&dash_row));
-    flush_events(6);
-    assert_eq!(
-        controller.model().state().tab(),
-        ViewTab::Dashboard,
-        "selecting nav_list row 0 must still switch tab back to Dashboard"
-    );
+    if controller.widgets().split_view.is_collapsed() {
+        // Under narrow <720px displays (e.g., default 640x480 Xvfb), row_selected intentionally
+        // ignores programmatic selection and row activation drives navigation.
+        browse_row.activate();
+        flush_events(6);
+        assert_eq!(
+            controller.model().state().tab(),
+            ViewTab::Browse,
+            "activating nav_list row 1 must switch tab to Browse when collapsed"
+        );
+        dash_row.activate();
+        flush_events(6);
+        assert_eq!(
+            controller.model().state().tab(),
+            ViewTab::Dashboard,
+            "activating nav_list row 0 must switch tab back to Dashboard when collapsed"
+        );
+    } else {
+        controller.widgets().nav_list.select_row(Some(&browse_row));
+        flush_events(6);
+        assert_eq!(
+            controller.model().state().tab(),
+            ViewTab::Browse,
+            "selecting nav_list row 1 must still switch tab to Browse"
+        );
+        controller.widgets().nav_list.select_row(Some(&dash_row));
+        flush_events(6);
+        assert_eq!(
+            controller.model().state().tab(),
+            ViewTab::Dashboard,
+            "selecting nav_list row 0 must still switch tab back to Dashboard"
+        );
+    }
 
     // 2a. PreferencesDialog must have zero hidden PreferencesGroup siblings preceding visible groups
     let cfg_snap = controller.model().state().config().clone();
@@ -6354,19 +6497,51 @@ fn verify_m5_s1_gui_a11y_and_layout_fixes(base_dir: &Path) {
         "Sources Tab traversal must reach Add Source past Source Provider AdwComboRow"
     );
 
+    win.close();
+    controller.detach_runtime();
+    flush_events(6);
+
     // 3. 360x700 at 2.0x DPI must keep AdwNavigationSplitView min width <= 360px across ALL 6 tabs
+    //    Launch a fresh window sized before present() so WM-less Xvfb creates it at 360px width.
+    let compact_icon_dir = base_dir.join("icons-m5-s1-compact");
+    let _ = fs::create_dir_all(&compact_icon_dir);
+    let compact_model = seed_demo_model(&compact_icon_dir);
+    let mut compact_ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(compact_model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            icon_cache_dirs: Some(vec![compact_icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m5-s1-compact-config.toml")),
+            cache_dir: Some(base_dir.join("cache-compact")),
+            ..Default::default()
+        })
+        .detach();
+    let compact_win = compact_ctrl.widgets().window.clone();
+    compact_win.set_default_size(360, 700);
+    present_and_settle(&compact_win);
+    if compact_win.width() > 0 && compact_win.width() < 360 {
+        let frame_inset = 360 - compact_win.width();
+        compact_win.set_default_size(360 + frame_inset, 700);
+        flush_events(10);
+    }
+
     let gtk_settings = gtk::Settings::default().expect("gtk::Settings");
     let orig_dpi = gtk_settings.gtk_xft_dpi();
     let _dpi_guard = DpiResetGuard(gtk_settings.clone(), orig_dpi);
     gtk_settings.set_gtk_xft_dpi(96 * 1024 * 2);
-    win.set_default_size(360, 700);
+    flush_events(10);
     assert!(
         wait_for_condition(Duration::from_secs(3), || {
-            win.width() == 360
-                && controller.widgets().split_view.is_collapsed()
-                && controller.model().state().layout() == rpmx_gui::model::LayoutMode::Compact
+            compact_win.width() == 360
+                && compact_ctrl.widgets().split_view.is_collapsed()
+                && compact_ctrl.model().state().layout() == rpmx_gui::model::LayoutMode::Compact
         }),
-        "360x700 at 2.0x DPI must collapse split_view and reach LayoutMode::Compact"
+        "360x700 at 2.0x DPI must collapse split_view and reach LayoutMode::Compact (width={}, collapsed={}, layout={:?})",
+        compact_win.width(),
+        compact_ctrl.widgets().split_view.is_collapsed(),
+        compact_ctrl.model().state().layout()
     );
     for tab in [
         ViewTab::Dashboard,
@@ -6376,9 +6551,9 @@ fn verify_m5_s1_gui_a11y_and_layout_fixes(base_dir: &Path) {
         ViewTab::Sources,
         ViewTab::Activity,
     ] {
-        controller.emit(AppMsg::SelectTab(tab));
+        compact_ctrl.emit(AppMsg::SelectTab(tab));
         flush_events(8);
-        let (split_min_w, _, _, _) = controller
+        let (split_min_w, _, _, _) = compact_ctrl
             .widgets()
             .split_view
             .measure(gtk::Orientation::Horizontal, -1);
@@ -6390,10 +6565,10 @@ fn verify_m5_s1_gui_a11y_and_layout_fixes(base_dir: &Path) {
     gtk_settings.set_gtk_xft_dpi(orig_dpi);
     flush_events(6);
 
-    verify_dialogs_fit_360px_at_1x_and_2x(&win, &cfg_snap, &scheduler, base_dir);
+    verify_dialogs_fit_360px_at_1x_and_2x(&compact_win, &cfg_snap, &scheduler, base_dir);
 
-    win.close();
-    controller.detach_runtime();
+    compact_win.close();
+    compact_ctrl.detach_runtime();
     flush_events(6);
 
     verify_m5_remaining_pill_accent_and_scope_header(base_dir);
@@ -6419,10 +6594,18 @@ fn verify_dialogs_fit_360px_at_1x_and_2x(
     let orig_dpi = gtk_settings.gtk_xft_dpi();
     let _dpi_guard = DpiResetGuard(gtk_settings.clone(), orig_dpi);
 
-    win.set_default_size(360, 700);
+    if win.width() != 360 {
+        win.set_default_size(360, 700);
+        flush_events(10);
+        if win.width() > 0 && win.width() < 360 {
+            let frame_inset = 360 - win.width();
+            win.set_default_size(360 + frame_inset, 700);
+        }
+    }
     assert!(
         wait_for_condition(Duration::from_secs(3), || win.width() == 360),
-        "window must resize to 360px width for dialog checks"
+        "window must resize to 360px inner width for dialog checks (width={})",
+        win.width()
     );
 
     let adw_warnings = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));

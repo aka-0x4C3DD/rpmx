@@ -197,7 +197,7 @@ impl<'r> TarballProvider<'r> {
         )
     }
 
-    fn compute_sha256(&self, file_path: &Path) -> Result<String, BackendError> {
+    pub(crate) fn compute_sha256(&self, file_path: &Path) -> Result<String, BackendError> {
         let out = run_checked(
             self.runner,
             "sha256sum",
@@ -527,7 +527,7 @@ impl SourceProvider for TarballProvider<'_> {
                         action: "rollback".to_owned(),
                         name: meta.name,
                         version: entry.previous_ref,
-                        source: "tarball".to_owned(),
+                        source: self.source_id.to_owned(),
                     }],
                 })
             }
@@ -827,7 +827,7 @@ impl TarballProvider<'_> {
         })
     }
 
-    fn save_tarball_backup(
+    pub(crate) fn save_tarball_backup(
         &self,
         store: &StateStore,
         row: &InstalledTarball,
@@ -903,7 +903,7 @@ impl TarballProvider<'_> {
             Some(&dir.to_string_lossy()),
             Some(&meta_json),
         )?;
-        let _ = store.prune_backup_dirs(self.scope, "tarball", self.max_backups)?;
+        let _ = store.prune_backup_dirs(self.scope, self.source_id, self.max_backups)?;
         Ok(())
     }
 
@@ -1122,7 +1122,7 @@ struct InspectedStage {
     mappings: Vec<FileMapping>,
 }
 
-fn validate_sha256_hex(hex: &str) -> Result<(), BackendError> {
+pub(crate) fn validate_sha256_hex(hex: &str) -> Result<(), BackendError> {
     let trimmed = hex.trim();
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(());
@@ -1543,7 +1543,10 @@ fn check_destination_conflicts(
     Ok(())
 }
 
-fn ensure_safe_destination_ancestors(prefix: &Path, dest: &Path) -> Result<(), BackendError> {
+pub(crate) fn ensure_safe_destination_ancestors(
+    prefix: &Path,
+    dest: &Path,
+) -> Result<(), BackendError> {
     let rel = dest.strip_prefix(prefix).map_err(|_| {
         BackendError::UnsupportedOp(format!(
             "destination `{}` escapes target prefix `{}`",

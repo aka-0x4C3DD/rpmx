@@ -941,3 +941,125 @@ fn tarball_delete_data_user_only_scoped_and_symlink_safe() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs() {
+    let base = temp_dir("rpmx-ai-nonxdg-pres");
+    let data_home = base.join("xdg-data");
+    let cache_home = base.join("xdg-cache");
+    let config_home = base.join("xdg-config");
+    let state_home = base.join("xdg-state");
+    let fake_home = base.join("home");
+    let paths = AppImagePaths {
+        appimages_dir: base.join("appimages"),
+        applications_dir: base.join("applications"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths, false, &runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home.clone()));
+
+    let stage = base.join("stage");
+    fs::create_dir_all(&stage).expect("stage");
+    let src = stage.join("DemoApp.AppImage");
+    fs::write(&src, b"\x7fELF-appimage").expect("write appimage");
+    provider
+        .apply(&MutatingOp::Install {
+            target: src.to_string_lossy().into_owned(),
+        })
+        .expect("install DemoApp");
+
+    fs::create_dir_all(data_home.join("DemoApp")).expect("xdg data");
+    fs::create_dir_all(cache_home.join("DemoApp")).expect("xdg cache");
+    fs::create_dir_all(config_home.join("DemoApp")).expect("xdg config");
+    fs::create_dir_all(state_home.join("DemoApp")).expect("xdg state");
+    fs::create_dir_all(fake_home.join(".DemoApp")).expect("non-xdg dotfolder");
+    fs::create_dir_all(fake_home.join(".ssh")).expect("ssh dotfolder");
+    fs::write(config_home.join("DemoApp/prefs.ini"), "keep=1\n").expect("cfg file");
+    fs::write(state_home.join("DemoApp/history.log"), "keep\n").expect("state file");
+    fs::write(fake_home.join(".DemoApp/vault.db"), "keep").expect("dotfile");
+    fs::write(fake_home.join(".ssh/id_ed25519"), "key").expect("ssh key");
+
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "DemoApp".to_owned(),
+            delete_data: true,
+        })
+        .expect("remove DemoApp --delete-data");
+
+    assert!(!data_home.join("DemoApp").exists());
+    assert!(!cache_home.join("DemoApp").exists());
+    assert!(config_home.join("DemoApp/prefs.ini").is_file());
+    assert!(state_home.join("DemoApp/history.log").is_file());
+    assert!(fake_home.join(".DemoApp/vault.db").is_file());
+    assert!(fake_home.join(".ssh/id_ed25519").is_file());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs() {
+    let base = temp_dir("rpmx-tar-nonxdg-pres");
+    let data_home = base.join("xdg-data");
+    let cache_home = base.join("xdg-cache");
+    let config_home = base.join("xdg-config");
+    let state_home = base.join("xdg-state");
+    let fake_home = base.join("home");
+    let paths = TarballPaths {
+        prefix: base.join("prefix"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let provider = TarballProvider::with_paths(StateScope::User, paths, None, &runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home.clone()));
+
+    let src_root = base.join("stage/my-cli-2.0/bin");
+    fs::create_dir_all(&src_root).expect("mkdir bin");
+    let bin_src = src_root.join("my-cli");
+    fs::write(&bin_src, "#!/bin/sh\necho ok\n").expect("write bin");
+    #[cfg(unix)]
+    fs::set_permissions(&bin_src, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    let archive = base.join("my-cli-2.0.tar.gz");
+    let _ = build_tar_gz(&base.join("stage"), &archive);
+
+    provider
+        .apply(&MutatingOp::Install {
+            target: archive.to_string_lossy().into_owned(),
+        })
+        .expect("install tarball");
+
+    fs::create_dir_all(data_home.join("my-cli")).expect("xdg data");
+    fs::create_dir_all(cache_home.join("my-cli")).expect("xdg cache");
+    fs::create_dir_all(config_home.join("my-cli")).expect("xdg config");
+    fs::create_dir_all(state_home.join("my-cli")).expect("xdg state");
+    fs::create_dir_all(fake_home.join(".my-cli")).expect("non-xdg dotfolder");
+    fs::create_dir_all(fake_home.join(".ssh")).expect("ssh dotfolder");
+    fs::write(config_home.join("my-cli/config.toml"), "keep = true\n").expect("cfg file");
+    fs::write(state_home.join("my-cli/state.log"), "keep\n").expect("state file");
+    fs::write(fake_home.join(".my-cli/rc"), "keep").expect("dotfile");
+    fs::write(fake_home.join(".ssh/id_ed25519"), "key").expect("ssh key");
+
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "my-cli-2.0".to_owned(),
+            delete_data: true,
+        })
+        .expect("remove tarball --delete-data");
+
+    assert!(!data_home.join("my-cli").exists());
+    assert!(!cache_home.join("my-cli").exists());
+    assert!(config_home.join("my-cli/config.toml").is_file());
+    assert!(state_home.join("my-cli/state.log").is_file());
+    assert!(fake_home.join(".my-cli/rc").is_file());
+    assert!(fake_home.join(".ssh/id_ed25519").is_file());
+
+    let _ = fs::remove_dir_all(&base);
+}

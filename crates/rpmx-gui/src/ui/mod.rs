@@ -2327,7 +2327,7 @@ fn build_list_filter_bar() -> (gtk::SearchBar, gtk::Box, gtk::SearchEntry, gtk::
         .placeholder_text("Filter list by package or source…")
         .build();
     entry.update_property(&[gtk::accessible::Property::Label("Filter listed packages")]);
-    let sort_model = gtk::StringList::new(&["Sort: Name (A–Z)", "Sort: Source"]);
+    let sort_model = gtk::StringList::new(&["Sort: Name", "Sort: Source"]);
     let sort_dd = gtk::DropDown::new(Some(sort_model), gtk::Expression::NONE);
     sort_dd.add_css_class("rpmx-btn");
     sort_dd.set_tooltip_text(Some("Sort listed packages"));

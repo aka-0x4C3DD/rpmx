@@ -160,12 +160,13 @@ impl<'r> AppImageProvider<'r> {
 
     fn find_installed(&self, pkg: &str) -> Option<(String, PathBuf)> {
         let needle = normalize_pkg_lookup(pkg);
+        let gh_owned = self.github_owned_appimage_paths();
         let Ok(entries) = fs::read_dir(&self.paths.appimages_dir) else {
             return None;
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || gh_owned.contains(&path) {
                 continue;
             }
             let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -180,6 +181,30 @@ impl<'r> AppImageProvider<'r> {
             }
         }
         None
+    }
+
+    fn github_owned_appimage_paths(&self) -> std::collections::HashSet<PathBuf> {
+        let mut owned = std::collections::HashSet::new();
+        if !self.paths.state.user_db.is_file() {
+            return owned;
+        }
+        let store = self.state_store();
+        let Ok(rows) = store.list_manifests_for_source(Some(StateScope::User), "github-releases")
+        else {
+            return owned;
+        };
+        for row in rows {
+            if let Ok(Some((_, files))) =
+                store.find_manifest_for_source(StateScope::User, "github-releases", &row.name)
+            {
+                for file in files {
+                    if has_appimage_ext(&file.path) {
+                        owned.insert(PathBuf::from(file.path));
+                    }
+                }
+            }
+        }
+        owned
     }
 
     fn record_history_best_effort(&self, command: &str, summary: Option<&str>) {
@@ -246,13 +271,14 @@ impl SourceProvider for AppImageProvider<'_> {
         if filter == ListFilter::Updates {
             return Ok(Vec::new());
         }
+        let gh_owned = self.github_owned_appimage_paths();
         let Ok(entries) = fs::read_dir(&self.paths.appimages_dir) else {
             return Ok(Vec::new());
         };
         let mut items = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || gh_owned.contains(&path) {
                 continue;
             }
             let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -719,13 +745,13 @@ fn is_http_url(target: &str) -> bool {
     target.starts_with("https://") || target.starts_with("http://")
 }
 
-fn has_appimage_ext(name: &str) -> bool {
+pub(crate) fn has_appimage_ext(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
 }
 
-fn strip_appimage_ext(name: &str) -> &str {
+pub(crate) fn strip_appimage_ext(name: &str) -> &str {
     if name.len() > 9 && name[name.len() - 9..].eq_ignore_ascii_case(".appimage") {
         &name[..name.len() - 9]
     } else {
@@ -737,7 +763,7 @@ fn normalize_pkg_lookup(pkg: &str) -> String {
     strip_appimage_ext(pkg.trim()).to_owned()
 }
 
-fn derive_app_id(target: &str) -> Result<String, BackendError> {
+pub(crate) fn derive_app_id(target: &str) -> Result<String, BackendError> {
     let raw_last = target
         .split('?')
         .next()
@@ -765,7 +791,7 @@ fn derive_app_id(target: &str) -> Result<String, BackendError> {
     Ok(cleaned)
 }
 
-fn validate_appimage_payload(path: &Path) -> Result<(), BackendError> {
+pub(crate) fn validate_appimage_payload(path: &Path) -> Result<(), BackendError> {
     use std::io::Read as _;
 
     let mut file = fs::File::open(path)
@@ -798,9 +824,19 @@ fn sanitize_desktop_val(raw: &str) -> String {
 }
 
 fn render_desktop_entry(id: &str, bin_path: &Path, origin: &str) -> String {
+    render_desktop_entry_for_source(id, bin_path, origin, "appimage")
+}
+
+pub(crate) fn render_desktop_entry_for_source(
+    id: &str,
+    bin_path: &Path,
+    origin: &str,
+    source: &str,
+) -> String {
     let safe_id = sanitize_desktop_val(id);
     let safe_exec = sanitize_desktop_val(&bin_path.to_string_lossy());
     let safe_origin = sanitize_desktop_val(origin);
+    let safe_source = sanitize_desktop_val(source);
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
@@ -808,7 +844,7 @@ fn render_desktop_entry(id: &str, bin_path: &Path, origin: &str) -> String {
          Exec={safe_exec} %U\n\
          Terminal=false\n\
          Categories=Utility;\n\
-         X-Rpmx-Source=appimage\n\
+         X-Rpmx-Source={safe_source}\n\
          X-Rpmx-Origin={safe_origin}\n"
     )
 }
