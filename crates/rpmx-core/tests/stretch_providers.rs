@@ -17,12 +17,13 @@ use rpmx_core::adapter::{
 use rpmx_core::source::SourceProvider;
 use rpmx_core::state::StatePaths;
 
-#[cfg(feature = "provider-cargo-binstall")]
-use rpmx_core::source::{CargoBinstallPaths, CargoBinstallProvider};
 #[cfg(feature = "provider-github-releases")]
 use rpmx_core::source::{
-    GithubReleasePaths, GithubReleasesProvider, TarballPaths, normalize_github_repo,
+    AppImagePaths, AppImageProvider, GithubReleasePaths, GithubReleasesProvider, TarballPaths,
+    normalize_github_repo,
 };
+#[cfg(feature = "provider-cargo-binstall")]
+use rpmx_core::source::{CargoBinstallPaths, CargoBinstallProvider};
 
 fn temp_dir(prefix: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -643,5 +644,381 @@ fn github_releases_appimage_asset_verifies_sha256_lists_removes_and_rolls_back()
     assert!(expected_desktop.is_file());
     assert_eq!(provider.list(ListFilter::Installed).expect("list").len(), 1);
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-github-releases")]
+#[test]
+fn appimage_provider_refuses_to_overwrite_or_rollback_over_github_releases_appimage() {
+    let base = temp_dir("rpmx-ai-gh-collision");
+    let (paths, gh_payload, real_sha, asset_name, release_json) = setup_gh_appimage_fixture(&base);
+    let gh_runner =
+        MockRunner::new(vec![ok(&release_json)]).with_download_fixture("MyGhApp-1.0", gh_payload);
+    let gh = GithubReleasesProvider::with_paths(paths.clone(), Some(real_sha), &gh_runner);
+    gh.apply(&MutatingOp::Install {
+        target: "acme/myghapp".to_owned(),
+    })
+    .expect("gh appimage install");
+
+    let dest_bin = paths.appimages_dir.join(&asset_name);
+    let stem = asset_name.strip_suffix(".AppImage").expect("appimage ext");
+    let desktop_path = paths
+        .applications_dir
+        .join(format!("rpmx-appimage-{stem}.desktop"));
+    let orig_bytes = fs::read(&dest_bin).expect("read gh appimage");
+    let orig_desktop = fs::read_to_string(&desktop_path).expect("read gh desktop");
+
+    // Local AppImage with identical filename must be rejected in both plan() and apply()
+    let local_dir = base.join("local");
+    fs::create_dir_all(&local_dir).expect("mkdir local");
+    let local_appimage = local_dir.join(&asset_name);
+    fs::write(&local_appimage, b"\x7fELF\x02\x01\x01local-clobber").expect("write local");
+    let ai_paths = AppImagePaths {
+        appimages_dir: paths.appimages_dir.clone(),
+        applications_dir: paths.applications_dir.clone(),
+        state: paths.tarball.state.clone(),
+    };
+    let ai_runner = MockRunner::new(vec![]);
+    let ai = AppImageProvider::with_paths(ai_paths.clone(), false, &ai_runner);
+
+    let plan_err = ai
+        .plan(&MutatingOp::Install {
+            target: local_appimage.to_string_lossy().into_owned(),
+        })
+        .expect_err("AppImageProvider::plan must refuse overwriting github-releases AppImage");
+    assert!(matches!(plan_err, BackendError::Io(_)));
+
+    let apply_err = ai
+        .apply(&MutatingOp::Install {
+            target: local_appimage.to_string_lossy().into_owned(),
+        })
+        .expect_err("AppImageProvider::apply must refuse overwriting github-releases AppImage");
+    assert!(matches!(apply_err, BackendError::Io(_)));
+
+    assert_eq!(fs::read(&dest_bin).expect("gh bytes intact"), orig_bytes);
+    assert_eq!(
+        fs::read_to_string(&desktop_path).expect("gh desktop intact"),
+        orig_desktop
+    );
+
+    // Removing and rolling back github-releases AppImage succeeds cleanly
+    gh.apply(&MutatingOp::Remove {
+        pkg: "acme/myghapp".to_owned(),
+        delete_data: false,
+    })
+    .expect("gh remove");
+    gh.apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("gh rollback");
+    assert_eq!(fs::read(&dest_bin).expect("restored gh"), orig_bytes);
+
+    // Reverse 1: appimage install -> remove -> github-releases install -> appimage rollback refuses
+    gh.apply(&MutatingOp::Remove {
+        pkg: "acme/myghapp".to_owned(),
+        delete_data: false,
+    })
+    .expect("gh remove before reverse");
+    ai.apply(&MutatingOp::Install {
+        target: local_appimage.to_string_lossy().into_owned(),
+    })
+    .expect("ai install");
+    ai.apply(&MutatingOp::Remove {
+        pkg: stem.to_owned(),
+        delete_data: false,
+    })
+    .expect("ai remove creates backup");
+
+    let gh_runner_2 = MockRunner::new(vec![ok(&release_json)])
+        .with_download_fixture("MyGhApp-1.0", base.join("MyGhApp-1.0-x86_64.AppImage"));
+    let gh2 = GithubReleasesProvider::with_paths(paths.clone(), None, &gh_runner_2);
+    gh2.apply(&MutatingOp::Install {
+        target: "acme/myghapp".to_owned(),
+    })
+    .expect("gh install after ai remove");
+
+    let ai_rb_plan = ai
+        .plan(&MutatingOp::Rollback { tx_id: None })
+        .expect_err("AppImageProvider::plan(Rollback) must refuse overwriting github-releases");
+    assert!(matches!(ai_rb_plan, BackendError::Io(_)));
+    let ai_rb_apply = ai
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect_err("AppImageProvider::apply(Rollback) must refuse overwriting github-releases");
+    assert!(matches!(ai_rb_apply, BackendError::Io(_)));
+    assert_eq!(fs::read(&dest_bin).expect("gh still intact"), orig_bytes);
+
+    // Reverse 2: github-releases remove -> appimage install -> github-releases rollback refuses
+    gh2.apply(&MutatingOp::Remove {
+        pkg: "acme/myghapp".to_owned(),
+        delete_data: false,
+    })
+    .expect("gh2 remove creates backup");
+    ai.apply(&MutatingOp::Install {
+        target: local_appimage.to_string_lossy().into_owned(),
+    })
+    .expect("ai reinstall");
+    let gh_rb_err = gh2
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect_err("github-releases rollback must refuse overwriting appimage-owned file");
+    assert!(matches!(gh_rb_err, BackendError::Io(_)));
+    assert_eq!(
+        fs::read(&dest_bin).expect("local appimage intact"),
+        b"\x7fELF\x02\x01\x01local-clobber"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-github-releases")]
+#[test]
+fn github_releases_appimage_upgrade_and_rollback_cleans_stale_binaries_and_desktops() {
+    let base = temp_dir("rpmx-gh-ai-upgrade-rb");
+    let (paths, payload_v1, sha_v1, asset_v1, release_v1) = setup_gh_appimage_fixture(&base);
+
+    let arch_tag = match std::env::consts::ARCH {
+        "aarch64" => "aarch64",
+        _ => "x86_64",
+    };
+    let asset_v2 = format!("MyGhApp-2.0-{arch_tag}.AppImage");
+    let payload_v2 = base.join(&asset_v2);
+    fs::write(&payload_v2, b"\x7fELF\x02\x01\x01gh-appimage-v2").expect("write v2");
+    let sha_v2_out = Command::new("sha256sum")
+        .arg(&payload_v2)
+        .output()
+        .expect("sha256sum v2");
+    assert!(sha_v2_out.status.success());
+    let sha_v2 = String::from_utf8_lossy(&sha_v2_out.stdout)
+        .split_whitespace()
+        .next()
+        .expect("digest v2")
+        .to_owned();
+    let url_v2 = format!("https://github.com/acme/myghapp/releases/download/v2.0.0/{asset_v2}");
+    let release_v2 = format!(
+        r#"{{"tag_name":"v2.0.0","body":"v2","assets":[{{"name":"{asset_v2}","browser_download_url":"{url_v2}"}}]}}"#
+    );
+
+    let r1 =
+        MockRunner::new(vec![ok(&release_v1)]).with_download_fixture("MyGhApp-1.0", payload_v1);
+    GithubReleasesProvider::with_paths(paths.clone(), Some(sha_v1), &r1)
+        .apply(&MutatingOp::Install {
+            target: "acme/myghapp".to_owned(),
+        })
+        .expect("install v1");
+
+    let bin_v1 = paths.appimages_dir.join(&asset_v1);
+    let stem_v1 = asset_v1.strip_suffix(".AppImage").expect("ext");
+    let desk_v1 = paths
+        .applications_dir
+        .join(format!("rpmx-appimage-{stem_v1}.desktop"));
+    assert!(bin_v1.is_file());
+    assert!(desk_v1.is_file());
+
+    // Upgrade v1 -> v2 with new filename
+    let r2 =
+        MockRunner::new(vec![ok(&release_v2)]).with_download_fixture("MyGhApp-2.0", payload_v2);
+    GithubReleasesProvider::with_paths(paths.clone(), Some(sha_v2), &r2)
+        .apply(&MutatingOp::Update {
+            pkg: Some("acme/myghapp".to_owned()),
+        })
+        .expect("upgrade to v2");
+
+    let bin_v2 = paths.appimages_dir.join(&asset_v2);
+    let stem_v2 = asset_v2.strip_suffix(".AppImage").expect("ext");
+    let desk_v2 = paths
+        .applications_dir
+        .join(format!("rpmx-appimage-{stem_v2}.desktop"));
+    assert!(bin_v2.is_file());
+    assert!(desk_v2.is_file());
+    assert!(
+        !bin_v1.exists(),
+        "stale v1 AppImage binary must be removed after v2 upgrade"
+    );
+    assert!(
+        !desk_v1.exists(),
+        "stale v1 .desktop file must be removed after v2 upgrade"
+    );
+
+    // Rollback v2 -> v1 must remove v2 binary + v2 .desktop and restore v1 binary + v1 .desktop
+    let r3 = MockRunner::new(vec![]);
+    GithubReleasesProvider::with_paths(paths.clone(), None, &r3)
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback v2 -> v1");
+
+    assert!(bin_v1.is_file(), "v1 binary restored");
+    assert!(desk_v1.is_file(), "v1 .desktop restored");
+    assert!(!bin_v2.exists(), "v2 binary removed on rollback");
+    assert!(!desk_v2.exists(), "v2 .desktop must be removed on rollback");
+    let desk_v1_body = fs::read_to_string(&desk_v1).expect("read restored v1 desktop");
+    assert!(desk_v1_body.contains("v1.0.0"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-github-releases")]
+#[test]
+fn github_releases_same_filename_appimage_rollback_refreshes_desktop_origin() {
+    let base = temp_dir("rpmx-gh-ai-same-name");
+    let (paths, _payload, _sha, _asset, _rel) = setup_gh_appimage_fixture(&base);
+    let arch_tag = match std::env::consts::ARCH {
+        "aarch64" => "aarch64",
+        _ => "x86_64",
+    };
+    let same_asset = format!("SameApp-{arch_tag}.AppImage");
+    let same_stem = same_asset.strip_suffix(".AppImage").expect("ext");
+    let same_desk = paths
+        .applications_dir
+        .join(format!("rpmx-appimage-{same_stem}.desktop"));
+    let same_p1 = base.join("same-v1.AppImage");
+    let same_p2 = base.join("same-v2.AppImage");
+    fs::write(&same_p1, b"\x7fELF\x02\x01\x01same-v1").expect("same v1");
+    fs::write(&same_p2, b"\x7fELF\x02\x01\x01same-v2").expect("same v2");
+    let same_rel_1 = format!(
+        r#"{{"tag_name":"v1.0.0","assets":[{{"name":"{same_asset}","browser_download_url":"https://github.com/acme/sameapp/releases/download/v1.0.0/{same_asset}"}}]}}"#
+    );
+    let same_rel_2 = format!(
+        r#"{{"tag_name":"v2.0.0","assets":[{{"name":"{same_asset}","browser_download_url":"https://github.com/acme/sameapp/releases/download/v2.0.0/{same_asset}"}}]}}"#
+    );
+
+    let sr1 = MockRunner::new(vec![ok(&same_rel_1)]).with_download_fixture("v1.0.0", same_p1);
+    GithubReleasesProvider::with_paths(paths.clone(), None, &sr1)
+        .apply(&MutatingOp::Install {
+            target: "acme/sameapp".to_owned(),
+        })
+        .expect("same v1 install");
+    assert!(
+        fs::read_to_string(&same_desk)
+            .expect("d1")
+            .contains("X-Rpmx-Origin=https://github.com/acme/sameapp/releases/download/v1.0.0/")
+    );
+
+    let sr2 = MockRunner::new(vec![ok(&same_rel_2)]).with_download_fixture("v2.0.0", same_p2);
+    GithubReleasesProvider::with_paths(paths.clone(), None, &sr2)
+        .apply(&MutatingOp::Install {
+            target: "acme/sameapp".to_owned(),
+        })
+        .expect("same v2 install");
+    assert!(
+        fs::read_to_string(&same_desk)
+            .expect("d2")
+            .contains("X-Rpmx-Origin=https://github.com/acme/sameapp/releases/download/v2.0.0/")
+    );
+
+    let sr3 = MockRunner::new(vec![]);
+    GithubReleasesProvider::with_paths(paths, None, &sr3)
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("same rollback");
+    let restored_same_desk = fs::read_to_string(&same_desk).expect("d1 restored");
+    assert!(
+        restored_same_desk
+            .contains("X-Rpmx-Origin=https://github.com/acme/sameapp/releases/download/v1.0.0/"),
+        "rollback must refresh X-Rpmx-Origin back to v1 URL, got:\n{restored_same_desk}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-github-releases")]
+#[test]
+fn github_releases_tarball_upgrade_and_rollback_cleans_stale_files() {
+    let base = temp_dir("rpmx-gh-tar-upgrade-rb");
+    let paths = GithubReleasePaths {
+        tarball: TarballPaths {
+            prefix: base.join("prefix"),
+            state: StatePaths {
+                user_db: base.join("user.db"),
+                system_db: base.join("sys.db"),
+            },
+        },
+        appimages_dir: base.join("appimages"),
+        applications_dir: base.join("applications"),
+    };
+    let arch_tag = match std::env::consts::ARCH {
+        "aarch64" => "aarch64-unknown-linux-gnu",
+        _ => "x86_64-unknown-linux-gnu",
+    };
+
+    let st1 = base.join("st1/mygh-1.0");
+    fs::create_dir_all(st1.join("bin")).expect("bin1");
+    fs::create_dir_all(st1.join("share/doc/mygh")).expect("doc1");
+    fs::write(st1.join("bin/mygh"), "#!/bin/sh\necho v1\n").expect("b1");
+    #[cfg(unix)]
+    fs::set_permissions(st1.join("bin/mygh"), fs::Permissions::from_mode(0o755)).expect("chmod1");
+    fs::write(st1.join("share/doc/mygh/v1.txt"), "one").expect("doc1");
+    let tar1 = base.join("mygh-1.0.tar.gz");
+    let sha1 = build_tar_gz_and_sha(&base.join("st1"), &tar1);
+
+    let st2 = base.join("st2/mygh-2.0");
+    fs::create_dir_all(st2.join("bin")).expect("bin2");
+    fs::create_dir_all(st2.join("share/doc/mygh")).expect("doc2");
+    fs::write(st2.join("bin/mygh"), "#!/bin/sh\necho v2\n").expect("b2");
+    #[cfg(unix)]
+    fs::set_permissions(st2.join("bin/mygh"), fs::Permissions::from_mode(0o755)).expect("chmod2");
+    fs::write(st2.join("share/doc/mygh/v2.txt"), "two").expect("doc2");
+    let tar2 = base.join("mygh-2.0.tar.gz");
+    let sha2 = build_tar_gz_and_sha(&base.join("st2"), &tar2);
+
+    let rel1 = format!(
+        r#"{{"tag_name":"v1.0.0","assets":[{{"name":"mygh-1.0-{arch_tag}.tar.gz","browser_download_url":"https://github.com/acme/mygh/releases/download/v1.0.0/mygh-1.0-{arch_tag}.tar.gz"}}]}}"#
+    );
+    let rel2 = format!(
+        r#"{{"tag_name":"v2.0.0","assets":[{{"name":"mygh-2.0-{arch_tag}.tar.gz","browser_download_url":"https://github.com/acme/mygh/releases/download/v2.0.0/mygh-2.0-{arch_tag}.tar.gz"}}]}}"#
+    );
+
+    let r1 = MockRunner::new(vec![ok(&rel1)]).with_download_fixture("v1.0.0", tar1);
+    GithubReleasesProvider::with_paths(paths.clone(), Some(sha1), &r1)
+        .apply(&MutatingOp::Install {
+            target: "acme/mygh".to_owned(),
+        })
+        .expect("install v1 tarball");
+    assert!(paths.tarball.prefix.join("share/doc/mygh/v1.txt").is_file());
+
+    let r2 = MockRunner::new(vec![ok(&rel2)]).with_download_fixture("v2.0.0", tar2);
+    GithubReleasesProvider::with_paths(paths.clone(), Some(sha2), &r2)
+        .apply(&MutatingOp::Install {
+            target: "acme/mygh".to_owned(),
+        })
+        .expect("upgrade v2 tarball");
+    assert!(
+        !paths.tarball.prefix.join("share/doc/mygh/v1.txt").exists(),
+        "stale v1.txt must be removed on github-releases tarball upgrade"
+    );
+    assert!(paths.tarball.prefix.join("share/doc/mygh/v2.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(paths.tarball.prefix.join("bin/mygh")).expect("v2 bin"),
+        "#!/bin/sh\necho v2\n"
+    );
+
+    let r3 = MockRunner::new(vec![]);
+    GithubReleasesProvider::with_paths(paths.clone(), None, &r3)
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback v2 -> v1 tarball");
+    assert!(
+        !paths.tarball.prefix.join("share/doc/mygh/v2.txt").exists(),
+        "v2.txt must be removed on rollback"
+    );
+    assert!(paths.tarball.prefix.join("share/doc/mygh/v1.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(paths.tarball.prefix.join("bin/mygh")).expect("v1 bin"),
+        "#!/bin/sh\necho v1\n"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-github-releases")]
+#[test]
+fn github_releases_rollback_invalid_tx_id_reports_github_releases_source() {
+    let base = temp_dir("rpmx-gh-bad-tx");
+    let (paths, _payload, _sha, _asset, _rel) = setup_gh_appimage_fixture(&base);
+    let runner = MockRunner::new(vec![]);
+    let provider = GithubReleasesProvider::with_paths(paths, None, &runner);
+    let err = provider
+        .plan(&MutatingOp::Rollback {
+            tx_id: Some("bad".to_owned()),
+        })
+        .expect_err("invalid tx_id must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("invalid github-releases rollback transaction ID"),
+        "expected github-releases source in error, got: {msg}"
+    );
     let _ = fs::remove_dir_all(&base);
 }

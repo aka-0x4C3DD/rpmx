@@ -1300,18 +1300,32 @@ fn dispatch_sources(ctx: &DispatchCtx<'_>, action: &SourcesAction) -> ExitCode {
 fn collect_merged_history(
     ordered: &[&dyn SourceProvider],
 ) -> Result<Vec<HistoryRecord>, BackendError> {
+    collect_merged_history_with_store(ordered, &StateStore::from_env())
+}
+
+fn collect_merged_history_with_store(
+    ordered: &[&dyn SourceProvider],
+    store: &StateStore,
+) -> Result<Vec<HistoryRecord>, BackendError> {
     let backend_providers: Vec<&dyn SourceProvider> = ordered
         .iter()
         .copied()
-        .filter(|p| !matches!(p.id(), "appimage" | "tarball"))
+        .filter(|p| {
+            !matches!(
+                p.id(),
+                "appimage" | "tarball" | "cargo-binstall" | "github-releases"
+            )
+        })
         .collect();
     let mut records = if backend_providers.is_empty() {
         Vec::new()
     } else {
-        collect_from_providers(&backend_providers, |p| p.history())?
+        merge_provider_results(
+            ordered.len().max(2),
+            backend_providers.iter().map(|p| p.history()),
+        )?
     };
-    let store = StateStore::from_env();
-    for src in ["appimage", "tarball"] {
+    for src in ["appimage", "tarball", "github-releases"] {
         records.extend(store.history_from_journal(None, Some(src))?);
     }
     records.extend(store.read_merged_history()?);
@@ -2091,5 +2105,213 @@ mod tests {
             },
         );
         assert_eq!(resolved.id(), "github-releases");
+    }
+
+    struct HistoryStub {
+        id: &'static str,
+        history_res: Result<Vec<HistoryRecord>, BackendError>,
+    }
+
+    impl SourceProvider for HistoryStub {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
+            false
+        }
+        fn search(&self, _q: &str) -> Result<Vec<PackageSummary>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+            Err(BackendError::NotFound(pkg.to_owned()))
+        }
+        fn list(&self, _filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn sources_list(&self) -> Result<Vec<rpmx_core::adapter::RepoSource>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
+            self.history_res.clone()
+        }
+        fn plan(
+            &self,
+            _op: &MutatingOp,
+        ) -> Result<rpmx_core::adapter::ActionOutcome, BackendError> {
+            Err(BackendError::UnsupportedOp("stub".to_owned()))
+        }
+        fn apply(
+            &self,
+            _op: &MutatingOp,
+        ) -> Result<rpmx_core::adapter::ActionOutcome, BackendError> {
+            Err(BackendError::UnsupportedOp("stub".to_owned()))
+        }
+    }
+
+    fn seed_history_store(tmp: &std::path::Path) -> StateStore {
+        use rpmx_core::state::{NewJournalEntry, StateScope};
+
+        let store = StateStore::with_paths(tmp.join("user.db"), tmp.join("sys.db"));
+        for (src, cmd) in [
+            ("appimage", "install DemoApp"),
+            ("tarball", "install demotool"),
+            ("cargo-binstall", "install bat"),
+            ("github-releases", "install acme/demo"),
+        ] {
+            store
+                .record_history(StateScope::User, src, 1000, cmd, Some("ok"))
+                .expect("seed history");
+        }
+        for (src, target) in [
+            ("appimage", "DemoApp"),
+            ("tarball", "demotool"),
+            ("github-releases", "acme/demo"),
+        ] {
+            let jid = store
+                .record_journal(
+                    StateScope::User,
+                    &NewJournalEntry {
+                        source: src,
+                        op: "remove",
+                        target,
+                        previous_ref: Some("1.0"),
+                        backup_dir: None,
+                        metadata_json: None,
+                        ts: 1001,
+                    },
+                )
+                .expect("seed journal");
+            store
+                .update_journal_backup(StateScope::User, jid, Some("/tmp/b"), Some("{}"))
+                .expect("update journal");
+        }
+        store
+    }
+
+    #[test]
+    fn collect_merged_history_does_not_duplicate_sqlite_providers_when_enabled() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rpmx-hist-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let store = seed_history_store(&tmp);
+
+        let native = HistoryStub {
+            id: "native",
+            history_res: Ok(vec![HistoryRecord {
+                id: "dnf-1".to_owned(),
+                timestamp: Some("2026-12-05T00:00:00Z".to_owned()),
+                command: "install ripgrep".to_owned(),
+                summary: None,
+                source: Some("native".to_owned()),
+                rollback_id: None,
+            }]),
+        };
+        let flatpak = HistoryStub {
+            id: "flatpak",
+            history_res: Ok(vec![HistoryRecord {
+                id: "fp-1".to_owned(),
+                timestamp: Some("2026-12-05T00:00:00Z".to_owned()),
+                command: "install org.example.App".to_owned(),
+                summary: None,
+                source: Some("flatpak".to_owned()),
+                rollback_id: None,
+            }]),
+        };
+        let appimage = HistoryStub {
+            id: "appimage",
+            history_res: Err(BackendError::Io("must not call appimage.history()".into())),
+        };
+        let tarball = HistoryStub {
+            id: "tarball",
+            history_res: Err(BackendError::Io("must not call tarball.history()".into())),
+        };
+        let cargo = HistoryStub {
+            id: "cargo-binstall",
+            history_res: Ok(store
+                .read_source_history("cargo-binstall")
+                .expect("cargo hist")),
+        };
+        let gh = HistoryStub {
+            id: "github-releases",
+            history_res: Ok(store
+                .read_source_history("github-releases")
+                .expect("gh hist")),
+        };
+
+        let ordered: Vec<&dyn SourceProvider> =
+            vec![&native, &flatpak, &appimage, &tarball, &cargo, &gh];
+        let records = collect_merged_history_with_store(&ordered, &store).expect("merged history");
+
+        assert_eq!(
+            records.len(),
+            9,
+            "unexpected duplicate or missing records: {records:#?}"
+        );
+        for expected_id in [
+            "dnf-1",
+            "fp-1",
+            "appimage-1",
+            "tarball-2",
+            "cargo-binstall-3",
+            "github-releases-4",
+        ] {
+            assert_eq!(
+                records.iter().filter(|r| r.id == expected_id).count(),
+                1,
+                "expected exactly one record with id {expected_id}"
+            );
+        }
+        assert_eq!(
+            records.iter().filter(|r| r.rollback_id.is_some()).count(),
+            3,
+            "expected 3 rollback_id journal records (appimage, tarball, github-releases)"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_merged_history_handles_copr_only_with_sqlite_store() {
+        use rpmx_core::state::StateScope;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rpmx-hist-copr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let store = StateStore::with_paths(tmp.join("user.db"), tmp.join("sys.db"));
+        store
+            .record_history(
+                StateScope::User,
+                "github-releases",
+                1000,
+                "install acme/demo",
+                Some("ok"),
+            )
+            .expect("seed history");
+
+        let copr = HistoryStub {
+            id: "copr",
+            history_res: Err(BackendError::UnsupportedOp(
+                "COPR repository transactions appear in native dnf history".to_owned(),
+            )),
+        };
+        let ordered: Vec<&dyn SourceProvider> = vec![&copr];
+        let records = collect_merged_history_with_store(&ordered, &store)
+            .expect("copr UnsupportedOp ignored");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "github-releases-1");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -2540,3 +2540,226 @@ fn cli_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs() {
     }
     assert!(ctx.home.join(".ssh/id_ed25519").is_file());
 }
+
+#[cfg(feature = "provider-github-releases")]
+fn assert_gh_history_counts(mock: &Path, label: &str, env_vars: &[(&str, &str)]) {
+    let hist = run_rpmx(mock, env_vars, &["--output", "json", "history"]);
+    assert_eq!(hist.status.code(), Some(0), "history {label} failed");
+    let items: Vec<Value> = parse_ndjson(&hist.stdout)
+        .into_iter()
+        .filter(|v| v["type"] == "item" && v["kind"] == "history-entry")
+        .collect();
+    let gh_history_rows = items
+        .iter()
+        .filter(|v| {
+            v["data"]["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("github-releases-"))
+        })
+        .count();
+    let gh_journal_rows = items
+        .iter()
+        .filter(|v| v["data"]["rollback_id"].as_str().is_some())
+        .count();
+    let raw_numeric_non_journal: Vec<&Value> = items
+        .iter()
+        .filter(|v| {
+            v["data"]["rollback_id"].is_null()
+                && v["data"]["id"]
+                    .as_str()
+                    .is_some_and(|id| id.chars().all(|c| c.is_ascii_digit()))
+        })
+        .collect();
+
+    assert_eq!(
+        gh_history_rows, 3,
+        "({label}) expected 3 github-releases history rows, got {items:#?}"
+    );
+    assert_eq!(
+        gh_journal_rows, 2,
+        "({label}) expected 2 github-releases tx_journal rows, got {items:#?}"
+    );
+    assert!(
+        raw_numeric_non_journal.is_empty(),
+        "({label}) duplicate raw numeric history rows found: {raw_numeric_non_journal:#?}"
+    );
+}
+
+#[cfg(feature = "provider-github-releases")]
+#[test]
+fn cli_history_does_not_duplicate_github_releases_enabled_or_disabled() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    write_mock_tarball_tools(&mock);
+    let (tar_path, sha_hex) = build_mock_tarball(&mock.dir);
+    write_gh_mock_curl(&mock, &tar_path.to_string_lossy());
+
+    let cfg_enabled = mock.dir.join("rpmx-enabled.toml");
+    fs::write(
+        &cfg_enabled,
+        "[sources]\npriority = [\"native\", \"github-releases\"]\nenabled = [\"native\", \"github-releases\"]\n",
+    )
+    .expect("write cfg_enabled");
+    let cfg_disabled = mock.dir.join("rpmx-disabled.toml");
+    fs::write(
+        &cfg_disabled,
+        "[sources]\npriority = [\"native\", \"github-releases\"]\nenabled = [\"native\"]\n",
+    )
+    .expect("write cfg_disabled");
+
+    let user_prefix = mock.dir.join("user-prefix").to_string_lossy().into_owned();
+    let user_db = mock.dir.join("user.db").to_string_lossy().into_owned();
+    let sys_db = mock.dir.join("sys.db").to_string_lossy().into_owned();
+    let cfg_en_s = cfg_enabled.to_string_lossy().into_owned();
+    let cfg_dis_s = cfg_disabled.to_string_lossy().into_owned();
+
+    let env_enabled = [
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("RPMX_USER_PREFIX", user_prefix.as_str()),
+        ("RPMX_USER_STATE_DB", user_db.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db.as_str()),
+        ("RPMX_CONFIG", cfg_en_s.as_str()),
+    ];
+    let env_disabled = [
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("RPMX_USER_PREFIX", user_prefix.as_str()),
+        ("RPMX_USER_STATE_DB", user_db.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db.as_str()),
+        ("RPMX_CONFIG", cfg_dis_s.as_str()),
+    ];
+
+    for args in [
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "install",
+            "--from",
+            "github-releases",
+            "--sha256",
+            &sha_hex,
+            "acme/mygh",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "install",
+            "--from",
+            "github-releases",
+            "--sha256",
+            &sha_hex,
+            "acme/mygh",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--from",
+            "github-releases",
+            "acme/mygh",
+        ][..],
+    ] {
+        assert_eq!(
+            run_rpmx(&mock.dir, &env_enabled, args).status.code(),
+            Some(0)
+        );
+    }
+
+    assert_gh_history_counts(&mock.dir, "enabled", &env_enabled);
+    assert_gh_history_counts(&mock.dir, "disabled", &env_disabled);
+}
+
+#[cfg(feature = "provider-cargo-binstall")]
+#[test]
+fn cli_history_does_not_duplicate_cargo_binstall_when_enabled() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    mock.write_script(
+        "curl",
+        r#"echo '{"crates":[{"id":"bat","max_stable_version":"0.24.0","description":"Cat clone"}]}'"#,
+    );
+    mock.write_script("cargo-binstall", r#"echo "Installed bat v0.24.0""#);
+    mock.write_script("cargo", r#"echo "Removing bat""#);
+
+    let cfg_enabled = mock.dir.join("rpmx-enabled.toml");
+    fs::write(
+        &cfg_enabled,
+        "[sources]\npriority = [\"native\", \"cargo-binstall\"]\nenabled = [\"native\", \"cargo-binstall\"]\n",
+    )
+    .expect("write cfg_enabled");
+    let cfg_disabled = mock.dir.join("rpmx-disabled.toml");
+    fs::write(
+        &cfg_disabled,
+        "[sources]\npriority = [\"native\", \"cargo-binstall\"]\nenabled = [\"native\"]\n",
+    )
+    .expect("write cfg_disabled");
+
+    let cargo_home = mock.dir.join("cargo-home");
+    fs::create_dir_all(&cargo_home).expect("mkdir cargo-home");
+    let cargo_home_s = cargo_home.to_string_lossy().into_owned();
+    let user_db = mock.dir.join("user.db").to_string_lossy().into_owned();
+    let sys_db = mock.dir.join("sys.db").to_string_lossy().into_owned();
+    let cfg_en_s = cfg_enabled.to_string_lossy().into_owned();
+    let cfg_dis_s = cfg_disabled.to_string_lossy().into_owned();
+
+    let env_enabled = [
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("RPMX_CARGO_HOME", cargo_home_s.as_str()),
+        ("RPMX_USER_STATE_DB", user_db.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db.as_str()),
+        ("RPMX_CONFIG", cfg_en_s.as_str()),
+    ];
+    let env_disabled = [
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("RPMX_CARGO_HOME", cargo_home_s.as_str()),
+        ("RPMX_USER_STATE_DB", user_db.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db.as_str()),
+        ("RPMX_CONFIG", cfg_dis_s.as_str()),
+    ];
+
+    for args in [
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "install",
+            "--from",
+            "cargo-binstall",
+            "bat",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--from",
+            "cargo-binstall",
+            "bat",
+        ][..],
+    ] {
+        assert_eq!(
+            run_rpmx(&mock.dir, &env_enabled, args).status.code(),
+            Some(0)
+        );
+    }
+
+    for (label, env_vars) in [
+        ("enabled", &env_enabled[..]),
+        ("disabled", &env_disabled[..]),
+    ] {
+        let hist = run_rpmx(&mock.dir, env_vars, &["--output", "json", "history"]);
+        assert_eq!(hist.status.code(), Some(0), "history {label} failed");
+        let items: Vec<Value> = parse_ndjson(&hist.stdout)
+            .into_iter()
+            .filter(|v| v["type"] == "item" && v["kind"] == "history-entry")
+            .collect();
+        assert_eq!(
+            items.len(),
+            2,
+            "({label}) expected exactly 2 cargo-binstall history items, got {items:#?}"
+        );
+        assert!(items.iter().any(|v| v["data"]["id"] == "cargo-binstall-1"));
+        assert!(items.iter().any(|v| v["data"]["id"] == "cargo-binstall-2"));
+    }
+}

@@ -228,16 +228,20 @@ impl<'r> GithubReleasesProvider<'r> {
         else {
             return Vec::new();
         };
-        files
-            .into_iter()
-            .filter(|f| has_appimage_ext(&f.path))
-            .filter_map(|f| {
-                Path::new(&f.path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|name| strip_appimage_ext(name).to_owned())
-            })
-            .collect()
+        appimage_ids_from_files(&files)
+    }
+
+    fn remove_appimage_desktop(&self, id: &str) {
+        let desktop = self
+            .paths
+            .applications_dir
+            .join(format!("rpmx-appimage-{id}.desktop"));
+        if let Ok(meta) = fs::symlink_metadata(&desktop)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let _ = fs::remove_file(desktop);
+        }
     }
 
     fn fetch_latest_release(&self, repo_slug: &str) -> Result<ReleaseMeta, BackendError> {
@@ -441,42 +445,50 @@ impl SourceProvider for GithubReleasesProvider<'_> {
                     delete_data: *delete_data,
                 })?;
                 for id in desktop_ids {
-                    let desktop = self
-                        .paths
-                        .applications_dir
-                        .join(format!("rpmx-appimage-{id}.desktop"));
-                    if desktop.is_file() {
-                        let _ = fs::remove_file(desktop);
-                    }
+                    self.remove_appimage_desktop(&id);
                 }
                 Ok(outcome)
             }
-            MutatingOp::Rollback { .. } => {
+            MutatingOp::Rollback { tx_id } => {
+                let target_repo = self
+                    .tarball_delegate()
+                    .resolve_rollback_target(tx_id.as_deref())?;
+                let prev_desktop_ids = self.appimage_desktop_ids_for_repo(&target_repo);
                 let outcome = self.tarball_delegate().apply(op)?;
+                let restored_appimages = self
+                    .state_store()
+                    .find_manifest_for_source(StateScope::User, "github-releases", &target_repo)?
+                    .map(|(row, files)| {
+                        let origin = row.uri.unwrap_or_else(|| target_repo.clone());
+                        let items: Vec<(String, PathBuf)> = files
+                            .into_iter()
+                            .filter(|f| has_appimage_ext(&f.path))
+                            .filter_map(|f| {
+                                let p = PathBuf::from(&f.path);
+                                let stem = p
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .map(|name| strip_appimage_ext(name).to_owned())?;
+                                Some((stem, p))
+                            })
+                            .collect();
+                        (origin, items)
+                    });
+                let restored_ids: std::collections::HashSet<&str> = restored_appimages
+                    .as_ref()
+                    .map_or_else(std::collections::HashSet::new, |(_, items)| {
+                        items.iter().map(|(id, _)| id.as_str()).collect()
+                    });
+                for old_id in prev_desktop_ids {
+                    if !restored_ids.contains(old_id.as_str()) {
+                        self.remove_appimage_desktop(&old_id);
+                    }
+                }
                 if self.desktop_entry
-                    && let Some(change) = outcome.changes.first()
-                    && let Ok(Some((row, files))) = self.state_store().find_manifest_for_source(
-                        StateScope::User,
-                        "github-releases",
-                        &change.name,
-                    )
+                    && let Some((origin, items)) = restored_appimages
                 {
-                    let origin = row.uri.as_deref().unwrap_or(&change.name);
-                    for file in files {
-                        if has_appimage_ext(&file.path)
-                            && let Some(file_name) =
-                                Path::new(&file.path).file_name().and_then(|s| s.to_str())
-                        {
-                            let id = strip_appimage_ext(file_name);
-                            let desktop_path = self
-                                .paths
-                                .applications_dir
-                                .join(format!("rpmx-appimage-{id}.desktop"));
-                            if !desktop_path.exists() {
-                                let _ =
-                                    self.write_appimage_desktop(id, Path::new(&file.path), origin);
-                            }
-                        }
+                    for (id, bin_path) in items {
+                        let _ = self.write_appimage_desktop(&id, &bin_path, &origin);
                     }
                 }
                 Ok(outcome)
@@ -519,13 +531,18 @@ impl GithubReleasesProvider<'_> {
             return self.install_appimage_release(repo, release, &dest, op);
         }
 
-        self.tarball_delegate().apply_local_archive_install(
+        let prev_desktop_ids = self.appimage_desktop_ids_for_repo(repo);
+        let outcome = self.tarball_delegate().apply_local_archive_install(
             &dest,
             repo,
             Some(&release.tag_name),
             &release.asset_url,
             op,
-        )
+        )?;
+        for id in prev_desktop_ids {
+            self.remove_appimage_desktop(&id);
+        }
+        Ok(outcome)
     }
 
     fn write_appimage_desktop(
@@ -544,6 +561,14 @@ impl GithubReleasesProvider<'_> {
             .paths
             .applications_dir
             .join(format!("rpmx-appimage-{id}.desktop"));
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(BackendError::UnsupportedOp(format!(
+                "refusing symlink .desktop destination `{}`",
+                path.display()
+            )));
+        }
         let desktop = render_desktop_entry_for_source(id, dest_bin, origin, "github-releases");
         fs::write(&path, desktop)
             .map_err(|e| BackendError::Io(format!("failed writing .desktop entry: {e}")))?;
@@ -622,7 +647,7 @@ impl GithubReleasesProvider<'_> {
             installed_at,
         };
         let manifest_entries = vec![InstalledFileEntry {
-            path: dest_bin_str,
+            path: dest_bin_str.clone(),
             sha256: actual_sha,
         }];
         if let Err(err) = store.record_tarball(&pkg_row, &manifest_entries) {
@@ -631,6 +656,9 @@ impl GithubReleasesProvider<'_> {
                 let _ = fs::remove_file(dp);
             }
             return Err(err);
+        }
+        if let Some((ref prev_row, ref prev_files)) = previous {
+            self.prune_previous_appimage_artifacts(prev_row, prev_files, &dest_bin_str, &id);
         }
         let _ = store.record_history(
             StateScope::User,
@@ -652,6 +680,40 @@ impl GithubReleasesProvider<'_> {
             changes,
         })
     }
+
+    fn prune_previous_appimage_artifacts(
+        &self,
+        prev_row: &InstalledTarball,
+        prev_files: &[InstalledFileEntry],
+        current_dest: &str,
+        current_id: &str,
+    ) {
+        let stale_files: Vec<InstalledFileEntry> = prev_files
+            .iter()
+            .filter(|f| f.path != current_dest)
+            .cloned()
+            .collect();
+        let _ =
+            crate::source::tarball::remove_managed_files(Path::new(&prev_row.prefix), &stale_files);
+        for prev_id in appimage_ids_from_files(prev_files) {
+            if prev_id != current_id {
+                self.remove_appimage_desktop(&prev_id);
+            }
+        }
+    }
+}
+
+fn appimage_ids_from_files(files: &[InstalledFileEntry]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|f| has_appimage_ext(&f.path))
+        .filter_map(|f| {
+            Path::new(&f.path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|name| strip_appimage_ext(name).to_owned())
+        })
+        .collect()
 }
 
 struct DlTempDir {

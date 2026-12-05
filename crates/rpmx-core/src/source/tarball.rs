@@ -499,11 +499,11 @@ impl SourceProvider for TarballProvider<'_> {
                 let (_action, _, changes) = op_action_and_changes(op, self.source_id);
                 let summary = if *delete_data {
                     format!(
-                        "Remove tarball {} from {} and user data/cache",
-                        row.name, row.prefix
+                        "Remove {} {} from {} and user data/cache",
+                        self.source_id, row.name, row.prefix
                     )
                 } else {
-                    format!("Remove tarball {} from {}", row.name, row.prefix)
+                    format!("Remove {} {} from {}", self.source_id, row.name, row.prefix)
                 };
                 Ok(ActionOutcome {
                     staged: false,
@@ -518,7 +518,8 @@ impl SourceProvider for TarballProvider<'_> {
                     staged: false,
                     reboot_required: false,
                     summary: format!(
-                        "Rollback tarball {} to version {} ({})",
+                        "Rollback {} {} to version {} ({})",
+                        self.source_id,
                         meta.name,
                         meta.version,
                         self.scope.as_str()
@@ -728,6 +729,18 @@ impl TarballProvider<'_> {
             cleanup_copied(&copied_paths, &self.paths.prefix);
             return Err(err);
         }
+        if let Some((ref prev_row, ref prev_files)) = previous {
+            let new_paths: HashSet<&str> = manifest_entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect();
+            let stale: Vec<InstalledFileEntry> = prev_files
+                .iter()
+                .filter(|entry| !new_paths.contains(entry.path.as_str()))
+                .cloned()
+                .collect();
+            let _ = remove_managed_files(Path::new(&prev_row.prefix), &stale);
+        }
         let _ = store.record_history(
             self.scope,
             self.source_id,
@@ -907,6 +920,15 @@ impl TarballProvider<'_> {
         Ok(())
     }
 
+    #[cfg(feature = "provider-github-releases")]
+    pub(crate) fn resolve_rollback_target(
+        &self,
+        tx_id: Option<&str>,
+    ) -> Result<String, BackendError> {
+        self.resolve_rollback(tx_id)
+            .map(|(_, _, meta, _)| meta.name)
+    }
+
     fn resolve_rollback(
         &self,
         tx_id: Option<&str>,
@@ -919,7 +941,7 @@ impl TarballProvider<'_> {
         ),
         BackendError,
     > {
-        let parsed_id = parse_rollback_id(tx_id, "tarball")?;
+        let parsed_id = parse_rollback_id(tx_id, self.source_id)?;
         let store = self.state_store();
         let entry = store
             .find_journal(self.scope, self.source_id, parsed_id)?
@@ -931,12 +953,14 @@ impl TarballProvider<'_> {
             })?;
         let dir = verified_backup_dir(&store, self.scope, self.source_id, &entry)?;
         let meta_raw = entry.metadata_json.as_deref().ok_or_else(|| {
-            BackendError::UnsupportedOp("tarball backup metadata missing".to_owned())
+            BackendError::UnsupportedOp(format!("{} backup metadata missing", self.source_id))
         })?;
-        let meta: TarballBackupMeta = serde_json::from_str(meta_raw)
-            .map_err(|e| BackendError::Io(format!("invalid tarball backup metadata: {e}")))?;
+        let meta: TarballBackupMeta = serde_json::from_str(meta_raw).map_err(|e| {
+            BackendError::Io(format!("invalid {} backup metadata: {e}", self.source_id))
+        })?;
+        let blob_label = format!("{} backup blob", self.source_id);
         for f in &meta.files {
-            safe_single_component(&f.blob, "tarball backup blob")?;
+            safe_single_component(&f.blob, &blob_label)?;
             validate_relative_normal_path(Path::new(&f.rel_path))?;
             validate_sha256_hex(&f.sha256)?;
         }
@@ -973,9 +997,27 @@ impl TarballProvider<'_> {
             }
         }
 
-        if let Some((cur_row, cur_files)) =
-            store.find_manifest_for_source(self.scope, self.source_id, &meta.name)?
-        {
+        let cur_manifest =
+            store.find_manifest_for_source(self.scope, self.source_id, &meta.name)?;
+        let cur_owned: HashSet<String> = cur_manifest
+            .as_ref()
+            .map_or_else(HashSet::new, |(_, files)| {
+                files.iter().map(|f| f.path.clone()).collect()
+            });
+        for file_meta in &meta.files {
+            let dest = restore_prefix.join(&file_meta.rel_path);
+            ensure_safe_destination_ancestors(restore_prefix, &dest)?;
+            let dest_str = dest.to_string_lossy();
+            if (dest.exists() || fs::symlink_metadata(&dest).is_ok())
+                && !cur_owned.contains(dest_str.as_ref())
+            {
+                return Err(BackendError::Io(format!(
+                    "refusing to overwrite existing unowned file `{dest_str}`"
+                )));
+            }
+        }
+
+        if let Some((cur_row, cur_files)) = cur_manifest {
             remove_managed_files(Path::new(&cur_row.prefix), &cur_files)?;
         }
 
@@ -1053,7 +1095,10 @@ struct TarballBackupFile {
     mode: u32,
 }
 
-fn remove_managed_files(prefix: &Path, files: &[InstalledFileEntry]) -> Result<(), BackendError> {
+pub(crate) fn remove_managed_files(
+    prefix: &Path,
+    files: &[InstalledFileEntry],
+) -> Result<(), BackendError> {
     let mut sorted_files = files.to_vec();
     sorted_files.sort_by(|a, b| {
         b.path

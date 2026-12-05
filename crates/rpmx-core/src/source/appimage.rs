@@ -207,6 +207,16 @@ impl<'r> AppImageProvider<'r> {
         owned
     }
 
+    fn ensure_not_github_owned(&self, dest_bin: &Path) -> Result<(), BackendError> {
+        if self.github_owned_appimage_paths().contains(dest_bin) {
+            return Err(BackendError::Io(format!(
+                "refusing to overwrite existing github-releases-managed AppImage `{}`",
+                dest_bin.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn record_history_best_effort(&self, command: &str, summary: Option<&str>) {
         let _ = self.state_store().record_history(
             StateScope::User,
@@ -325,6 +335,8 @@ impl SourceProvider for AppImageProvider<'_> {
         match op {
             MutatingOp::Install { target } => {
                 let id = derive_app_id(target)?;
+                let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
+                self.ensure_not_github_owned(&dest_bin)?;
                 if !is_http_url(target) {
                     let src = Path::new(target);
                     if !src.is_file() {
@@ -451,6 +463,11 @@ impl AppImageProvider<'_> {
         let meta: AppImageBackupMeta = serde_json::from_str(meta_raw)
             .map_err(|e| BackendError::Io(format!("invalid AppImage backup metadata: {e}")))?;
         safe_single_component(&meta.id, "AppImage ID")?;
+        let dest_bin = self
+            .paths
+            .appimages_dir
+            .join(format!("{}.AppImage", meta.id));
+        self.ensure_not_github_owned(&dest_bin)?;
         safe_single_component(&meta.bin_blob, "AppImage backup blob")?;
         if let Some(ref desk) = meta.desktop_blob {
             safe_single_component(desk, "AppImage desktop backup")?;
@@ -565,6 +582,8 @@ impl AppImageProvider<'_> {
 
     fn apply_install(&self, target: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         let id = derive_app_id(target)?;
+        let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
+        self.ensure_not_github_owned(&dest_bin)?;
         fs::create_dir_all(&self.paths.appimages_dir).map_err(|e| {
             BackendError::Io(format!(
                 "failed creating {}: {e}",
@@ -580,7 +599,6 @@ impl AppImageProvider<'_> {
             })?;
         }
 
-        let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
         let downloaded_tmp = if is_http_url(target) {
             let tmp = env::temp_dir().join(format!(
                 "rpmx-dl-{}-{}.AppImage",

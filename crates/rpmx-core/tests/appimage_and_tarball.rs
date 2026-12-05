@@ -594,6 +594,10 @@ fn tarball_backups_only_on_overwrite_or_remove_and_restores_manifest() {
         })
         .expect("overwrite v2");
     assert!(base.join("backups/user/tarball").exists());
+    assert!(
+        !paths.prefix.join("share/doc/demo/v1.txt").exists(),
+        "stale v1-only file must be removed after v2 upgrade"
+    );
     assert!(paths.prefix.join("share/doc/demo/v2.txt").is_file());
 
     provider
