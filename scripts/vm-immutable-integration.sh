@@ -277,7 +277,71 @@ fi
 /usr/local/bin/rpmx --output json history > /tmp/history1.ndjson
 sh /var/tmp/offline-container-smoke.sh /usr/local/bin/rpmx
 
+# System tarball split-state + umask 077 + 0o555 DB query + --delete-data boundary checks
+mkdir -p /tmp/vm-tar/demotool-1.0/bin
+cat <<'SCRIPT' > /tmp/vm-tar/demotool-1.0/bin/demotool
+#!/bin/sh
+echo "demotool-v1.0"
+SCRIPT
+chmod 0755 /tmp/vm-tar/demotool-1.0/bin/demotool
+tar -czf /tmp/demotool-1.0.tar.gz -C /tmp/vm-tar .
+TAR_SHA="\$(sha256sum /tmp/demotool-1.0.tar.gz | awk '{print \$1}')"
+
+set +e
+/usr/local/bin/rpmx --output json --system install --from tarball --sha256 "\$TAR_SHA" /tmp/demotool-1.0.tar.gz > /tmp/tar-plan.ndjson
+TAR_PLAN_RC=\$?
+set -e
+[ "\$TAR_PLAN_RC" -eq 10 ]
+grep -q '"requires_elevation":true' /tmp/tar-plan.ndjson
+[ ! -e /usr/local/bin/demotool ]
+
+sudo sh -c "umask 077 && /usr/local/bin/rpmx --output json --yes --system install --from tarball --sha256 '\$TAR_SHA' /tmp/demotool-1.0.tar.gz" > /tmp/tar-inst.ndjson
+grep -q '"ok":true' /tmp/tar-inst.ndjson
+[ "\$(/usr/local/bin/demotool)" = "demotool-v1.0" ]
+[ "\$(stat -c '%a' /var/lib/rpmx)" = "755" ]
+[ "\$(stat -c '%a' /var/lib/rpmx/state.db)" = "644" ]
+[ ! -e /var/lib/rpmx/state.db-wal ]
+[ ! -e /var/lib/rpmx/state.db-shm ]
+
+sudo chmod 0555 /var/lib/rpmx
+/usr/local/bin/rpmx --output json --system list --installed | grep -q '"name":"demotool-1.0"'
+/usr/local/bin/rpmx --output json --system info --from tarball demotool-1.0 | grep -q '"name":"demotool-1.0"'
+/usr/local/bin/rpmx --output json history | grep -q 'install demotool-1.0'
+sudo chmod 0755 /var/lib/rpmx
+[ ! -e /var/lib/rpmx/state.db-wal ]
+[ ! -e /var/lib/rpmx/state.db-shm ]
+[ -z "\$(find "\$HOME" -uid 0)" ]
+
+set +e
+/usr/local/bin/rpmx --output json --yes remove --from native --delete-data rpmx-dummy > /tmp/del-native.ndjson
+DEL_NAT_RC=\$?
+/usr/local/bin/rpmx --output json --system --yes remove --from tarball --delete-data demotool > /tmp/del-tb.ndjson
+DEL_TB_RC=\$?
+/usr/local/bin/rpmx --output json --elevated-worker --system --yes remove --from tarball --delete-data demotool > /tmp/del-ew.ndjson
+DEL_EW_RC=\$?
+set -e
+[ "\$DEL_NAT_RC" -eq 1 ] && grep -q '"code":"unsupported_operation"' /tmp/del-native.ndjson
+[ "\$DEL_TB_RC" -eq 1 ] && grep -q '"code":"unsupported_operation"' /tmp/del-tb.ndjson
+[ "\$DEL_EW_RC" -eq 2 ] && grep -q '"code":"invalid_elevated_worker"' /tmp/del-ew.ndjson
+
+if command -v pkexec >/dev/null 2>&1; then
+  set +e
+  /usr/local/bin/rpmx --output json --yes upgrade > /tmp/pk-deny.ndjson
+  PK_DENY_RC=\$?
+  set -e
+  [ "\$PK_DENY_RC" -eq 12 ] && grep -q '"code":"elevation_failed"' /tmp/pk-deny.ndjson
+fi
+
 if [ "$KIND" = "coreos" ]; then
+  set +e
+  /usr/local/bin/rpmx --output json remove --from native rpmx-nonexistent-pkg > /tmp/ro-miss1.ndjson
+  RO_MISS1_RC=\$?
+  sudo /usr/local/bin/rpmx --output json --yes remove --from native rpmx-nonexistent-pkg > /tmp/ro-miss2.ndjson
+  RO_MISS2_RC=\$?
+  set -e
+  [ "\$RO_MISS1_RC" -eq 15 ] && grep -q '"code":"not_found"' /tmp/ro-miss1.ndjson
+  [ "\$RO_MISS2_RC" -eq 15 ] && grep -q '"code":"not_found"' /tmp/ro-miss2.ndjson
+
   set +e
   /usr/local/bin/rpmx --output json install --from native /var/tmp/rpmx-dummy.rpm > /tmp/dry.ndjson
   DRY_RC=\$?
@@ -289,6 +353,15 @@ if [ "$KIND" = "coreos" ]; then
   grep -q '"reboot_required":true' /tmp/install.ndjson
   ! rpm -q rpmx-dummy >/dev/null 2>&1
 else
+  set +e
+  /usr/local/bin/rpmx --output json sources add --from native dummy https://example.invalid/repo > /tmp/tu-src.ndjson
+  TU_SRC_RC=\$?
+  /usr/local/bin/rpmx --output json rollback 11..12 > /tmp/tu-rb-range.ndjson
+  TU_RB_RC=\$?
+  set -e
+  [ "\$TU_SRC_RC" -eq 1 ] && grep -q '"code":"unsupported_operation"' /tmp/tu-src.ndjson
+  [ "\$TU_RB_RC" -eq 1 ] && grep -q '"code":"unsupported_operation"' /tmp/tu-rb-range.ndjson
+
   set +e
   sudo /usr/local/bin/rpmx --output json --yes install --from native /var/tmp/rpmx-dummy.rpm > /tmp/unsigned.ndjson
   UNSIGNED_RC=\$?
@@ -324,11 +397,43 @@ ssh_vm sh -eu <<EOF
 sh /var/tmp/offline-container-smoke.sh /usr/local/bin/rpmx
 RPMX_CLI_BIN=/usr/local/bin/rpmx /usr/local/bin/rpmx-gui --check-updates
 
+# Verify system tarball + split-state DB survived reboot, then test remove -> rollback -> remove
+[ "\$(/usr/local/bin/demotool)" = "demotool-v1.0" ]
+sudo /usr/local/bin/rpmx --output json --yes --system remove --from tarball demotool | grep -q '"ok":true'
+[ ! -e /usr/local/bin/demotool ]
+set +e
+/usr/local/bin/rpmx --output json --system rollback --from tarball 1 > /tmp/tb-rb-plan.ndjson
+TB_RB_PLAN_RC=\$?
+set -e
+[ "\$TB_RB_PLAN_RC" -eq 10 ]
+sudo /usr/local/bin/rpmx --output json --yes --system rollback --from tarball 1 | grep -q '"ok":true'
+[ "\$(/usr/local/bin/demotool)" = "demotool-v1.0" ]
+sudo /usr/local/bin/rpmx --output json --yes --system remove --from tarball demotool | grep -q '"ok":true'
+[ ! -e /usr/local/bin/demotool ]
+
 if [ "$KIND" = "coreos" ]; then
   rpm -q rpmx-dummy
   [ "\$(cat /usr/share/rpmx-dummy/marker)" = "installed-by-rpmx" ]
   /usr/local/bin/rpmx --output json list --installed | grep -q 'rpmx-dummy'
-  /usr/local/bin/rpmx --output json history | grep -q 'deployment'
+  /usr/local/bin/rpmx --output json history > /tmp/ro-hist.ndjson
+  grep -q 'deployment' /tmp/ro-hist.ndjson
+  RB_ID="\$(python3 -c '
+import json
+for line in open("/tmp/ro-hist.ndjson"):
+    ev = json.loads(line)
+    if ev.get("kind") == "history-entry" and ev["data"].get("rollback_id"):
+        print(ev["data"]["rollback_id"])
+        break
+')"
+  [ -n "\$RB_ID" ]
+  set +e
+  /usr/local/bin/rpmx --output json rollback nonexistent-id > /tmp/ro-rb-miss.ndjson
+  RO_RB_MISS_RC=\$?
+  /usr/local/bin/rpmx --output json rollback "\$RB_ID" > /tmp/ro-rb-ok.ndjson
+  RO_RB_OK_RC=\$?
+  set -e
+  [ "\$RO_RB_MISS_RC" -eq 15 ]
+  [ "\$RO_RB_OK_RC" -eq 10 ]
 else
   rpm -q flatpak
   command -v flatpak
@@ -350,6 +455,9 @@ sudo /usr/local/bin/rpmx --output json --yes rollback > /tmp/rollback.ndjson || 
 grep -q '"ok":true' /tmp/rollback.ndjson
 grep -q '"staged":true' /tmp/rollback.ndjson
 grep -q '"reboot_required":true' /tmp/rollback.ndjson
+if sudo test -f /var/log/rpmx/rpmx.log; then
+  ! sudo grep -q "\$USER" /var/log/rpmx/rpmx.log
+fi
 EOF
 
 poweroff_vm

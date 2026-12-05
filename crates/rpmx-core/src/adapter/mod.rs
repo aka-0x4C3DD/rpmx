@@ -606,7 +606,7 @@ pub fn adapter_for_settings<'r>(
             }
             Box::new(adapter)
         }
-        PackageManager::RpmOstree => Box::new(RpmOstreeAdapter::new(runner)),
+        PackageManager::RpmOstree => Box::new(RpmOstreeAdapter::new(runner).with_offline(offline)),
         PackageManager::Zypper => {
             Box::new(ZypperAdapter::new(info.upgrade_mode, runner).with_offline(offline))
         }
@@ -919,6 +919,7 @@ pub(crate) fn looks_like_not_found(lower_text: &str) -> bool {
         "no matching packages",
         "no packages to remove",
         "not found",
+        "not currently requested",
         "package not installed",
         "no provider of",
     ]

@@ -1,12 +1,15 @@
 //! openSUSE immutable/transactional package adapter (`transactional-update`).
 
-use crate::adapter::zypper::{ZypperAdapter, suse_history};
+use crate::adapter::zypper::{ZypperAdapter, is_ascii_digits, parse_snapper_rows, suse_history};
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRunner, DistroAdapter, HistoryRecord, ListFilter,
     MutatingOp, PackageDetails, PackageSummary, RepoSource, op_action_and_changes,
     reject_delete_data_if_requested, run_checked, upgrade_summary, validate_op,
 };
 use crate::distro::{PackageManager, UpgradeMode};
+
+const REPO_OP_UNSUPPORTED_MSG: &str =
+    "repository edits on transactional systems should be run via zypper";
 
 /// Adapter for openSUSE Aeon, Kalpa, and `MicroOS` (`transactional-update`).
 pub struct TransactionalUpdateAdapter<'r> {
@@ -66,16 +69,15 @@ impl<'r> TransactionalUpdateAdapter<'r> {
                 });
             }
             MutatingOp::Rollback { tx_id } => {
-                args.extend([
-                    "rollback".to_owned(),
-                    tx_id.as_deref().unwrap_or("last").to_owned(),
-                ]);
+                let target = validate_rollback_target(tx_id.as_deref())?
+                    .unwrap_or_else(|| "last".to_owned());
+                args.extend(["rollback".to_owned(), target]);
             }
             MutatingOp::SourceAdd { .. }
             | MutatingOp::SourceDisable { .. }
             | MutatingOp::SourceRemove { .. } => {
                 return Err(BackendError::UnsupportedOp(
-                    "repository edits on transactional systems should be run via zypper".to_owned(),
+                    REPO_OP_UNSUPPORTED_MSG.to_owned(),
                 ));
             }
         }
@@ -113,13 +115,35 @@ impl DistroAdapter for TransactionalUpdateAdapter<'_> {
     }
 
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
-        Ok(suse_history(self.runner))
+        let records = suse_history(self.runner)
+            .into_iter()
+            .map(|mut rec| {
+                if rec.rollback_id.is_some() {
+                    rec.rollback_id = Some(rec.id.clone());
+                }
+                rec.source = Some("transactional-update".to_owned());
+                rec
+            })
+            .collect();
+        Ok(records)
     }
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         reject_delete_data_if_requested(op, self.backend().as_str())?;
-        if matches!(op, MutatingOp::Rollback { .. }) {
+        if matches!(
+            op,
+            MutatingOp::SourceAdd { .. }
+                | MutatingOp::SourceDisable { .. }
+                | MutatingOp::SourceRemove { .. }
+        ) {
+            return Err(BackendError::UnsupportedOp(
+                REPO_OP_UNSUPPORTED_MSG.to_owned(),
+            ));
+        }
+        if let MutatingOp::Rollback { tx_id } = op {
+            let target = validate_rollback_target(tx_id.as_deref())?;
+            validate_snapper_target(self.runner, target.as_deref())?;
             let (_action, summary, changes) = op_action_and_changes(op, "native");
             return Ok(ActionOutcome {
                 staged: true,
@@ -155,4 +179,74 @@ impl DistroAdapter for TransactionalUpdateAdapter<'_> {
             changes,
         })
     }
+}
+
+fn validate_rollback_target(tx_id: Option<&str>) -> Result<Option<String>, BackendError> {
+    let Some(raw) = tx_id else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("last") {
+        return Ok(Some("last".to_owned()));
+    }
+    if is_ascii_digits(trimmed) && trimmed.bytes().any(|b| b != b'0') {
+        return Ok(Some(trimmed.to_owned()));
+    }
+    Err(BackendError::UnsupportedOp(format!(
+        "invalid transactional-update snapshot ID `{trimmed}`"
+    )))
+}
+
+fn is_snapper_permission_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "accessdenied",
+        "access denied",
+        "no permissions",
+        "permission denied",
+        "root privileges",
+        "operation not permitted",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn validate_snapper_target(
+    runner: &dyn CommandRunner,
+    target: Option<&str>,
+) -> Result<(), BackendError> {
+    let out = match run_checked(
+        runner,
+        "snapper",
+        &["--csvout".to_owned(), "list".to_owned()],
+        false,
+    ) {
+        Ok(out) => out,
+        // Minimal/mock hosts without snapper or unprivileged MicroOS (`ALLOW_USERS=""`)
+        // cannot list snapshots ahead of pkexec; defer snapshot lookup to apply().
+        Err(BackendError::NotFound(_)) => return Ok(()),
+        Err(BackendError::CommandFailed { ref stderr, .. })
+            if is_snapper_permission_error(stderr) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+
+    let candidates: Vec<_> = parse_snapper_rows(&out.stdout)
+        .into_iter()
+        .filter(|row| row.record.id != "0")
+        .collect();
+    if candidates.is_empty() {
+        return Err(BackendError::NotFound(
+            "no snapper snapshots available for rollback".to_owned(),
+        ));
+    }
+    if let Some(id) = target
+        && !id.eq_ignore_ascii_case("last")
+        && !candidates.iter().any(|r| r.record.id == id)
+    {
+        return Err(BackendError::NotFound(format!("snapper snapshot `{id}`")));
+    }
+    Ok(())
 }

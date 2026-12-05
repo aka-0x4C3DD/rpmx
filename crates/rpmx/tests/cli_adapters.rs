@@ -2988,3 +2988,517 @@ fn cli_delete_data_enforces_system_and_elevated_worker_boundaries() {
     );
     assert_eq!(worker_refusal.status.code(), Some(2));
 }
+
+fn setup_rpm_ostree_mock(mock: &MockEnv) -> (PathBuf, PathBuf) {
+    let log_path = mock.dir.join("rpm-ostree.log");
+    let pk_log = mock.dir.join("pkexec.log");
+    mock.write_script(
+        "rpm-ostree",
+        &format!(
+            r#"
+echo "$@" >> "{}"
+case "$1" in
+  status)
+    cat <<'JSON'
+{{
+  "deployments": [
+    {{"id": "fedora-41-booted", "version": "41.2", "timestamp": 1730419200, "booted": true, "requested-packages": ["htop", "race-pkg"]}},
+    {{"id": "fedora-41-prev", "version": "41.1", "timestamp": 1730246400, "booted": false, "requested-packages": []}}
+  ]
+}}
+JSON
+    exit 0
+    ;;
+  uninstall)
+    if [ "$3" = "race-pkg" ]; then
+      echo "error: Package/capability 'race-pkg' is not currently requested" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+            log_path.display()
+        ),
+    );
+    mock.write_script(
+        "pkexec",
+        &format!(
+            r#"
+echo "$@" >> "{}"
+exec "$@"
+"#,
+            pk_log.display()
+        ),
+    );
+    (log_path, pk_log)
+}
+
+#[test]
+fn rpm_ostree_remove_unlayered_exits_15() {
+    let mock = MockEnv::new("fedora-41-silverblue");
+    let (_, pk_log) = setup_rpm_ostree_mock(&mock);
+
+    let phase1_missing = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "1")],
+        &[
+            "--output",
+            "json",
+            "remove",
+            "--from",
+            "native",
+            "nonexistent",
+        ],
+    );
+    assert_eq!(phase1_missing.status.code(), Some(15));
+    let p1_events = parse_ndjson(&phase1_missing.stdout);
+    assert!(
+        p1_events
+            .iter()
+            .any(|v| v["type"] == "error" && v["code"] == "not_found"),
+        "{p1_events:?}"
+    );
+    assert!(!pk_log.exists(), "phase-1 not_found must not elevate");
+
+    let phase2_race = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "1")],
+        &[
+            "--output", "json", "--yes", "remove", "--from", "native", "race-pkg",
+        ],
+    );
+    assert_eq!(phase2_race.status.code(), Some(15));
+    let p2_events = parse_ndjson(&phase2_race.stdout);
+    assert!(
+        p2_events
+            .iter()
+            .any(|v| v["type"] == "error" && v["code"] == "not_found"),
+        "{p2_events:?}"
+    );
+}
+
+#[test]
+fn rpm_ostree_history_and_rollback_validate_tx_id() {
+    let mock = MockEnv::new("fedora-41-silverblue");
+    let (log_path, pk_log) = setup_rpm_ostree_mock(&mock);
+
+    let hist = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "1")],
+        &["--output", "json", "history"],
+    );
+    assert_eq!(hist.status.code(), Some(0));
+    let hist_events = parse_ndjson(&hist.stdout);
+    assert!(hist_events.iter().any(|v| {
+        v["kind"] == "history-entry"
+            && v["data"]["id"] == "fedora-41-booted"
+            && v["data"]["rollback_id"].is_null()
+    }));
+    assert!(hist_events.iter().any(|v| {
+        v["kind"] == "history-entry"
+            && v["data"]["id"] == "fedora-41-prev"
+            && v["data"]["rollback_id"] == "fedora-41-prev"
+    }));
+
+    let rb_missing = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "1")],
+        &["--output", "json", "rollback", "nonexistent"],
+    );
+    assert_eq!(rb_missing.status.code(), Some(15));
+    assert!(!pk_log.exists());
+
+    let rb_confirm = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "1")],
+        &["--output", "json", "rollback", "fedora-41-prev"],
+    );
+    assert_eq!(rb_confirm.status.code(), Some(10));
+
+    let rb_apply = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "1")],
+        &["--output", "json", "--yes", "rollback", "fedora-41-prev"],
+    );
+    assert_eq!(rb_apply.status.code(), Some(0));
+    let ro_log = fs::read_to_string(&log_path).expect("rpm-ostree log");
+    let last_line = ro_log.lines().last().unwrap_or("");
+    assert_eq!(last_line.trim(), "rollback");
+}
+
+#[test]
+fn rpm_ostree_offline_config_passes_cache_only_on_upgrade_and_install() {
+    let mock = MockEnv::new("fedora-41-silverblue");
+    let log_path = mock.dir.join("rpm-ostree.log");
+    let cfg_path = mock.dir.join("config.toml");
+    fs::write(&cfg_path, "[behavior]\noffline = true\n").expect("write offline config");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+
+    mock.write_script(
+        "rpm-ostree",
+        &format!(
+            r#"
+echo "$@" >> "{}"
+case "$1" in
+  status)
+    echo '{{"deployments":[{{"id":"fedora-41-booted","version":"41.1","booted":true,"requested-packages":["htop"]}}]}}'
+    exit 0
+    ;;
+  upgrade)
+    if [ "$2" = "-C" ] && [ "$3" = "--check" ]; then
+      exit 77
+    fi
+    if [ "$2" = "-C" ] && [ "$3" = "--preview" ]; then
+      exit 77
+    fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+            log_path.display()
+        ),
+    );
+    mock.write_script("pkexec", r#"exec "$@""#);
+
+    let env_vars = [("RPMX_OSTREE_BOOTED", "1"), ("RPMX_CONFIG", cfg_s.as_str())];
+    assert_eq!(
+        run_rpmx(
+            &mock.dir,
+            &env_vars,
+            &["--output", "json", "list", "--updates"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_rpmx(
+            &mock.dir,
+            &env_vars,
+            &["--output", "json", "--yes", "install", "vim"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_rpmx(&mock.dir, &env_vars, &["--output", "json", "upgrade"])
+            .status
+            .code(),
+        Some(10)
+    );
+    assert_eq!(
+        run_rpmx(
+            &mock.dir,
+            &env_vars,
+            &["--output", "json", "--yes", "upgrade"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_rpmx(
+            &mock.dir,
+            &env_vars,
+            &["--output", "json", "--yes", "remove", "htop"]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    let log = fs::read_to_string(&log_path).expect("rpm-ostree log");
+    assert!(log.contains("upgrade -C --check"), "{log}");
+    assert!(log.contains("install -C -y vim"), "{log}");
+    assert!(log.contains("upgrade -C --preview"), "{log}");
+    assert!(log.lines().any(|l| l.trim() == "upgrade -C"), "{log}");
+    assert!(
+        log.lines().any(|l| l.trim() == "uninstall -y htop"),
+        "{log}"
+    );
+}
+
+#[cfg(all(feature = "provider-copr", feature = "provider-tarball"))]
+#[test]
+fn fedora_silverblue_does_not_auto_enable_copr_when_dnf_absent() {
+    let sb = MockEnv::new("fedora-41-silverblue");
+    sb.write_script("rpm-ostree", "exit 0");
+    sb.write_script(
+        "curl",
+        r#"echo '{"items":[{"full_name":"atim/lazygit","description":"Git TUI"}]}'"#,
+    );
+    let cfg_path = sb.dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[sources]\nenabled = [\"native\", \"copr\", \"tarball\"]\n",
+    )
+    .expect("write config");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let user_db = sb.dir.join("user.db");
+    let user_db_s = user_db.to_string_lossy().into_owned();
+    let empty_path = sb.dir.join("empty-path");
+    fs::create_dir_all(&empty_path).expect("empty path");
+    let empty_path_s = empty_path.to_string_lossy().into_owned();
+
+    let out = run_rpmx(
+        &sb.dir,
+        &[
+            ("RPMX_OSTREE_BOOTED", "1"),
+            ("RPMX_CONFIG", &cfg_s),
+            ("RPMX_USER_STATE_DB", &user_db_s),
+            ("PATH", &empty_path_s),
+        ],
+        &["--output", "json", "sources", "list"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let events = parse_ndjson(&out.stdout);
+    assert!(
+        events
+            .iter()
+            .any(|v| v["kind"] == "source" && v["data"]["id"] == "tarball-user"),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|v| v["kind"] == "source" && v["data"]["source"] == "copr"),
+        "copr must not auto-enable on rpm-ostree without dnf/dnf5: {events:?}"
+    );
+
+    let search_out = run_rpmx(
+        &sb.dir,
+        &[
+            ("RPMX_OSTREE_BOOTED", "1"),
+            ("RPMX_CONFIG", &cfg_s),
+            ("RPMX_USER_STATE_DB", &user_db_s),
+            ("PATH", &empty_path_s),
+        ],
+        &["--output", "json", "search", "lazygit"],
+    );
+    let search_events = parse_ndjson(&search_out.stdout);
+    assert!(
+        !search_events
+            .iter()
+            .any(|v| v["kind"] == "package" && v["data"]["source"] == "copr"),
+        "copr must not auto-search on rpm-ostree without dnf/dnf5: {search_events:?}"
+    );
+
+    // Positive control on Fedora Workstation with dnf5 present in PATH.
+    let ws = MockEnv::new("fedora-41-workstation");
+    ws.write_script(
+        "dnf5",
+        r#"
+if [ "$1" = "copr" ] && [ "$2" = "list" ]; then
+  echo "copr.fedorainfracloud.org/atim/lazygit"
+fi
+exit 0
+"#,
+    );
+    let ws_cfg = ws.dir.join("config.toml");
+    fs::write(&ws_cfg, "[sources]\nenabled = [\"copr\"]\n").expect("write ws config");
+    let ws_cfg_s = ws_cfg.to_string_lossy().into_owned();
+    let ws_path_s = ws.dir.to_string_lossy().into_owned();
+    let ws_out = run_rpmx(
+        &ws.dir,
+        &[
+            ("RPMX_OSTREE_BOOTED", "0"),
+            ("RPMX_CONFIG", &ws_cfg_s),
+            ("PATH", &ws_path_s),
+        ],
+        &["--output", "json", "sources", "list"],
+    );
+    assert_eq!(ws_out.status.code(), Some(0));
+    let ws_events = parse_ndjson(&ws_out.stdout);
+    assert!(
+        ws_events
+            .iter()
+            .any(|v| v["kind"] == "source" && v["data"]["source"] == "copr"),
+        "copr should remain enabled when dnf5 is available: {ws_events:?}"
+    );
+}
+
+#[test]
+fn transactional_update_sources_mutations_fail_in_phase1_plan_with_unsupported_operation() {
+    let mock = MockEnv::new("opensuse-aeon");
+    let zyp_log = mock.dir.join("zypper.log");
+    let pk_log = mock.dir.join("pkexec.log");
+    mock.write_script(
+        "zypper",
+        &format!(r#"echo "$@" >> "{}"; exit 0"#, zyp_log.display()),
+    );
+    mock.write_script("transactional-update", "exit 0");
+    mock.write_script(
+        "pkexec",
+        &format!(r#"echo "$@" >> "{}"; exec "$@""#, pk_log.display()),
+    );
+
+    for args in [
+        vec![
+            "--output",
+            "json",
+            "sources",
+            "add",
+            "--from",
+            "native",
+            "extra",
+            "https://example.invalid/repo",
+        ],
+        vec![
+            "--output", "json", "sources", "disable", "--from", "native", "extra",
+        ],
+        vec![
+            "--output", "json", "sources", "remove", "--from", "native", "extra",
+        ],
+    ] {
+        let out = run_rpmx(&mock.dir, &[], &args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for {args:?}, got stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let events = parse_ndjson(&out.stdout);
+        assert!(
+            events
+                .iter()
+                .any(|v| v["type"] == "error" && v["code"] == "unsupported_operation"),
+            "{events:?}"
+        );
+    }
+    assert!(!zyp_log.exists(), "plan() must not invoke zypper lr");
+    assert!(!pk_log.exists(), "plan() must not invoke pkexec");
+}
+
+#[test]
+fn offline_plan_passes_no_refresh_to_zypper_on_tumbleweed_and_aeon() {
+    for fixture in ["opensuse-tumbleweed", "opensuse-aeon"] {
+        let mock = MockEnv::new(fixture);
+        let zyp_log = mock.dir.join("zypper.log");
+        let cfg_path = mock.dir.join("config.toml");
+        fs::write(&cfg_path, "[behavior]\noffline = true\n").expect("write offline config");
+        let cfg_s = cfg_path.to_string_lossy().into_owned();
+
+        mock.write_script(
+            "zypper",
+            &format!(
+                r#"
+echo "$@" >> "{}"
+echo "Root privileges are required to run this command." >&2
+exit 5
+"#,
+                zyp_log.display()
+            ),
+        );
+        mock.write_script("transactional-update", "exit 0");
+
+        let out = run_rpmx(
+            &mock.dir,
+            &[("RPMX_CONFIG", &cfg_s)],
+            &["--output", "json", "install", "ripgrep"],
+        );
+        assert_eq!(out.status.code(), Some(10));
+        let log = fs::read_to_string(&zyp_log).expect("zypper log");
+        assert!(
+            log.contains("--non-interactive --no-refresh in --dry-run ripgrep"),
+            "expected --no-refresh in {fixture} plan: {log}"
+        );
+    }
+}
+
+#[test]
+fn transactional_update_history_and_rollback_use_single_snapshot_id() {
+    let mock = MockEnv::new("opensuse-aeon");
+    let tu_log = mock.dir.join("transactional-update.log");
+    let pk_log = mock.dir.join("pkexec.log");
+    mock.write_script("zypper", "exit 0");
+    mock.write_script(
+        "snapper",
+        r#"
+if [ "$1" = "--csvout" ] && [ "$2" = "list" ]; then
+  echo "number,type,pre-number,date,user,used-space,cleanup,description,userdata"
+  echo "0,single,,,root,,,current,"
+  echo "11,pre,,2026-12-01 09:00:00,root,1 MiB,number,transactional-update,"
+  echo "12,post,11,2026-12-01 09:01:00,root,2 MiB,number,transactional-update,"
+  exit 0
+fi
+exit 0
+"#,
+    );
+    mock.write_script(
+        "transactional-update",
+        &format!(r#"echo "$@" >> "{}"; exit 0"#, tu_log.display()),
+    );
+    mock.write_script(
+        "pkexec",
+        &format!(r#"echo "$@" >> "{}"; exec "$@""#, pk_log.display()),
+    );
+    let env_vars = [("XDG_CONFIG_HOME", mock.dir.to_str().expect("utf8"))];
+
+    let hist = run_rpmx(&mock.dir, &env_vars, &["--output", "json", "history"]);
+    assert_eq!(hist.status.code(), Some(0));
+    let hist_events = parse_ndjson(&hist.stdout);
+    assert!(
+        hist_events.iter().any(|v| {
+            v["kind"] == "history-entry"
+                && v["data"]["id"] == "12"
+                && v["data"]["source"] == "transactional-update"
+                && v["data"]["rollback_id"] == "12"
+        }),
+        "{hist_events:?}"
+    );
+
+    let rb_missing = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "rollback", "999"],
+    );
+    assert_eq!(rb_missing.status.code(), Some(15));
+    assert!(!pk_log.exists());
+
+    let rb_range = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "rollback", "11..12"],
+    );
+    assert_eq!(rb_range.status.code(), Some(1));
+    let range_events = parse_ndjson(&rb_range.stdout);
+    assert!(
+        range_events
+            .iter()
+            .any(|v| v["type"] == "error" && v["code"] == "unsupported_operation"),
+        "{range_events:?}"
+    );
+    assert!(!pk_log.exists());
+
+    let rb_confirm = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "rollback", "12"],
+    );
+    assert_eq!(rb_confirm.status.code(), Some(10));
+    let confirm_events = parse_ndjson(&rb_confirm.stdout);
+    assert_eq!(confirm_events[1]["requires_elevation"], true);
+    assert_eq!(confirm_events[1]["reboot_required"], true);
+
+    let rb_apply = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "--yes", "rollback", "12"],
+    );
+    assert_eq!(rb_apply.status.code(), Some(0));
+    let log = fs::read_to_string(&tu_log).expect("transactional-update log");
+    assert!(log.contains("--non-interactive rollback 12"), "{log}");
+}

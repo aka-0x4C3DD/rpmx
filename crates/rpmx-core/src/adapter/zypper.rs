@@ -236,7 +236,10 @@ impl DistroAdapter for ZypperAdapter<'_> {
                 }],
             });
         }
-        let args = self.build_mutating_args(op, true)?;
+        let mut args = self.build_mutating_args(op, true)?;
+        if self.offline && !args.iter().any(|a| a == "--no-refresh") {
+            args.insert(1, "--no-refresh".to_owned());
+        }
         match run_checked(self.runner, "zypper", &args, false) {
             Ok(_) => {}
             // `zypper in/rm/up/dup --dry-run` exits 5 when unprivileged; fall back cleanly to
@@ -482,12 +485,12 @@ fn parse_zypp_history(content: &str) -> Vec<HistoryRecord> {
     records
 }
 
-struct SnapperCsvRow {
-    record: HistoryRecord,
+pub(crate) struct SnapperCsvRow {
+    pub(crate) record: HistoryRecord,
     pre_number: Option<String>,
 }
 
-fn parse_snapper_rows(csv: &str) -> Vec<SnapperCsvRow> {
+pub(crate) fn parse_snapper_rows(csv: &str) -> Vec<SnapperCsvRow> {
     let mut rows = Vec::new();
     let (mut id_col, mut type_col, mut pre_col, mut ts_col, mut sum_col, mut cmd_col) =
         (1_usize, 1_usize, 2_usize, 4_usize, 5_usize, 6_usize);
@@ -566,7 +569,7 @@ pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
         .collect()
 }
 
-fn is_ascii_digits(raw: &str) -> bool {
+pub(crate) fn is_ascii_digits(raw: &str) -> bool {
     !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
 }
 

@@ -147,7 +147,7 @@ SPEC
       [ ! -e /usr/local/bin/demotool ]
       [ ! -e /var/lib/rpmx/state.db ]
 
-      INSTALL_OUT=\$(/usr/bin/rpmx --output json --yes --system install --from tarball --sha256 \"$SHA_V1\" /tmp/demotool-1.0.tar.gz)
+      INSTALL_OUT=\$(umask 077 && /usr/bin/rpmx --output json --yes --system install --from tarball --sha256 \"$SHA_V1\" /tmp/demotool-1.0.tar.gz)
       echo \"[5a-install rc=0]\"
       echo \"\$INSTALL_OUT\"
       echo \"\$INSTALL_OUT\" | grep -q '\''\"type\":\"start\"'\''
@@ -159,6 +159,9 @@ SPEC
 
     echo "=== 5b. Verify /var/lib/rpmx/state.db DELETE journal mode, permissions, unprivileged read-only queries, and zero root files in /home/testuser ==="
     stat -c "%a %U:%G %n" /var/lib/rpmx /var/lib/rpmx/state.db /usr/local/bin/demotool
+    [ "$(stat -c "%a" /var/lib/rpmx)" = "755" ]
+    [ "$(stat -c "%a" /var/lib/rpmx/state.db)" = "644" ]
+    [ "$(stat -c "%a" /usr/local/bin/demotool)" = "755" ]
     JOURNAL_MODE="$(sqlite3 /var/lib/rpmx/state.db "PRAGMA journal_mode;")"
     echo "SQLite PRAGMA journal_mode: $JOURNAL_MODE"
     [ "$JOURNAL_MODE" = "delete" ]
@@ -174,6 +177,10 @@ SPEC
       echo "[5b-list under 0555 /var/lib/rpmx]"
       echo "$LIST_OUT" | grep -E "demotool|\"type\":\"done\""
       echo "$LIST_OUT" | grep -q "\"name\":\"demotool-1.0\""
+
+      INFO_OUT=$(/usr/bin/rpmx --output json --system info --from tarball demotool-1.0)
+      echo "[5b-info under 0555 /var/lib/rpmx]"
+      echo "$INFO_OUT" | grep -q "\"name\":\"demotool-1.0\""
 
       HIST_OUT=$(/usr/bin/rpmx --output json history)
       echo "[5b-history under 0555 /var/lib/rpmx]"
@@ -302,6 +309,27 @@ EOF
       echo \"\$TB_TEXT_ERR\"
       [ \"\$TB_JSON_RC\" -eq 15 ]
       [ \"\$TB_TEXT_RC\" -eq 15 ]
+
+      # 5d-7: --delete-data refusals + /var/home redaction smoke check
+      set +e
+      DEL_NAT=\$(/usr/bin/rpmx --output json --yes remove --from native --delete-data rpmx-dummy)
+      DEL_NAT_RC=\$?
+      DEL_TB=\$(/usr/bin/rpmx --output json --system --yes remove --from tarball --delete-data demotool)
+      DEL_TB_RC=\$?
+      DEL_EW=\$(/usr/bin/rpmx --output json --elevated-worker --system --yes remove --from tarball --delete-data demotool)
+      DEL_EW_RC=\$?
+      set -e
+      [ \"\$DEL_NAT_RC\" -eq 1 ]
+      echo \"\$DEL_NAT\" | grep -q '\''\"code\":\"unsupported_operation\"'\''
+      [ \"\$DEL_TB_RC\" -eq 1 ]
+      echo \"\$DEL_TB\" | grep -q '\''\"code\":\"unsupported_operation\"'\''
+      [ \"\$DEL_EW_RC\" -eq 2 ]
+      echo \"\$DEL_EW\" | grep -q '\''\"code\":\"invalid_elevated_worker\"'\''
+
+      VAR_DIAG=\$(HOME=/var/home/atomicuser USER=atomicuser LOGNAME=atomicuser /usr/bin/rpmx --output json diagnostics --export /tmp/atomic-diag.md)
+      echo \"\$VAR_DIAG\" | grep -q '\''\"ok\":true'\''
+      ! grep -q \"/var/home/atomicuser\" /tmp/atomic-diag.md
+      ! grep -q \"atomicuser\" /tmp/atomic-diag.md
     "
 
     # Re-verify zero root-owned files under /home/testuser after all operations + check /var/log/rpmx redaction!

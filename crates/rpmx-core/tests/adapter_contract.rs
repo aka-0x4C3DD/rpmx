@@ -528,7 +528,36 @@ fn rpm_ostree_upgrade_plan_uses_preview_and_handles_exit_77() {
 
 #[test]
 fn rpm_ostree_install_remove_rollback_plan_avoids_privileged_update_deployment() {
-    let runner = StubRunner::new(vec![]);
+    let status_json = r#"{
+      "deployments": [
+        {
+          "id": "fedora-41-abc",
+          "version": "41.20241101.0",
+          "booted": true,
+          "requested-packages": ["vim"]
+        },
+        {
+          "id": "fedora-41-prev",
+          "version": "41.20241030.0",
+          "booted": false,
+          "requested-packages": []
+        }
+      ]
+    }"#;
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+    ]);
     let adapter = adapter_for(
         &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
         &runner,
@@ -546,6 +575,10 @@ fn rpm_ostree_install_remove_rollback_plan_avoids_privileged_update_deployment()
         .expect("unprivileged install plan");
     assert!(install_plan.staged);
     assert!(install_plan.reboot_required);
+    assert!(
+        runner.calls().is_empty(),
+        "install plan must avoid rpm-ostree calls"
+    );
 
     let remove_plan = adapter
         .plan(&MutatingOp::Remove {
@@ -562,7 +595,13 @@ fn rpm_ostree_install_remove_rollback_plan_avoids_privileged_update_deployment()
     assert!(rollback_plan.staged);
     assert!(rollback_plan.reboot_required);
 
-    assert_eq!(runner.calls(), Vec::new());
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|c| !c.elevate && !c.args.iter().any(|a| a == "--dry-run"))
+    );
 }
 
 #[test]
@@ -1233,4 +1272,667 @@ fn dnf5_remove_exit_zero_with_no_packages_to_remove_maps_to_not_found() {
         matches!(adapter.apply(&op), Err(BackendError::NotFound(_))),
         "dnf5 remove -y on missing pkg must return NotFound"
     );
+}
+
+#[test]
+fn rpm_ostree_uninstall_unlayered_maps_not_found() {
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "rpm-ostree",
+        expect_args_contain: &["uninstall", "-y", "vim"],
+        expect_elevate: Some(true),
+        output: CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "error: Package/capability 'vim' is not currently requested\n".to_owned(),
+        },
+    }]);
+    let adapter = adapter_for(
+        &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        &runner,
+    );
+    let err = adapter
+        .apply(&MutatingOp::Remove {
+            pkg: "vim".to_owned(),
+            delete_data: false,
+        })
+        .expect_err("unlayered uninstall must return NotFound");
+    assert!(
+        matches!(err, BackendError::NotFound(_)),
+        "expected NotFound, got {err:?}"
+    );
+}
+
+#[test]
+fn rpm_ostree_propagates_offline_cache_only_only_where_supported() {
+    let status_json = r#"{"deployments":[
+        {"id":"fedora-41-booted","version":"41.1","booted":true,"requested-packages":["vim"]},
+        {"id":"fedora-41-prev","version":"41.0","booted":false,"requested-packages":[]}
+    ]}"#;
+    let unchanged = CommandOutput {
+        exit_code: 77,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    let req = |args: &'static [&'static str], elevate: bool, output: CommandOutput| MockResponse {
+        expect_program: "rpm-ostree",
+        expect_args_contain: args,
+        expect_elevate: Some(elevate),
+        output,
+    };
+    let runner = StubRunner::new(vec![
+        req(&["upgrade", "-C", "--check"], false, unchanged.clone()),
+        req(&["upgrade", "-C", "--preview"], false, unchanged),
+        req(
+            &["install", "-C", "-y", "vim"],
+            true,
+            ok("Staging deployment... done\n"),
+        ),
+        req(&["upgrade", "-C"], true, ok("Staging deployment... done\n")),
+        req(
+            &["uninstall", "-y", "vim"],
+            true,
+            ok("Staging deployment... done\n"),
+        ),
+        req(&["status", "--json"], false, ok(status_json)),
+        req(&["rollback"], true, ok("Staging deployment... done\n")),
+    ]);
+
+    let adapter = rpmx_core::adapter::adapter_for_settings(
+        &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        None,
+        true,
+        &runner,
+    );
+    assert_eq!(adapter.list(ListFilter::Updates).expect("updates").len(), 0);
+    adapter.plan(&MutatingOp::Upgrade).expect("upgrade plan");
+    adapter
+        .apply(&MutatingOp::Install {
+            target: "vim".to_owned(),
+        })
+        .expect("install");
+    adapter.apply(&MutatingOp::Upgrade).expect("upgrade");
+    adapter
+        .apply(&MutatingOp::Remove {
+            pkg: "vim".to_owned(),
+            delete_data: false,
+        })
+        .expect("remove");
+    adapter
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback");
+
+    let calls = runner.calls();
+    assert!(
+        !calls[4]
+            .args
+            .iter()
+            .any(|a| a == "-C" || a == "--cache-only"),
+        "uninstall must not pass -C: {:?}",
+        calls[4].args
+    );
+    assert!(
+        !calls[6]
+            .args
+            .iter()
+            .any(|a| a == "-C" || a == "--cache-only"),
+        "rollback must not pass -C: {:?}",
+        calls[6].args
+    );
+}
+
+#[test]
+fn rpm_ostree_plan_remove_checks_status_json_for_layered_and_local_packages() {
+    let status_json = r#"{
+      "deployments": [
+        {
+          "id": "fedora-41-staged",
+          "version": "41.2",
+          "booted": false,
+          "staged": true,
+          "requested-packages": ["ripgrep"],
+          "requested-local-packages": [],
+          "requested-local-fileoverride-packages": []
+        },
+        {
+          "id": "fedora-41-booted",
+          "version": "41.1",
+          "booted": true,
+          "requested-packages": ["htop"],
+          "requested-local-packages": ["rpmx-dummy-1.0-1.noarch"],
+          "requested-local-fileoverride-packages": []
+        }
+      ]
+    }"#;
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+    ]);
+    let adapter = adapter_for(
+        &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        &runner,
+    );
+
+    let base_err = adapter
+        .plan(&MutatingOp::Remove {
+            pkg: "bash".to_owned(),
+            delete_data: false,
+        })
+        .expect_err("base/non-layered pkg must fail plan(Remove)");
+    assert!(matches!(base_err, BackendError::NotFound(_)));
+
+    assert!(
+        adapter
+            .plan(&MutatingOp::Remove {
+                pkg: "htop".to_owned(),
+                delete_data: false,
+            })
+            .is_ok()
+    );
+    assert!(
+        adapter
+            .plan(&MutatingOp::Remove {
+                pkg: "rpmx-dummy".to_owned(),
+                delete_data: false,
+            })
+            .is_ok()
+    );
+    assert!(
+        adapter
+            .plan(&MutatingOp::Remove {
+                pkg: "ripgrep".to_owned(),
+                delete_data: false,
+            })
+            .is_ok()
+    );
+
+    let calls_before_install = runner.calls().len();
+    assert!(
+        adapter
+            .plan(&MutatingOp::Install {
+                target: "vim".to_owned(),
+            })
+            .is_ok()
+    );
+    assert_eq!(runner.calls().len(), calls_before_install);
+}
+
+#[test]
+fn rpm_ostree_history_marks_staged_and_rollback_ids() {
+    let status_json = r#"{
+      "deployments": [
+        {"id": "fedora-41-staged", "version": "41.3", "timestamp": 1730500000, "booted": false, "staged": true},
+        {"id": "fedora-41-booted", "version": "41.2", "timestamp": 1730419200, "booted": true},
+        {"id": "fedora-41-prev", "version": "41.1", "timestamp": 1730246400, "booted": false},
+        {"id": "fedora-41-pinned", "version": "41.0", "timestamp": 1730000000, "booted": false, "pinned": true}
+      ]
+    }"#;
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "rpm-ostree",
+        expect_args_contain: &["status", "--json"],
+        expect_elevate: Some(false),
+        output: ok(status_json),
+    }]);
+    let adapter = adapter_for(
+        &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        &runner,
+    );
+    let history = adapter.history().expect("history");
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[0].command, "deployment (staged)");
+    assert_eq!(history[0].rollback_id, None);
+    assert_eq!(history[1].command, "deployment (booted)");
+    assert_eq!(history[1].rollback_id, None);
+    assert_eq!(history[2].command, "deployment");
+    assert_eq!(history[2].rollback_id.as_deref(), Some("fedora-41-prev"));
+    assert_eq!(history[3].rollback_id.as_deref(), Some("fedora-41-pinned"));
+}
+
+#[test]
+fn rpm_ostree_rollback_validates_target_deployments() {
+    let status_json = r#"{
+      "deployments": [
+        {"id": "fedora-41-staged", "version": "41.3", "timestamp": 1730500000, "booted": false, "staged": true},
+        {"id": "fedora-41-booted", "version": "41.2", "timestamp": 1730419200, "booted": true},
+        {"id": "fedora-41-prev", "version": "41.1", "timestamp": 1730246400, "booted": false},
+        {"id": "fedora-41-pinned", "version": "41.0", "timestamp": 1730000000, "booted": false, "pinned": true}
+      ]
+    }"#;
+    let single_json =
+        r#"{"deployments":[{"id":"fedora-41-booted","version":"41.2","booted":true}]}"#;
+    let status_resp = |json| MockResponse {
+        expect_program: "rpm-ostree",
+        expect_args_contain: &["status", "--json"],
+        expect_elevate: Some(false),
+        output: ok(json),
+    };
+    let runner = StubRunner::new(vec![
+        status_resp(status_json),
+        status_resp(status_json),
+        status_resp(status_json),
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["rollback"],
+            expect_elevate: Some(true),
+            output: ok("Staging deployment... done\n"),
+        },
+        status_resp(status_json),
+        status_resp(status_json),
+        status_resp(status_json),
+        status_resp(single_json),
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        &runner,
+    );
+    let default_plan = adapter
+        .plan(&MutatingOp::Rollback { tx_id: None })
+        .expect("default rollback plan");
+    assert!(default_plan.staged);
+
+    adapter
+        .plan(&MutatingOp::Rollback {
+            tx_id: Some("fedora-41-prev".to_owned()),
+        })
+        .expect("explicit prev rollback plan");
+    adapter
+        .apply(&MutatingOp::Rollback {
+            tx_id: Some("fedora-41-prev".to_owned()),
+        })
+        .expect("explicit prev rollback apply");
+
+    let pinned_err = adapter
+        .plan(&MutatingOp::Rollback {
+            tx_id: Some("fedora-41-pinned".to_owned()),
+        })
+        .expect_err("non-adjacent pinned rollback must reject");
+    assert!(matches!(pinned_err, BackendError::UnsupportedOp(_)));
+
+    let booted_err = adapter
+        .plan(&MutatingOp::Rollback {
+            tx_id: Some("fedora-41-booted".to_owned()),
+        })
+        .expect_err("booted deployment cannot be rollback target");
+    assert!(matches!(booted_err, BackendError::NotFound(_)));
+
+    let missing_err = adapter
+        .plan(&MutatingOp::Rollback {
+            tx_id: Some("nonexistent".to_owned()),
+        })
+        .expect_err("unknown deployment must return NotFound");
+    assert!(matches!(missing_err, BackendError::NotFound(_)));
+
+    let single_err = adapter
+        .plan(&MutatingOp::Rollback { tx_id: None })
+        .expect_err("single deployment host has no rollback target");
+    assert!(matches!(single_err, BackendError::NotFound(_)));
+}
+
+#[test]
+fn rpm_ostree_info_reports_staged_local_and_base_packages() {
+    let status_json = r#"{
+      "deployments": [
+        {
+          "id": "fedora-41-staged",
+          "version": "41.2",
+          "booted": false,
+          "staged": true,
+          "requested-packages": ["ripgrep"],
+          "requested-local-packages": [],
+          "requested-local-fileoverride-packages": []
+        },
+        {
+          "id": "fedora-41-booted",
+          "version": "41.1",
+          "booted": true,
+          "requested-packages": [],
+          "requested-local-packages": ["rpmx-dummy-1.0-1.noarch"],
+          "requested-local-fileoverride-packages": []
+        }
+      ]
+    }"#;
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-q", "--", "bash"],
+            expect_elevate: Some(false),
+            output: ok(
+                "bash\t5.3.0-1.fc45\tx86_64\tGPL-3.0-or-later\tThe GNU Bourne Again shell\nGNU Bash description\n",
+            ),
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-q", "--", "missing-pkg"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "package missing-pkg is not installed\n".to_owned(),
+            },
+        },
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
+        &runner,
+    );
+
+    let staged = adapter.info("ripgrep").expect("staged info");
+    assert!(!staged.installed);
+    assert_eq!(staged.repo.as_deref(), Some("rpm-ostree (staged)"));
+
+    let local = adapter.info("rpmx-dummy").expect("local info");
+    assert!(local.installed);
+    assert_eq!(local.version, "1.0-1");
+    assert_eq!(local.repo.as_deref(), Some("rpm-ostree"));
+
+    let base = adapter.info("bash").expect("base info");
+    assert!(base.installed);
+    assert_eq!(base.version, "5.3.0-1.fc45");
+    assert_eq!(base.arch.as_deref(), Some("x86_64"));
+    assert_eq!(base.license.as_deref(), Some("GPL-3.0-or-later"));
+    assert_eq!(base.repo.as_deref(), Some("rpm-ostree (base)"));
+    assert_eq!(base.description.as_deref(), Some("GNU Bash description"));
+
+    let missing = adapter
+        .info("missing-pkg")
+        .expect_err("missing pkg must return NotFound");
+    assert!(matches!(missing, BackendError::NotFound(_)));
+}
+
+#[test]
+fn transactional_update_plan_rejects_repo_ops_with_unsupported_op() {
+    let runner = StubRunner::new(vec![]);
+    let adapter = adapter_for(
+        &distro(PackageManager::TransactionalUpdate, UpgradeMode::Dup, true),
+        &runner,
+    );
+    for op in [
+        MutatingOp::SourceAdd {
+            name: "extra".to_owned(),
+            uri: Some("https://example.invalid/repo".to_owned()),
+        },
+        MutatingOp::SourceDisable {
+            name: "extra".to_owned(),
+        },
+        MutatingOp::SourceRemove {
+            name: "extra".to_owned(),
+        },
+    ] {
+        let err = adapter
+            .plan(&op)
+            .expect_err("repo ops must fail plan() with UnsupportedOp");
+        assert!(
+            matches!(err, BackendError::UnsupportedOp(_)),
+            "expected UnsupportedOp for {op:?}, got {err:?}"
+        );
+    }
+    assert!(
+        runner.calls().is_empty(),
+        "plan() must not invoke zypper lr for unsupported repo ops"
+    );
+}
+
+#[test]
+fn zypper_and_transactional_plan_propagate_offline_no_refresh() {
+    for (pm, imm) in [
+        (PackageManager::Zypper, false),
+        (PackageManager::TransactionalUpdate, true),
+    ] {
+        let runner = StubRunner::new(vec![MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &[
+                "--non-interactive",
+                "--no-refresh",
+                "in",
+                "--dry-run",
+                "ripgrep",
+            ],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 5,
+                stdout: String::new(),
+                stderr: "Root privileges are required to run this command.\n".to_owned(),
+            },
+        }]);
+        let adapter = rpmx_core::adapter::adapter_for_settings(
+            &distro(pm, UpgradeMode::Dup, imm),
+            None,
+            true,
+            &runner,
+        );
+        let plan = adapter
+            .plan(&MutatingOp::Install {
+                target: "ripgrep".to_owned(),
+            })
+            .expect("offline dry-run plan");
+        assert_eq!(plan.staged, imm);
+        assert_eq!(plan.reboot_required, imm);
+        assert_eq!(runner.calls()[0].args[1], "--no-refresh");
+    }
+}
+
+#[test]
+fn transactional_update_history_emits_single_snapshot_id_and_preserves_zypper_range() {
+    use rpmx_core::adapter::{TransactionalUpdateAdapter, ZypperAdapter};
+
+    let csv = "\
+number,type,pre-number,date,user,used-space,cleanup,description,userdata
+0,single,,,root,,,current,
+1,single,,,root,,,initial,
+11,pre,,2026-12-01 10:00:00,root,1.0 MiB,number,zypp(zypper),
+12,post,11,2026-12-01 10:01:00,root,2.0 MiB,number,zypp(zypper),
+";
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv),
+        },
+    ]);
+
+    let tu = TransactionalUpdateAdapter::new(UpgradeMode::Dup, &runner);
+    let tu_hist = tu.history().expect("transactional-update history");
+    assert!(
+        tu_hist
+            .iter()
+            .all(|h| h.source.as_deref() == Some("transactional-update"))
+    );
+    assert_eq!(
+        tu_hist
+            .iter()
+            .find(|h| h.id == "0")
+            .and_then(|h| h.rollback_id.as_deref()),
+        None
+    );
+    assert_eq!(
+        tu_hist
+            .iter()
+            .find(|h| h.id == "1")
+            .and_then(|h| h.rollback_id.as_deref()),
+        Some("1")
+    );
+    assert_eq!(
+        tu_hist
+            .iter()
+            .find(|h| h.id == "12")
+            .and_then(|h| h.rollback_id.as_deref()),
+        Some("12")
+    );
+
+    let zyp = ZypperAdapter::new(UpgradeMode::Dup, &runner);
+    let zyp_hist = zyp.history().expect("zypper history");
+    assert_eq!(
+        zyp_hist
+            .iter()
+            .find(|h| h.id == "12")
+            .and_then(|h| h.source.as_deref()),
+        Some("zypper")
+    );
+    assert_eq!(
+        zyp_hist
+            .iter()
+            .find(|h| h.id == "12")
+            .and_then(|h| h.rollback_id.as_deref()),
+        Some("11..12")
+    );
+}
+
+#[test]
+fn transactional_update_plan_rollback_validates_snapper_ids_and_handles_unprivileged_snapper() {
+    use rpmx_core::adapter::TransactionalUpdateAdapter;
+
+    let csv = "\
+number,type,pre-number,date,user,used-space,cleanup,description,userdata
+0,single,,,root,,,current,
+1,single,,,root,,,initial,
+12,post,11,2026-12-01 10:01:00,root,2.0 MiB,number,zypp(zypper),
+";
+    let only_zero_csv = "\
+number,type,pre-number,date,user,used-space,cleanup,description,userdata
+0,single,,,root,,,current,
+";
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(csv),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Failure (org.freedesktop.DBus.Error.AccessDenied).\n".to_owned(),
+            },
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(only_zero_csv),
+        },
+    ]);
+
+    let tu = TransactionalUpdateAdapter::new(UpgradeMode::Dup, &runner);
+
+    assert!(tu.plan(&MutatingOp::Rollback { tx_id: None }).is_ok());
+    assert!(
+        tu.plan(&MutatingOp::Rollback {
+            tx_id: Some("last".to_owned()),
+        })
+        .is_ok()
+    );
+    assert!(
+        tu.plan(&MutatingOp::Rollback {
+            tx_id: Some("12".to_owned()),
+        })
+        .is_ok()
+    );
+    assert!(matches!(
+        tu.plan(&MutatingOp::Rollback {
+            tx_id: Some("999".to_owned()),
+        }),
+        Err(BackendError::NotFound(_))
+    ));
+
+    // Unprivileged snapper permission failure still allows Phase-1 plan to proceed.
+    assert!(tu.plan(&MutatingOp::Rollback { tx_id: None }).is_ok());
+
+    // Snapper readable with zero rollback candidates returns NotFound.
+    assert!(matches!(
+        tu.plan(&MutatingOp::Rollback { tx_id: None }),
+        Err(BackendError::NotFound(_))
+    ));
+
+    // Invalid syntax is rejected in both plan() and apply() without spawning snapper or transactional-update.
+    let calls_before_invalid = runner.calls().len();
+    for bad in ["11..12", "0", "bad"] {
+        let op = MutatingOp::Rollback {
+            tx_id: Some(bad.to_owned()),
+        };
+        assert!(
+            matches!(tu.plan(&op), Err(BackendError::UnsupportedOp(_))),
+            "plan must reject `{bad}`"
+        );
+        assert!(
+            matches!(tu.apply(&op), Err(BackendError::UnsupportedOp(_))),
+            "apply must reject `{bad}`"
+        );
+    }
+    assert_eq!(runner.calls().len(), calls_before_invalid);
 }

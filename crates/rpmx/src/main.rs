@@ -28,7 +28,11 @@ use rpmx_core::diagnostics::{
 use rpmx_core::distro::DistroFamily;
 #[cfg(feature = "provider-copr")]
 use rpmx_core::distro::PackageManager;
-#[cfg(any(feature = "provider-flatpak", feature = "provider-cargo-binstall"))]
+#[cfg(any(
+    feature = "provider-flatpak",
+    feature = "provider-copr",
+    feature = "provider-cargo-binstall"
+))]
 use rpmx_core::distro::is_binary_available;
 use rpmx_core::distro::{DetectError, DistroInfo, detect_host};
 use rpmx_core::events::{Event, EventEnvelope, ExitCode};
@@ -562,9 +566,11 @@ fn build_registry<'a>(
     #[cfg(feature = "provider-copr")]
     if info.family == DistroFamily::Fedora {
         let use_dnf5 = info.package_manager == PackageManager::Dnf5;
+        let has_dnf = info.package_manager != PackageManager::RpmOstree
+            && (is_binary_available("dnf5") || is_binary_available("dnf"));
         entries.push(ProviderEntry {
             provider: Box::new(CoprProvider::new(use_dnf5, runner)),
-            auto_usable: true,
+            auto_usable: has_dnf,
         });
     }
 
