@@ -1033,6 +1033,25 @@ pub fn source_icon_name(source: &str) -> &'static str {
     }
 }
 
+/// Human-friendly badge label shown only for packages verified by upstream metadata.
+#[must_use]
+pub const fn verification_badge_label(verified: Option<bool>) -> Option<&'static str> {
+    match verified {
+        Some(true) => Some("Verified"),
+        Some(false) | None => None,
+    }
+}
+
+/// Descriptive verification provenance text shown in package details and tooltips.
+#[must_use]
+pub const fn verification_detail_text(verified: Option<bool>) -> &'static str {
+    match verified {
+        Some(true) => "Verified publisher or official distribution repository",
+        Some(false) => "Unverified or third-party source",
+        None => "Unavailable (offline or missing metadata)",
+    }
+}
+
 /// Appends `package` to `updates.ignored` case-insensitively, returning `true` if newly added.
 pub fn ignore_update_package(cfg: &mut RpmxConfig, package: &str) -> bool {
     let trimmed = package.trim();

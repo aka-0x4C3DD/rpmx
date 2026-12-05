@@ -18,6 +18,7 @@ use crate::model::{
     ActionAvailability, GuiModel, LayoutMode, PackageSortOrder, ViewTab,
     action_availability_for_locks, locks_for_updates, source_badge_label, source_css_class,
     source_icon_name, source_provider_id, source_supports_toggle, third_party_repo_id,
+    verification_badge_label, verification_detail_text,
 };
 
 /// UI callbacks emitted from content pages back into the main Relm4 controller.
@@ -1965,7 +1966,14 @@ fn build_package_expander_row(
     let compact = model.layout() == LayoutMode::Compact;
     let ver = pkg.version.as_deref().unwrap_or("latest");
     let subtitle = if compact {
-        format!("{ver} • {} • {desc_text}", source_badge_label(&pkg.source))
+        if let Some(badge) = verification_badge_label(pkg.verified) {
+            format!(
+                "{ver} • {} • {badge} • {desc_text}",
+                source_badge_label(&pkg.source)
+            )
+        } else {
+            format!("{ver} • {} • {desc_text}", source_badge_label(&pkg.source))
+        }
     } else {
         format!("{ver} • {desc_text}")
     };
@@ -1986,6 +1994,9 @@ fn build_package_expander_row(
     row.add_suffix(suffix);
     if !compact {
         row.add_suffix(&source_pill(&pkg.source));
+        if verification_badge_label(pkg.verified).is_some() {
+            row.add_suffix(&verified_pill());
+        }
     }
 
     let id_row = plain_row(
@@ -1995,6 +2006,13 @@ fn build_package_expander_row(
     id_row.set_title_selectable(true);
     id_row.set_subtitle_selectable(true);
     row.add_row(&id_row);
+    let verif_row = plain_row("Verification", Some(verification_detail_text(pkg.verified)));
+    verif_row.set_title_selectable(true);
+    verif_row.set_subtitle_selectable(true);
+    if verification_badge_label(pkg.verified).is_some() {
+        verif_row.add_suffix(&verified_pill());
+    }
+    row.add_row(&verif_row);
     let desc_row = plain_row("Description", Some(desc_text));
     desc_row.set_title_selectable(true);
     desc_row.set_subtitle_selectable(true);
@@ -2113,6 +2131,15 @@ pub(super) fn pill_tag(text: &str, css_class: &str) -> gtk::Label {
 
 pub(super) fn source_pill(source: &str) -> gtk::Label {
     pill_tag(source_badge_label(source), source_css_class(source))
+}
+
+pub(super) fn verified_pill() -> gtk::Label {
+    let lbl = pill_tag("Verified", "rpmx-status-ok");
+    lbl.add_css_class("rpmx-verified-pill");
+    let detail = verification_detail_text(Some(true));
+    lbl.set_tooltip_text(Some(detail));
+    lbl.update_property(&[gtk::accessible::Property::Description(detail)]);
+    lbl
 }
 
 fn icon_frame(img: &gtk::Image) -> gtk::Box {

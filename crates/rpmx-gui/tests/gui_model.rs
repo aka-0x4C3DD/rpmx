@@ -30,6 +30,7 @@ use rpmx_gui::model::{
     measure_cache_bytes_at, move_source_priority, render_systemd_user_units,
     should_refresh_updates_cache, source_provider_id, source_supports_toggle,
     supports_delete_data_for, third_party_repo_id, toggle_enabled_source, unignore_update_package,
+    verification_badge_label, verification_detail_text,
 };
 use rpmx_gui::systemd::{
     FlatpakHostProbe, TimerOperation, TimerProbe, TimerStatus, TimerTarget,
@@ -2899,5 +2900,166 @@ fn confirmation_draft_normalizes_source_and_action_for_sha256_requirement() {
     assert!(
         draft.validate_before_confirm().is_err(),
         "tarball install missing SHA256 must fail validation even with unnormalized action/source"
+    );
+}
+
+#[test]
+fn verification_presentation_helpers_cover_all_three_states() {
+    assert_eq!(verification_badge_label(Some(true)), Some("Verified"));
+    assert_eq!(verification_badge_label(Some(false)), None);
+    assert_eq!(verification_badge_label(None), None);
+
+    assert_eq!(
+        verification_detail_text(Some(true)),
+        "Verified publisher or official distribution repository"
+    );
+    assert_eq!(
+        verification_detail_text(Some(false)),
+        "Unverified or third-party source"
+    );
+    assert_eq!(
+        verification_detail_text(None),
+        "Unavailable (offline or missing metadata)"
+    );
+}
+
+#[test]
+fn select_browse_category_keeps_verified_none() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let mut catalog = AppStreamCatalog::default();
+    catalog.insert_components(vec![AppStreamComponent {
+        id: "org.example.DevTool".to_owned(),
+        pkgname: Some("dev-tool".to_owned()),
+        name: "Dev Tool".to_owned(),
+        summary: Some("Local catalog app".to_owned()),
+        categories: vec!["Development".to_owned()],
+        ..Default::default()
+    }]);
+    model.set_catalog(catalog);
+
+    model.select_browse_category("Development");
+    assert_eq!(model.browse_visible_page().len(), 1);
+    assert_eq!(model.browse_visible_page()[0].name, "dev-tool");
+    assert_eq!(
+        model.browse_visible_page()[0].verified,
+        None,
+        "Day-1 category catalog entries must stay verified: None (no false positives)"
+    );
+}
+
+#[test]
+fn verified_status_survives_ndjson_ingest_filter_and_sort() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+
+    let sample_items = |task_id: TaskId, installed: bool| -> Vec<SchedulerEvent> {
+        vec![
+            SchedulerEvent::Item {
+                task_id,
+                kind: "package".to_owned(),
+                data: json!({
+                    "name": "zeta-verified",
+                    "version": "1.0.0",
+                    "source": "flatpak",
+                    "installed": installed,
+                    "summary": "Verified Flatpak",
+                    "verified": true
+                }),
+            },
+            SchedulerEvent::Item {
+                task_id,
+                kind: "package".to_owned(),
+                data: json!({
+                    "name": "alpha-unverified",
+                    "version": "2.0.0",
+                    "source": "copr",
+                    "installed": installed,
+                    "summary": "Unverified COPR",
+                    "verified": false
+                }),
+            },
+            SchedulerEvent::Item {
+                task_id,
+                kind: "package".to_owned(),
+                data: json!({
+                    "name": "beta-unknown",
+                    "version": "3.0.0",
+                    "source": "native",
+                    "installed": installed,
+                    "summary": "Unknown metadata"
+                }),
+            },
+        ]
+    };
+
+    let browse_id = TaskId(101);
+    let inst_id = TaskId(102);
+    let upd_id = TaskId(103);
+    model.begin_browse_search("app", Some(browse_id));
+    model.set_active_installed_task(Some(inst_id));
+    model.set_active_updates_task(Some(upd_id));
+
+    let mut events = Vec::new();
+    events.extend(sample_items(browse_id, false));
+    events.extend(sample_items(inst_id, true));
+    events.extend(sample_items(upd_id, true));
+    model.ingest_events(&events);
+
+    let to_states = |items: &[PackageSummary]| -> Vec<(String, Option<bool>)> {
+        items.iter().map(|p| (p.name.clone(), p.verified)).collect()
+    };
+
+    assert_eq!(
+        to_states(model.browse_visible_page()),
+        vec![
+            ("zeta-verified".to_owned(), Some(true)),
+            ("alpha-unverified".to_owned(), Some(false)),
+            ("beta-unknown".to_owned(), None),
+        ]
+    );
+
+    model.set_installed_sort(PackageSortOrder::SourceThenName);
+    assert_eq!(
+        to_states(model.installed_items()),
+        vec![
+            ("alpha-unverified".to_owned(), Some(false)),
+            ("zeta-verified".to_owned(), Some(true)),
+            ("beta-unknown".to_owned(), None),
+        ]
+    );
+
+    model.set_installed_filter("verified");
+    assert_eq!(
+        to_states(model.installed_items()),
+        vec![
+            ("alpha-unverified".to_owned(), Some(false)),
+            ("zeta-verified".to_owned(), Some(true)),
+        ]
+    );
+
+    model.set_updates_sort(PackageSortOrder::SourceThenName);
+    model.set_updates_filter("beta");
+    assert_eq!(
+        to_states(model.updates_items()),
+        vec![("beta-unknown".to_owned(), None)]
+    );
+
+    model.set_updates_filter("");
+    assert_eq!(
+        to_states(model.updates_items()),
+        vec![
+            ("alpha-unverified".to_owned(), Some(false)),
+            ("zeta-verified".to_owned(), Some(true)),
+            ("beta-unknown".to_owned(), None),
+        ]
     );
 }

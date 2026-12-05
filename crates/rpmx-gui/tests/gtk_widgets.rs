@@ -961,6 +961,7 @@ fn run_widget_checks() {
     verify_m4_slice3_slice5_ux_remediations(&dir);
     verify_m3_a11y_stat_strip_contrast_and_layout(&dir);
     verify_r3_gui_uninstall_delete_data(&dir);
+    verify_m3_f14_verified_search_badge(&dir);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -7031,6 +7032,390 @@ fn verify_m5_remaining_pill_accent_and_scope_header(base_dir: &Path) {
 
     win.close();
     ctrl.detach_runtime();
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
+    struct LogHandlerGuard(Option<glib::LogHandlerId>);
+    impl Drop for LogHandlerGuard {
+        fn drop(&mut self) {
+            if let Some(id) = self.0.take() {
+                glib::log_remove_handler(Some("Adwaita"), id);
+            }
+        }
+    }
+
+    let icon_dir = base_dir.join("icons-m3-f14");
+    let _ = fs::create_dir_all(&icon_dir);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+
+    let make_model = || {
+        let mut model = GuiModel::new(
+            RpmxConfig::default(),
+            CliBridge::Direct {
+                program: "rpmx".to_owned(),
+            },
+        );
+        let browse_id = TaskId(711);
+        let inst_id = TaskId(712);
+        let upd_id = TaskId(713);
+        model.begin_browse_search("f14", Some(browse_id));
+        model.set_active_installed_task(Some(inst_id));
+        model.set_active_updates_task(Some(upd_id));
+
+        let browse_pkgs = [
+            PackageSummary {
+                name: "verified-installed-app".to_owned(),
+                version: Some("1.0.0".to_owned()),
+                source: "flatpak".to_owned(),
+                installed: true,
+                summary: Some("Verified and installed".to_owned()),
+                verified: Some(true),
+            },
+            PackageSummary {
+                name: "verified-avail-pkg".to_owned(),
+                version: Some("2.0.0".to_owned()),
+                source: "native".to_owned(),
+                installed: false,
+                summary: Some("Official distro package".to_owned()),
+                verified: Some(true),
+            },
+            PackageSummary {
+                name: "unverified-copr-pkg".to_owned(),
+                version: Some("3.0.0".to_owned()),
+                source: "copr".to_owned(),
+                installed: false,
+                summary: Some("Third-party COPR package".to_owned()),
+                verified: Some(false),
+            },
+            PackageSummary {
+                name: "unknown-meta-pkg".to_owned(),
+                version: Some("4.0.0".to_owned()),
+                source: "native".to_owned(),
+                installed: false,
+                summary: Some("Offline unknown metadata".to_owned()),
+                verified: None,
+            },
+        ];
+        let mut events = Vec::new();
+        for pkg in &browse_pkgs {
+            events.push(SchedulerEvent::Item {
+                task_id: browse_id,
+                kind: "package".to_owned(),
+                data: serde_json::to_value(pkg).expect("serialize browse pkg"),
+            });
+            let mut inst_pkg = pkg.clone();
+            inst_pkg.installed = true;
+            events.push(SchedulerEvent::Item {
+                task_id: inst_id,
+                kind: "package".to_owned(),
+                data: serde_json::to_value(&inst_pkg).expect("serialize inst pkg"),
+            });
+            events.push(SchedulerEvent::Item {
+                task_id: upd_id,
+                kind: "package".to_owned(),
+                data: serde_json::to_value(&inst_pkg).expect("serialize upd pkg"),
+            });
+        }
+        for task_id in [browse_id, inst_id, upd_id] {
+            events.push(SchedulerEvent::Finished {
+                task_id,
+                state: TaskState::Succeeded,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Listed 4 item(s)".to_owned()),
+            });
+        }
+        model.ingest_events(&events);
+        model
+    };
+
+    let launch_with_size = |tag: &str, width: i32, height: i32| {
+        let ctrl = AppModel::builder()
+            .launch(AppInit {
+                headless_smoke: false,
+                model: Some(make_model()),
+                scheduler: Some(Arc::clone(&scheduler)),
+                icon_cache_dirs: Some(vec![icon_dir.clone()]),
+                skip_startup_queries: true,
+                config_path: Some(base_dir.join(format!("m3-f14-{tag}.toml"))),
+                cache_dir: Some(base_dir.join(format!("cache-m3-f14-{tag}"))),
+                ..Default::default()
+            })
+            .detach();
+        let win = ctrl.widgets().window.clone();
+        win.set_default_size(width, height);
+        present_and_settle(&win);
+        if width < 720 && win.width() > 0 && win.width() < width {
+            let frame_inset = width - win.width();
+            win.set_default_size(width + frame_inset, height);
+            flush_events(10);
+        }
+        (ctrl, win)
+    };
+
+    let assert_row_verified_state = |root: &gtk::Widget,
+                                     source: &str,
+                                     name: &str,
+                                     expected: Option<bool>,
+                                     compact: bool| {
+        let row_w = find_widget_by_name(root, &format!("pkg-row::{source}::{name}"))
+            .unwrap_or_else(|| panic!("missing ExpanderRow pkg-row::{source}::{name}"));
+        let row = row_w
+            .clone()
+            .downcast::<adw::ExpanderRow>()
+            .expect("pkg-row widget must be adw::ExpanderRow");
+
+        let mut row_labels = Vec::new();
+        collect_all_labels(&row_w, &mut row_labels);
+        let verified_pills = find_all_matching(&row_w, |w| w.has_css_class("rpmx-verified-pill"));
+
+        let verif_detail = find_action_row_by_title(&row_w, "Verification")
+            .unwrap_or_else(|| panic!("{name}: missing Verification expanded ActionRow"));
+
+        if expected == Some(true) {
+            assert!(
+                !verified_pills.is_empty(),
+                "{name}: expected .rpmx-verified-pill on verified row"
+            );
+            assert!(
+                row_labels.iter().any(|l| l == "Verified"),
+                "{name}: expected exact 'Verified' label text for AT-SPI, got {row_labels:?}"
+            );
+            for pill in &verified_pills {
+                let lbl = pill
+                    .clone()
+                    .downcast::<gtk::Label>()
+                    .expect("verified pill must be gtk::Label");
+                assert_eq!(
+                    lbl.text().as_str(),
+                    "Verified",
+                    "{name}: verified pill label text must remain 'Verified'"
+                );
+                assert_eq!(
+                    pill.tooltip_text().as_deref(),
+                    Some("Verified publisher or official distribution repository"),
+                    "{name}: verified pill must have descriptive tooltip"
+                );
+                assert!(
+                    gtk::test_accessible_has_property(pill, gtk::AccessibleProperty::Description),
+                    "{name}: verified pill must set AccessibleProperty::Description"
+                );
+            }
+            assert_eq!(
+                verif_detail.subtitle().as_deref(),
+                Some("Verified publisher or official distribution repository"),
+                "{name}: unexpected Verification detail subtitle"
+            );
+            assert!(
+                !find_all_matching(verif_detail.upcast_ref(), |w| {
+                    w.has_css_class("rpmx-verified-pill")
+                })
+                .is_empty(),
+                "{name}: expanded Verification ActionRow must retain .rpmx-verified-pill for compact/AT-SPI visibility"
+            );
+            if compact {
+                let sub = row.subtitle().to_string();
+                assert!(
+                    sub.contains("• Verified"),
+                    "{name}: compact subtitle must include '• Verified', got: {sub}"
+                );
+            }
+        } else {
+            assert!(
+                verified_pills.is_empty(),
+                "{name}: unverified/unknown row must NOT render .rpmx-verified-pill"
+            );
+            assert!(
+                !row_labels.iter().any(|l| {
+                    let low = l.trim().to_ascii_lowercase();
+                    low == "verified" || low == "[verified]"
+                }),
+                "{name}: unverified/unknown row must have NO 'Verified'/'[verified]' label, got {row_labels:?}"
+            );
+            let expected_sub = if expected == Some(false) {
+                "Unverified or third-party source"
+            } else {
+                "Unavailable (offline or missing metadata)"
+            };
+            assert_eq!(
+                verif_detail.subtitle().as_deref(),
+                Some(expected_sub),
+                "{name}: unexpected Verification detail subtitle"
+            );
+            if compact {
+                let sub = row.subtitle().to_string();
+                assert!(
+                    !sub.contains("• Verified"),
+                    "{name}: compact subtitle must NOT include '• Verified', got: {sub}"
+                );
+            }
+        }
+        (row, verified_pills)
+    };
+
+    // 1. Desktop (1280x800): Browse, Installed, Updates
+    let (mut desk_ctrl, desk_win) = launch_with_size("desktop", 1280, 800);
+    if !desk_ctrl.widgets().split_view.is_collapsed()
+        && desk_ctrl.model().state().layout() == rpmx_gui::model::LayoutMode::Desktop
+    {
+        for (tab, action_label) in [
+            (ViewTab::Browse, Some("Install")),
+            (ViewTab::Installed, Some("Remove")),
+            (ViewTab::Updates, Some("Ignore")),
+        ] {
+            desk_ctrl.emit(AppMsg::SelectTab(tab));
+            flush_events(10);
+            let content_box = desk_ctrl.widgets().content_box.clone();
+            let root = content_box.upcast_ref();
+
+            if tab == ViewTab::Browse {
+                let (inst_row, _) = assert_row_verified_state(
+                    root,
+                    "flatpak",
+                    "verified-installed-app",
+                    Some(true),
+                    false,
+                );
+                let mut inst_labels = Vec::new();
+                collect_all_labels(inst_row.upcast_ref(), &mut inst_labels);
+                assert!(
+                    inst_labels.iter().any(|l| l == "Installed"),
+                    "Browse installed+verified row must still show Installed pill: {inst_labels:?}"
+                );
+            }
+
+            let (avail_row, pills) =
+                assert_row_verified_state(root, "native", "verified-avail-pkg", Some(true), false);
+            if let Some(lbl) = action_label {
+                let btn = find_button_by_label(avail_row.upcast_ref(), lbl)
+                    .unwrap_or_else(|| panic!("{tab:?}: missing {lbl} button"));
+                let header_pill = pills
+                    .iter()
+                    .find(|p| {
+                        p.compute_bounds(&avail_row)
+                            .is_some_and(|b| b.width() > 0.0)
+                    })
+                    .expect("visible header verified pill on desktop");
+                let (_, pill_bounds) = header_pill
+                    .compute_bounds(&avail_row)
+                    .map(|b| (true, b))
+                    .expect("verified pill bounds");
+                let (_, btn_bounds) = btn
+                    .compute_bounds(&avail_row)
+                    .map(|b| (true, b))
+                    .expect("action button bounds");
+                assert!(
+                    pill_bounds.x() < btn_bounds.x(),
+                    "{tab:?}: desktop verified pill (x={}) must sit left of '{lbl}' button (x={})",
+                    pill_bounds.x(),
+                    btn_bounds.x()
+                );
+            }
+
+            assert_row_verified_state(root, "copr", "unverified-copr-pkg", Some(false), false);
+            assert_row_verified_state(root, "native", "unknown-meta-pkg", None, false);
+        }
+    }
+    desk_win.close();
+    desk_ctrl.detach_runtime();
+    flush_events(6);
+
+    // 2. Compact layout (360x700 at 2.0x DPI and 320x700 phone width): zero Adwaita warnings + bounds
+    let adw_warnings = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let adw_warnings_cb = Arc::clone(&adw_warnings);
+    let log_handler_id = glib::log_set_handler(
+        Some("Adwaita"),
+        glib::LogLevels::LEVEL_WARNING,
+        false,
+        false,
+        move |domain, _level, msg| {
+            let text = format!("{}: {msg}", domain.unwrap_or("Adwaita"));
+            eprintln!("captured {text}");
+            adw_warnings_cb.lock().expect("adw_warnings").push(text);
+        },
+    );
+    let _log_guard = LogHandlerGuard(Some(log_handler_id));
+
+    let gtk_settings = gtk::Settings::default().expect("gtk::Settings");
+    let orig_dpi = gtk_settings.gtk_xft_dpi();
+    let _dpi_guard = DpiResetGuard(gtk_settings.clone(), orig_dpi);
+
+    let (mut compact_ctrl, compact_win) = launch_with_size("compact-360", 360, 700);
+    gtk_settings.set_gtk_xft_dpi(96 * 1024 * 2);
+    flush_events(10);
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || {
+            compact_ctrl.widgets().split_view.is_collapsed()
+                && compact_ctrl.model().state().layout() == rpmx_gui::model::LayoutMode::Compact
+                && compact_win.width() <= 360
+        }),
+        "M3 compact check must enter LayoutMode::Compact <= 360px (width={}, layout={:?})",
+        compact_win.width(),
+        compact_ctrl.model().state().layout()
+    );
+
+    for tab in [ViewTab::Browse, ViewTab::Installed, ViewTab::Updates] {
+        compact_ctrl.emit(AppMsg::SelectTab(tab));
+        flush_events(10);
+        let content_box = compact_ctrl.widgets().content_box.clone();
+        let root = content_box.upcast_ref();
+        assert_row_verified_state(root, "flatpak", "verified-installed-app", Some(true), true);
+        assert_row_verified_state(root, "native", "verified-avail-pkg", Some(true), true);
+        assert_row_verified_state(root, "copr", "unverified-copr-pkg", Some(false), true);
+        assert_row_verified_state(root, "native", "unknown-meta-pkg", None, true);
+
+        let (split_min_w, _, _, _) = compact_ctrl
+            .widgets()
+            .split_view
+            .measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            split_min_w <= 360,
+            "M3 {tab:?} at 360x700 (2.0x DPI): split_view min width {split_min_w}px > 360px"
+        );
+    }
+    compact_win.close();
+    compact_ctrl.detach_runtime();
+    flush_events(6);
+
+    gtk_settings.set_gtk_xft_dpi(orig_dpi);
+    flush_events(6);
+
+    // 320x700 phone width floor check
+    let (mut phone_ctrl, phone_win) = launch_with_size("compact-320", 320, 700);
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || {
+            phone_ctrl.widgets().split_view.is_collapsed()
+                && phone_ctrl.model().state().layout() == rpmx_gui::model::LayoutMode::Compact
+                && phone_win.width() <= 360
+        }),
+        "320x700 check must reach Compact <= 360px"
+    );
+    for tab in [ViewTab::Browse, ViewTab::Installed, ViewTab::Updates] {
+        phone_ctrl.emit(AppMsg::SelectTab(tab));
+        flush_events(10);
+        let (content_min_w, _, _, _) = phone_ctrl
+            .widgets()
+            .content_box
+            .measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            content_min_w <= 320,
+            "M3 {tab:?} at 320x700: content_box min width {content_min_w}px > 320px"
+        );
+    }
+    phone_win.close();
+    phone_ctrl.detach_runtime();
+    flush_events(6);
+
+    let captured = adw_warnings.lock().expect("adw_warnings");
+    assert!(
+        captured.is_empty(),
+        "Zero Adwaita-WARNING overflows expected across M3 compact checks, captured: {captured:?}"
+    );
 }
 
 fn acquire_display_test_lock() -> Option<fs::File> {
