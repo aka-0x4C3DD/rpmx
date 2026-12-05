@@ -98,6 +98,7 @@ pub struct GithubReleasesProvider<'r> {
     parallel_downloads: u8,
     backup_on_overwrite: bool,
     max_backups: usize,
+    offline: bool,
     runner: &'r dyn CommandRunner,
 }
 
@@ -113,6 +114,7 @@ impl<'r> GithubReleasesProvider<'r> {
             parallel_downloads: 5,
             backup_on_overwrite: true,
             max_backups: 5,
+            offline: false,
             runner,
         }
     }
@@ -135,8 +137,16 @@ impl<'r> GithubReleasesProvider<'r> {
             parallel_downloads: 5,
             backup_on_overwrite: true,
             max_backups: 5,
+            offline: false,
             runner,
         }
+    }
+
+    /// Skips remote GitHub API queries when running offline.
+    #[must_use]
+    pub const fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
     }
 
     /// Applies `config.appimage` directory (unless `$RPMX_APPIMAGE_DIR` overrides it) and `.desktop` policy.
@@ -245,6 +255,11 @@ impl<'r> GithubReleasesProvider<'r> {
     }
 
     fn fetch_latest_release(&self, repo_slug: &str) -> Result<ReleaseMeta, BackendError> {
+        if self.offline {
+            return Err(BackendError::UnsupportedOp(
+                "cannot query GitHub Releases API in offline mode".to_owned(),
+            ));
+        }
         let url = format!(
             "{}/repos/{}/releases/latest",
             github_api_base().trim_end_matches('/'),
@@ -282,8 +297,21 @@ impl SourceProvider for GithubReleasesProvider<'_> {
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         validate_query(query)?;
-        let installed: std::collections::HashSet<String> = self
-            .list(ListFilter::Installed)?
+        let installed_items = self.list(ListFilter::Installed)?;
+        if self.offline {
+            let needle = query.trim().to_ascii_lowercase();
+            return Ok(installed_items
+                .into_iter()
+                .filter(|p| {
+                    needle.is_empty()
+                        || p.name.to_ascii_lowercase().contains(&needle)
+                        || p.summary
+                            .as_deref()
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
+                })
+                .collect());
+        }
+        let installed: std::collections::HashSet<String> = installed_items
             .into_iter()
             .map(|p| p.name.to_ascii_lowercase())
             .collect();
@@ -310,11 +338,29 @@ impl SourceProvider for GithubReleasesProvider<'_> {
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         let repo = normalize_github_repo(pkg)?;
+        let local_manifest = self.state_store().find_manifest_for_source(
+            StateScope::User,
+            "github-releases",
+            &repo,
+        )?;
+        if self.offline {
+            return match local_manifest {
+                Some((row, _)) => Ok(PackageDetails {
+                    name: repo.clone(),
+                    version: row.version,
+                    source: "github-releases".to_owned(),
+                    installed: true,
+                    summary: Some(format!("GitHub Release -> {}", row.prefix)),
+                    description: row.uri,
+                    arch: Some(env::consts::ARCH.to_owned()),
+                    repo: Some(format!("https://github.com/{repo}")),
+                    license: None,
+                }),
+                None => Err(BackendError::NotFound(repo)),
+            };
+        }
         let release = self.fetch_latest_release(&repo)?;
-        let installed = self
-            .state_store()
-            .find_manifest_for_source(StateScope::User, "github-releases", &repo)?
-            .is_some();
+        let installed = local_manifest.is_some();
         Ok(PackageDetails {
             name: repo.clone(),
             version: release.tag_name,

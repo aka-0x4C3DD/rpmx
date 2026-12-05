@@ -3,7 +3,7 @@
 use std::env;
 
 use crate::adapter::zypper::{
-    extract_xml_tags, parse_zypper_repos, parse_zypper_solvables, xml_attr,
+    extract_xml_tags, find_xml_tag_start, parse_zypper_repos, parse_zypper_solvables, xml_attr,
 };
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, HistoryRecord, ListFilter,
@@ -34,6 +34,7 @@ pub fn obs_distro_target(info: &DistroInfo) -> String {
 /// openSUSE Build Service (OBS) repository provider backed by `zypper`.
 pub struct ObsProvider<'r> {
     distro_target: String,
+    offline: bool,
     runner: &'r dyn CommandRunner,
 }
 
@@ -42,20 +43,35 @@ impl<'r> ObsProvider<'r> {
     pub fn new(distro_target: impl Into<String>, runner: &'r dyn CommandRunner) -> Self {
         Self {
             distro_target: distro_target.into(),
+            offline: false,
             runner,
         }
     }
 
+    /// Enables `--no-refresh` for unprivileged `zypper` queries and skips optional OBS API search when offline.
+    #[must_use]
+    pub const fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
     fn run_zypper(&self, args: &[String], elevate: bool) -> Result<String, BackendError> {
-        let mut full = Vec::with_capacity(1 + args.len());
+        let mut full = Vec::with_capacity(2 + args.len());
         full.push("--non-interactive".to_owned());
+        if self.offline && !elevate && !args.iter().any(|a| a == "--no-refresh") {
+            full.push("--no-refresh".to_owned());
+        }
         full.extend(args.iter().cloned());
         let out = self.runner.run(&CommandRequest {
             program: "zypper".to_owned(),
             args: full,
             elevate,
         })?;
-        if out.exit_code == 0 || out.exit_code == 100 {
+        // zypper exit 100 = updates available / info; 106 = uncached repo skipped when cached solvables returned.
+        if out.exit_code == 0
+            || out.exit_code == 100
+            || (out.exit_code == 106 && find_xml_tag_start(&out.stdout, "solvable-list").is_some())
+        {
             return Ok(out.stdout);
         }
         let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
@@ -107,9 +123,10 @@ impl SourceProvider for ObsProvider<'_> {
             }
         }
 
-        if let Some(api_url) = env::var("RPMX_OBS_SEARCH_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        if !self.offline
+            && let Some(api_url) = env::var("RPMX_OBS_SEARCH_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
         {
             let url = format!(
                 "{}?match=contains(@name,{})",

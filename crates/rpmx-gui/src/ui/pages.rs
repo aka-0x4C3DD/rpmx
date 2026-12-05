@@ -1968,7 +1968,7 @@ fn build_package_expander_row(
     let subtitle = if compact {
         if let Some(badge) = verification_badge_label(pkg.verified) {
             format!(
-                "{ver} • {} • {badge} • {desc_text}",
+                "{badge} • {ver} • {} • {desc_text}",
                 source_badge_label(&pkg.source)
             )
         } else {

@@ -75,6 +75,7 @@ pub fn validate_crate_name(raw: &str) -> Result<String, BackendError> {
 /// User-scoped `crates.io` binary provider wrapping `cargo-binstall` and `cargo uninstall`.
 pub struct CargoBinstallProvider<'r> {
     paths: CargoBinstallPaths,
+    offline: bool,
     runner: &'r dyn CommandRunner,
 }
 
@@ -83,13 +84,25 @@ impl<'r> CargoBinstallProvider<'r> {
     pub fn from_env(runner: &'r dyn CommandRunner) -> Self {
         Self {
             paths: resolve_cargo_binstall_paths(),
+            offline: false,
             runner,
         }
     }
 
     #[must_use]
     pub const fn with_paths(paths: CargoBinstallPaths, runner: &'r dyn CommandRunner) -> Self {
-        Self { paths, runner }
+        Self {
+            paths,
+            offline: false,
+            runner,
+        }
+    }
+
+    /// Skips remote `crates.io` API queries when running offline.
+    #[must_use]
+    pub const fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
     }
 
     fn state_store(&self) -> StateStore {
@@ -115,6 +128,24 @@ impl SourceProvider for CargoBinstallProvider<'_> {
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         validate_query(query)?;
+        if self.offline {
+            let needle = query.trim().to_ascii_lowercase();
+            return Ok(self
+                .installed_crates()
+                .into_iter()
+                .filter(|(name, _)| {
+                    needle.is_empty() || name.to_ascii_lowercase().contains(&needle)
+                })
+                .map(|(name, version)| PackageSummary {
+                    name,
+                    version: Some(version),
+                    source: "cargo-binstall".to_owned(),
+                    installed: true,
+                    summary: Some("Installed Cargo binary (~/.cargo/bin)".to_owned()),
+                    verified: Some(false),
+                })
+                .collect());
+        }
         let installed: HashSet<String> = self
             .installed_crates()
             .into_iter()
@@ -141,6 +172,26 @@ impl SourceProvider for CargoBinstallProvider<'_> {
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         let name = validate_crate_name(pkg)?;
+        let installed_match = self
+            .installed_crates()
+            .into_iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(&name));
+        if self.offline {
+            return match installed_match {
+                Some((installed_name, version)) => Ok(PackageDetails {
+                    name: installed_name,
+                    version,
+                    source: "cargo-binstall".to_owned(),
+                    installed: true,
+                    summary: Some("Installed Cargo binary (~/.cargo/bin)".to_owned()),
+                    description: None,
+                    arch: None,
+                    repo: Some("https://crates.io".to_owned()),
+                    license: None,
+                }),
+                None => Err(BackendError::NotFound(name)),
+            };
+        }
         let url = format!(
             "{}/crates/{}",
             crates_api_base().trim_end_matches('/'),
@@ -157,11 +208,7 @@ impl SourceProvider for CargoBinstallProvider<'_> {
             ],
             false,
         )?;
-        let installed = self
-            .installed_crates()
-            .into_iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case(&name));
-        parse_crates_info_json(&out.stdout, &name, installed)
+        parse_crates_info_json(&out.stdout, &name, installed_match.is_some())
     }
 
     fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {

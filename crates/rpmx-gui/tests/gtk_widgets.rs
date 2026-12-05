@@ -7099,6 +7099,14 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
                 summary: Some("Offline unknown metadata".to_owned()),
                 verified: None,
             },
+            PackageSummary {
+                name: "verified-longver-pkg".to_owned(),
+                version: Some("0.10.2+git20261205.abcdef123456-1.fc41.x86_64".to_owned()),
+                source: "native".to_owned(),
+                installed: true,
+                summary: Some("Long version verified package".to_owned()),
+                verified: Some(true),
+            },
         ];
         let mut events = Vec::new();
         for pkg in &browse_pkgs {
@@ -7221,8 +7229,8 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
             if compact {
                 let sub = row.subtitle().to_string();
                 assert!(
-                    sub.contains("• Verified"),
-                    "{name}: compact subtitle must include '• Verified', got: {sub}"
+                    sub.starts_with("Verified • "),
+                    "{name}: compact subtitle must start with 'Verified • ', got: {sub}"
                 );
             }
         } else {
@@ -7250,8 +7258,8 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
             if compact {
                 let sub = row.subtitle().to_string();
                 assert!(
-                    !sub.contains("• Verified"),
-                    "{name}: compact subtitle must NOT include '• Verified', got: {sub}"
+                    !sub.starts_with("Verified • ") && !sub.contains("• Verified"),
+                    "{name}: compact subtitle must NOT include Verified badge, got: {sub}"
                 );
             }
         }
@@ -7368,6 +7376,29 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
         assert_row_verified_state(root, "native", "verified-avail-pkg", Some(true), true);
         assert_row_verified_state(root, "copr", "unverified-copr-pkg", Some(false), true);
         assert_row_verified_state(root, "native", "unknown-meta-pkg", None, true);
+        let (long_row, _) =
+            assert_row_verified_state(root, "native", "verified-longver-pkg", Some(true), true);
+        let long_sub = long_row.subtitle().to_string();
+        let sub_lbl = find_all_matching(long_row.upcast_ref(), |w| w.has_css_class("subtitle"))
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .find(|l| l.text().as_str() == long_sub)
+            .expect("compact 360 longver subtitle gtk::Label");
+        let ref_w = sub_lbl.create_pango_layout(Some("Verified")).pixel_size().0;
+        let layout = sub_lbl.layout();
+        let (start_pos, _) = layout.cursor_pos(0);
+        let (end_pos, _) = layout.cursor_pos(i32::try_from("Verified".len()).expect("len"));
+        assert!(
+            end_pos.y() == start_pos.y()
+                && end_pos.x() - start_pos.x() >= (ref_w - 1) * gtk::pango::SCALE
+                && sub_lbl.width() >= ref_w,
+            "360x700 {tab:?}: 'Verified' must remain un-truncated at start of compact subtitle (ref_w={ref_w}, lbl_w={}, start=({},{}), end=({},{}))",
+            sub_lbl.width(),
+            start_pos.x(),
+            start_pos.y(),
+            end_pos.x(),
+            end_pos.y()
+        );
 
         let (split_min_w, _, _, _) = compact_ctrl
             .widgets()
@@ -7398,6 +7429,31 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
     for tab in [ViewTab::Browse, ViewTab::Installed, ViewTab::Updates] {
         phone_ctrl.emit(AppMsg::SelectTab(tab));
         flush_events(10);
+        let content_box = phone_ctrl.widgets().content_box.clone();
+        let root = content_box.upcast_ref();
+        let (long_row, _) =
+            assert_row_verified_state(root, "native", "verified-longver-pkg", Some(true), true);
+        let long_sub = long_row.subtitle().to_string();
+        let sub_lbl = find_all_matching(long_row.upcast_ref(), |w| w.has_css_class("subtitle"))
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .find(|l| l.text().as_str() == long_sub)
+            .expect("compact 320 longver subtitle gtk::Label");
+        let ref_w = sub_lbl.create_pango_layout(Some("Verified")).pixel_size().0;
+        let layout = sub_lbl.layout();
+        let (start_pos, _) = layout.cursor_pos(0);
+        let (end_pos, _) = layout.cursor_pos(i32::try_from("Verified".len()).expect("len"));
+        assert!(
+            end_pos.y() == start_pos.y()
+                && end_pos.x() - start_pos.x() >= (ref_w - 1) * gtk::pango::SCALE
+                && sub_lbl.width() >= ref_w,
+            "320x700 {tab:?}: 'Verified' must remain un-truncated at start of compact subtitle (ref_w={ref_w}, lbl_w={}, start=({},{}), end=({},{}))",
+            sub_lbl.width(),
+            start_pos.x(),
+            start_pos.y(),
+            end_pos.x(),
+            end_pos.y()
+        );
         let (content_min_w, _, _, _) = phone_ctrl
             .widgets()
             .content_box

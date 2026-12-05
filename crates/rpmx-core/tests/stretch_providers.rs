@@ -1061,3 +1061,105 @@ fn cargo_binstall_and_github_releases_search_always_mark_verified_false() {
         let _ = fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(feature = "provider-github-releases")]
+#[test]
+fn github_releases_offline_skips_curl_in_search_and_info() {
+    let base = temp_dir("rpmx-gh-offline");
+    let (paths, archive, real_sha, _search_json, release_json) = setup_gh_fixture(&base);
+
+    // Seed one installed GitHub release first.
+    let setup_runner =
+        MockRunner::new(vec![ok(&release_json)]).with_download_fixture("mygh-1.2", archive);
+    GithubReleasesProvider::with_paths(paths.clone(), Some(real_sha), &setup_runner)
+        .apply(&MutatingOp::Install {
+            target: "acme/mygh".to_owned(),
+        })
+        .expect("seed github-releases install");
+
+    let runner = MockRunner::new(vec![]);
+    let provider = GithubReleasesProvider::with_paths(paths, None, &runner).with_offline(true);
+
+    let hits = provider.search("mygh").expect("offline gh search match");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "acme/mygh");
+    assert!(hits[0].installed);
+    assert_eq!(hits[0].source, "github-releases");
+    assert_eq!(hits[0].verified, Some(false));
+
+    let empty = provider
+        .search("nonexistent")
+        .expect("offline gh search miss");
+    assert_eq!(empty, Vec::new());
+
+    let local_info = provider
+        .info("acme/mygh")
+        .expect("offline gh info for installed release");
+    assert_eq!(local_info.name, "acme/mygh");
+    assert!(local_info.installed);
+    assert_eq!(local_info.source, "github-releases");
+
+    let missing = provider.info("acme/nonexistent");
+    assert!(matches!(missing, Err(BackendError::NotFound(_))));
+
+    assert!(
+        runner.calls().is_empty(),
+        "offline GithubReleasesProvider must never invoke curl or external commands: {:?}",
+        runner.calls()
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-cargo-binstall")]
+#[test]
+fn cargo_binstall_offline_skips_curl_in_search_and_info() {
+    let base = temp_dir("rpmx-binstall-offline");
+    let cargo_home = base.join("cargo-home");
+    fs::create_dir_all(&cargo_home).expect("mkdir cargo_home");
+    fs::write(
+        cargo_home.join(".crates2.json"),
+        r#"{"installs":{"ripgrep 14.1.0 (registry+https://github.com/rust-lang/crates.io-index)":{"version_req":null,"bins":["rg"],"features":[]}}}"#,
+    )
+    .expect("write .crates2.json");
+
+    let paths = CargoBinstallPaths {
+        cargo_home,
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = MockRunner::new(vec![]);
+    let provider = CargoBinstallProvider::with_paths(paths, &runner).with_offline(true);
+
+    let hits = provider.search("rip").expect("offline cargo search match");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "ripgrep");
+    assert_eq!(hits[0].version.as_deref(), Some("14.1.0"));
+    assert!(hits[0].installed);
+    assert_eq!(hits[0].source, "cargo-binstall");
+    assert_eq!(hits[0].verified, Some(false));
+
+    let empty = provider
+        .search("nonexistent")
+        .expect("offline cargo search miss");
+    assert_eq!(empty, Vec::new());
+
+    let local_info = provider
+        .info("ripgrep")
+        .expect("offline cargo info for installed crate");
+    assert_eq!(local_info.name, "ripgrep");
+    assert_eq!(local_info.version, "14.1.0");
+    assert!(local_info.installed);
+    assert_eq!(local_info.source, "cargo-binstall");
+
+    let missing = provider.info("nonexistent");
+    assert!(matches!(missing, Err(BackendError::NotFound(_))));
+
+    assert!(
+        runner.calls().is_empty(),
+        "offline CargoBinstallProvider must never invoke curl or external commands: {:?}",
+        runner.calls()
+    );
+    let _ = fs::remove_dir_all(&base);
+}

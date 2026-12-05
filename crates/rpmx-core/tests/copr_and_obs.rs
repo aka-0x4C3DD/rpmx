@@ -497,3 +497,225 @@ fn copr_and_obs_search_always_mark_verified_false() {
         assert_eq!(hits[0].verified, Some(false));
     }
 }
+
+#[cfg(feature = "provider-obs")]
+#[test]
+fn obs_offline_adds_no_refresh_to_unprivileged_ops_tolerates_106_and_omits_on_apply() {
+    let lr_xml = concat!(
+        r#"<?xml version='1.0'?><stream><repo-list>"#,
+        r#"<repo alias="obs-tools" name="obs:tools" enabled="1">"#,
+        r#"<url>https://download.opensuse.org/repositories/home:/tools/openSUSE_Tumbleweed/</url></repo>"#,
+        r#"</repo-list></stream>"#,
+    );
+    let se_xml = concat!(
+        r#"<?xml version='1.0'?><stream><search-result><solvable-list>"#,
+        r#"<solvable status="not-installed" name="starship" edition="1.21.0" repository="obs-tools" summary="Prompt"/>"#,
+        r#"</solvable-list></search-result></stream>"#,
+    );
+    let exit_106 = CommandOutput {
+        exit_code: 106,
+        stdout: se_xml.to_owned(),
+        stderr: "Repository 'obs-tools' is not cached".to_owned(),
+    };
+    let lr_resp = |output: CommandOutput| MockResponse {
+        expect_program: "zypper",
+        expect_args_contain: &["--non-interactive", "--no-refresh", "--xmlout", "lr"],
+        expect_elevate: Some(false),
+        output,
+    };
+
+    let runner = StubRunner::new(vec![
+        lr_resp(ok(lr_xml)),
+        lr_resp(ok(lr_xml)),
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &[
+                "--non-interactive",
+                "--no-refresh",
+                "--xmlout",
+                "se",
+                "-s",
+                "-r",
+                "obs-tools",
+                "starship",
+            ],
+            expect_elevate: Some(false),
+            output: exit_106,
+        },
+        lr_resp(ok(lr_xml)),
+        lr_resp(ok(lr_xml)),
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &[
+                "--non-interactive",
+                "ar",
+                "--check",
+                "--refresh",
+                "https://download.opensuse.org/repositories/devel:/tools/openSUSE_Tumbleweed/devel:tools.repo",
+            ],
+            expect_elevate: Some(true),
+            output: ok(""),
+        },
+    ]);
+
+    let provider = ObsProvider::new("openSUSE_Tumbleweed", &runner).with_offline(true);
+    assert_eq!(
+        provider.sources_list().expect("sources_list")[0].id,
+        "obs-tools"
+    );
+    let hits = provider.search("starship").expect("search tolerating 106");
+    assert_eq!(
+        (hits.len(), hits[0].source.as_str(), hits[0].verified),
+        (1, "obs", Some(false))
+    );
+    assert_eq!(provider.info("obs-tools").expect("info").name, "obs-tools");
+    assert!(
+        !provider
+            .plan(&MutatingOp::SourceRemove {
+                name: "obs-tools".to_owned()
+            })
+            .expect("plan")
+            .staged
+    );
+    assert!(
+        !provider
+            .apply(&MutatingOp::SourceAdd {
+                name: "devel:tools".to_owned(),
+                uri: None
+            })
+            .expect("apply")
+            .staged
+    );
+
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 6);
+    for call in &calls[..5] {
+        assert!(
+            !call.elevate && call.args.iter().any(|a| a == "--no-refresh"),
+            "{:?}",
+            call.args
+        );
+    }
+    assert!(
+        calls[5].elevate && !calls[5].args.iter().any(|a| a == "--no-refresh"),
+        "{:?}",
+        calls[5].args
+    );
+}
+
+#[cfg(feature = "provider-obs")]
+#[test]
+fn obs_search_tolerates_self_closing_solvable_list_on_exit_106() {
+    let lr_xml = concat!(
+        r#"<?xml version='1.0'?><stream><repo-list>"#,
+        r#"<repo alias="obs-tools" name="obs:tools" enabled="1">"#,
+        r#"<url>https://download.opensuse.org/repositories/home:/tools/openSUSE_Tumbleweed/</url></repo>"#,
+        r#"</repo-list></stream>"#,
+    );
+    let exit_106 = CommandOutput {
+        exit_code: 106,
+        stdout: "<?xml version='1.0'?><stream><message type='warning'>Repository is out-of-date.</message><search-result version='0.0'><solvable-list/></search-result></stream>".to_owned(),
+        stderr: "Repository 'obs-tools' is not cached".to_owned(),
+    };
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--no-refresh", "--xmlout", "lr"],
+            expect_elevate: Some(false),
+            output: ok(lr_xml),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &[
+                "--non-interactive",
+                "--no-refresh",
+                "--xmlout",
+                "se",
+                "-s",
+                "-r",
+                "obs-tools",
+                "empty106",
+            ],
+            expect_elevate: Some(false),
+            output: exit_106,
+        },
+    ]);
+
+    let provider = ObsProvider::new("openSUSE_Tumbleweed", &runner).with_offline(true);
+    let hits = provider
+        .search("empty106")
+        .expect("exit 106 with <solvable-list/> must succeed with empty results");
+    assert_eq!(hits, Vec::new());
+}
+
+#[cfg(feature = "provider-copr")]
+#[test]
+fn copr_offline_skips_curl_in_search_and_info() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["copr", "list"],
+            expect_elevate: Some(false),
+            output: ok(COPR_LIST_OUT),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["copr", "list"],
+            expect_elevate: Some(false),
+            output: ok(COPR_LIST_OUT),
+        },
+    ]);
+
+    let provider = CoprProvider::new(true, &runner).with_offline(true);
+    let hits = provider.search("lazygit").expect("offline copr search");
+    assert_eq!(hits, Vec::new());
+
+    let local_info = provider
+        .info("atim/lazygit")
+        .expect("offline local copr info");
+    assert_eq!(local_info.name, "atim/lazygit");
+    assert!(local_info.installed);
+
+    let missing = provider.info("other/nonexistent");
+    assert!(matches!(missing, Err(BackendError::NotFound(_))));
+
+    assert_eq!(runner.calls().len(), 2);
+    assert!(
+        !runner.calls().iter().any(|c| c.program == "curl"),
+        "offline CoprProvider must never invoke curl: {:?}",
+        runner.calls()
+    );
+}
+
+#[cfg(feature = "provider-obs")]
+#[test]
+fn obs_parses_multiline_repo_and_solvable_tags() {
+    let lr_xml = "<?xml version='1.0'?><stream><repo-list>\n\
+<repo\n  alias=\"obs-tools\"\n  name=\"obs:tools\"\n  enabled=\"1\"><url>https://download.opensuse.org/repositories/home:/tools/openSUSE_Tumbleweed/</url></repo>\n\
+</repo-list></stream>";
+    let se_xml = "<?xml version='1.0'?><stream><search-result><solvable-list>\n\
+<solvable\n  status=\"not-installed\"\n  name=\"starship\"\n  edition=\"1.21.0\"\n  repository=\"obs-tools\"\n  summary=\"Prompt\"/>\n\
+</solvable-list></search-result></stream>";
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--xmlout", "lr"],
+            expect_elevate: Some(false),
+            output: ok(lr_xml),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--xmlout", "se", "-s", "-r", "obs-tools", "starship"],
+            expect_elevate: Some(false),
+            output: ok(se_xml),
+        },
+    ]);
+
+    let hits = ObsProvider::new("openSUSE_Tumbleweed", &runner)
+        .search("starship")
+        .expect("multiline obs search");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "starship");
+    assert_eq!(hits[0].source, "obs");
+    assert_eq!(hits[0].verified, Some(false));
+}

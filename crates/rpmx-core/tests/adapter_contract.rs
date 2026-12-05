@@ -2251,3 +2251,241 @@ fn zypper_and_transactional_update_degrade_to_verified_none_when_lr_fails() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].verified, None);
 }
+
+#[test]
+fn zypper_xml_attr_does_not_spoof_repository_from_summary_or_attribute_suffix() {
+    let se_xml = r#"<?xml version='1.0'?>
+<stream><search-result><solvable-list>
+<solvable status="not-installed" summary='repository="repo-oss" hack' name="evil-quoted" edition="1.0" repository="obs-evil" kind="package"/>
+<solvable status="not-installed" name="evil-suffix" edition="1.0" orig_repository="repo-oss" repository="obs-evil" summary="Suffix" kind="package"/>
+</solvable-list></search-result></stream>"#;
+    let lr_xml = r#"<?xml version='1.0'?>
+<stream><repo-list>
+<repo alias="repo-oss" name="openSUSE-Tumbleweed-Oss" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo>
+<repo alias="obs-evil" name="obs:evil" enabled="1"><url>https://download.opensuse.org/repositories/home:/evil/openSUSE_Tumbleweed/</url></repo>
+</repo-list></stream>"#;
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "se", "-s", "evil"],
+            expect_elevate: Some(false),
+            output: ok(se_xml),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "lr"],
+            expect_elevate: Some(false),
+            output: ok(lr_xml),
+        },
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Zypper, UpgradeMode::Dup, false),
+        &runner,
+    );
+    let hits = adapter.search("evil").expect("zypper search");
+    let by_name: std::collections::HashMap<&str, Option<bool>> =
+        hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
+    assert_eq!(by_name["evil-quoted"], Some(false));
+    assert_eq!(by_name["evil-suffix"], Some(false));
+}
+
+#[test]
+fn zypper_rejects_percent_encoded_and_backslash_repo_url_traversals() {
+    let se_xml = r#"<?xml version='1.0'?>
+<stream><search-result><solvable-list>
+<solvable status="not-installed" name="pkg-pct-lower" edition="1.0" repository="r1" summary="T1"/>
+<solvable status="not-installed" name="pkg-pct-upper" edition="1.0" repository="r2" summary="T2"/>
+<solvable status="not-installed" name="pkg-pct-slash" edition="1.0" repository="r3" summary="T3"/>
+<solvable status="not-installed" name="pkg-backslash" edition="1.0" repository="r4" summary="T4"/>
+<solvable status="not-installed" name="pkg-pct-backslash" edition="1.0" repository="r5" summary="T5"/>
+<solvable status="not-installed" name="pkg-dot-seg" edition="1.0" repository="r6" summary="T6"/>
+<solvable status="not-installed" name="pkg-official-query" edition="1.0" repository="r7" summary="OK"/>
+</solvable-list></search-result></stream>"#;
+    let lr_xml = r#"<?xml version='1.0'?>
+<stream><repo-list>
+<repo alias="r1" name="r1" enabled="1"><url>https://download.opensuse.org/tumbleweed/%2e%2e/repositories/home:/evil/openSUSE_Tumbleweed/</url></repo>
+<repo alias="r2" name="r2" enabled="1"><url>https://download.opensuse.org/tumbleweed/%2E%2E/repositories/home:/evil/openSUSE_Tumbleweed/</url></repo>
+<repo alias="r3" name="r3" enabled="1"><url>https://download.opensuse.org/tumbleweed/foo%2f..%2frepositories/home:/evil/</url></repo>
+<repo alias="r4" name="r4" enabled="1"><url>https://download.opensuse.org/tumbleweed/..\repositories\home:/evil/</url></repo>
+<repo alias="r5" name="r5" enabled="1"><url>https://download.opensuse.org/tumbleweed/%5c..%5crepositories/home:/evil/</url></repo>
+<repo alias="r6" name="r6" enabled="1"><url>https://download.opensuse.org/tumbleweed/./repositories/home:/evil/</url></repo>
+<repo alias="r7" name="r7" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/?country=de#frag</url></repo>
+</repo-list></stream>"#;
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "se", "-s", "trav"],
+            expect_elevate: Some(false),
+            output: ok(se_xml),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "lr"],
+            expect_elevate: Some(false),
+            output: ok(lr_xml),
+        },
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Zypper, UpgradeMode::Dup, false),
+        &runner,
+    );
+    let hits = adapter.search("trav").expect("zypper search");
+    let by_name: std::collections::HashMap<&str, Option<bool>> =
+        hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
+    assert_eq!(by_name["pkg-pct-lower"], Some(false));
+    assert_eq!(by_name["pkg-pct-upper"], Some(false));
+    assert_eq!(by_name["pkg-pct-slash"], Some(false));
+    assert_eq!(by_name["pkg-backslash"], Some(false));
+    assert_eq!(by_name["pkg-pct-backslash"], Some(false));
+    assert_eq!(by_name["pkg-dot-seg"], Some(false));
+    assert_eq!(by_name["pkg-official-query"], Some(true));
+}
+
+#[test]
+fn zypper_search_tolerates_self_closing_solvable_list_on_exit_106() {
+    use rpmx_core::adapter::ZypperAdapter;
+
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "zypper",
+        expect_args_contain: &[
+            "--non-interactive",
+            "--no-refresh",
+            "--xmlout",
+            "se",
+            "-s",
+            "empty106",
+        ],
+        expect_elevate: Some(false),
+        output: CommandOutput {
+            exit_code: 106,
+            stdout: "<?xml version='1.0'?><stream><message type='warning'>Repository is out-of-date.</message><search-result version='0.0'><solvable-list/></search-result></stream>".to_owned(),
+            stderr: "Repository 'repo-oss' is not cached".to_owned(),
+        },
+    }]);
+
+    let adapter = ZypperAdapter::new(UpgradeMode::Dup, &runner).with_offline(true);
+    let hits = adapter
+        .search("empty106")
+        .expect("exit 106 with <solvable-list/> must succeed with empty results");
+    assert_eq!(hits, Vec::new());
+}
+
+#[test]
+fn zypper_rejects_userinfo_colon_before_at_percent40_and_invalid_ports() {
+    let se_xml = r#"<?xml version='1.0'?>
+<stream><search-result><solvable-list>
+<solvable status="not-installed" name="pkg-userinfo-colon" edition="1.0" repository="r1" summary="T1"/>
+<solvable status="not-installed" name="pkg-cdn-userinfo" edition="1.0" repository="r2" summary="T2"/>
+<solvable status="not-installed" name="pkg-user-pass-official" edition="1.0" repository="r3" summary="T3"/>
+<solvable status="not-installed" name="pkg-pct40-colon" edition="1.0" repository="r4" summary="T4"/>
+<solvable status="not-installed" name="pkg-pct40-user" edition="1.0" repository="r5" summary="T5"/>
+<solvable status="not-installed" name="pkg-backslash-auth" edition="1.0" repository="r6" summary="T6"/>
+<solvable status="not-installed" name="pkg-bad-port" edition="1.0" repository="r7" summary="T7"/>
+<solvable status="not-installed" name="pkg-empty-port" edition="1.0" repository="r8" summary="T8"/>
+<solvable status="not-installed" name="pkg-valid-443" edition="1.0" repository="r9" summary="OK"/>
+</solvable-list></search-result></stream>"#;
+    let lr_xml = r#"<?xml version='1.0'?>
+<stream><repo-list>
+<repo alias="r1" name="r1" enabled="1"><url>https://download.opensuse.org:pass@evil.example.com/tumbleweed/repo/oss/</url></repo>
+<repo alias="r2" name="r2" enabled="1"><url>https://cdn.opensuse.org:x@evil.example.com/distribution/leap/16.0/repo/oss/</url></repo>
+<repo alias="r3" name="r3" enabled="1"><url>https://user:pass@download.opensuse.org/tumbleweed/repo/oss/</url></repo>
+<repo alias="r4" name="r4" enabled="1"><url>https://download.opensuse.org:pass%40evil.example.com/tumbleweed/repo/oss/</url></repo>
+<repo alias="r5" name="r5" enabled="1"><url>https://user%40evil.example.com/tumbleweed/repo/oss/</url></repo>
+<repo alias="r6" name="r6" enabled="1"><url>https://download.opensuse.org\tumbleweed/repo/oss/</url></repo>
+<repo alias="r7" name="r7" enabled="1"><url>https://download.opensuse.org:abc/tumbleweed/repo/oss/</url></repo>
+<repo alias="r8" name="r8" enabled="1"><url>https://download.opensuse.org:/tumbleweed/repo/oss/</url></repo>
+<repo alias="r9" name="r9" enabled="1"><url>https://download.opensuse.org:443/tumbleweed/repo/oss/</url></repo>
+</repo-list></stream>"#;
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "se", "-s", "auth"],
+            expect_elevate: Some(false),
+            output: ok(se_xml),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "lr"],
+            expect_elevate: Some(false),
+            output: ok(lr_xml),
+        },
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Zypper, UpgradeMode::Dup, false),
+        &runner,
+    );
+    let hits = adapter.search("auth").expect("zypper search");
+    let by_name: std::collections::HashMap<&str, Option<bool>> =
+        hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
+    assert_eq!(by_name["pkg-userinfo-colon"], Some(false));
+    assert_eq!(by_name["pkg-cdn-userinfo"], Some(false));
+    assert_eq!(by_name["pkg-user-pass-official"], Some(false));
+    assert_eq!(by_name["pkg-pct40-colon"], Some(false));
+    assert_eq!(by_name["pkg-pct40-user"], Some(false));
+    assert_eq!(by_name["pkg-backslash-auth"], Some(false));
+    assert_eq!(by_name["pkg-bad-port"], Some(false));
+    assert_eq!(by_name["pkg-empty-port"], Some(false));
+    assert_eq!(by_name["pkg-valid-443"], Some(true));
+}
+
+#[test]
+fn zypper_parses_multiline_and_tab_whitespace_after_xml_tag_names() {
+    let se_xml = "<?xml version='1.0'?>\n\
+<stream><search-result><solvable-list>\n\
+<solvable\n  status=\"not-installed\"\n  name=\"newline-pkg\"\n  edition=\"1.0-1\"\n  repository=\"repo-oss\"\n  summary=\"Newline tag\"/>\n\
+<solvable\tstatus=\"not-installed\"\tname=\"tab-pkg\"\tedition=\"2.0-1\"\trepository=\"repo-leap\"\tsummary=\"Tab tag\"/>\n\
+</solvable-list></search-result></stream>";
+    let lr_xml = "<?xml version='1.0'?>\n\
+<stream><repo-list>\n\
+<repo\n  alias=\"repo-oss\"\n  name=\"openSUSE-Tumbleweed-Oss\"\n  enabled=\"1\"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo>\n\
+<repo\talias=\"repo-leap\"\tname=\"openSUSE-Leap-Oss\"\tenabled=\"1\"><url>https://cdn.opensuse.org/distribution/leap/16.0/repo/oss/</url></repo>\n\
+</repo-list></stream>";
+    let updates_xml = "<?xml version='1.0'?>\n\
+<stream><update-status><update-list>\n\
+<update\n  name=\"newline-upd\"\n  edition=\"1.1-1\"\n  summary=\"Update tag\"/>\n\
+</update-list></update-status></stream>";
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "se", "-s", "tag"],
+            expect_elevate: Some(false),
+            output: ok(se_xml),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "lr"],
+            expect_elevate: Some(false),
+            output: ok(lr_xml),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "lu"],
+            expect_elevate: Some(false),
+            output: ok(updates_xml),
+        },
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Zypper, UpgradeMode::Dup, false),
+        &runner,
+    );
+    let hits = adapter.search("tag").expect("multiline zypper search");
+    assert_eq!(hits.len(), 2);
+    let by_name: std::collections::HashMap<&str, Option<bool>> =
+        hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
+    assert_eq!(by_name["newline-pkg"], Some(true));
+    assert_eq!(by_name["tab-pkg"], Some(true));
+
+    let updates = adapter
+        .list(ListFilter::Updates)
+        .expect("multiline zypper updates");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].name, "newline-upd");
+}

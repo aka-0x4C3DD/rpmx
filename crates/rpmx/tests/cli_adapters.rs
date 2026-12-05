@@ -3592,3 +3592,345 @@ exit 0
         "unexpected [verified]: {unk_line}"
     );
 }
+
+#[cfg(feature = "provider-obs")]
+#[test]
+fn opensuse_aeon_offline_obs_search_and_sources_list_pass_no_refresh_and_skip_curl() {
+    let mock = MockEnv::new("opensuse-aeon");
+    mock.write_script("transactional-update", "exit 0");
+    mock.write_script(
+        "zypper",
+        r#"
+echo "$@" >> "$(dirname "$0")/zypper.log"
+if echo "$*" | grep -q " lr$"; then
+  printf '%s\n' '<?xml version="1.0"?><stream><repo-list><repo alias="repo-oss" name="openSUSE-Tumbleweed-Oss" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo><repo alias="obs-home" name="obs:home" enabled="1"><url>https://download.opensuse.org/repositories/home:/dev/openSUSE_Tumbleweed/</url></repo></repo-list></stream>'
+  exit 0
+fi
+if echo "$*" | grep -q -- "-r obs-home"; then
+  printf '%s\n' '<?xml version="1.0"?><stream><search-result><solvable-list><solvable status="not-installed" name="obs-tool" edition="1.0-1" repository="obs-home" summary="OBS pkg"/></solvable-list></search-result></stream>'
+  exit 0
+fi
+printf '%s\n' '<?xml version="1.0"?><stream><search-result><solvable-list><solvable status="not-installed" name="ripgrep" edition="14.1.0-1" repository="repo-oss" summary="Official"/></solvable-list></search-result></stream>'
+"#,
+    );
+    mock.write_script(
+        "curl",
+        "echo \"$@\" >> \"$(dirname \"$0\")/curl.log\"\nexit 99",
+    );
+
+    let cfg_path = mock.dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[sources]\nenabled = [\"native\", \"obs\"]\n\n[behavior]\noffline = true\n",
+    )
+    .expect("write cfg");
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    let env_vars = [
+        ("RPMX_CONFIG", cfg_str.as_str()),
+        (
+            "RPMX_OBS_SEARCH_URL",
+            "https://api.opensuse.org/search/published/binary/id",
+        ),
+    ];
+
+    let search_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "search", "tool"],
+    );
+    assert_eq!(search_out.status.code(), Some(0));
+    let events = parse_ndjson(&search_out.stdout);
+    let pkgs: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "item" && e["kind"] == "package")
+        .map(|e| &e["data"])
+        .collect();
+    assert_eq!(
+        pkgs.iter()
+            .find(|p| p["source"] == "native" && p["name"] == "ripgrep")
+            .expect("native ripgrep")["verified"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        pkgs.iter()
+            .find(|p| p["source"] == "obs" && p["name"] == "obs-tool")
+            .expect("obs obs-tool")["verified"],
+        Value::Bool(false)
+    );
+
+    let sources_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "sources", "list", "--from", "obs"],
+    );
+    assert_eq!(sources_out.status.code(), Some(0));
+    assert!(parse_ndjson(&sources_out.stdout).iter().any(|e| {
+        e["type"] == "item" && e["kind"] == "source" && e["data"]["id"] == "obs-home"
+    }));
+    assert!(!mock.dir.join("curl.log").exists(), "curl skipped offline");
+    let zypper_log = fs::read_to_string(mock.dir.join("zypper.log")).expect("zypper.log");
+    let lines: Vec<&str> = zypper_log.lines().collect();
+    assert!(!lines.is_empty(), "expected zypper invocations");
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.split_whitespace().any(|tok| tok == "--no-refresh")),
+        "missing --no-refresh in zypper.log:\n{zypper_log}"
+    );
+}
+
+#[test]
+fn opensuse_zypper_cli_rejects_xml_attr_spoof_percent_traversal_and_handles_106_self_closing() {
+    let mock = MockEnv::new("opensuse-tumbleweed");
+    mock.write_script(
+        "zypper",
+        r#"
+if echo "$*" | grep -q " lr$"; then
+  printf '%s\n' '<?xml version="1.0"?><stream><repo-list><repo alias="repo-oss" name="openSUSE-Tumbleweed-Oss" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo><repo alias="obs-evil" name="obs:evil" enabled="1"><url>https://download.opensuse.org/repositories/home:/evil/openSUSE_Tumbleweed/</url></repo><repo alias="trav-pct" name="trav:pct" enabled="1"><url>https://download.opensuse.org/tumbleweed/%2e%2e/repositories/home:/evil/openSUSE_Tumbleweed/</url></repo></repo-list></stream>'
+  exit 0
+fi
+if echo "$*" | grep -q "empty106"; then
+  printf '%s\n' '<?xml version="1.0"?><stream><message type="warning">Repository is out-of-date.</message><search-result version="0.0"><solvable-list/></search-result></stream>'
+  exit 106
+fi
+printf '%s\n' '<?xml version="1.0"?><stream><search-result><solvable-list><solvable status="not-installed" summary='\''repository="repo-oss" hack'\'' name="evil-pkg" edition="1.0" repository="obs-evil" kind="package"/><solvable status="not-installed" name="trav-pkg" edition="1.0" repository="trav-pct" summary="TravPct" kind="package"/></solvable-list></search-result></stream>'
+"#,
+    );
+
+    let cfg_path = mock.dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[sources]\nenabled = [\"native\"]\n\n[behavior]\noffline = true\n",
+    )
+    .expect("write cfg");
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    let env_vars = [("RPMX_CONFIG", cfg_str.as_str())];
+
+    let spoof_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "search", "--from", "native", "evil"],
+    );
+    assert_eq!(spoof_out.status.code(), Some(0));
+    let events = parse_ndjson(&spoof_out.stdout);
+    let pkgs: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "item" && e["kind"] == "package")
+        .map(|e| &e["data"])
+        .collect();
+    assert_eq!(pkgs.len(), 2);
+    assert_eq!(
+        pkgs.iter()
+            .find(|p| p["name"] == "evil-pkg")
+            .expect("evil-pkg")["verified"],
+        Value::Bool(false)
+    );
+    assert_eq!(
+        pkgs.iter()
+            .find(|p| p["name"] == "trav-pkg")
+            .expect("trav-pkg")["verified"],
+        Value::Bool(false)
+    );
+
+    let empty_106 = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "search", "--from", "native", "empty106"],
+    );
+    assert_eq!(
+        empty_106.status.code(),
+        Some(0),
+        "exit 106 with <solvable-list/> must exit 0: {}",
+        String::from_utf8_lossy(&empty_106.stdout)
+    );
+    let empty_events = parse_ndjson(&empty_106.stdout);
+    assert_eq!(
+        empty_events
+            .iter()
+            .filter(|e| e["type"] == "item" && e["kind"] == "package")
+            .count(),
+        0
+    );
+}
+
+#[cfg(feature = "provider-copr")]
+#[test]
+fn fedora_copr_offline_skips_curl_in_cli_search_and_info() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+if [ "$1" = "copr" ] && [ "$2" = "list" ]; then
+  echo "copr.fedorainfracloud.org/atim/lazygit"
+  exit 0
+fi
+exit 0
+"#,
+    );
+    mock.write_script(
+        "curl",
+        "echo \"$@\" >> \"$(dirname \"$0\")/curl.log\"\nexit 99",
+    );
+
+    let cfg_path = mock.dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[sources]\nenabled = [\"native\", \"copr\"]\n\n[behavior]\noffline = true\n",
+    )
+    .expect("write cfg");
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    let env_vars = [
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("RPMX_CONFIG", cfg_str.as_str()),
+    ];
+
+    let search = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "search", "--from", "copr", "lazygit"],
+    );
+    assert_eq!(search.status.code(), Some(0));
+    assert!(
+        !mock.dir.join("curl.log").exists(),
+        "curl must be skipped offline in copr search"
+    );
+
+    let info = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "info", "--from", "copr", "atim/lazygit"],
+    );
+    assert_eq!(info.status.code(), Some(0));
+    assert!(
+        !mock.dir.join("curl.log").exists(),
+        "curl must be skipped offline in copr info"
+    );
+}
+
+#[test]
+fn opensuse_zypper_cli_rejects_userinfo_spoof_and_parses_multiline_tags() {
+    let mock = MockEnv::new("opensuse-tumbleweed");
+    mock.write_script(
+        "zypper",
+        r#"
+if echo "$*" | grep -q " lr$"; then
+  printf '<?xml version="1.0"?><stream><repo-list>\n<repo\n  alias="repo-oss"\n  name="openSUSE-Tumbleweed-Oss"\n  enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo>\n<repo alias="r-userinfo" name="r-userinfo" enabled="1"><url>https://download.opensuse.org:pass@evil.example.com/tumbleweed/repo/oss/</url></repo>\n</repo-list></stream>\n'
+  exit 0
+fi
+printf '<?xml version="1.0"?><stream><search-result><solvable-list>\n<solvable\n  status="not-installed"\n  name="newline-pkg"\n  edition="1.0"\n  repository="repo-oss"\n  kind="package"/>\n<solvable status="not-installed" name="userinfo-pkg" edition="1.0" repository="r-userinfo" kind="package"/>\n</solvable-list></search-result></stream>\n'
+"#,
+    );
+
+    let cfg_path = mock.dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[sources]\nenabled = [\"native\"]\n\n[behavior]\noffline = true\n",
+    )
+    .expect("write cfg");
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    let env_vars = [("RPMX_CONFIG", cfg_str.as_str())];
+
+    let out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "search", "--from", "native", "pkg"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let events = parse_ndjson(&out.stdout);
+    let pkgs: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "item" && e["kind"] == "package")
+        .map(|e| &e["data"])
+        .collect();
+    assert_eq!(
+        pkgs.len(),
+        2,
+        "expected both newline-pkg and userinfo-pkg: {pkgs:?}"
+    );
+    assert_eq!(
+        pkgs.iter()
+            .find(|p| p["name"] == "newline-pkg")
+            .expect("newline-pkg")["verified"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        pkgs.iter()
+            .find(|p| p["name"] == "userinfo-pkg")
+            .expect("userinfo-pkg")["verified"],
+        Value::Bool(false)
+    );
+}
+
+#[cfg(all(
+    feature = "provider-github-releases",
+    feature = "provider-cargo-binstall"
+))]
+#[test]
+fn fedora_silverblue_offline_skips_curl_for_github_releases_and_cargo_binstall() {
+    let mock = MockEnv::new("fedora-41-silverblue");
+    mock.write_script("rpm-ostree", "exit 0");
+    mock.write_script("cargo-binstall", "exit 0");
+    mock.write_script("curl", "echo \"$@\" >> \"${0%/*}/curl.log\"\nexit 6");
+
+    let cargo_home = mock.dir.join("cargo-home");
+    fs::create_dir_all(&cargo_home).expect("mkdir cargo-home");
+    let cargo_home_s = cargo_home.to_string_lossy().into_owned();
+    let user_db_s = mock
+        .dir
+        .join("user-state.db")
+        .to_string_lossy()
+        .into_owned();
+    let sys_db_s = mock.dir.join("sys-state.db").to_string_lossy().into_owned();
+    let cfg_path = mock.dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        "[sources]\nenabled = [\"native\", \"github-releases\", \"cargo-binstall\"]\n\n[behavior]\noffline = true\n",
+    )
+    .expect("write cfg");
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    let path_s = format!(
+        "{}:{}",
+        mock.dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let env_vars = [
+        ("RPMX_OSTREE_BOOTED", "1"),
+        ("RPMX_CONFIG", cfg_str.as_str()),
+        ("RPMX_CARGO_HOME", cargo_home_s.as_str()),
+        ("RPMX_USER_STATE_DB", user_db_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db_s.as_str()),
+        ("PATH", path_s.as_str()),
+    ];
+
+    for args in [
+        &["--output", "json", "search", "ripgrep"][..],
+        &[
+            "--output",
+            "json",
+            "search",
+            "--from",
+            "github-releases",
+            "ripgrep",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "search",
+            "--from",
+            "cargo-binstall",
+            "ripgrep",
+        ][..],
+    ] {
+        let out = run_rpmx(&mock.dir, &env_vars, args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "offline search {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            !mock.dir.join("curl.log").exists(),
+            "offline search {args:?} must not invoke curl"
+        );
+    }
+}

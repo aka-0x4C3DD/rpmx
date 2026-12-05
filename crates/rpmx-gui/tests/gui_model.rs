@@ -3063,3 +3063,95 @@ fn verified_status_survives_ndjson_ingest_filter_and_sort() {
         ]
     );
 }
+
+#[test]
+fn ingest_item_coerces_malformed_non_boolean_verified_to_none_without_dropping_row() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+
+    let browse_id = TaskId(201);
+    let inst_id = TaskId(202);
+    let upd_id = TaskId(203);
+    model.begin_browse_search("pkg", Some(browse_id));
+    model.set_active_installed_task(Some(inst_id));
+    model.set_active_updates_task(Some(upd_id));
+
+    let make_items = |task_id: TaskId| {
+        vec![
+            SchedulerEvent::Item {
+                task_id,
+                kind: "package".to_owned(),
+                data: json!({
+                    "name": "pkg-bool",
+                    "version": "1.0",
+                    "source": "flatpak",
+                    "installed": true,
+                    "summary": "Bool true",
+                    "verified": true
+                }),
+            },
+            SchedulerEvent::Item {
+                task_id,
+                kind: "package".to_owned(),
+                data: json!({
+                    "name": "pkg-str",
+                    "version": "1.0",
+                    "source": "native",
+                    "installed": true,
+                    "summary": "String true",
+                    "verified": "true"
+                }),
+            },
+            SchedulerEvent::Item {
+                task_id,
+                kind: "package".to_owned(),
+                data: json!({
+                    "name": "pkg-int",
+                    "version": "1.0",
+                    "source": "native",
+                    "installed": true,
+                    "summary": "Int 1",
+                    "verified": 1
+                }),
+            },
+            SchedulerEvent::Item {
+                task_id,
+                kind: "package".to_owned(),
+                data: json!({
+                    "name": "pkg-null",
+                    "version": "1.0",
+                    "source": "native",
+                    "installed": true,
+                    "summary": "Null",
+                    "verified": null
+                }),
+            },
+        ]
+    };
+
+    let mut events = Vec::new();
+    events.extend(make_items(browse_id));
+    events.extend(make_items(inst_id));
+    events.extend(make_items(upd_id));
+    model.ingest_events(&events);
+
+    let to_states = |items: &[PackageSummary]| -> Vec<(String, Option<bool>)> {
+        items.iter().map(|p| (p.name.clone(), p.verified)).collect()
+    };
+
+    assert_eq!(
+        to_states(model.browse_visible_page()),
+        vec![
+            ("pkg-bool".to_owned(), Some(true)),
+            ("pkg-str".to_owned(), None),
+            ("pkg-int".to_owned(), None),
+            ("pkg-null".to_owned(), None),
+        ]
+    );
+    assert_eq!(model.installed_items().len(), 4);
+    assert_eq!(model.updates_items().len(), 4);
+}

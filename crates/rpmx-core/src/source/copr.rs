@@ -16,13 +16,25 @@ const DEFAULT_COPR_API: &str = "https://copr.fedorainfracloud.org/api_3";
 /// Fedora COPR repository provider (`dnf copr` + COPR API v3).
 pub struct CoprProvider<'r> {
     use_dnf5: bool,
+    offline: bool,
     runner: &'r dyn CommandRunner,
 }
 
 impl<'r> CoprProvider<'r> {
     #[must_use]
     pub const fn new(use_dnf5: bool, runner: &'r dyn CommandRunner) -> Self {
-        Self { use_dnf5, runner }
+        Self {
+            use_dnf5,
+            offline: false,
+            runner,
+        }
+    }
+
+    /// Skips remote COPR API queries when running offline.
+    #[must_use]
+    pub const fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
     }
 
     const fn dnf_program(&self) -> &'static str {
@@ -41,6 +53,9 @@ impl SourceProvider for CoprProvider<'_> {
 
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         validate_query(query)?;
+        if self.offline {
+            return Ok(Vec::new());
+        }
         let enabled_ids: HashSet<String> = self
             .sources_list()
             .unwrap_or_default()
@@ -194,6 +209,9 @@ impl SourceProvider for CoprProvider<'_> {
 
 impl CoprProvider<'_> {
     fn fetch_project_packages(&self, spec: &str) -> Vec<String> {
+        if self.offline {
+            return Vec::new();
+        }
         let parts: Vec<&str> = spec.split('/').collect();
         let (owner, project) = match parts.as_slice() {
             [o, p] => (*o, *p),

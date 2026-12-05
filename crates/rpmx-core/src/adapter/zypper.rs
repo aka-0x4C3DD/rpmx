@@ -56,7 +56,7 @@ impl<'r> ZypperAdapter<'r> {
         // zypper exit 100 = updates available / info; 106 = uncached repo skipped when cached solvables returned.
         if out.exit_code == 0
             || out.exit_code == 100
-            || (out.exit_code == 106 && out.stdout.contains("<solvable-list>"))
+            || (out.exit_code == 106 && find_xml_tag_start(&out.stdout, "solvable-list").is_some())
         {
             return Ok(out.stdout);
         }
@@ -379,20 +379,33 @@ fn classify_opensuse_repo_url(uri: &str) -> Option<bool> {
     let Some(after_scheme) = rest else {
         return Some(false);
     };
-    let (host_port, path_raw) = after_scheme
-        .split_once('/')
-        .map_or((after_scheme, "/"), |(h, p)| (h, p));
-    let host = host_port.split(':').next().unwrap_or("");
+    let clean = after_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let (host_port, path_raw) = clean.split_once('/').map_or((clean, "/"), |(h, p)| (h, p));
+    if host_port.contains('@') || host_port.contains("%40") || host_port.contains('\\') {
+        return Some(false);
+    }
+    let (host, port_opt) = host_port
+        .split_once(':')
+        .map_or((host_port, None), |(h, p)| (h, Some(p)));
+    if port_opt.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return Some(false);
+    }
     let path = if path_raw.starts_with('/') {
         path_raw.to_owned()
     } else {
         format!("/{path_raw}")
     };
-    if path.contains("/../") || path.ends_with("/..") {
-        return Some(false);
-    }
-    // Check OBS `/repositories/` exclusion BEFORE official host/path allowlisting.
-    if path.starts_with("/repositories/") || path == "/repositories" {
+    if path.contains('\\')
+        || path.contains("%2e")
+        || path.contains("%2f")
+        || path.contains("%5c")
+        || path
+            .split('/')
+            .any(|seg| matches!(seg, "." | ".." | "repositories"))
+    {
         return Some(false);
     }
     if matches!(host, "download.opensuse.org" | "cdn.opensuse.org")
@@ -431,7 +444,7 @@ fn parse_zypper_updates(xml: &str) -> Vec<PackageSummary> {
 pub(crate) fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
     let mut repos = Vec::new();
     let mut cursor = xml;
-    while let Some(start) = cursor.find("<repo ") {
+    while let Some(start) = find_xml_tag_start(cursor, "repo") {
         let after = &cursor[start..];
         let Some(tag_end) = after.find('>') else {
             break;
@@ -734,11 +747,28 @@ fn resolve_snapper_undo_range(
     ))
 }
 
+pub(crate) fn find_xml_tag_start(xml: &str, tag_name: &str) -> Option<usize> {
+    let prefix = format!("<{tag_name}");
+    let mut offset = 0;
+    while let Some(rel) = xml[offset..].find(&prefix) {
+        let pos = offset + rel;
+        let after = pos + prefix.len();
+        if xml
+            .as_bytes()
+            .get(after)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        {
+            return Some(pos);
+        }
+        offset = after;
+    }
+    None
+}
+
 pub(crate) fn extract_xml_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {
-    let prefix = format!("<{tag_name} ");
     let mut tags = Vec::new();
     let mut rest = xml;
-    while let Some(pos) = rest.find(&prefix) {
+    while let Some(pos) = find_xml_tag_start(rest, tag_name) {
         let slice = &rest[pos..];
         let Some(end) = slice.find('>') else {
             break;
@@ -750,13 +780,77 @@ pub(crate) fn extract_xml_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str>
 }
 
 pub(crate) fn xml_attr(tag: &str, name: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needle = format!("{name}={quote}");
-        if let Some(start) = tag.find(&needle) {
-            let value_part = &tag[start + needle.len()..];
-            if let Some(end) = value_part.find(quote) {
-                return Some(unescape_xml(&value_part[..end]));
+    let bytes = tag.as_bytes();
+    let mut i = bytes.iter().position(|&b| b == b'<').map_or(0, |p| p + 1);
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    // Skip tag name so we only scan attributes.
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_whitespace() || b == b'>' || b == b'/' {
+            break;
+        }
+        i += 1;
+    }
+    while let Some(&b) = bytes.get(i) {
+        let ws_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let Some(&next) = bytes.get(i) else {
+            break;
+        };
+        if next == b'>' || next == b'/' {
+            break;
+        }
+        if i == ws_start && b != b'>' {
+            break;
+        }
+        let name_start = i;
+        while let Some(&c) = bytes.get(i) {
+            if c.is_ascii_whitespace() || c == b'=' || c == b'>' || c == b'/' {
+                break;
             }
+            i += 1;
+        }
+        let attr_name = &tag[name_start..i];
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        let Some(&quote) = bytes.get(i) else {
+            break;
+        };
+        if quote != b'"' && quote != b'\'' {
+            while let Some(&c) = bytes.get(i) {
+                if c.is_ascii_whitespace() || c == b'>' || c == b'/' {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while let Some(&c) = bytes.get(i) {
+            if c == quote {
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val = &tag[val_start..i];
+        i += 1;
+        if attr_name == name {
+            return Some(unescape_xml(val));
         }
     }
     None

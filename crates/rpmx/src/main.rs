@@ -576,7 +576,7 @@ fn build_registry<'a>(
         let has_dnf = info.package_manager != PackageManager::RpmOstree
             && (is_binary_available("dnf5") || is_binary_available("dnf"));
         entries.push(ProviderEntry {
-            provider: Box::new(CoprProvider::new(use_dnf5, runner)),
+            provider: Box::new(CoprProvider::new(use_dnf5, runner).with_offline(config.offline)),
             auto_usable: has_dnf,
         });
     }
@@ -584,7 +584,9 @@ fn build_registry<'a>(
     #[cfg(feature = "provider-obs")]
     if info.family == DistroFamily::OpenSuse {
         entries.push(ProviderEntry {
-            provider: Box::new(ObsProvider::new(obs_distro_target(info), runner)),
+            provider: Box::new(
+                ObsProvider::new(obs_distro_target(info), runner).with_offline(config.offline),
+            ),
             auto_usable: true,
         });
     }
@@ -619,13 +621,14 @@ fn build_registry<'a>(
     });
     #[cfg(feature = "provider-cargo-binstall")]
     entries.push(ProviderEntry {
-        provider: Box::new(CargoBinstallProvider::from_env(runner)),
+        provider: Box::new(CargoBinstallProvider::from_env(runner).with_offline(config.offline)),
         auto_usable: is_binary_available("cargo-binstall"),
     });
     #[cfg(feature = "provider-github-releases")]
     entries.push(ProviderEntry {
         provider: Box::new(
             GithubReleasesProvider::from_env(sha256.map(str::to_owned), runner)
+                .with_offline(config.offline)
                 .with_appimage_config(
                     config.appimage.dir.as_deref(),
                     config.appimage.desktop_entry,

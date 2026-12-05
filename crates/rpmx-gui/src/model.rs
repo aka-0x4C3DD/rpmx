@@ -2334,7 +2334,22 @@ impl GuiModel {
                 }
             }
             "package" => {
-                if let Ok(pkg) = serde_json::from_value::<PackageSummary>(data.clone()) {
+                let pkg = match serde_json::from_value::<PackageSummary>(data.clone()) {
+                    Ok(pkg) => Some(pkg),
+                    Err(_)
+                        if data
+                            .get("verified")
+                            .is_some_and(|v| !v.is_boolean() && !v.is_null()) =>
+                    {
+                        let mut patched = data.clone();
+                        if let Some(obj) = patched.as_object_mut() {
+                            obj.insert("verified".to_owned(), serde_json::Value::Null);
+                        }
+                        serde_json::from_value::<PackageSummary>(patched).ok()
+                    }
+                    Err(_) => None,
+                };
+                if let Some(pkg) = pkg {
                     if self.active_browse_task == Some(task_id) {
                         self.browse_items.push(pkg);
                     } else if self.active_installed_task == Some(task_id) {
