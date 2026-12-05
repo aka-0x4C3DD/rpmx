@@ -147,3 +147,52 @@ fn github_issue_url_respects_4kb_limit_and_exports_redacted_report() {
     assert!(exported.contains("event line 249"));
     let _ = fs::remove_file(&export_path);
 }
+
+#[test]
+fn pkexec_and_sudo_redaction_prefer_invoking_unprivileged_user_and_home() {
+    use rpmx_core::state::lookup_passwd_identity;
+
+    let passwd = "\
+root:x:0:0:root:/root:/bin/bash\n\
+testuser:x:1000:1000:Test:/var/custom-homes/testuser:/bin/bash\n";
+    let (pk_user, pk_home) =
+        lookup_passwd_identity(passwd, 1000).expect("resolve uid 1000 identity");
+    assert_eq!(pk_user, "testuser");
+    assert_eq!(
+        pk_home,
+        std::path::PathBuf::from("/var/custom-homes/testuser")
+    );
+    assert!(lookup_passwd_identity(passwd, 0).is_none());
+
+    let pk_ctx = RedactionContext::from_inputs(
+        true,
+        None,
+        Some(&pk_user),
+        Some("root"),
+        Some("root"),
+        Some("/root"),
+        pk_home.to_str(),
+    );
+    assert_eq!(pk_ctx.username.as_deref(), Some("testuser"));
+    assert_eq!(
+        pk_ctx.home_dir.as_deref(),
+        Some("/var/custom-homes/testuser")
+    );
+    let scrubbed = redact_text(
+        "install /var/custom-homes/testuser/demo.tar.gz by testuser",
+        &pk_ctx,
+    );
+    assert!(!scrubbed.contains("testuser"), "{scrubbed}");
+    assert!(!scrubbed.contains("/var/custom-homes"), "{scrubbed}");
+
+    let sudo_ctx = RedactionContext::from_inputs(
+        true,
+        Some("alice"),
+        None,
+        Some("root"),
+        Some("root"),
+        Some("/root"),
+        None,
+    );
+    assert_eq!(sudo_ctx.username.as_deref(), Some("alice"));
+}

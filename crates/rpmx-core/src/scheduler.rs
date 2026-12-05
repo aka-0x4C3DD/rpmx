@@ -206,14 +206,14 @@ impl CommandInvocation {
             if delete_data {
                 let already_present = args[pos + 1..flags_end]
                     .iter()
-                    .any(|a| a == "--delete-data");
+                    .any(|a| a == "--delete-data" || a == "--purge-data");
                 if !already_present {
                     args.insert(pos + 1, "--delete-data".to_owned());
                 }
             } else {
                 let mut idx = pos + 1;
                 while idx < flags_end {
-                    if args[idx] == "--delete-data" {
+                    if args[idx] == "--delete-data" || args[idx] == "--purge-data" {
                         args.remove(idx);
                         flags_end -= 1;
                     } else {
@@ -1839,6 +1839,34 @@ mod tests {
                 "--delete-data",
                 "org.example.App",
             ]
+        );
+
+        let purge_inv = CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".to_owned(),
+                "json".to_owned(),
+                "remove".to_owned(),
+                "--purge-data".to_owned(),
+                "org.example.App".to_owned(),
+            ],
+            env: Vec::new(),
+        };
+        let kept_purge = purge_inv.apply_overrides(&ConfirmOverrides::default(), true);
+        assert_eq!(
+            kept_purge.args,
+            vec![
+                "--output",
+                "json",
+                "remove",
+                "--purge-data",
+                "org.example.App"
+            ]
+        );
+        let stripped_purge = purge_inv.apply_overrides(&ConfirmOverrides::default(), false);
+        assert_eq!(
+            stripped_purge.args,
+            vec!["--output", "json", "remove", "org.example.App"]
         );
     }
 

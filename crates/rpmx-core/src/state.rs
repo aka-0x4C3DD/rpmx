@@ -99,17 +99,23 @@ pub struct InstalledFileEntry {
     pub sha256: String,
 }
 
+/// Resolves the invoking unprivileged user's `(username, home_dir)` from `/etc/passwd` when `PKEXEC_UID` is set.
+#[must_use]
+pub fn resolve_pkexec_user_identity() -> Option<(String, PathBuf)> {
+    let uid = env::var("PKEXEC_UID").ok()?.trim().parse::<u32>().ok()?;
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    lookup_passwd_identity(&passwd, uid)
+}
+
 /// Resolves the invoking unprivileged user's home directory from `/etc/passwd` when `PKEXEC_UID` is set.
 #[must_use]
 pub fn resolve_pkexec_user_home() -> Option<PathBuf> {
-    let uid = env::var("PKEXEC_UID").ok()?.trim().parse::<u32>().ok()?;
-    let passwd = fs::read_to_string("/etc/passwd").ok()?;
-    lookup_passwd_home(&passwd, uid)
+    resolve_pkexec_user_identity().map(|(_, home)| home)
 }
 
-/// Parses an `/etc/passwd`-formatted string to find a non-root user's absolute home directory.
+/// Parses an `/etc/passwd`-formatted string to find a non-root user's `(username, home_dir)`.
 #[must_use]
-pub fn lookup_passwd_home(passwd_content: &str, uid: u32) -> Option<PathBuf> {
+pub fn lookup_passwd_identity(passwd_content: &str, uid: u32) -> Option<(String, PathBuf)> {
     if uid == 0 {
         return None;
     }
@@ -119,17 +125,23 @@ pub fn lookup_passwd_home(passwd_content: &str, uid: u32) -> Option<PathBuf> {
             continue;
         }
         let mut fields = trimmed.split(':');
-        let _user = fields.next()?;
+        let user = fields.next()?.trim();
         let _pw = fields.next()?;
         let parsed_uid = fields.next()?.trim().parse::<u32>().ok()?;
         let _gid = fields.next()?;
         let _gecos = fields.next()?;
         let home = fields.next()?.trim();
-        if parsed_uid == uid && home.starts_with('/') {
-            return Some(PathBuf::from(home));
+        if parsed_uid == uid && !user.is_empty() && home.starts_with('/') {
+            return Some((user.to_owned(), PathBuf::from(home)));
         }
     }
     None
+}
+
+/// Parses an `/etc/passwd`-formatted string to find a non-root user's absolute home directory.
+#[must_use]
+pub fn lookup_passwd_home(passwd_content: &str, uid: u32) -> Option<PathBuf> {
+    lookup_passwd_identity(passwd_content, uid).map(|(_, home)| home)
 }
 
 /// Resolves user and system state DB paths from process environment variables.
@@ -631,7 +643,7 @@ impl StateStore {
         }
         let db = self.db_path(scope);
         if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|e| {
+            create_dir_all_for_scope(parent, scope).map_err(|e| {
                 BackendError::Io(format!(
                     "failed creating state directory {}: {e}",
                     parent.display()
@@ -639,6 +651,7 @@ impl StateStore {
             })?;
         }
         ensure_safe_db_path(db)?;
+        let db_existed = db.exists();
         let mut conn = Connection::open_with_flags(
             db,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -646,6 +659,11 @@ impl StateStore {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|e| map_sqlite_err(db, &e))?;
+        #[cfg(unix)]
+        if scope == StateScope::System && !db_existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(db, fs::Permissions::from_mode(0o644));
+        }
         conn.busy_timeout(BUSY_TIMEOUT)
             .map_err(|e| map_sqlite_err(db, &e))?;
 
@@ -658,6 +676,31 @@ impl StateStore {
         tx.commit().map_err(|e| map_sqlite_err(db, &e))?;
         Ok(out)
     }
+}
+
+pub(crate) fn create_dir_all_for_scope(dir: &Path, scope: StateScope) -> Result<(), BackendError> {
+    #[cfg(unix)]
+    let missing_ancestors: Vec<PathBuf> = if scope == StateScope::System {
+        let mut v = Vec::new();
+        let mut cur = Some(dir);
+        while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty() && !p.exists()) {
+            v.push(p.to_path_buf());
+            cur = p.parent();
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    fs::create_dir_all(dir)
+        .map_err(|e| BackendError::Io(format!("failed creating {}: {e}", dir.display())))?;
+    #[cfg(unix)]
+    if scope == StateScope::System {
+        use std::os::unix::fs::PermissionsExt;
+        for created in missing_ancestors.iter().rev() {
+            let _ = fs::set_permissions(created, fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(())
 }
 
 struct RawHistoryRow {

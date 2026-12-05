@@ -1194,3 +1194,43 @@ number,type,pre-number,date,user,used-space,cleanup,description,userdata
     });
     assert!(matches!(missing, Err(BackendError::NotFound(_))));
 }
+
+#[test]
+fn dnf5_remove_exit_zero_with_no_packages_to_remove_maps_to_not_found() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["remove", "--assumeno", "rpmx-nonexistent-pkg"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 0,
+                stdout: "Nothing to do.\n".to_owned(),
+                stderr: "No packages to remove for argument: rpmx-nonexistent-pkg\n".to_owned(),
+            },
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["remove", "-y", "rpmx-nonexistent-pkg"],
+            expect_elevate: Some(true),
+            output: CommandOutput {
+                exit_code: 0,
+                stdout: "Nothing to do.\n".to_owned(),
+                stderr: "No packages to remove for argument: rpmx-nonexistent-pkg\n".to_owned(),
+            },
+        },
+    ]);
+
+    let adapter = DnfAdapter::new(true, &runner);
+    let op = MutatingOp::Remove {
+        pkg: "rpmx-nonexistent-pkg".to_owned(),
+        delete_data: false,
+    };
+    assert!(
+        matches!(adapter.plan(&op), Err(BackendError::NotFound(_))),
+        "dnf5 remove --assumeno on missing pkg must return NotFound"
+    );
+    assert!(
+        matches!(adapter.apply(&op), Err(BackendError::NotFound(_))),
+        "dnf5 remove -y on missing pkg must return NotFound"
+    );
+}

@@ -1067,3 +1067,283 @@ fn tarball_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(all(unix, feature = "provider-appimage"))]
+#[test]
+fn appimage_install_refuses_symlinked_desktop_entry() {
+    let base = temp_dir("rpmx-ai-sym-desktop");
+    let paths = AppImagePaths {
+        appimages_dir: base.join("appimages"),
+        applications_dir: base.join("applications"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &runner);
+    let stage = base.join("stage");
+    fs::create_dir_all(&stage).expect("stage");
+    fs::create_dir_all(&paths.applications_dir).expect("applications dir");
+    let outside_file = base.join("outside-desktop.txt");
+    fs::write(&outside_file, "untouched").expect("write outside");
+    let sym_desktop = paths.applications_dir.join("rpmx-appimage-DemoApp.desktop");
+    std::os::unix::fs::symlink(&outside_file, &sym_desktop).expect("symlink desktop");
+    let src = stage.join("DemoApp.AppImage");
+    fs::write(&src, b"\x7fELF-appimage").expect("write appimage");
+    assert!(matches!(
+        provider.apply(&MutatingOp::Install {
+            target: src.to_string_lossy().into_owned(),
+        }),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(&outside_file).expect("read outside"),
+        "untouched"
+    );
+    assert!(!paths.appimages_dir.join("DemoApp.AppImage").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_delete_data_cleans_portable_sidecars_preserves_dotfolders_and_shared_stems() {
+    let base = temp_dir("rpmx-ai-sidecar-dot");
+    let fake_home = base.join("home");
+    let data_home = fake_home.join(".local/share");
+    let cache_home = fake_home.join(".cache");
+    let paths = AppImagePaths {
+        appimages_dir: base.join("appimages"),
+        applications_dir: data_home.join("applications"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home.clone()));
+
+    let stage = base.join("stage");
+    fs::create_dir_all(&stage).expect("stage");
+    let install_one = |name: &str| {
+        let src = stage.join(format!("{name}.AppImage"));
+        fs::write(&src, b"\x7fELF-appimage").expect("write appimage");
+        provider
+            .apply(&MutatingOp::Install {
+                target: src.to_string_lossy().into_owned(),
+            })
+            .expect("install appimage");
+    };
+
+    // Custom non-XDG ~/.<dotfolder> & critical dotfiles must never be touched
+    for dot in [
+        ".demoapp",
+        ".DemoApp",
+        ".ssh",
+        ".gnupg",
+        ".cargo",
+        ".git",
+        ".config/DemoApp",
+    ] {
+        let p = fake_home.join(dot);
+        fs::create_dir_all(&p).expect("create dotfolder");
+        fs::write(p.join("keep"), "precious").expect("write keep");
+    }
+
+    // 1. Default remove preserves .AppImage.home and .AppImage.config sidecars
+    install_one("DemoApp");
+    let side_home = paths.appimages_dir.join("DemoApp.AppImage.home");
+    let side_cfg = paths.appimages_dir.join("DemoApp.AppImage.config");
+    fs::create_dir_all(&side_home).expect("sidecar home");
+    fs::create_dir_all(&side_cfg).expect("sidecar config");
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "DemoApp".to_owned(),
+            delete_data: false,
+        })
+        .expect("default remove");
+    assert!(side_home.is_dir() && side_cfg.is_dir());
+
+    // 2. Symlinked portable sidecar aborts before removing binary
+    install_one("DemoApp");
+    #[cfg(unix)]
+    {
+        let outside = base.join("outside-sidecar");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("secret"), "safe").expect("secret");
+        let _ = fs::remove_dir_all(&side_home);
+        std::os::unix::fs::symlink(&outside, &side_home).expect("symlink sidecar");
+        assert!(matches!(
+            provider.apply(&MutatingOp::Remove {
+                pkg: "DemoApp".to_owned(),
+                delete_data: true,
+            }),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(paths.appimages_dir.join("DemoApp.AppImage").is_file());
+        assert!(outside.join("secret").is_file());
+        let _ = fs::remove_file(&side_home);
+        fs::create_dir_all(&side_home).expect("real sidecar home");
+    }
+
+    // 3. Opt-in delete_data removes XDG + portable sidecars while preserving ~/.<dotfolder>
+    fs::create_dir_all(data_home.join("DemoApp")).expect("xdg data");
+    fs::create_dir_all(cache_home.join("DemoApp")).expect("xdg cache");
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "DemoApp".to_owned(),
+            delete_data: true,
+        })
+        .expect("delete_data remove");
+    assert!(!side_home.exists() && !side_cfg.exists());
+    assert!(!data_home.join("DemoApp").exists() && !cache_home.join("DemoApp").exists());
+    for dot in [
+        ".demoapp/keep",
+        ".DemoApp/keep",
+        ".ssh/keep",
+        ".gnupg/keep",
+        ".cargo/keep",
+        ".git/keep",
+        ".config/DemoApp/keep",
+    ] {
+        assert!(
+            fake_home.join(dot).is_file(),
+            "non-XDG dotfolder {dot} must remain untouched"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_delete_data_preserves_shared_multi_version_xdg_stem() {
+    let base = temp_dir("rpmx-ai-shared-stem");
+    let data_home = base.join("xdg-data");
+    let cache_home = base.join("xdg-cache");
+    let paths = AppImagePaths {
+        appimages_dir: base.join("appimages"),
+        applications_dir: base.join("applications"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths, false, &runner)
+        .with_xdg_dirs(Some(data_home.clone()), Some(cache_home));
+    let stage = base.join("stage");
+    fs::create_dir_all(&stage).expect("stage");
+    for name in ["Blender-4.1", "Blender-4.2"] {
+        let src = stage.join(format!("{name}.AppImage"));
+        fs::write(&src, b"\x7fELF-appimage").expect("write appimage");
+        provider
+            .apply(&MutatingOp::Install {
+                target: src.to_string_lossy().into_owned(),
+            })
+            .expect("install appimage");
+    }
+    fs::create_dir_all(data_home.join("Blender")).expect("shared stem data");
+    fs::create_dir_all(data_home.join("Blender-4.1")).expect("4.1 data");
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "Blender-4.1".to_owned(),
+            delete_data: true,
+        })
+        .expect("remove 4.1");
+    assert!(!data_home.join("Blender-4.1").exists());
+    assert!(
+        data_home.join("Blender").is_dir(),
+        "shared XDG stem must stay while Blender-4.2 is still installed"
+    );
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "Blender-4.2".to_owned(),
+            delete_data: true,
+        })
+        .expect("remove 4.2");
+    assert!(!data_home.join("Blender").exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn delete_data_rejects_unsafe_xdg_base_roots_and_dot_prefixed_names() {
+    let base = temp_dir("rpmx-xdg-root-guard");
+    let paths = AppImagePaths {
+        appimages_dir: base.join("appimages"),
+        applications_dir: base.join("applications"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let stage = base.join("stage");
+    fs::create_dir_all(&stage).expect("stage");
+    let src = stage.join("Notes.AppImage");
+    fs::write(&src, b"\x7fELF-appimage").expect("write appimage");
+
+    let mut bad_bases = vec![
+        PathBuf::from("/"),
+        PathBuf::from("/tmp"),
+        base.join("nested/.."),
+    ];
+    fs::create_dir_all(base.join("nested")).expect("nested");
+    if let Some(real_home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+    {
+        bad_bases.push(real_home);
+    }
+
+    for bad_base in bad_bases {
+        let p = AppImageProvider::with_paths(paths.clone(), false, &runner)
+            .with_xdg_dirs(Some(bad_base.clone()), None);
+        p.apply(&MutatingOp::Install {
+            target: src.to_string_lossy().into_owned(),
+        })
+        .expect("install");
+        let res = p.apply(&MutatingOp::Remove {
+            pkg: "Notes".to_owned(),
+            delete_data: true,
+        });
+        assert!(
+            matches!(res, Err(BackendError::UnsupportedOp(_))),
+            "unsafe XDG base `{}` must be rejected: {res:?}",
+            bad_base.display()
+        );
+    }
+
+    // Dot-prefixed & protected names (`git`, `Documents`) must never be deleted inside valid XDG base
+    let valid_data = base.join("xdg-data");
+    fs::create_dir_all(valid_data.join("git")).expect("git xdg");
+    fs::create_dir_all(valid_data.join("Documents")).expect("docs xdg");
+    fs::create_dir_all(valid_data.join(".ssh")).expect(".ssh in xdg");
+    let safe_p = AppImageProvider::with_paths(paths, false, &runner)
+        .with_xdg_dirs(Some(valid_data.clone()), None);
+    for reserved in ["git", "Documents", ".ssh"] {
+        let rsrc = stage.join(format!("{reserved}.AppImage"));
+        fs::write(&rsrc, b"\x7fELF-appimage").expect("write");
+        safe_p
+            .apply(&MutatingOp::Install {
+                target: rsrc.to_string_lossy().into_owned(),
+            })
+            .expect("install reserved");
+        safe_p
+            .apply(&MutatingOp::Remove {
+                pkg: reserved.to_owned(),
+                delete_data: true,
+            })
+            .expect("remove reserved");
+        assert!(
+            valid_data.join(reserved).is_dir(),
+            "protected/dot-prefixed dir `{reserved}` must never be deleted"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

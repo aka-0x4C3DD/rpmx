@@ -298,6 +298,12 @@ impl DistroAdapter for DnfAdapter<'_> {
             elevate: false,
         })?;
         let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+        if matches!(op, MutatingOp::Remove { .. }) && combined.contains("no packages to remove") {
+            return Err(BackendError::NotFound(first_non_empty(
+                &out.stderr,
+                &out.stdout,
+            )));
+        }
         if out.exit_code != 0 {
             if looks_like_not_found(&combined) {
                 return Err(BackendError::NotFound(first_non_empty(
@@ -332,7 +338,14 @@ impl DistroAdapter for DnfAdapter<'_> {
         validate_op(op)?;
         reject_delete_data_if_requested(op, self.backend().as_str())?;
         let args = self.build_mutating_args(op, false)?;
-        let _out = run_checked(self.runner, self.program(), &args, true)?;
+        let out = run_checked(self.runner, self.program(), &args, true)?;
+        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+        if matches!(op, MutatingOp::Remove { .. }) && combined.contains("no packages to remove") {
+            return Err(BackendError::NotFound(first_non_empty(
+                &out.stderr,
+                &out.stdout,
+            )));
+        }
         let (_action, summary, changes) = op_action_and_changes(op, "native");
         Ok(ActionOutcome {
             staged: false,

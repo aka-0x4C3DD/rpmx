@@ -25,7 +25,7 @@ use crate::source::{
 };
 use crate::state::{
     InstalledFileEntry, InstalledTarball, NewJournalEntry, StatePaths, StateScope, StateStore,
-    resolve_state_paths,
+    create_dir_all_for_scope, resolve_state_paths,
 };
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -628,13 +628,10 @@ impl TarballProvider<'_> {
                 return Err(err);
             }
             if let Some(parent) = dest.parent()
-                && let Err(err) = fs::create_dir_all(parent)
+                && let Err(err) = create_dir_all_for_scope(parent, self.scope)
             {
                 cleanup_copied(&copied_paths, &self.paths.prefix);
-                return Err(BackendError::Io(format!(
-                    "failed creating {}: {err}",
-                    parent.display()
-                )));
+                return Err(err);
             }
             if let Err(err) = fs::copy(&mapping.src, &dest) {
                 cleanup_copied(&copied_paths, &self.paths.prefix);
@@ -649,6 +646,8 @@ impl TarballProvider<'_> {
             #[cfg(unix)]
             if mapping.executable {
                 let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+            } else if self.scope == StateScope::System {
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
             }
         }
 
@@ -866,6 +865,7 @@ impl TarballProvider<'_> {
         let dir = store.backup_dir_for(self.scope, self.source_id, jid);
         let prefix = Path::new(&row.prefix);
         let meta_res = (|| -> Result<TarballBackupMeta, BackendError> {
+            create_dir_all_for_scope(&dir, self.scope)?;
             let mut backup_files = Vec::new();
             for (idx, file) in files.iter().enumerate() {
                 let p = Path::new(&file.path);
@@ -967,12 +967,13 @@ impl TarballProvider<'_> {
         Ok((store, entry, meta, dir))
     }
 
-    fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
-        let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
-        let restore_prefix = Path::new(&meta.prefix);
-
-        let mut blob_paths = Vec::with_capacity(meta.files.len());
-        for f in &meta.files {
+    fn verify_backup_blobs(
+        &self,
+        dir: &Path,
+        files: &[TarballBackupFile],
+    ) -> Result<Vec<PathBuf>, BackendError> {
+        let mut blob_paths = Vec::with_capacity(files.len());
+        for f in files {
             let blob = dir.join(&f.blob);
             let b_meta = fs::symlink_metadata(&blob).map_err(|e| {
                 BackendError::Io(format!("missing backup blob {}: {e}", blob.display()))
@@ -987,7 +988,7 @@ impl TarballProvider<'_> {
         }
         if !blob_paths.is_empty() {
             let digests = self.compute_sha256_batch(&blob_paths)?;
-            for (file_meta, actual_sha) in meta.files.iter().zip(digests) {
+            for (file_meta, actual_sha) in files.iter().zip(digests) {
                 if !actual_sha.eq_ignore_ascii_case(&file_meta.sha256) {
                     return Err(BackendError::Io(format!(
                         "backup SHA256 mismatch for {}: expected {}, got {}",
@@ -996,6 +997,13 @@ impl TarballProvider<'_> {
                 }
             }
         }
+        Ok(blob_paths)
+    }
+
+    fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
+        let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
+        let restore_prefix = Path::new(&meta.prefix);
+        let blob_paths = self.verify_backup_blobs(&dir, &meta.files)?;
 
         let cur_manifest =
             store.find_manifest_for_source(self.scope, self.source_id, &meta.name)?;
@@ -1026,6 +1034,12 @@ impl TarballProvider<'_> {
         for (file_meta, blob) in meta.files.iter().zip(blob_paths) {
             let dest = restore_prefix.join(&file_meta.rel_path);
             if let Err(err) = ensure_safe_destination_ancestors(restore_prefix, &dest) {
+                cleanup_copied(&copied_dests, restore_prefix);
+                return Err(err);
+            }
+            if let Some(parent) = dest.parent()
+                && let Err(err) = create_dir_all_for_scope(parent, self.scope)
+            {
                 cleanup_copied(&copied_dests, restore_prefix);
                 return Err(err);
             }

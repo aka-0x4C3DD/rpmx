@@ -15,7 +15,7 @@ use crate::adapter::is_effective_root;
 use crate::config::{RpmxConfig, read_host_zypp_max_concurrent_connections};
 use crate::distro::detect_host;
 use crate::events::{format_unix_secs_rfc3339, unix_now_secs};
-use crate::state::resolve_pkexec_user_home;
+use crate::state::resolve_pkexec_user_identity;
 
 /// Upstream GitHub repository URL used when constructing pre-filled issue links.
 pub const DEFAULT_REPO_URL: &str = "https://github.com/aka-0x4C3DD/rpmx";
@@ -42,13 +42,59 @@ impl RedactionContext {
     /// Captures username and home directory candidates from process environment variables.
     #[must_use]
     pub fn from_env() -> Self {
-        let username = ["USER", "LOGNAME", "SUDO_USER", "PKEXEC_USER"]
-            .into_iter()
-            .find_map(|key| env::var(key).ok().filter(|v| !v.trim().is_empty()));
-        let home_dir = env::var("HOME")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| resolve_pkexec_user_home().map(|p| p.to_string_lossy().into_owned()));
+        let pkexec = resolve_pkexec_user_identity();
+        let pkexec_user = pkexec.as_ref().map(|(u, _)| u.as_str());
+        let pkexec_home = pkexec
+            .as_ref()
+            .map(|(_, h)| h.to_string_lossy().into_owned());
+        let sudo_user = env::var("SUDO_USER").ok();
+        let env_pkexec_user = env::var("PKEXEC_USER").ok();
+        let user = env::var("USER").ok();
+        let logname = env::var("LOGNAME").ok();
+        let home = env::var("HOME").ok();
+        Self::from_inputs(
+            is_effective_root(),
+            sudo_user.as_deref(),
+            env_pkexec_user.as_deref().or(pkexec_user),
+            user.as_deref(),
+            logname.as_deref(),
+            home.as_deref(),
+            pkexec_home.as_deref(),
+        )
+    }
+
+    /// Resolves caller username and home directory, preferring unprivileged caller identity under `pkexec`/`sudo`.
+    #[must_use]
+    pub fn from_inputs(
+        effective_root: bool,
+        sudo_user: Option<&str>,
+        pkexec_user: Option<&str>,
+        user: Option<&str>,
+        logname: Option<&str>,
+        home: Option<&str>,
+        pkexec_home: Option<&str>,
+    ) -> Self {
+        let non_root = |val: Option<&str>| {
+            val.map(str::trim)
+                .filter(|v| !v.is_empty() && *v != "root")
+                .map(str::to_owned)
+        };
+        let any_non_empty = |val: Option<&str>| {
+            val.map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        let username = non_root(pkexec_user)
+            .or_else(|| non_root(sudo_user))
+            .or_else(|| non_root(user))
+            .or_else(|| non_root(logname))
+            .or_else(|| any_non_empty(user))
+            .or_else(|| any_non_empty(logname));
+        let home_dir = if effective_root {
+            any_non_empty(pkexec_home).or_else(|| any_non_empty(home))
+        } else {
+            any_non_empty(home).or_else(|| any_non_empty(pkexec_home))
+        };
         Self { username, home_dir }
     }
 }

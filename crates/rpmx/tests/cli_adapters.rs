@@ -2763,3 +2763,228 @@ fn cli_history_does_not_duplicate_cargo_binstall_when_enabled() {
         assert!(items.iter().any(|v| v["data"]["id"] == "cargo-binstall-2"));
     }
 }
+
+#[cfg(all(unix, feature = "provider-tarball"))]
+#[test]
+fn tarball_elevated_worker_preserves_text_exit_code_and_system_db_modes_under_umask_077() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    write_mock_tarball_tools(&mock);
+    mock.write_script("pkexec", "umask 077\nRPMX_ASSUME_ROOT=1 exec \"$@\"");
+
+    let sys_prefix = mock.dir.join("umask-sys-local");
+    let sys_db_dir = mock.dir.join("umask-var-lib-rpmx");
+    let sys_db = sys_db_dir.join("state.db");
+    let user_db = mock.dir.join("umask-user.db");
+    let (tar_path, sha_hex) = build_mock_tarball(&mock.dir);
+    let (sys_prefix_s, sys_db_s, user_db_s, tar_s) = (
+        sys_prefix.to_string_lossy().into_owned(),
+        sys_db.to_string_lossy().into_owned(),
+        user_db.to_string_lossy().into_owned(),
+        tar_path.to_string_lossy().into_owned(),
+    );
+    let env_vars = [
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("RPMX_SYSTEM_PREFIX", sys_prefix_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db_s.as_str()),
+        ("RPMX_USER_STATE_DB", user_db_s.as_str()),
+    ];
+
+    let miss_args = [
+        "--output",
+        "text",
+        "--system",
+        "--yes",
+        "remove",
+        "--from",
+        "tarball",
+        "missing-pkg",
+    ];
+    let miss_text = run_rpmx(&mock.dir, &env_vars, &miss_args);
+    let stderr_text = String::from_utf8_lossy(&miss_text.stderr);
+    assert_eq!(miss_text.status.code(), Some(15), "stderr: {stderr_text}");
+    assert_eq!(stderr_text.matches("error:").count(), 1, "{stderr_text}");
+
+    let install_args = [
+        "--output", "json", "--system", "--yes", "install", "--from", "tarball", "--sha256",
+        &sha_hex, &tar_s,
+    ];
+    assert_eq!(
+        run_rpmx(&mock.dir, &env_vars, &install_args).status.code(),
+        Some(0)
+    );
+
+    let mode_of = |p: &Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(mode_of(&sys_db_dir), 0o755);
+    assert_eq!(mode_of(&sys_db), 0o644);
+    assert_eq!(mode_of(&sys_prefix.join("bin")), 0o755);
+
+    let rm_args = [
+        "--output", "json", "--system", "--yes", "remove", "--from", "tarball", "demotool",
+    ];
+    assert_eq!(
+        run_rpmx(&mock.dir, &env_vars, &rm_args).status.code(),
+        Some(0)
+    );
+    assert_eq!(mode_of(&sys_db_dir.join("backups/system/tarball/1")), 0o755);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn cli_delete_data_preserves_dotfolders_and_rejects_symlinks() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let (data_home, cache_home, appimages_dir, applications_dir, user_db, sys_db, ai_src) =
+        setup_appimage_cli_env(&mock);
+    let fake_home = mock.dir.join("fake-home");
+    let dots = [
+        ".demoapp",
+        ".ssh",
+        ".gnupg",
+        ".cargo",
+        ".git",
+        ".config/DemoApp",
+    ];
+    for dot in dots {
+        let p = fake_home.join(dot);
+        fs::create_dir_all(&p).expect("mkdir dot");
+        fs::write(p.join("keep"), "keep").expect("write keep");
+    }
+
+    let (fh, dh, ch, aid, apd, udb, sdb) = (
+        fake_home.to_string_lossy().into_owned(),
+        data_home.to_string_lossy().into_owned(),
+        cache_home.to_string_lossy().into_owned(),
+        appimages_dir.to_string_lossy().into_owned(),
+        applications_dir.to_string_lossy().into_owned(),
+        user_db.to_string_lossy().into_owned(),
+        sys_db.to_string_lossy().into_owned(),
+    );
+    let env_vars = [
+        ("HOME", fh.as_str()),
+        ("XDG_DATA_HOME", dh.as_str()),
+        ("XDG_CACHE_HOME", ch.as_str()),
+        ("RPMX_APPIMAGE_DIR", aid.as_str()),
+        ("RPMX_APPLICATIONS_DIR", apd.as_str()),
+        ("RPMX_USER_STATE_DB", udb.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sdb.as_str()),
+    ];
+    let ai_s = ai_src.to_string_lossy().into_owned();
+    let inst = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output", "json", "--yes", "install", "--from", "appimage", &ai_s,
+        ],
+    );
+    assert_eq!(inst.status.code(), Some(0));
+
+    #[cfg(unix)]
+    {
+        let outside = mock.dir.join("outside-cli-secret");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("token"), "secret").expect("token");
+        std::os::unix::fs::symlink(&outside, data_home.join("DemoApp")).expect("symlink");
+        let sym_rm = run_rpmx(
+            &mock.dir,
+            &env_vars,
+            &[
+                "--output",
+                "json",
+                "--yes",
+                "remove",
+                "--from",
+                "appimage",
+                "--delete-data",
+                "DemoApp",
+            ],
+        );
+        assert_eq!(sym_rm.status.code(), Some(1));
+        assert!(appimages_dir.join("DemoApp.AppImage").is_file());
+        assert!(outside.join("token").is_file());
+        let _ = fs::remove_file(data_home.join("DemoApp"));
+    }
+
+    fs::create_dir_all(data_home.join("DemoApp")).expect("xdg data");
+    fs::create_dir_all(appimages_dir.join("DemoApp.AppImage.home")).expect("sidecar");
+    let purge_rm = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--from",
+            "appimage",
+            "--purge-data",
+            "DemoApp",
+        ],
+    );
+    assert_eq!(purge_rm.status.code(), Some(0));
+    assert!(!data_home.join("DemoApp").exists());
+    assert!(!appimages_dir.join("DemoApp.AppImage.home").exists());
+    for dot in dots {
+        assert!(
+            fake_home.join(dot).join("keep").is_file(),
+            "CLI purge touched {dot}"
+        );
+    }
+}
+
+#[cfg(all(
+    feature = "provider-appimage",
+    feature = "provider-tarball",
+    feature = "provider-github-releases"
+))]
+#[test]
+fn cli_delete_data_enforces_system_and_elevated_worker_boundaries() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let help_out = run_rpmx(&mock.dir, &[], &["remove", "--help"]);
+    assert_eq!(help_out.status.code(), Some(0));
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    assert!(
+        help_txt.contains("XDG")
+            && help_txt.contains(".var/app")
+            && help_txt.contains("purge-data"),
+        "expected XDG, ~/.var/app, and --purge-data in `rpmx remove --help`: {help_txt}"
+    );
+
+    for (src, pkg) in [("appimage", "DemoApp"), ("github-releases", "acme/demo")] {
+        let sys_refusal = run_rpmx(
+            &mock.dir,
+            &[],
+            &[
+                "--output",
+                "json",
+                "--system",
+                "--yes",
+                "remove",
+                "--from",
+                src,
+                "--delete-data",
+                pkg,
+            ],
+        );
+        assert_eq!(
+            sys_refusal.status.code(),
+            Some(1),
+            "expected exit 1 for {src}"
+        );
+    }
+    let worker_refusal = run_rpmx(
+        &mock.dir,
+        &[],
+        &[
+            "--elevated-worker",
+            "--output",
+            "json",
+            "--system",
+            "--yes",
+            "remove",
+            "--from",
+            "tarball",
+            "--delete-data",
+            "demotool",
+        ],
+    );
+    assert_eq!(worker_refusal.status.code(), Some(2));
+}

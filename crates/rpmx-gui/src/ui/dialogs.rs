@@ -421,9 +421,9 @@ fn append_delta_group(body: &gtk::Box, delta: &PlanDelta) {
 
 fn sync_delete_data_row_state(sw: &adw::SwitchRow, can_delete: bool, source: &str) {
     let active_sub = if source.trim().eq_ignore_ascii_case("flatpak") {
-        "Deletes this app's sandboxed user data and cache under ~/.var/app/."
+        "Deletes sandboxed app data under ~/.var/app/; custom ~/.dotfolders stay untouched."
     } else {
-        "Deletes this app's per-app user data and cache in your XDG home directories."
+        "Deletes per-app XDG data and cache; custom ~/.dotfolders stay untouched."
     };
     let disabled_sub =
         "Only available for User-scope uninstalls; system-wide app data is preserved.";

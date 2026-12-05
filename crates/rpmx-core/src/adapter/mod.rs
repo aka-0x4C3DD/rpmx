@@ -917,6 +917,7 @@ pub(crate) fn looks_like_not_found(lower_text: &str) -> bool {
     [
         "no match",
         "no matching packages",
+        "no packages to remove",
         "not found",
         "package not installed",
         "no provider of",
@@ -1089,6 +1090,15 @@ fn resolve_program(
     }
     if Path::new(program).is_absolute() {
         return Ok(PathBuf::from(program));
+    }
+    if Path::new(program).components().count() == 1 && !crate::distro::is_binary_available(program)
+    {
+        for dir in FIXED_SYSTEM_DIRS {
+            let candidate = Path::new(dir).join(program);
+            if is_executable(&candidate) {
+                return Ok(candidate);
+            }
+        }
     }
     Ok(PathBuf::from(program))
 }

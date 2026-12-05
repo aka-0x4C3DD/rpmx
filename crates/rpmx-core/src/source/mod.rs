@@ -322,23 +322,33 @@ pub(crate) struct UserXdgDirs {
 }
 
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn is_clean_absolute_dir_var(raw: std::ffi::OsString) -> Option<std::path::PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(raw);
+    if !path.is_absolute()
+        || path == std::path::Path::new("/")
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn resolve_user_xdg_dirs() -> UserXdgDirs {
     if ensure_unprivileged_for_data_cleanup().is_err() {
         return UserXdgDirs::default();
     }
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute());
+    let home = std::env::var_os("HOME").and_then(is_clean_absolute_dir_var);
     let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
+        .and_then(is_clean_absolute_dir_var)
         .or_else(|| home.as_ref().map(|h| h.join(".local/share")));
     let cache_home = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
+        .and_then(is_clean_absolute_dir_var)
         .or_else(|| home.as_ref().map(|h| h.join(".cache")));
     UserXdgDirs {
         data_home,
@@ -371,6 +381,7 @@ fn is_safe_xdg_app_dir_name(name: &str) -> bool {
         "thumbnails",
         "cargo",
         "rustup",
+        "git",
         "pip",
         "systemd",
         "pulse",
@@ -394,6 +405,7 @@ fn is_safe_xdg_app_dir_name(name: &str) -> bool {
         "desktop",
         "doc",
         "docs",
+        "documents",
         "download",
         "downloads",
         "files",
@@ -403,8 +415,12 @@ fn is_safe_xdg_app_dir_name(name: &str) -> bool {
         "lib64",
         "linux",
         "local",
+        "music",
         "opt",
+        "pictures",
         "pkg",
+        "projects",
+        "public",
         "release",
         "releases",
         "root",
@@ -415,17 +431,20 @@ fn is_safe_xdg_app_dir_name(name: &str) -> bool {
         "sys",
         "system",
         "temp",
+        "templates",
         "tmp",
         "tool",
         "tools",
         "user",
         "usr",
         "var",
+        "videos",
         "web",
     ];
 
     if name.len() < 2
         || name.starts_with('-')
+        || name.starts_with('.')
         || name.chars().any(|c| c.is_whitespace() || c.is_control())
         || safe_single_component(name, "XDG app directory").is_err()
     {
@@ -507,6 +526,64 @@ pub(crate) fn xdg_candidates_for_name(raw: &str, is_github_repo: bool) -> Vec<St
 }
 
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn validate_xdg_base_root(
+    base_dir: &std::path::Path,
+    canon_base: Option<&std::path::Path>,
+) -> Result<(), BackendError> {
+    const FORBIDDEN_BASES: &[&str] = &[
+        "/",
+        "/home",
+        "/root",
+        "/tmp",
+        "/var",
+        "/var/tmp",
+        "/usr",
+        "/usr/local",
+        "/etc",
+        "/opt",
+        "/run",
+        "/srv",
+    ];
+    if !base_dir.is_absolute()
+        || base_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing relative or parent-traversal XDG directory `{}`",
+            base_dir.display()
+        )));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let canon_home = home.as_deref().and_then(|h| std::fs::canonicalize(h).ok());
+    let canon_tmp = std::fs::canonicalize(std::env::temp_dir()).ok();
+
+    for check in [Some(base_dir), canon_base].into_iter().flatten() {
+        if check.parent().is_none()
+            || FORBIDDEN_BASES
+                .iter()
+                .any(|f| check == std::path::Path::new(f))
+            || canon_tmp.as_deref() == Some(check)
+        {
+            return Err(BackendError::UnsupportedOp(format!(
+                "refusing root or shared system directory as XDG base `{}`",
+                base_dir.display()
+            )));
+        }
+        if home.as_deref() == Some(check) || canon_home.as_deref() == Some(check) {
+            return Err(BackendError::UnsupportedOp(format!(
+                "refusing `$HOME` root as XDG base directory `{}`",
+                base_dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 fn collect_verified_xdg_targets(
     xdg_dirs: &UserXdgDirs,
     candidates: &[String],
@@ -519,12 +596,7 @@ fn collect_verified_xdg_targets(
         .into_iter()
         .flatten()
     {
-        if !base_dir.is_absolute() {
-            return Err(BackendError::UnsupportedOp(format!(
-                "refusing relative XDG directory `{}`",
-                base_dir.display()
-            )));
-        }
+        validate_xdg_base_root(base_dir, None)?;
         let base_meta = match std::fs::symlink_metadata(base_dir) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -547,6 +619,7 @@ fn collect_verified_xdg_targets(
                 base_dir.display()
             ))
         })?;
+        validate_xdg_base_root(base_dir, Some(&canon_base))?;
         for cand in candidates {
             if !is_safe_xdg_app_dir_name(cand) {
                 continue;

@@ -16,7 +16,8 @@ use crate::events::{PlannedChange, unix_now_secs};
 use crate::source::{
     SourceProvider, UserXdgDirs, cleanup_user_xdg_dirs, copy_regular_file_no_symlinks,
     ensure_unprivileged_for_data_cleanup, parse_rollback_id, preflight_user_xdg_dirs,
-    resolve_user_xdg_dirs, safe_single_component, verified_backup_dir, xdg_candidates_for_name,
+    resolve_user_xdg_dirs, safe_single_component, strip_version_and_arch_suffix,
+    verified_backup_dir, xdg_candidates_for_name,
 };
 use crate::state::{
     JournalEntry, NewJournalEntry, StatePaths, StateScope, StateStore, resolve_state_paths,
@@ -226,6 +227,106 @@ impl<'r> AppImageProvider<'r> {
             summary,
         );
     }
+
+    fn appimage_xdg_candidates(&self, id: &str) -> Vec<String> {
+        let mut cands = xdg_candidates_for_name(id, false);
+        let Ok(entries) = fs::read_dir(&self.paths.appimages_dir) else {
+            return cands;
+        };
+        let mut shared_stems = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !has_appimage_ext(fname) {
+                continue;
+            }
+            let other_id = strip_appimage_ext(fname);
+            if !other_id.eq_ignore_ascii_case(id) {
+                shared_stems.push(other_id.to_ascii_lowercase());
+                shared_stems.push(strip_version_and_arch_suffix(other_id).to_ascii_lowercase());
+            }
+        }
+        if !shared_stems.is_empty() {
+            cands.retain(|c| {
+                c.eq_ignore_ascii_case(id)
+                    || !shared_stems.iter().any(|s| s.eq_ignore_ascii_case(c))
+            });
+        }
+        cands
+    }
+
+    fn collect_verified_portable_sidecars(&self, id: &str) -> Result<Vec<PathBuf>, BackendError> {
+        safe_single_component(id, "AppImage ID")?;
+        let dir = &self.paths.appimages_dir;
+        let names = [
+            format!("{id}.AppImage.home"),
+            format!("{id}.AppImage.config"),
+        ];
+        let mut present = Vec::new();
+        for name in &names {
+            let target = dir.join(name);
+            match fs::symlink_metadata(&target) {
+                Ok(meta) => present.push((target, meta)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(BackendError::Io(format!(
+                        "failed inspecting AppImage portable dir `{}`: {err}",
+                        target.display()
+                    )));
+                }
+            }
+        }
+        if present.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir_meta = fs::symlink_metadata(dir).map_err(|err| {
+            BackendError::Io(format!(
+                "failed inspecting AppImage directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(BackendError::UnsupportedOp(format!(
+                "refusing symlinked or non-directory AppImage root `{}`",
+                dir.display()
+            )));
+        }
+        let canon_dir = fs::canonicalize(dir).map_err(|err| {
+            BackendError::Io(format!(
+                "failed canonicalizing AppImage directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+        let mut verified = Vec::with_capacity(present.len());
+        for (target, meta) in present {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "refusing symlinked or non-directory AppImage sidecar `{}`",
+                    target.display()
+                )));
+            }
+            let canon_target = fs::canonicalize(&target).map_err(|err| {
+                BackendError::Io(format!(
+                    "failed canonicalizing AppImage sidecar `{}`: {err}",
+                    target.display()
+                ))
+            })?;
+            if canon_target.parent() != Some(canon_dir.as_path()) {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "AppImage sidecar `{}` escapes `{}`",
+                    canon_target.display(),
+                    canon_dir.display()
+                )));
+            }
+            verified.push(target);
+        }
+        Ok(verified)
+    }
 }
 
 impl SourceProvider for AppImageProvider<'_> {
@@ -363,8 +464,9 @@ impl SourceProvider for AppImageProvider<'_> {
                     .ok_or_else(|| BackendError::NotFound(pkg.clone()))?;
                 if *delete_data {
                     ensure_unprivileged_for_data_cleanup()?;
-                    let candidates = xdg_candidates_for_name(&id, false);
+                    let candidates = self.appimage_xdg_candidates(&id);
                     preflight_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
+                    let _ = self.collect_verified_portable_sidecars(&id)?;
                 }
                 let (_action, _, changes) = op_action_and_changes(op, "appimage");
                 let summary = if *delete_data {
@@ -590,6 +692,7 @@ impl AppImageProvider<'_> {
                 self.paths.appimages_dir.display()
             ))
         })?;
+        let desktop_dest = self.desktop_path(&id);
         if self.desktop_entry {
             fs::create_dir_all(&self.paths.applications_dir).map_err(|e| {
                 BackendError::Io(format!(
@@ -597,6 +700,14 @@ impl AppImageProvider<'_> {
                     self.paths.applications_dir.display()
                 ))
             })?;
+            if let Ok(meta) = fs::symlink_metadata(&desktop_dest)
+                && meta.file_type().is_symlink()
+            {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "refusing symlink .desktop destination `{}`",
+                    desktop_dest.display()
+                )));
+            }
         }
 
         let downloaded_tmp = if is_http_url(target) {
@@ -625,7 +736,7 @@ impl AppImageProvider<'_> {
             .as_deref()
             .unwrap_or_else(|| Path::new(target));
         let copy_res = validate_appimage_payload(source_file).and_then(|()| {
-            let prev_origin = read_desktop_field(&self.desktop_path(&id), "X-Rpmx-Origin");
+            let prev_origin = read_desktop_field(&desktop_dest, "X-Rpmx-Origin");
             self.save_backup(
                 &id,
                 &dest_bin,
@@ -649,8 +760,16 @@ impl AppImageProvider<'_> {
         })?;
 
         if self.desktop_entry {
+            if let Ok(meta) = fs::symlink_metadata(&desktop_dest)
+                && meta.file_type().is_symlink()
+            {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "refusing symlink .desktop destination `{}`",
+                    desktop_dest.display()
+                )));
+            }
             let desktop = render_desktop_entry(&id, &dest_bin, target);
-            fs::write(self.desktop_path(&id), desktop)
+            fs::write(&desktop_dest, desktop)
                 .map_err(|e| BackendError::Io(format!("failed writing .desktop entry: {e}")))?;
         }
 
@@ -673,13 +792,14 @@ impl AppImageProvider<'_> {
         let (id, bin_path) = self
             .find_installed(pkg)
             .ok_or_else(|| BackendError::NotFound(pkg.to_owned()))?;
-        let candidates = if delete_data {
+        let (candidates, sidecars) = if delete_data {
             ensure_unprivileged_for_data_cleanup()?;
-            let cands = xdg_candidates_for_name(&id, false);
+            let cands = self.appimage_xdg_candidates(&id);
             preflight_user_xdg_dirs(&self.xdg_dirs, &cands)?;
-            cands
+            let sc = self.collect_verified_portable_sidecars(&id)?;
+            (cands, sc)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let desktop = self.desktop_path(&id);
         let prev_origin = read_desktop_field(&desktop, "X-Rpmx-Origin");
@@ -696,7 +816,17 @@ impl AppImageProvider<'_> {
             let _ = fs::remove_file(desktop);
         }
         let cleaned_dirs = if delete_data {
-            cleanup_user_xdg_dirs(&self.xdg_dirs, &candidates)?
+            let mut total = cleanup_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
+            for sc in &sidecars {
+                fs::remove_dir_all(sc).map_err(|err| {
+                    BackendError::Io(format!(
+                        "failed removing AppImage sidecar `{}`: {err}",
+                        sc.display()
+                    ))
+                })?;
+                total += 1;
+            }
+            total
         } else {
             0
         };

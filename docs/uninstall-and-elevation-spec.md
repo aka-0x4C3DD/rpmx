@@ -21,8 +21,11 @@ Unprivileged CLI / GUI
 ```
 
 - **`ELEVATED_BACKENDS`** ([`crates/rpmx-core/src/adapter/mod.rs`](../crates/rpmx-core/src/adapter/mod.rs)): `dnf`, `dnf5`, `zypper`, `snapper`, `rpm-ostree`, `transactional-update`, `flatpak`.
-- **`FIXED_SYSTEM_DIRS`**: `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` (never `$PATH`).
-- **Denial & missing binary mapping**: `pkexec` exit `126` (dismissed) or `127` (not authorized / agent unavailable) and `ErrorKind::NotFound` on `/usr/bin/pkexec` map to `BackendError::ElevationFailed` -> `ExitCode::ElevationFailed` (`12`) + `Event::Error { code: "elevation_failed" }`.
+- **`FIXED_SYSTEM_DIRS`**: `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` (never `$PATH` for elevated binaries, and also used as a fallback in `resolve_program` when a bare binary name is invoked under a stripped `PATH`).
+- **Denial, text worker exit codes & `dnf5` missing-package mapping**:
+  - `pkexec` exit `126` (dismissed) or `127` (not authorized / agent unavailable) and `ErrorKind::NotFound` on `/usr/bin/pkexec` map to `BackendError::ElevationFailed` -> `ExitCode::ElevationFailed` (`12`) + `Event::Error { code: "elevation_failed" }`.
+  - `elevate_self_single_pkexec` ([`crates/rpmx/src/main.rs`](../crates/rpmx/src/main.rs)) inspects stderr as well as stdout in `--output text` mode so elevated worker errors preserve exact exit codes (e.g., `15` `NotFound` instead of `13` `BackendError`) without duplicating `error:` prefixes.
+  - `DnfAdapter::{plan,apply}` ([`crates/rpmx-core/src/adapter/dnf.rs`](../crates/rpmx-core/src/adapter/dnf.rs)) and `looks_like_not_found` map Fedora `dnf5 remove`'s exit-`0` `"No packages to remove for argument: ..."` output to `BackendError::NotFound` (`ExitCode::NotFound` = `15`).
 
 ### 1.2 Polkit Policy & `--elevated-worker` Boundary
 
@@ -36,74 +39,76 @@ Unprivileged CLI / GUI
 | `org.freedesktop.policykit.exec.argv1` | `--elevated-worker` | Polkit + `build_elevated_worker_args` |
 | Allowed worker operations | `install --from tarball [--sha256 <64-hex>] <target>`, `remove --from tarball <pkg>`, `rollback --from tarball [<tx_id>]` | `validate_elevated_worker` ([`crates/rpmx/src/main.rs`](../crates/rpmx/src/main.rs)) |
 | Required flags | `--system --yes` | `validate_elevated_worker` (else exit `2` `invalid_elevated_worker`) |
-| Forbidden flags | `--user`, `--dry-run`, `--delete-data`, non-tarball `--from`, flag-like targets | `validate_elevated_worker` (exit `2`) |
+| Forbidden flags | `--user`, `--dry-run`, `--delete-data` / `--purge-data`, non-tarball `--from`, flag-like targets | `validate_elevated_worker` (exit `2`) |
 | Worker config & logging | Ignores user `config.toml`; logs strictly to `/var/log/rpmx/rpmx.log` | `run_elevated_worker`, `DiagnosticLogger::from_env` |
 | Event stream contract | Parent emits `Event::Start`; worker skips `start` and streams raw `v1` NDJSON lines | `main()` + `raw_v1_sink` |
 
-### 1.3 Split State & Zero Root `$HOME` Pollution
+### 1.3 Split State, `umask`-Safe System Permissions & Caller Redaction
 
-- **System SQLite DB (`/var/lib/rpmx/state.db`)**: Root-owned, opened in `PRAGMA journal_mode = DELETE` ([`crates/rpmx-core/src/state.rs`](../crates/rpmx-core/src/state.rs)). Because `DELETE` mode does not require `-shm` / `-wal` sidecars, unprivileged `rpmx list`, `rpmx info`, and `rpmx history` queries succeed via `SQLITE_OPEN_READ_ONLY` even when `/var/lib/rpmx` is `0o555` and `state.db` is `0o444`.
+- **System SQLite DB (`/var/lib/rpmx/state.db`) & `umask 0077` resilience**: Root-owned, opened in `PRAGMA journal_mode = DELETE` ([`crates/rpmx-core/src/state.rs`](../crates/rpmx-core/src/state.rs)). `create_dir_all_for_scope` normalizes newly created `StateScope::System` directories (including `/var/lib/rpmx`, backup directories, and `/usr/local/*` parents) to `0o755`, and newly created system `state.db` files and non-executable system tarball files to `0o644` even when root runs under `umask 0077`. Because `DELETE` mode does not require `-shm` / `-wal` sidecars, unprivileged `rpmx list`, `rpmx info`, `rpmx history`, and Phase-1 `rollback` plans succeed via `SQLITE_OPEN_READ_ONLY` even when `/var/lib/rpmx` is `0o555` and `state.db` is `0o444`.
 - **`PKEXEC_UID` write guard**: `StateStore::with_write_tx` refuses `StateScope::User` writes whenever `is_effective_root() && PKEXEC_UID.is_some()` (unless `RPMX_USER_STATE_DB` is explicitly overridden in test harnesses). `RpmxConfig::save()` likewise refuses root writes under `PKEXEC_UID`.
+- **Caller identity redaction under `pkexec` / `sudo`**: `resolve_pkexec_user_identity` / `lookup_passwd_identity` ([`crates/rpmx-core/src/state.rs`](../crates/rpmx-core/src/state.rs)) and `RedactionContext::from_inputs` ([`crates/rpmx-core/src/diagnostics.rs`](../crates/rpmx-core/src/diagnostics.rs)) resolve the invoking unprivileged `(username, home_dir)` from `PKEXEC_UID` / `SUDO_USER` so caller usernames and non-standard home paths are scrubbed in `/var/log/rpmx/rpmx.log` and diagnostic exports even when `USER=root` and `HOME=/root`.
 
-### 1.4 Isolated `pkexec` + `polkitd` Root-Mutation Verification
+### 1.4 Isolated `pkexec` + `polkitd` Root-Mutation Verification ([`scripts/verify-pkexec-container.sh`](../scripts/verify-pkexec-container.sh))
 
-Executed inside an ephemeral rootless Fedora 45 Podman container (`dbus-daemon --system`, `/usr/lib/polkit-1/polkitd`, `/usr/bin/rpmx`, `/usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy`, unprivileged `testuser` UID `1000`) with zero mutation to live host `/`:
+Reproducibly automated via [`scripts/verify-pkexec-container.sh`](../scripts/verify-pkexec-container.sh), which launches an ephemeral rootless Fedora Podman container (`podman run --rm --init --security-opt label=disable` with default rootless capabilities and no `--privileged`, `dbus-daemon --system`, `/usr/lib/polkit-1/polkitd`, `/usr/bin/rpmx`, `/usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy`, and unprivileged `testuser` UID `1000`) with zero mutation to live host `/`:
 
 | # | Check | Observed Result |
 |---|---|---|
-| 1 | `pkaction --verbose --action-id io.github.aka_0x4C3DD.rpmx.pkexec` | `org.freedesktop.policykit.exec.path -> /usr/bin/rpmx`, `org.freedesktop.policykit.exec.argv1 -> --elevated-worker`, `implicit active: auth_admin_keep` |
-| 2 | Unprivileged `rpmx --output json --system --yes install --from tarball ...` with Polkit denying | Exit `12` (`"code":"elevation_failed"`, `"exit_code":12`); `/usr/local/bin/demo` and `/var/lib/rpmx/state.db` absent |
-| 3 | Same command with container-scoped `/etc/polkit-1/rules.d/99-rpmx-test.rules` allowing `io.github.aka_0x4C3DD.rpmx.pkexec` for `testuser` | Exit `0`; transitions via `/usr/bin/pkexec /usr/bin/rpmx --elevated-worker ...`; writes `-rwxr-xr-x root:root /usr/local/bin/demo`, `/var/lib/rpmx/state.db` (`PRAGMA journal_mode = delete`), `/var/log/rpmx/rpmx.log` |
-| 4 | Unprivileged `rpmx --system list --installed`, `rpmx --system info --from tarball demo-1.0`, and `rpmx history` with `/var/lib/rpmx` at `0o555` and `state.db` at `0o444` | All exit `0`; `demo-1.0` and `tarball-1` returned; `find "$HOME" -uid 0` empty |
-| 5 | Authorized `pkexec` `rpmx --system --yes remove --from tarball demo-1.0` then `rollback --from tarball` | Both exit `0`; `remove` deletes `/usr/local/bin/demo` and saves backup blob; `rollback` verifies SHA256 and restores `/usr/local/bin/demo` (`demo-1.0-ok`) |
-| 6 | Direct `/usr/bin/rpmx --output json --elevated-worker ...` with `--delete-data`, `--user`, or `--dry-run` | All 3 return exit `2` (`"code":"invalid_elevated_worker"`) |
+| 1 | `pkaction --verbose` & Phase-1 `confirm-required` (`tarball --system`) | `exec.path=/usr/bin/rpmx`, `exec.argv1=--elevated-worker`; unprivileged plan exits `10` with zero `pkexec` spawn |
+| 2 | Unauthorized native `pkexec /usr/bin/dnf5` (only `io.github.aka_0x4C3DD.rpmx.pkexec` allowed) | Exit `12` (`"code":"elevation_failed"`) with zero system mutation |
+| 3 | Authorized `pkexec` `rpmx --yes --system install --from tarball ...` | Exit `0` (single `start` event); writes `0755 root:root /usr/local/bin/demotool`, `0755 /var/lib/rpmx`, `0644 /var/lib/rpmx/state.db` (`PRAGMA journal_mode = delete`) |
+| 4 | Unprivileged `rpmx --system list --installed` & `rpmx history` under `chmod 0555 /var/lib/rpmx` | Both exit `0` with zero `-wal`/`-shm` creation; `find /home/testuser -uid 0` empty |
+| 5 | Authorized `pkexec` tarball `remove` -> Phase-1 `rollback` plan (`exit 10`) -> `rollback` apply -> final `remove` | All exit `0` (`10` on plan); SHA256-verified backup restores `/usr/local/bin/demotool` |
+| 6 | `--elevated-worker --from native` boundary, real native `dnf5` RPM install/remove, missing-package `exit 15` (`json` & `text`), and `/var/log/rpmx/rpmx.log` redaction | `--from native` on worker exits `2` (`invalid_elevated_worker`); local `rpmx-dummy` RPM installs & removes via `pkexec /usr/bin/dnf5`; missing native/tarball removes exit `15` in both `json` and `text`; `! grep -q testuser /var/log/rpmx/rpmx.log` (`PKEXEC_CONTAINER_VERIFICATION_PASSED`) |
 
 ---
 
-## 2. Opt-In Uninstall Data Cleanup (`--delete-data`, Option A)
+## 2. Opt-In Uninstall Data Cleanup (`--delete-data` / `--purge-data`, Option A)
 
 ### 2.1 Design Decision & Rationale
 
-`rpmx` retains **Option A**: `--delete-data` strictly removes **validated user-scoped XDG data and cache directories** (`$XDG_DATA_HOME/<app>` and `$XDG_CACHE_HOME/<app>`, plus Flatpak `--user` sandboxed `~/.var/app/<app_id>`). It intentionally **preserves**:
+`rpmx` retains **Option A**: `--delete-data` (and its visible CLI alias `--purge-data`) strictly removes **validated user-scoped XDG data and cache directories** (`$XDG_DATA_HOME/<app>` and `$XDG_CACHE_HOME/<app>`, AppImage portable sidecars `<id>.AppImage.home` / `<id>.AppImage.config`, plus Flatpak `--user` sandboxed `~/.var/app/<app_id>`). It intentionally **preserves**:
 
-- Non-XDG dotfolders directly under `$HOME` (`$HOME/.<name>`, e.g., `$HOME/.DemoApp`, `$HOME/.my-cli`, `$HOME/.mygh`, `$HOME/.ssh`, `$HOME/.gnupg`, `$HOME/.cargo`)
+- Non-XDG dotfolders directly under `$HOME` (`$HOME/.<name>`, e.g., `$HOME/.DemoApp`, `$HOME/.my-cli`, `$HOME/.mygh`, `$HOME/.ssh`, `$HOME/.gnupg`, `$HOME/.cargo`) and any dot-prefixed candidate (`name.starts_with('.')`)
 - `$XDG_CONFIG_HOME` (`~/.config/<app>`)
 - `$XDG_STATE_HOME` (`~/.local/state/<app>`)
-- Reserved/system XDG directories (`PROTECTED_XDG_DIRS`, 33 entries including `rpmx`, `applications`, `icons`, `flatpak`, `mozilla`, `chromium`, `google-chrome`, `ssh`, `gnupg`, `cargo`, `rustup`, `systemd`)
-- Generic single-word names (`GENERIC_NAMES`, 38 entries including `app`, `bin`, `cli`, `config`, `data`, `cache`, `home`, `local`, `user`)
-- Any symlinked XDG base or target path
+- Reserved/system XDG directories (`PROTECTED_XDG_DIRS`, 34 entries including `rpmx`, `applications`, `icons`, `flatpak`, `mozilla`, `chromium`, `google-chrome`, `ssh`, `gnupg`, `cargo`, `rustup`, `git`, `systemd`)
+- Generic single-word and XDG user-dir names (`GENERIC_NAMES`, 45 entries including `app`, `bin`, `cli`, `config`, `data`, `cache`, `home`, `local`, `user`, `documents`, `downloads`, `music`, `pictures`, `projects`, `public`, `templates`, `videos`)
+- Shared XDG stems across co-installed versioned AppImages (`appimage_xdg_candidates`, e.g., keeping `$XDG_DATA_HOME/Blender` when removing `Blender-4.1` while `Blender-4.2.AppImage` remains installed)
+- Any symlinked XDG base, XDG target, or AppImage portable sidecar path
 
 **Why Option A is chosen over `$HOME/.<dotfolder>` expansion (Option B):**
 1. **No package-level ownership manifest for user data:** Tarballs, AppImages, and GitHub Releases carry no declarative user-data manifest. Deleting top-level `$HOME/.<name>` directories on heuristic string matching risks destroying irreplaceable personal dotfiles (e.g., `.ssh`, `.git`, `.vim`, `.gnupg`, `.mozilla`) because no static blocklist in `$HOME` is complete.
-2. **Configuration & state preservation:** Keeping `$XDG_CONFIG_HOME` and `$XDG_STATE_HOME` prevents accidental loss of user preferences, auth tokens, or logs unless the user explicitly removes them, matching the GUI confirmation subtitle (`"Deletes this app's per-app user data and cache in your XDG home directories."`).
-3. **Symlink & root-elevation safety:** Narrowing the cleanup boundary to `$XDG_DATA_HOME` and `$XDG_CACHE_HOME` allows strict parent-canonicalization and non-symlink preflight checks before any binary or manifest is mutated.
+2. **Configuration & state preservation:** Keeping `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME`, and custom `~/.<dotfolder>` paths prevents accidental loss of user preferences, auth tokens, or logs unless the user explicitly removes them, matching CLI `remove --help` and the GUI confirmation subtitles (`"Deletes per-app XDG data and cache; custom ~/.dotfolders stay untouched."` and `"Deletes sandboxed app data under ~/.var/app/; custom ~/.dotfolders stay untouched."`).
+3. **Symlink & root-elevation safety:** Narrowing the cleanup boundary to `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`, and `<id>.AppImage.{home,config}` allows strict base-root validation, parent-canonicalization, and non-symlink preflight checks before any binary or manifest is mutated.
 
 ### 2.2 Provider Support Matrix
 
 | Provider | `supports_delete_data()` | Scope Allowed | Target Paths Cleaned | Refusal Conditions (`UnsupportedOp` / exit `1`) |
 |---|---|---|---|---|
 | `flatpak` | `scope == User` | `--user` only | `~/.var/app/<app_id>` (via `flatpak --user uninstall -y --delete-data`, never `--unused`) | `--system`, root / `PKEXEC_UID` |
-| `appimage` | `true` | User only | `$XDG_DATA_HOME/<cand>`, `$XDG_CACHE_HOME/<cand>` | Root / `PKEXEC_UID`, relative/symlink XDG paths |
-| `tarball` | `scope == User` | `--user` only | `$XDG_DATA_HOME/<cand>`, `$XDG_CACHE_HOME/<cand>` (from manifest name + `bin/*` names) | `--system`, root / `PKEXEC_UID`, `--elevated-worker` (exit `2`) |
-| `github-releases` | `true` | User only | `$XDG_DATA_HOME/<repo>`, `$XDG_CACHE_HOME/<repo>` (never `<owner>`) | Root / `PKEXEC_UID`, relative/symlink XDG paths |
+| `appimage` | `true` | User only | `$XDG_DATA_HOME/<cand>`, `$XDG_CACHE_HOME/<cand>`, `<appimages_dir>/<id>.AppImage.{home,config}` (preserving shared stems of other installed AppImages) | `--system`, root / `PKEXEC_UID`, unsafe/relative/symlink XDG roots or symlinked sidecars |
+| `tarball` | `scope == User` | `--user` only | `$XDG_DATA_HOME/<cand>`, `$XDG_CACHE_HOME/<cand>` (from manifest name + `bin/*` names) | `--system`, root / `PKEXEC_UID`, `--elevated-worker` (exit `2`), unsafe/symlink XDG roots |
+| `github-releases` | `true` | User only | `$XDG_DATA_HOME/<repo>`, `$XDG_CACHE_HOME/<repo>` (never `<owner>`) | `--system`, root / `PKEXEC_UID`, unsafe/relative/symlink XDG roots |
 | `native`, `copr`, `obs`, `cargo-binstall` | `false` | N/A | None | Always rejected (`unsupported_operation`) |
 
 ### 2.3 Validation, Preflight & GUI State Rules
 
-Implemented in [`crates/rpmx-core/src/source/mod.rs`](../crates/rpmx-core/src/source/mod.rs), [`crates/rpmx-core/src/scheduler.rs`](../crates/rpmx-core/src/scheduler.rs), and [`crates/rpmx-gui/src/model.rs`](../crates/rpmx-gui/src/model.rs):
+Implemented in [`crates/rpmx-core/src/source/mod.rs`](../crates/rpmx-core/src/source/mod.rs), [`crates/rpmx-core/src/source/appimage.rs`](../crates/rpmx-core/src/source/appimage.rs), [`crates/rpmx-core/src/scheduler.rs`](../crates/rpmx-core/src/scheduler.rs), and [`crates/rpmx-gui/src/model.rs`](../crates/rpmx-gui/src/model.rs):
 
 1. **Privilege check (`ensure_unprivileged_for_data_cleanup`)**: Rejects `is_effective_root()` or non-empty `PKEXEC_UID` before planning or deleting any user data.
-2. **XDG resolution (`resolve_user_xdg_dirs`)**: Resolves only `$XDG_DATA_HOME` (or `$HOME/.local/share`) and `$XDG_CACHE_HOME` (or `$HOME/.cache`); skips relative paths and never falls back to `/tmp`.
-3. **Candidate derivation (`xdg_candidates_for_name`, `strip_version_and_arch_suffix`)**: Strips trailing platform/version tokens (`My-Notes-1.0` -> `My-Notes`, never splitting on `-` to `My`), uses only `<repo>` for `github-releases` (`acme/mygh` -> `mygh`), and filters against `PROTECTED_XDG_DIRS` and `GENERIC_NAMES`.
-4. **Symlink & escape preflight (`preflight_user_xdg_dirs` / `collect_verified_xdg_targets`)**: Verifies `symlink_metadata` and canonical parent equality (`canon_target.parent() == Some(canon_base)`) **before** deleting the application binary or SQLite manifest, aborting atomically if any XDG target is a symlink or escapes its XDG base.
-5. **Scheduler & GUI `ConfirmationDraft` / `PlanDelta`**: `ConfirmationDraft::delete_data` defaults to `false`, disables and clears to `false` when scope switches to `System`, resets to `false` on `PlanDelta` re-confirmation, and `apply_overrides(..., false)` strips any stale `--delete-data` token from queued invocations.
+2. **XDG resolution & base-root guard (`resolve_user_xdg_dirs`, `is_clean_absolute_dir_var`, `validate_xdg_base_root`)**: Resolves only clean absolute `$XDG_DATA_HOME` (or `$HOME/.local/share`) and `$XDG_CACHE_HOME` (or `$HOME/.cache`) without `..` traversal or `/` fallback, never falls back to `/tmp`, and explicitly rejects `/`, `$HOME`, `/home`, `/root`, `/tmp`, `/var`, `/var/tmp`, `/usr`, `/usr/local`, `/etc`, `/opt`, `/run`, `/srv`, and `std::env::temp_dir()` both before and after canonicalization.
+3. **Candidate derivation (`xdg_candidates_for_name`, `appimage_xdg_candidates`, `strip_version_and_arch_suffix`)**: Strips trailing platform/version tokens (`My-Notes-1.0` -> `My-Notes`, never splitting on `-` to `My`), uses only `<repo>` for `github-releases` (`acme/mygh` -> `mygh`), preserves shared stems when another versioned `.AppImage` is still installed, and filters against dot-prefixes, `PROTECTED_XDG_DIRS`, and `GENERIC_NAMES`.
+4. **Symlink & escape preflight (`preflight_user_xdg_dirs`, `collect_verified_portable_sidecars`, `.desktop` `symlink_metadata`)**: Verifies `symlink_metadata` and canonical parent equality (`canon_target.parent() == Some(canon_base)`) on XDG targets and `<id>.AppImage.{home,config}` sidecars **before** deleting the application binary or SQLite manifest, and checks `symlink_metadata` before writing `.desktop` launchers in both `AppImageProvider::apply_install` and `GithubReleasesProvider::write_appimage_desktop`.
+5. **Scheduler & GUI `ConfirmationDraft` / `PlanDelta`**: `ConfirmationDraft::delete_data` defaults to `false`, disables and clears to `false` when scope switches to `System`, resets to `false` on `PlanDelta` re-confirmation, and `apply_overrides(..., false)` strips any stale `--delete-data` or `--purge-data` token from queued invocations.
 
 ### 2.4 Automated Test Coverage
 
-- `crates/rpmx-core/tests/appimage_and_tarball.rs`: `appimage_delete_data_is_opt_in_scoped_and_protects_xdg_and_symlinks`, `appimage_delete_data_protects_generic_and_reserved_xdg_names`, `appimage_delete_data_rejects_symlinks_and_avoids_tmp_fallback`, `tarball_delete_data_user_only_scoped_and_symlink_safe`, `appimage_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs`, `tarball_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs`.
+- `crates/rpmx-core/tests/appimage_and_tarball.rs`: `appimage_delete_data_is_opt_in_scoped_and_protects_xdg_and_symlinks`, `appimage_delete_data_protects_generic_and_reserved_xdg_names`, `appimage_delete_data_rejects_symlinks_and_avoids_tmp_fallback`, `tarball_delete_data_user_only_scoped_and_symlink_safe`, `appimage_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs`, `tarball_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs`, `appimage_install_refuses_symlinked_desktop_entry`, `appimage_delete_data_cleans_portable_sidecars_preserves_dotfolders_and_shared_stems`, `appimage_delete_data_preserves_shared_multi_version_xdg_stem`, `delete_data_rejects_unsafe_xdg_base_roots_and_dot_prefixed_names`.
 - `crates/rpmx-core/tests/stretch_providers.rs`: `cargo_binstall_reports_no_delete_data_and_rejects_delete_data_remove`, `github_releases_delete_data_uses_repo_only_and_never_touches_owner_or_generic_dirs`, `github_releases_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs`, `github_releases_appimage_asset_verifies_sha256_lists_removes_and_rolls_back`, `appimage_provider_refuses_to_overwrite_or_rollback_over_github_releases_appimage`, `github_releases_appimage_upgrade_and_rollback_cleans_stale_binaries_and_desktops`, `github_releases_tarball_upgrade_and_rollback_cleans_stale_files`, `github_releases_rollback_invalid_tx_id_reports_github_releases_source`.
-- `crates/rpmx/tests/cli_adapters.rs`: `cli_flatpak_remove_default_vs_delete_data`, `cli_flatpak_system_remove_rejects_delete_data`, `cli_appimage_delete_data_default_vs_opt_in`, `cli_appimage_delete_data_refuses_under_root_pkexec`, `cli_tarball_and_native_delete_data_behavior_and_refusals`, `cli_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs`, `cli_history_does_not_duplicate_github_releases_enabled_or_disabled`, `cli_history_does_not_duplicate_cargo_binstall_when_enabled`, `elevated_worker_rejects_untrusted_commands_flags_and_user_scope`.
-- `crates/rpmx-core/src/scheduler.rs` & `crates/rpmx-gui/tests/gui_model.rs`: `ConfirmationDraft`, `PlanDelta`, and `apply_overrides` unit/model tests.
+- `crates/rpmx/tests/cli_adapters.rs`, `crates/rpmx-core/tests/adapter_contract.rs` & `crates/rpmx-core/tests/diagnostics.rs`: `cli_flatpak_remove_default_vs_delete_data`, `cli_flatpak_system_remove_rejects_delete_data`, `cli_appimage_delete_data_default_vs_opt_in`, `cli_appimage_delete_data_refuses_under_root_pkexec`, `cli_tarball_and_native_delete_data_behavior_and_refusals`, `cli_delete_data_preserves_non_xdg_dotfolders_and_config_state_dirs`, `cli_delete_data_preserves_dotfolders_and_rejects_symlinks`, `cli_delete_data_enforces_system_and_elevated_worker_boundaries`, `tarball_elevated_worker_preserves_text_exit_code_and_system_db_modes_under_umask_077`, `dnf5_remove_exit_zero_with_no_packages_to_remove_maps_to_not_found`, `pkexec_and_sudo_redaction_prefer_invoking_unprivileged_user_and_home`, `cli_history_does_not_duplicate_github_releases_enabled_or_disabled`, `cli_history_does_not_duplicate_cargo_binstall_when_enabled`, `elevated_worker_rejects_untrusted_commands_flags_and_user_scope`.
+- `crates/rpmx-core/src/scheduler.rs` & `crates/rpmx-gui/tests/gui_model.rs`: `ConfirmationDraft`, `PlanDelta`, and `apply_overrides` (`--delete-data` / `--purge-data`) unit/model tests.
 
 ---
 

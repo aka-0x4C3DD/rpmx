@@ -171,8 +171,8 @@ enum Command {
         /// Limit removal to a specific source.
         #[arg(long)]
         from: Option<String>,
-        /// Also remove user application data and cache directories where supported.
-        #[arg(long)]
+        /// Also remove per-app user XDG data/cache and Flatpak ~/.var/app data (leaves custom ~/.<dotfolder> paths untouched).
+        #[arg(long, visible_alias = "purge-data")]
         delete_data: bool,
     },
     /// Update specific package(s) or refresh metadata and update.
@@ -800,10 +800,13 @@ fn elevate_self_single_pkexec(cli: &Cli, op: &MutatingOp, runner: &SystemRunner)
             if !out.stderr.trim().is_empty() {
                 eprint!("{}", out.stderr);
             }
-            if out.exit_code != 0
-                && !streamed_v1.load(Ordering::Relaxed)
-                && out.stdout.trim().is_empty()
-            {
+            let missing_worker_output = match cli.output {
+                OutputFormat::Json => {
+                    !streamed_v1.load(Ordering::Relaxed) && out.stdout.trim().is_empty()
+                }
+                OutputFormat::Text => out.stdout.trim().is_empty() && out.stderr.trim().is_empty(),
+            };
+            if out.exit_code != 0 && missing_worker_output {
                 return fail_backend(
                     cli.output,
                     &BackendError::CommandFailed {
