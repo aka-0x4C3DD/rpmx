@@ -351,7 +351,10 @@ if [ "$KIND" = "coreos" ]; then
   grep -q '"ok":true' /tmp/install.ndjson
   grep -q '"staged":true' /tmp/install.ndjson
   grep -q '"reboot_required":true' /tmp/install.ndjson
-  ! rpm -q rpmx-dummy >/dev/null 2>&1
+  if rpm -q rpmx-dummy >/dev/null 2>&1; then
+    echo "ERROR: rpmx-dummy unexpectedly installed before reboot" >&2
+    exit 1
+  fi
 else
   set +e
   /usr/local/bin/rpmx --output json sources add --from native dummy https://example.invalid/repo > /tmp/tu-src.ndjson
@@ -381,7 +384,10 @@ else
   grep -q '"ok":true' /tmp/install.ndjson || { cat /tmp/install.ndjson >&2; exit 1; }
   grep -q '"staged":true' /tmp/install.ndjson
   grep -q '"reboot_required":true' /tmp/install.ndjson
-  ! rpm -q flatpak >/dev/null 2>&1
+  if rpm -q flatpak >/dev/null 2>&1; then
+    echo "ERROR: flatpak unexpectedly installed before reboot" >&2
+    exit 1
+  fi
 fi
 
 RPMX_CLI_BIN=/usr/local/bin/rpmx /usr/local/bin/rpmx-gui --check-updates
@@ -450,9 +456,18 @@ grep -q '"staged":true' /tmp/rollback.ndjson
 grep -q '"reboot_required":true' /tmp/rollback.ndjson
 if sudo test -f /var/log/rpmx/rpmx.log; then
   GUEST_USER="\${USER:-\$(id -un)}"
-  ! sudo grep -qw "\$GUEST_USER" /var/log/rpmx/rpmx.log
-  ! sudo grep -q "/var/home/\$GUEST_USER" /var/log/rpmx/rpmx.log
-  ! sudo grep -q "/home/\$GUEST_USER" /var/log/rpmx/rpmx.log
+  if sudo grep -Eq "(^|[^[:alnum:]_-])\$GUEST_USER(\$|[^[:alnum:]_-])" /var/log/rpmx/rpmx.log; then
+    echo "ERROR: unredacted guest user '\$GUEST_USER' found in /var/log/rpmx/rpmx.log" >&2
+    exit 1
+  fi
+  if sudo grep -q "/var/home/\$GUEST_USER" /var/log/rpmx/rpmx.log; then
+    echo "ERROR: unredacted /var/home/\$GUEST_USER found in /var/log/rpmx/rpmx.log" >&2
+    exit 1
+  fi
+  if sudo grep -q "/home/\$GUEST_USER" /var/log/rpmx/rpmx.log; then
+    echo "ERROR: unredacted /home/\$GUEST_USER found in /var/log/rpmx/rpmx.log" >&2
+    exit 1
+  fi
 fi
 EOF
 
@@ -464,9 +479,15 @@ start_vm reboot
 ssh_vm sh -eu <<EOF
 /usr/local/bin/rpmx --output json detect | grep -q '"is_immutable":true'
 if [ "$KIND" = "coreos" ]; then
-  ! rpm -q rpmx-dummy >/dev/null 2>&1
+  if rpm -q rpmx-dummy >/dev/null 2>&1; then
+    echo "ERROR: rpmx-dummy still installed after rollback" >&2
+    exit 1
+  fi
 else
-  ! rpm -q flatpak >/dev/null 2>&1
+  if rpm -q flatpak >/dev/null 2>&1; then
+    echo "ERROR: flatpak still installed after rollback" >&2
+    exit 1
+  fi
 fi
 /usr/local/bin/rpmx --output json history | grep -q '"ok":true'
 EOF

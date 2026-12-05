@@ -503,15 +503,14 @@ pub(crate) fn parse_snapper_rows(csv: &str) -> Vec<SnapperCsvRow> {
         let cols: Vec<&str> = trimmed.split(',').collect();
         if !header_seen {
             header_seen = true;
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.starts_with("number,")
-                || cols.iter().any(|c| {
-                    matches!(
-                        c.trim().to_ascii_lowercase().as_str(),
-                        "config" | "number" | "subvolume" | "#"
-                    )
-                })
-            {
+            let is_header = cols.iter().enumerate().any(|(idx, c)| {
+                let col = c.trim().to_ascii_lowercase();
+                matches!(
+                    col.as_str(),
+                    "config" | "subvolume" | "pre-number" | "pre-#" | "userdata"
+                ) || (idx <= 1 && matches!(col.as_str(), "number" | "#"))
+            });
+            if is_header {
                 let find_col = |names: &[&str]| {
                     cols.iter()
                         .position(|c| names.iter().any(|n| c.trim().eq_ignore_ascii_case(n)))

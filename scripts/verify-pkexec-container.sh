@@ -286,7 +286,10 @@ EOF
       echo \"[5d-4 native remove rc=0]\"
       echo \"\$NAT_RM\"
       echo \"\$NAT_RM\" | grep -q '\''\"ok\":true'\''
-      ! rpm -q rpmx-dummy >/dev/null 2>&1
+      if rpm -q rpmx-dummy >/dev/null 2>&1; then
+        echo \"ERROR: rpmx-dummy still installed after native remove\" >&2
+        exit 1
+      fi
 
       # Native error propagation via pkexec (removing non-installed package -> exit 15 not_found)
       set +e
@@ -328,8 +331,14 @@ EOF
 
       VAR_DIAG=\$(HOME=/var/home/atomicuser USER=atomicuser LOGNAME=atomicuser /usr/bin/rpmx --output json diagnostics --export /tmp/atomic-diag.md)
       echo \"\$VAR_DIAG\" | grep -q '\''\"ok\":true'\''
-      ! grep -q \"/var/home/atomicuser\" /tmp/atomic-diag.md
-      ! grep -q \"atomicuser\" /tmp/atomic-diag.md
+      if grep -q \"/var/home/atomicuser\" /tmp/atomic-diag.md; then
+        echo \"ERROR: unredacted /var/home/atomicuser in /tmp/atomic-diag.md\" >&2
+        exit 1
+      fi
+      if grep -q \"atomicuser\" /tmp/atomic-diag.md; then
+        echo \"ERROR: unredacted atomicuser in /tmp/atomic-diag.md\" >&2
+        exit 1
+      fi
     "
 
     # Re-verify zero root-owned files under /home/testuser after all operations + check /var/log/rpmx redaction!
@@ -338,7 +347,10 @@ EOF
     echo "=== /var/log/rpmx check ==="
     if [ -f /var/log/rpmx/rpmx.log ]; then
       cat /var/log/rpmx/rpmx.log
-      ! grep -q "testuser" /var/log/rpmx/rpmx.log
+      if grep -q "testuser" /var/log/rpmx/rpmx.log; then
+        echo "ERROR: unredacted testuser found in /var/log/rpmx/rpmx.log" >&2
+        exit 1
+      fi
     fi
     echo "PKEXEC_CONTAINER_VERIFICATION_PASSED"
   '

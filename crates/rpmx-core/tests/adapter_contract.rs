@@ -1971,3 +1971,38 @@ number,type,pre-number,date,user,used-space,cleanup,description,userdata
         .expect_err("only snapshot 0 after leading blank line must return NotFound");
     assert!(matches!(err, BackendError::NotFound(_)));
 }
+
+#[test]
+fn transactional_update_headerless_snapper_csv_with_number_cleanup_is_not_header() {
+    use rpmx_core::adapter::TransactionalUpdateAdapter;
+
+    let headerless_csv = "root,5,pre,0,2026-12-05 10:00:00,number,transactional-update dup\n";
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(headerless_csv),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list"],
+            expect_elevate: Some(false),
+            output: ok(headerless_csv),
+        },
+    ]);
+
+    let tu = TransactionalUpdateAdapter::new(UpgradeMode::Dup, &runner);
+    let hist = tu.history().expect("history");
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].id, "5");
+    assert_eq!(hist[0].rollback_id.as_deref(), Some("5"));
+
+    let plan = tu
+        .plan(&MutatingOp::Rollback {
+            tx_id: Some("5".to_owned()),
+        })
+        .expect("plan rollback 5 should succeed on headerless CSV with cleanup=number");
+    assert!(plan.staged);
+    assert!(plan.reboot_required);
+}
