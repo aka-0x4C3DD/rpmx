@@ -20,7 +20,7 @@ const DEFAULT_OBS_REPO_BASE: &str = "https://download.opensuse.org/repositories"
 pub fn obs_distro_target(info: &DistroInfo) -> String {
     if matches!(
         info.id.as_str(),
-        "opensuse-tumbleweed" | "opensuse-microos" | "opensuse-aeon"
+        "opensuse-tumbleweed" | "opensuse-microos" | "opensuse-aeon" | "opensuse-kalpa"
     ) || info.upgrade_mode == UpgradeMode::Dup
     {
         return "openSUSE_Tumbleweed".to_owned();

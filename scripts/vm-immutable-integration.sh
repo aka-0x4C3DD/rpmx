@@ -44,6 +44,7 @@ if [ "${RPMX_IN_QEMU_CONTAINER:-0}" != "1" ] \
     -e RPMX_IN_QEMU_CONTAINER=1 \
     -e RPMX_VM_CACHE_DIR=/vm-cache \
     -e RPMX_VM_WORK_DIR=/vm-work \
+    -e RPMX_VM_REUSE_CACHE="${RPMX_VM_REUSE_CACHE:-0}" \
     -v "$PWD:/work:ro" \
     -v "$CACHE_DIR:/vm-cache" \
     -v "$HOST_WORK:/vm-work" \
@@ -79,6 +80,11 @@ trap cleanup EXIT
 
 fetch_base_image() {
   if [ "$KIND" = "coreos" ]; then
+    BASE_QCOW2="$CACHE_DIR/fcos.qcow2"
+    if [ "${RPMX_VM_REUSE_CACHE:-0}" = "1" ] && [ -f "$BASE_QCOW2" ]; then
+      echo "=== Reusing cached Fedora CoreOS QCOW2 ($BASE_QCOW2) ==="
+      return 0
+    fi
     INFO="$(curl -fsSL https://builds.coreos.fedoraproject.org/streams/stable.json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)["architectures"]["x86_64"]["artifacts"]["qemu"]["formats"]["qcow2.xz"]["disk"]
@@ -86,7 +92,6 @@ print(d["location"], d["sha256"])
 ')"
     URL="${INFO% *}"
     SHA="${INFO#* }"
-    BASE_QCOW2="$CACHE_DIR/fcos.qcow2"
     if [ ! -f "$BASE_QCOW2" ] || [ "$(cat "$CACHE_DIR/fcos.sha256" 2>/dev/null || true)" != "$SHA" ]; then
       echo "=== Downloading Fedora CoreOS QCOW2 ($SHA) ==="
       rm -f "$CACHE_DIR/fcos.qcow2.xz.part" "$CACHE_DIR/fcos.qcow2.part"
@@ -99,9 +104,13 @@ print(d["location"], d["sha256"])
       printf '%s\n' "$SHA" > "$CACHE_DIR/fcos.sha256"
     fi
   else
+    BASE_QCOW2="$CACHE_DIR/microos.qcow2"
+    if [ "${RPMX_VM_REUSE_CACHE:-0}" = "1" ] && [ -f "$BASE_QCOW2" ]; then
+      echo "=== Reusing cached openSUSE MicroOS QCOW2 ($BASE_QCOW2) ==="
+      return 0
+    fi
     BASE_URL="https://download.opensuse.org/tumbleweed/appliances/openSUSE-MicroOS.x86_64-kvm-and-xen.qcow2"
     SHA="$(curl -fsSL "${BASE_URL}.sha256" | awk '{print $1}')"
-    BASE_QCOW2="$CACHE_DIR/microos.qcow2"
     if [ ! -f "$BASE_QCOW2" ] || [ "$(cat "$CACHE_DIR/microos.sha256" 2>/dev/null || true)" != "$SHA" ]; then
       echo "=== Downloading openSUSE MicroOS KVM QCOW2 ($SHA) ==="
       rm -f "$CACHE_DIR/microos.qcow2.part"
@@ -135,6 +144,7 @@ out_path, pubkey = sys.argv[1], sys.argv[2]
 cfg = {
     "ignition": {"version": "3.4.0"},
     "passwd": {"users": [{"name": "core", "sshAuthorizedKeys": [pubkey]}]},
+    "systemd": {"units": [{"name": "zincati.service", "mask": True}]},
 }
 with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(cfg, fh)
@@ -160,6 +170,7 @@ mkdir -p /etc/sudoers.d
 printf 'rpmx ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/90-rpmx-nopasswd
 chmod 0440 /etc/sudoers.d/90-rpmx-nopasswd
 systemctl enable sshd.service
+systemctl disable transactional-update.timer 2>/dev/null || true
 umount /home
 umount /var
 EOF
@@ -361,9 +372,12 @@ else
   TU_SRC_RC=\$?
   /usr/local/bin/rpmx --output json rollback 11..12 > /tmp/tu-rb-range.ndjson
   TU_RB_RC=\$?
+  sudo /usr/local/bin/rpmx --output json --yes remove --from native rpmx-nonexistent-pkg > /tmp/tu-miss.ndjson
+  TU_MISS_RC=\$?
   set -e
   [ "\$TU_SRC_RC" -eq 1 ] && grep -q '"code":"unsupported_operation"' /tmp/tu-src.ndjson
   [ "\$TU_RB_RC" -eq 1 ] && grep -q '"code":"unsupported_operation"' /tmp/tu-rb-range.ndjson
+  [ "\$TU_MISS_RC" -eq 15 ] && grep -q '"code":"not_found"' /tmp/tu-miss.ndjson || { cat /tmp/tu-miss.ndjson >&2; exit 1; }
 
   set +e
   sudo /usr/local/bin/rpmx --output json --yes install --from native /var/tmp/rpmx-dummy.rpm > /tmp/unsigned.ndjson

@@ -3155,3 +3155,33 @@ fn ingest_item_coerces_malformed_non_boolean_verified_to_none_without_dropping_r
     assert_eq!(model.installed_items().len(), 4);
     assert_eq!(model.updates_items().len(), 4);
 }
+
+#[test]
+fn immutable_confirmation_subtitle_reboot_banner_and_delete_data_matrix() {
+    let cfg = RpmxConfig::default();
+
+    let imm_plan = ConfirmPlan {
+        action: "remove".to_owned(),
+        source: "native".to_owned(),
+        requires_elevation: true,
+        reboot_required: true,
+        summary: "Remove htop (staged; reboot required)".to_owned(),
+        changes: vec![PlannedChange {
+            action: "remove".to_owned(),
+            name: "htop".to_owned(),
+            version: None,
+            source: "native".to_owned(),
+        }],
+    };
+    let imm_draft = ConfirmationDraft::from_plan(TaskId(70), imm_plan, None, &cfg);
+    assert_eq!(
+        imm_draft.header_subtitle(),
+        "Source: Native • Elevation: Administrator (Polkit) • Restart required"
+    );
+    assert_eq!(
+        ConfirmationDraft::header_subtitle_for("flatpak", false, false),
+        "Source: Flatpak • Elevation: Unprivileged"
+    );
+    assert!(!imm_draft.supports_delete_data());
+    assert!(!imm_draft.can_delete_data());
+}

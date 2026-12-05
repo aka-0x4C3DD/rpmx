@@ -2,9 +2,10 @@
 
 use crate::adapter::zypper::{ZypperAdapter, is_ascii_digits, parse_snapper_rows, suse_history};
 use crate::adapter::{
-    ActionOutcome, BackendError, CommandRunner, DistroAdapter, HistoryRecord, ListFilter,
-    MutatingOp, PackageDetails, PackageSummary, RepoSource, op_action_and_changes,
-    reject_delete_data_if_requested, run_checked, upgrade_summary, validate_op,
+    ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
+    ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
+    looks_like_not_found, op_action_and_changes, reject_delete_data_if_requested, run_checked,
+    upgrade_summary, validate_op,
 };
 use crate::distro::{PackageManager, UpgradeMode};
 
@@ -165,7 +166,34 @@ impl DistroAdapter for TransactionalUpdateAdapter<'_> {
         validate_op(op)?;
         reject_delete_data_if_requested(op, self.backend().as_str())?;
         let args = self.build_apply_args(op)?;
-        let _ = run_checked(self.runner, "transactional-update", &args, true)?;
+        let out = self.runner.run(&CommandRequest {
+            program: "transactional-update".to_owned(),
+            args,
+            elevate: true,
+        })?;
+        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+        if out.exit_code == 0 {
+            if matches!(op, MutatingOp::Remove { .. })
+                && (looks_like_not_found(&combined)
+                    || (combined.contains("nothing to do") && !combined.contains("reboot")))
+            {
+                return Err(BackendError::NotFound(first_non_empty(
+                    &out.stderr,
+                    &out.stdout,
+                )));
+            }
+        } else if looks_like_tu_not_found(out.exit_code, &combined) {
+            return Err(BackendError::NotFound(first_non_empty(
+                &out.stderr,
+                &out.stdout,
+            )));
+        } else {
+            return Err(BackendError::CommandFailed {
+                program: "transactional-update".to_owned(),
+                exit_code: out.exit_code,
+                stderr: first_non_empty(&out.stderr, &out.stdout),
+            });
+        }
         let (_action, base_summary, changes) = op_action_and_changes(op, "native");
         let summary = if matches!(op, MutatingOp::Upgrade) {
             upgrade_summary(self.upgrade_mode, true).to_owned()
@@ -179,6 +207,19 @@ impl DistroAdapter for TransactionalUpdateAdapter<'_> {
             changes,
         })
     }
+}
+
+fn looks_like_tu_not_found(exit_code: i32, lower_text: &str) -> bool {
+    exit_code == 104
+        || looks_like_not_found(lower_text)
+        || [
+            "error code 104",
+            "exit code 104",
+            "return code 104",
+            "status 104",
+        ]
+        .iter()
+        .any(|needle| lower_text.contains(needle))
 }
 
 fn validate_rollback_target(tx_id: Option<&str>) -> Result<Option<String>, BackendError> {

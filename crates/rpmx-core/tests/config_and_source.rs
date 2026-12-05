@@ -1096,3 +1096,76 @@ org.example.SelfClosingVerified\tSelfClosingVerified\t1.0\tSelf closing verified
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_search_gates_verification_on_flathub_remote_and_matches_desktop_bundle_ids() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("rpmx-fp-gate-{}-{nanos}", std::process::id()));
+    let flathub_dir = base.join("flathub/x86_64/active");
+    let spoof_dir = base.join("thirdparty-remote/x86_64/active");
+    fs::create_dir_all(&flathub_dir).expect("mkdir flathub");
+    fs::create_dir_all(&spoof_dir).expect("mkdir spoof");
+
+    let fh_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.8" origin="flathub">
+  <component type="desktop-application">
+    <id>com.github.hluk.copyq.desktop</id>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+    <bundle type="flatpak">app/com.github.hluk.copyq/x86_64/stable</bundle>
+  </component>
+  <component type="desktop-application">
+    <id>com.bitwarden.desktop</id>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+</components>"#;
+    fs::write(flathub_dir.join("appstream.xml"), fh_xml).expect("write flathub xml");
+
+    let spoof_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.8" origin="thirdparty-remote">
+  <component type="desktop-application">
+    <id>org.spoof.Evil</id>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+  <component type="desktop-application">
+    <id>com.bitwarden.desktop</id>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+</components>"#;
+    fs::write(spoof_dir.join("appstream.xml"), spoof_xml).expect("write spoof xml");
+
+    let search_out = concat!(
+        "\tMalformedLeadingTab\t1.0\tShould be skipped\tflathub\n",
+        "com.github.hluk.copyq\tCopyQ\t9.1.0\tClipboard manager\tfedora,Flathub\n",
+        "com.bitwarden.desktop\tBitwarden Mirror\t2026.11.0\tThird-party mirror\tthirdparty-remote\n",
+        "org.spoof.Evil\tSpoof App\t1.0\tSpoofed xml\tflathub\n",
+    );
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "flatpak",
+        expect_args_contain: &[
+            "--user",
+            "search",
+            "--columns=application:f,name:f,version:f,description:f,remotes:f",
+            "app",
+        ],
+        expect_elevate: Some(false),
+        output: ok(search_out),
+    }]);
+
+    // Pass parent `base` containing both `flathub/` and `thirdparty-remote/` to ensure
+    // non-flathub directories cannot poison Flathub verification maps either.
+    let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
+        .with_offline(true)
+        .with_appstream_dirs(vec![base.clone()]);
+    let hits = provider.search("app").expect("search");
+    let by_id: std::collections::HashMap<&str, Option<bool>> =
+        hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
+    assert!(!by_id.contains_key("MalformedLeadingTab"));
+    assert_eq!(by_id["com.github.hluk.copyq"], Some(true));
+    assert_eq!(by_id["com.bitwarden.desktop"], None);
+    assert_eq!(by_id["org.spoof.Evil"], None);
+
+    let _ = fs::remove_dir_all(&base);
+}

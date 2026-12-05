@@ -3934,3 +3934,136 @@ fn fedora_silverblue_offline_skips_curl_for_github_releases_and_cargo_binstall()
         );
     }
 }
+
+#[cfg(all(unix, feature = "provider-tarball"))]
+fn assert_aeon_tukit_104_and_sb_ostree_deployment_update() {
+    let aeon = MockEnv::new("opensuse-aeon");
+    aeon.write_script("pkexec", r#"exec "$@""#);
+    aeon.write_script(
+        "transactional-update",
+        r#"
+if [ "$2" = "pkg" ] && [ "$3" = "remove" ]; then
+  echo "ERROR: 'zypper -R /.snapshots/3/snapshot rm -y $5' returned with error code 104." >&2
+  exit 1
+fi
+exit 0
+"#,
+    );
+    let aeon_miss = run_rpmx(
+        &aeon.dir,
+        &[],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--from",
+            "native",
+            "missing-microos-pkg",
+        ],
+    );
+    assert_eq!(aeon_miss.status.code(), Some(15));
+    assert_eq!(parse_ndjson(&aeon_miss.stdout)[1]["code"], "not_found");
+
+    let sb = MockEnv::new("fedora-41-silverblue");
+    sb.write_script("pkexec", r#"exec "$@""#);
+    sb.write_script(
+        "rpm-ostree",
+        r#"
+if [ "$1" = "upgrade" ]; then
+  echo "Staging deployment... done"
+  exit 0
+fi
+exit 1
+"#,
+    );
+    let upd_plan = run_rpmx(
+        &sb.dir,
+        &[("RPMX_OSTREE_BOOTED", "1")],
+        &[
+            "--output",
+            "json",
+            "update",
+            "--from",
+            "native",
+            "ostree-deployment",
+        ],
+    );
+    assert_eq!(upd_plan.status.code(), Some(10));
+    let upd_apply = run_rpmx(
+        &sb.dir,
+        &[("RPMX_OSTREE_BOOTED", "1")],
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "update",
+            "--from",
+            "native",
+            "ostree-deployment",
+        ],
+    );
+    assert_eq!(upd_apply.status.code(), Some(0));
+}
+
+#[cfg(all(unix, feature = "provider-tarball"))]
+#[test]
+fn cli_immutable_tukit_104_ostree_deployment_update_and_usr_local_symlink() {
+    assert_aeon_tukit_104_and_sb_ostree_deployment_update();
+
+    let sb = MockEnv::new("fedora-41-silverblue");
+    sb.write_script("pkexec", r#"exec "$@""#);
+    sb.write_script("tar", r#"exec /usr/bin/tar "$@""#);
+    sb.write_script("sha256sum", r#"exec /usr/bin/sha256sum "$@""#);
+
+    let root = sb.dir.join("ostree-root");
+    fs::create_dir_all(root.join("usr")).expect("mkdir usr");
+    fs::create_dir_all(root.join("var")).expect("mkdir var");
+    let sys_prefix = root.join("usr/local");
+    std::os::unix::fs::symlink("../var/usrlocal", &sys_prefix).expect("symlink usr/local");
+
+    let stage = sb.dir.join("tb-stage/sbtool-1.0/bin");
+    fs::create_dir_all(&stage).expect("mkdir stage");
+    let sb_bin = stage.join("sbtool");
+    fs::write(&sb_bin, "#!/bin/sh\necho sbtool\n").expect("write sbtool");
+    fs::set_permissions(&sb_bin, fs::Permissions::from_mode(0o755)).expect("chmod sbtool");
+    let archive = sb.dir.join("sbtool-1.0.tar.gz");
+    assert!(
+        Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive)
+            .args(["-C"])
+            .arg(sb.dir.join("tb-stage"))
+            .arg(".")
+            .status()
+            .expect("tar")
+            .success()
+    );
+
+    let sys_prefix_s = sys_prefix.to_string_lossy().into_owned();
+    let sys_db_s = root
+        .join("var/lib/rpmx/state.db")
+        .to_string_lossy()
+        .into_owned();
+    let user_db_s = root.join("home-user.db").to_string_lossy().into_owned();
+    let archive_s = archive.to_string_lossy().into_owned();
+    let sb_env = [
+        ("RPMX_OSTREE_BOOTED", "1"),
+        ("RPMX_SYSTEM_PREFIX", sys_prefix_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sys_db_s.as_str()),
+        ("RPMX_USER_STATE_DB", user_db_s.as_str()),
+    ];
+    assert_eq!(
+        run_rpmx(
+            &sb.dir,
+            &sb_env,
+            &[
+                "--output", "json", "--system", "--yes", "install", "--from", "tarball", &archive_s
+            ]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert!(root.join("var/usrlocal/bin/sbtool").is_file());
+}

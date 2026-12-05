@@ -719,3 +719,23 @@ fn obs_parses_multiline_repo_and_solvable_tags() {
     assert_eq!(hits[0].source, "obs");
     assert_eq!(hits[0].verified, Some(false));
 }
+
+#[cfg(feature = "provider-obs")]
+#[test]
+fn obs_distro_target_maps_kalpa_even_with_non_dup_upgrade_mode() {
+    use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
+    use rpmx_core::source::obs_distro_target;
+
+    let kalpa = DistroInfo {
+        id: "opensuse-kalpa".to_owned(),
+        variant: None,
+        version_id: Some("20261205".to_owned()),
+        pretty_name: "openSUSE Kalpa".to_owned(),
+        family: DistroFamily::OpenSuse,
+        package_manager: PackageManager::TransactionalUpdate,
+        upgrade_mode: UpgradeMode::Up,
+        is_immutable: true,
+        supports_rollback: true,
+    };
+    assert_eq!(obs_distro_target(&kalpa), "openSUSE_Tumbleweed");
+}

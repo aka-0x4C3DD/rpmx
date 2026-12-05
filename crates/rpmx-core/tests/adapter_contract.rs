@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 
 use rpmx_core::adapter::{
     BackendError, CommandOutput, CommandRequest, CommandRunner, DistroAdapter, DnfAdapter,
-    ListFilter, MutatingOp, adapter_for,
+    ListFilter, MutatingOp, RpmOstreeAdapter, adapter_for,
 };
 use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
 
@@ -2488,4 +2488,122 @@ fn zypper_parses_multiline_and_tab_whitespace_after_xml_tag_names() {
         .expect("multiline zypper updates");
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].name, "newline-upd");
+}
+
+#[test]
+fn transactional_update_and_zypper_remove_missing_map_to_not_found() {
+    let rm_op = MutatingOp::Remove {
+        pkg: "rpmx-nonexistent-pkg".to_owned(),
+        delete_data: false,
+    };
+    let tu_call = |code: i32, stdout: &str, stderr: &str| MockResponse {
+        expect_program: "transactional-update",
+        expect_args_contain: &[
+            "--non-interactive",
+            "pkg",
+            "remove",
+            "-y",
+            "rpmx-nonexistent-pkg",
+        ],
+        expect_elevate: Some(true),
+        output: CommandOutput {
+            exit_code: code,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        },
+    };
+    let tu_runner = StubRunner::new(vec![
+        tu_call(104, "", ""),
+        tu_call(
+            1,
+            "",
+            "ERROR: `zypper -R /.snapshots/4/snapshot --non-interactive rm -y rpmx-nonexistent-pkg` returned with error code 104.\n",
+        ),
+        tu_call(0, "Nothing to do.\nDiscarding snapshot 4.\n", ""),
+    ]);
+    let tu = adapter_for(
+        &distro(PackageManager::TransactionalUpdate, UpgradeMode::Dup, true),
+        &tu_runner,
+    );
+    for case in ["exit 104", "tukit error code 104", "exit 0 nothing to do"] {
+        let res = tu.apply(&rm_op);
+        assert!(
+            matches!(res, Err(BackendError::NotFound(_))),
+            "transactional-update ({case}) must map missing remove to NotFound, got {res:?}"
+        );
+    }
+
+    let zyp_runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &[
+                "--non-interactive",
+                "rm",
+                "--dry-run",
+                "rpmx-nonexistent-pkg",
+            ],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 104,
+                stdout: "Keine Anbieter gefunden.\n".to_owned(),
+                stderr: String::new(),
+            },
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "rm", "-y", "rpmx-nonexistent-pkg"],
+            expect_elevate: Some(true),
+            output: CommandOutput {
+                exit_code: 104,
+                stdout: "Keine Anbieter gefunden.\n".to_owned(),
+                stderr: String::new(),
+            },
+        },
+    ]);
+    let zyp = adapter_for(
+        &distro(PackageManager::Zypper, UpgradeMode::Dup, false),
+        &zyp_runner,
+    );
+    assert!(matches!(zyp.plan(&rm_op), Err(BackendError::NotFound(_))));
+    assert!(matches!(zyp.apply(&rm_op), Err(BackendError::NotFound(_))));
+}
+
+#[test]
+fn rpm_ostree_update_ostree_deployment_stages_upgrade_with_offline_flag() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["upgrade", "-C", "--preview"],
+            expect_elevate: Some(false),
+            output: ok("Version: 41.20261206.0\n"),
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["upgrade", "-C"],
+            expect_elevate: Some(true),
+            output: ok("Staging deployment... done\n"),
+        },
+    ]);
+    let adapter = RpmOstreeAdapter::new(&runner).with_offline(true);
+
+    // Arbitrary single-package update remains UnsupportedOp
+    assert!(matches!(
+        adapter.plan(&MutatingOp::Update {
+            pkg: Some("htop".to_owned()),
+        }),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+
+    // Synthetic `ostree-deployment` update target emitted by `list(Updates)` stages upgrade cleanly
+    let dep_op = MutatingOp::Update {
+        pkg: Some("ostree-deployment".to_owned()),
+    };
+    let plan = adapter
+        .plan(&dep_op)
+        .expect("plan ostree-deployment update");
+    assert!(plan.staged && plan.reboot_required);
+    let applied = adapter
+        .apply(&dep_op)
+        .expect("apply ostree-deployment update");
+    assert!(applied.staged && applied.reboot_required);
 }

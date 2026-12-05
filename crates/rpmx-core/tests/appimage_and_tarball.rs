@@ -1414,3 +1414,147 @@ fn appimage_and_tarball_search_always_mark_verified_false() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(all(unix, feature = "provider-tarball"))]
+fn build_ostree_test_tarballs(base: &Path) -> (PathBuf, String, PathBuf) {
+    let stage_v1 = base.join("stage-v1/ostreetool-1.0");
+    fs::create_dir_all(stage_v1.join("bin")).expect("mkdir v1 bin");
+    fs::create_dir_all(stage_v1.join("share/man/man1")).expect("mkdir v1 man");
+    let v1_bin = stage_v1.join("bin/ostreetool");
+    fs::write(&v1_bin, "#!/bin/sh\necho v1\n").expect("write v1 bin");
+    fs::set_permissions(&v1_bin, fs::Permissions::from_mode(0o755)).expect("chmod v1");
+    fs::write(stage_v1.join("share/man/man1/ostreetool.1"), "man-v1\n").expect("write v1 man");
+    let tar_v1 = base.join("ostreetool-1.0.tar.gz");
+    let sha_v1 = build_tar_gz(&base.join("stage-v1"), &tar_v1);
+
+    let stage_v2 = base.join("stage-v2/ostreetool-1.0");
+    fs::create_dir_all(stage_v2.join("bin")).expect("mkdir v2 bin");
+    let v2_bin = stage_v2.join("bin/ostreetool");
+    fs::write(&v2_bin, "#!/bin/sh\necho v2\n").expect("write v2 bin");
+    fs::set_permissions(&v2_bin, fs::Permissions::from_mode(0o755)).expect("chmod v2");
+    let tar_v2 = base.join("ostreetool-1.0-v2.tar.gz");
+    let _ = build_tar_gz(&base.join("stage-v2"), &tar_v2);
+    (tar_v1, sha_v1, tar_v2)
+}
+
+#[cfg(all(unix, feature = "provider-tarball"))]
+fn assert_ostree_abs_symlink_and_inner_escape_guard(
+    base: &Path,
+    usr_local: &Path,
+    var_usrlocal: &Path,
+    tar_v2: &Path,
+    provider: &TarballProvider<'_>,
+) {
+    fs::remove_file(usr_local).expect("remove relative symlink");
+    std::os::unix::fs::symlink(var_usrlocal, usr_local).expect("create absolute symlink");
+    provider
+        .apply(&MutatingOp::Install {
+            target: tar_v2.to_string_lossy().into_owned(),
+        })
+        .expect("install through absolute /usr/local -> /var/usrlocal symlink");
+    assert!(var_usrlocal.join("bin/ostreetool").is_file());
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "ostreetool-1.0-v2".to_owned(),
+            delete_data: false,
+        })
+        .expect("remove after abs symlink install");
+
+    let outside = base.join("outside-etc");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    let _ = fs::remove_dir_all(var_usrlocal.join("bin"));
+    std::os::unix::fs::symlink(&outside, var_usrlocal.join("bin"))
+        .expect("plant malicious inner /usr/local/bin -> outside symlink");
+    let op = MutatingOp::Install {
+        target: tar_v2.to_string_lossy().into_owned(),
+    };
+    assert!(matches!(
+        provider.plan(&op),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        provider.apply(&op),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(!outside.join("ostreetool").exists());
+}
+
+#[cfg(all(unix, feature = "provider-tarball"))]
+#[test]
+fn tarball_system_prefix_works_through_ostree_usr_local_symlink_and_blocks_inner_symlinks() {
+    let base = temp_dir("rpmx-tar-ostree-usrlocal");
+    let runner = SystemRunner::default();
+    let usr_dir = base.join("usr");
+    let var_dir = base.join("var");
+    fs::create_dir_all(&usr_dir).expect("mkdir usr");
+    fs::create_dir_all(&var_dir).expect("mkdir var");
+    let usr_local = usr_dir.join("local");
+    let var_usrlocal = var_dir.join("usrlocal");
+    std::os::unix::fs::symlink("../var/usrlocal", &usr_local).expect("symlink /usr/local");
+    assert!(!var_usrlocal.exists());
+
+    let (tar_v1, sha_v1, tar_v2) = build_ostree_test_tarballs(&base);
+    let paths = TarballPaths {
+        prefix: usr_local.clone(),
+        state: StatePaths {
+            user_db: base.join("home-user.db"),
+            system_db: var_dir.join("lib/rpmx/state.db"),
+        },
+    };
+    let provider =
+        TarballProvider::with_paths(StateScope::System, paths.clone(), Some(sha_v1), &runner);
+
+    let install_v1 = MutatingOp::Install {
+        target: tar_v1.to_string_lossy().into_owned(),
+    };
+    provider.plan(&install_v1).expect("plan through symlink");
+    provider
+        .apply(&install_v1)
+        .expect("install through dangling symlink");
+    assert!(
+        fs::symlink_metadata(&usr_local)
+            .expect("meta")
+            .file_type()
+            .is_symlink()
+    );
+    assert!(var_usrlocal.join("bin/ostreetool").is_file());
+    assert!(var_usrlocal.join("share/man/man1/ostreetool.1").is_file());
+
+    let listed = provider.list(ListFilter::Installed).expect("list");
+    assert_eq!(listed.len(), 1);
+    let info = provider.info("ostreetool-1.0").expect("info");
+    assert_eq!(
+        info.repo.as_deref(),
+        Some(usr_local.to_string_lossy().as_ref())
+    );
+
+    let provider_no_sha = TarballProvider::with_paths(StateScope::System, paths, None, &runner);
+    provider_no_sha
+        .apply(&MutatingOp::Remove {
+            pkg: "ostreetool-1.0".to_owned(),
+            delete_data: false,
+        })
+        .expect("remove");
+    assert!(!var_usrlocal.join("bin/ostreetool").exists());
+
+    fs::remove_dir_all(&var_usrlocal).expect("wipe var/usrlocal before rollback");
+    let rb_op = MutatingOp::Rollback { tx_id: None };
+    provider_no_sha.plan(&rb_op).expect("plan rollback");
+    provider_no_sha.apply(&rb_op).expect("apply rollback");
+    assert!(var_usrlocal.join("bin/ostreetool").is_file());
+    provider_no_sha
+        .apply(&MutatingOp::Remove {
+            pkg: "ostreetool-1.0".to_owned(),
+            delete_data: false,
+        })
+        .expect("cleanup before abs symlink check");
+
+    assert_ostree_abs_symlink_and_inner_escape_guard(
+        &base,
+        &usr_local,
+        &var_usrlocal,
+        &tar_v2,
+        &provider_no_sha,
+    );
+    let _ = fs::remove_dir_all(&base);
+}

@@ -28,7 +28,7 @@ use super::themes::preview_accent_rgb;
 use crate::model::{
     ConfirmationDraft, FeedbackDraft, PreferencesPageId, clear_local_caches, format_bytes_human,
     format_task_state_label, ignore_update_package, local_cache_root, measure_local_cache_bytes,
-    move_source_priority, read_updates_cache_timestamp, reset_preferences_page, source_badge_label,
+    move_source_priority, read_updates_cache_timestamp, reset_preferences_page,
     toggle_enabled_source, unignore_update_package,
 };
 use crate::systemd::{TimerOperation, TimerStatus, apply_timer_operation, query_timer_status};
@@ -307,25 +307,10 @@ fn confirmation_scope_labels(source: &str) -> [&'static str; 2] {
     }
 }
 
-fn format_confirmation_header_subtitle(source: &str, requires_elevation: bool) -> String {
-    format!(
-        "Source: {} • Elevation: {}",
-        source_badge_label(source),
-        if requires_elevation {
-            "Administrator (Polkit)"
-        } else {
-            "Unprivileged"
-        }
-    )
-}
-
 fn append_confirmation_header(container: &gtk::Box, draft: &ConfirmationDraft) -> adw::ActionRow {
     let header = adw::ActionRow::builder()
         .title(&draft.plan.summary)
-        .subtitle(format_confirmation_header_subtitle(
-            &draft.plan.source,
-            draft.plan.requires_elevation,
-        ))
+        .subtitle(draft.header_subtitle())
         .use_markup(false)
         .build();
     header.set_focusable(false);
@@ -416,6 +401,24 @@ fn append_delta_group(body: &gtk::Box, delta: &PlanDelta) {
         row.set_focusable(false);
         delta_group.add(&row);
     }
+    if delta.elevation_changed {
+        let row = adw::ActionRow::builder()
+            .title("Privilege Requirement Updated")
+            .subtitle("Administrator authorization requirement changed since initial plan.")
+            .use_markup(false)
+            .build();
+        row.set_focusable(false);
+        delta_group.add(&row);
+    }
+    if delta.reboot_changed {
+        let row = adw::ActionRow::builder()
+            .title("System Restart Requirement Updated")
+            .subtitle("Staged reboot requirement changed since initial plan.")
+            .use_markup(false)
+            .build();
+        row.set_focusable(false);
+        delta_group.add(&row);
+    }
     body.append(&delta_group);
 }
 
@@ -485,15 +488,12 @@ fn append_confirmation_options(
             } else {
                 ScopeChoice::User
             };
-            let can_del = {
+            let (can_del, subtitle) = {
                 let mut st = st_ref.borrow_mut();
                 st.set_selected_scope(Some(scope));
-                st.can_delete_data()
+                (st.can_delete_data(), st.header_subtitle())
             };
-            hdr_ref.set_subtitle(&format_confirmation_header_subtitle(
-                &src_owned,
-                scope == ScopeChoice::System,
-            ));
+            hdr_ref.set_subtitle(&subtitle);
             if let Some(ref sw) = sw_opt {
                 sync_delete_data_row_state(sw, can_del, &src_owned);
             }

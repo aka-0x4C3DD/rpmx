@@ -312,6 +312,37 @@ impl ConfirmationDraft {
         self.delete_data && self.can_delete_data()
     }
 
+    /// Formats the Review Transaction header subtitle with source, elevation, and staged restart state.
+    #[must_use]
+    pub fn header_subtitle_for(
+        source: &str,
+        requires_elevation: bool,
+        reboot_required: bool,
+    ) -> String {
+        let mut sub = format!(
+            "Source: {} • Elevation: {}",
+            source_badge_label(source),
+            if requires_elevation {
+                "Administrator (Polkit)"
+            } else {
+                "Unprivileged"
+            }
+        );
+        if reboot_required {
+            sub.push_str(" • Restart required");
+        }
+        sub
+    }
+
+    /// Formats the active confirmation header subtitle reflecting any user-selected scope override.
+    #[must_use]
+    pub fn header_subtitle(&self) -> String {
+        let elev = self
+            .selected_scope
+            .map_or(self.plan.requires_elevation, |s| s == ScopeChoice::System);
+        Self::header_subtitle_for(&self.plan.source, elev, self.plan.reboot_required)
+    }
+
     /// Validates scope and optional/required SHA256 before returning [`ConfirmOverrides`].
     ///
     /// # Errors

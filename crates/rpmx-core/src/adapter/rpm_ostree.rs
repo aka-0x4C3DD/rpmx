@@ -65,12 +65,12 @@ impl<'r> RpmOstreeAdapter<'r> {
             MutatingOp::Remove { pkg, .. } => {
                 vec!["uninstall".to_owned(), "-y".to_owned(), pkg.clone()]
             }
-            MutatingOp::Update { pkg: Some(pkg) } => {
+            MutatingOp::Update { pkg: Some(pkg) } if pkg != "ostree-deployment" => {
                 return Err(BackendError::UnsupportedOp(format!(
                     "rpm-ostree upgrades the whole deployment rather than single package `{pkg}`; run `rpmx upgrade`"
                 )));
             }
-            MutatingOp::Update { pkg: None } | MutatingOp::Upgrade => {
+            MutatingOp::Update { .. } | MutatingOp::Upgrade => {
                 let mut v = vec!["upgrade".to_owned()];
                 if self.offline {
                     v.push("-C".to_owned());
@@ -324,7 +324,9 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
                 .as_array()
                 .map_or(&[][..], Vec::as_slice);
             let _ = validate_rollback_target(deployments, tx_id.as_deref())?;
-        } else if matches!(op, MutatingOp::Update { pkg: None } | MutatingOp::Upgrade) {
+        } else if matches!(op, MutatingOp::Update { pkg: None } | MutatingOp::Upgrade)
+            || matches!(op, MutatingOp::Update { pkg: Some(p) } if p == "ostree-deployment")
+        {
             let _ = self.run_allow_unchanged(args)?;
         }
         let (_action, summary, changes) = op_action_and_changes(op, "native");

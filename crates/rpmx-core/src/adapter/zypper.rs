@@ -278,6 +278,11 @@ impl DistroAdapter for ZypperAdapter<'_> {
         }
         match run_checked(self.runner, "zypper", &args, false) {
             Ok(_) => {}
+            Err(BackendError::CommandFailed {
+                exit_code: 104,
+                stderr,
+                ..
+            }) => return Err(BackendError::NotFound(stderr)),
             // `zypper in/rm/up/dup --dry-run` exits 5 when unprivileged; fall back cleanly to
             // the validated confirmation plan and enforce real elevation during `apply()`.
             Err(BackendError::CommandFailed {
@@ -322,7 +327,15 @@ impl DistroAdapter for ZypperAdapter<'_> {
             });
         }
         let args = self.build_mutating_args(op, false)?;
-        let _ = run_checked(self.runner, "zypper", &args, true)?;
+        match run_checked(self.runner, "zypper", &args, true) {
+            Ok(_) => {}
+            Err(BackendError::CommandFailed {
+                exit_code: 104,
+                stderr,
+                ..
+            }) => return Err(BackendError::NotFound(stderr)),
+            Err(err) => return Err(err),
+        }
         let (_action, base_summary, changes) = op_action_and_changes(op, "native");
         let summary = if matches!(op, MutatingOp::Upgrade) {
             upgrade_summary(self.upgrade_mode, false).to_owned()

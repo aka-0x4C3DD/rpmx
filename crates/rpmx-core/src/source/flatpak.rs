@@ -655,13 +655,19 @@ fn default_flathub_appstream_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn path_has_flathub_segment(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case("flathub"))
+}
+
 fn load_flathub_verification_map(
     dirs: &[PathBuf],
     target_ids: &HashSet<String>,
 ) -> HashMap<String, bool> {
     let mut out = HashMap::new();
     for dir in dirs {
-        scan_flathub_appstream_dir(dir, 0, target_ids, &mut out);
+        let in_flathub = path_has_flathub_segment(dir);
+        scan_flathub_appstream_dir(dir, 0, in_flathub, target_ids, &mut out);
     }
     out
 }
@@ -669,6 +675,7 @@ fn load_flathub_verification_map(
 fn scan_flathub_appstream_dir(
     dir: &Path,
     depth: u8,
+    in_flathub: bool,
     target_ids: &HashSet<String>,
     out: &mut HashMap<String, bool>,
 ) {
@@ -681,7 +688,11 @@ fn scan_flathub_appstream_dir(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            scan_flathub_appstream_dir(&path, depth + 1, target_ids, out);
+            let child_flathub = in_flathub || path_has_flathub_segment(&path);
+            scan_flathub_appstream_dir(&path, depth + 1, child_flathub, target_ids, out);
+            continue;
+        }
+        if !in_flathub {
             continue;
         }
         let lower_name = path
@@ -790,19 +801,45 @@ fn stream_flathub_appstream<R: Read>(
             };
             let body_end = body_start + close_rel;
             let block = String::from_utf8_lossy(&buf[body_start..body_end]);
-            if let Some(id) = extract_first_tag_text(&block, "id")
-                && target_ids.contains(&id)
-            {
+            let matched: Vec<String> = extract_component_candidate_ids(&block)
+                .into_iter()
+                .filter(|id| target_ids.contains(id))
+                .collect();
+            if !matched.is_empty() {
                 let verified = extract_flathub_verified_flag(&block);
-                out.entry(id)
-                    .and_modify(|v| *v |= verified)
-                    .or_insert(verified);
+                for id in matched {
+                    out.entry(id)
+                        .and_modify(|v| *v |= verified)
+                        .or_insert(verified);
+                }
             }
             buf.drain(..body_end + b"</component>".len());
         }
     }
 
     Some(out)
+}
+
+fn extract_component_candidate_ids(block: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(id) = extract_first_tag_text(block, "id") {
+        if let Some(stripped) = id.strip_suffix(".desktop")
+            && stripped.contains('.')
+        {
+            ids.push(stripped.to_owned());
+        }
+        ids.push(id);
+    }
+    if let Some(bundle) = extract_first_tag_text(block, "bundle")
+        && let Some(rest) = bundle.strip_prefix("app/")
+        && let Some((app_id, _)) = rest.split_once('/')
+    {
+        let trimmed = app_id.trim();
+        if !trimmed.is_empty() && !ids.iter().any(|existing| existing == trimmed) {
+            ids.push(trimmed.to_owned());
+        }
+    }
+    ids
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -893,7 +930,7 @@ fn parse_remote_tokens(raw: &str) -> HashSet<String> {
     raw.split(',')
         .map(str::trim)
         .filter(|tok| !tok.is_empty() && *tok != "-")
-        .map(str::to_owned)
+        .map(str::to_ascii_lowercase)
         .collect()
 }
 
@@ -904,8 +941,8 @@ fn parse_flatpak_search_table(
     let mut seen_idx: HashMap<String, usize> = HashMap::new();
     let mut items: Vec<(PackageSummary, HashSet<String>)> = Vec::new();
     for raw in stdout.lines() {
-        let line = raw.trim();
-        if line.is_empty() || !line.contains('\t') {
+        let line = raw.trim_matches(['\r', '\n']);
+        if line.trim().is_empty() || !line.contains('\t') {
             continue;
         }
         let cols: Vec<&str> = line.split('\t').collect();

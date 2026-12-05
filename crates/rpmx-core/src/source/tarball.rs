@@ -621,6 +621,7 @@ impl TarballProvider<'_> {
         &self,
         mappings: &[FileMapping],
     ) -> Result<(Vec<PathBuf>, Vec<InstalledFileEntry>), BackendError> {
+        ensure_prefix_dir_ready(&self.paths.prefix, self.scope)?;
         let mut copied_paths = Vec::with_capacity(mappings.len());
         for mapping in mappings {
             let dest = self.paths.prefix.join(&mapping.rel_dest);
@@ -1029,6 +1030,7 @@ impl TarballProvider<'_> {
         if let Some((cur_row, cur_files)) = cur_manifest {
             remove_managed_files(Path::new(&cur_row.prefix), &cur_files)?;
         }
+        ensure_prefix_dir_ready(restore_prefix, self.scope)?;
 
         let mut restored_entries = Vec::with_capacity(meta.files.len());
         let mut copied_dests = Vec::with_capacity(meta.files.len());
@@ -1601,6 +1603,54 @@ fn check_destination_conflicts(
         }
     }
     Ok(())
+}
+
+pub(crate) fn ensure_prefix_dir_ready(
+    prefix: &Path,
+    scope: StateScope,
+) -> Result<(), BackendError> {
+    let mut cur = prefix.to_path_buf();
+    for _ in 0..8 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if cur.is_dir() {
+                    return Ok(());
+                }
+                let target = fs::read_link(&cur).map_err(|e| {
+                    BackendError::Io(format!(
+                        "failed reading prefix symlink {}: {e}",
+                        cur.display()
+                    ))
+                })?;
+                cur = if target.is_absolute() {
+                    target
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                };
+            }
+            Ok(meta) if meta.is_dir() => return Ok(()),
+            Ok(_) => {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "refusing non-directory tarball prefix `{}`",
+                    prefix.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                create_dir_all_for_scope(&cur, scope)?;
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(BackendError::Io(format!(
+                    "failed inspecting tarball prefix `{}`: {err}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Err(BackendError::Io(format!(
+        "too many symlink levels resolving tarball prefix `{}`",
+        prefix.display()
+    )))
 }
 
 pub(crate) fn ensure_safe_destination_ancestors(
