@@ -848,3 +848,251 @@ fn flatpak_delete_data_supports_user_only_passes_flag_without_unused_and_preserv
     ));
     assert_eq!(sys_runner.calls(), []);
 }
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_search_requests_remotes_and_verifies_appstream_xml_and_gz() {
+    use std::process::Command;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("rpmx-fp-xml-{}-{nanos}", std::process::id()));
+    let flathub_dir = base.join("flathub/x86_64/active");
+    fs::create_dir_all(&flathub_dir).expect("mkdir appstream");
+
+    let xml_plain = r#"<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.8" origin="flatpak">
+  <component type="desktop-application">
+    <id>org.mozilla.firefox</id>
+    <name>Firefox</name>
+    <provides><id>firefox.desktop</id></provides>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+  <component type="desktop-application">
+    <id>org.example.Unverified</id>
+    <name>Unverified</name>
+  </component>
+</components>"#;
+    fs::write(flathub_dir.join("appstream.xml"), xml_plain).expect("write plain xml");
+
+    let xml_gz_src = flathub_dir.join("extra.xml");
+    fs::write(
+        &xml_gz_src,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.8" origin="flatpak">
+  <component type="desktop-application">
+    <id>org.gimp.GIMP</id>
+    <name>GIMP</name>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+  <component type="desktop-application">
+    <id>org.example.FalseFlag</id>
+    <name>FalseFlag</name>
+    <custom><value key="flathub::verification::verified">false</value></custom>
+  </component>
+</components>"#,
+    )
+    .expect("write extra xml");
+    let gz_status = Command::new("gzip")
+        .arg("-f")
+        .arg(&xml_gz_src)
+        .status()
+        .expect("gzip");
+    assert!(gz_status.success());
+
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "flatpak",
+        expect_args_contain: &[
+            "--user",
+            "search",
+            "--columns=application:f,name:f,version:f,description:f,remotes:f",
+            "app",
+        ],
+        expect_elevate: Some(false),
+        output: ok("\
+org.mozilla.firefox\tFirefox\t132.0\tBrowser\tfedora,flathub
+org.mozilla.Firefox\tFirefox Fedora\t132.0\tFedora build\tfedora
+org.gimp.GIMP\tGIMP\t2.10\tImage editor\tflathub
+org.example.Unverified\tUnverified\t1.0\tUnverified\tflathub
+org.example.FalseFlag\tFalseFlag\t1.0\tExplicit false\tflathub
+org.gimp.GIMP\tGIMP\t2.10\tBeta\tflathub-beta
+org.beta.Only\tBetaOnly\t1.0\tBeta only\tflathub-beta
+"),
+    }]);
+
+    let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
+        .with_offline(true)
+        .with_appstream_dirs(vec![base.join("flathub")]);
+    let hits = provider.search("app").expect("search");
+    let by_id: std::collections::HashMap<&str, Option<bool>> =
+        hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
+    assert_eq!(by_id["org.mozilla.firefox"], Some(true));
+    assert_eq!(by_id["org.mozilla.Firefox"], None);
+    assert_eq!(by_id["org.gimp.GIMP"], Some(true));
+    assert_eq!(by_id["org.example.Unverified"], Some(false));
+    assert_eq!(by_id["org.example.FalseFlag"], Some(false));
+    assert_eq!(by_id["org.beta.Only"], None);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_search_verifies_via_api_fallback_only_when_online_and_appstream_missing() {
+    let online_runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &["--user", "search", "signal"],
+            expect_elevate: Some(false),
+            output: ok("org.signal.Signal\tSignal\t7.0\tMessenger\tflathub\n"),
+        },
+        MockResponse {
+            expect_program: "curl",
+            expect_args_contain: &["-fsSL"],
+            expect_elevate: Some(false),
+            output: ok(r#"{"verified":true}"#),
+        },
+    ]);
+    let online = FlatpakProvider::new(FlatpakScope::User, &online_runner)
+        .with_offline(false)
+        .with_appstream_dirs(Vec::new());
+    let hits = online.search("signal").expect("online fallback");
+    assert_eq!(hits[0].verified, Some(true));
+
+    let offline_runner = StubRunner::new(vec![MockResponse {
+        expect_program: "flatpak",
+        expect_args_contain: &["--user", "search", "signal"],
+        expect_elevate: Some(false),
+        output: ok("org.signal.Signal\tSignal\t7.0\tMessenger\tflathub\n"),
+    }]);
+    let offline = FlatpakProvider::new(FlatpakScope::User, &offline_runner)
+        .with_offline(true)
+        .with_appstream_dirs(Vec::new());
+    let offline_hits = offline.search("signal").expect("offline fallback");
+    assert_eq!(offline_hits[0].verified, None);
+    assert_eq!(offline_runner.calls().len(), 1);
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_search_degrades_gracefully_on_corrupt_or_truncated_appstream_and_curl_error() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("rpmx-fp-bad-{}-{nanos}", std::process::id()));
+    let flathub_dir = base.join("flathub");
+    fs::create_dir_all(&flathub_dir).expect("mkdir");
+    fs::write(flathub_dir.join("appstream.xml.gz"), b"not-valid-gzip").expect("corrupt gz");
+    fs::write(
+        flathub_dir.join("truncated.xml"),
+        "<components><component><id>org.mozilla.firefox</id><custom><value key=\"flathub::verification::verified\">true</value>",
+    )
+    .expect("truncated xml");
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &["--user", "search", "firefox"],
+            expect_elevate: Some(false),
+            output: ok("org.mozilla.firefox\tFirefox\t132.0\tBrowser\tflathub\n"),
+        },
+        MockResponse {
+            expect_program: "curl",
+            expect_args_contain: &["-fsSL"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 22,
+                stdout: String::new(),
+                stderr: "HTTP 500".to_owned(),
+            },
+        },
+    ]);
+    let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
+        .with_offline(false)
+        .with_appstream_dirs(vec![flathub_dir]);
+    let hits = provider.search("firefox").expect("degrades cleanly");
+    assert_eq!(hits[0].verified, None);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_search_handles_self_closing_value_and_id_tags_before_verified_flag() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base =
+        std::env::temp_dir().join(format!("rpmx-fp-selfclose-{}-{nanos}", std::process::id()));
+    let flathub_dir = base.join("flathub/x86_64/active");
+    fs::create_dir_all(&flathub_dir).expect("mkdir appstream");
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.8" origin="flatpak">
+  <component type="addon"/>
+  <component type="desktop-application">
+    <id>org.kde.arianna</id>
+    <name>Arianna</name>
+    <custom>
+      <value key="KDE::mastodon">https://kde.social/@arianna</value>
+      <value key="KDE::supporters"/>
+      <value key="flathub::verification::verified">true</value>
+    </custom>
+  </component>
+  <component type="desktop-application">
+    <id>org.example.SpacedSelfClose</id>
+    <name>SpacedSelfClose</name>
+    <custom>
+      <value key="other" />
+      <value key="flathub::verification::verified">true</value>
+    </custom>
+  </component>
+  <component type="desktop-application">
+    <id type="empty"/>
+    <id>org.example.SelfClosingId</id>
+    <name>SelfClosingId</name>
+    <custom>
+      <value key="flathub::verification::verified">true</value>
+    </custom>
+  </component>
+  <component type="desktop-application">
+    <id>org.example.SelfClosingVerified</id>
+    <name>SelfClosingVerified</name>
+    <custom>
+      <value key="flathub::verification::verified"/>
+    </custom>
+  </component>
+</components>"#;
+    fs::write(flathub_dir.join("appstream.xml"), xml).expect("write appstream xml");
+
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "flatpak",
+        expect_args_contain: &[
+            "--user",
+            "search",
+            "--columns=application:f,name:f,version:f,description:f,remotes:f",
+            "kde",
+        ],
+        expect_elevate: Some(false),
+        output: ok("\
+org.kde.arianna\tArianna\t24.08\tEPub reader\tflathub
+org.example.SpacedSelfClose\tSpacedSelfClose\t1.0\tSpaced self close\tflathub
+org.example.SelfClosingId\tSelfClosingId\t1.0\tSelf closing id\tflathub
+org.example.SelfClosingVerified\tSelfClosingVerified\t1.0\tSelf closing verified\tflathub
+"),
+    }]);
+
+    let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
+        .with_offline(true)
+        .with_appstream_dirs(vec![base.join("flathub")]);
+    let hits = provider.search("kde").expect("search");
+    let by_id: std::collections::HashMap<&str, Option<bool>> =
+        hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
+    assert_eq!(by_id["org.kde.arianna"], Some(true));
+    assert_eq!(by_id["org.example.SpacedSelfClose"], Some(true));
+    assert_eq!(by_id["org.example.SelfClosingId"], Some(true));
+    assert_eq!(by_id["org.example.SelfClosingVerified"], Some(false));
+
+    let _ = fs::remove_dir_all(&base);
+}

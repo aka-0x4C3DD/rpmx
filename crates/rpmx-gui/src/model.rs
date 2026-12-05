@@ -1643,6 +1643,7 @@ impl GuiModel {
                     source,
                     installed: is_inst,
                     summary: comp.summary.clone(),
+                    verified: None,
                 }
             })
             .collect();

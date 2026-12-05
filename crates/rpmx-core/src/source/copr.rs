@@ -391,6 +391,7 @@ fn parse_copr_search_json(
             source: "copr".to_owned(),
             installed,
             summary,
+            verified: Some(false),
         });
     }
     Ok(out)

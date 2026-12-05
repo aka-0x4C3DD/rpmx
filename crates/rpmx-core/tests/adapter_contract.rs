@@ -94,6 +94,12 @@ fn dnf5_parses_search_info_list_updates_and_two_phase_install() {
         },
         MockResponse {
             expect_program: "dnf5",
+            expect_args_contain: &["repoquery", "-q", "--qf", "--", "ripgrep"],
+            expect_elevate: Some(false),
+            output: ok("ripgrep\tfedora\n"),
+        },
+        MockResponse {
+            expect_program: "dnf5",
             expect_args_contain: &["info", "ripgrep"],
             expect_elevate: Some(false),
             output: ok("Name            : ripgrep\nVersion         : 14.1.1\nArchitecture    : x86_64\nRepository      : fedora\nLicense         : MIT\nSummary         : Line oriented search tool\n"),
@@ -164,7 +170,7 @@ fn dnf5_parses_search_info_list_updates_and_two_phase_install() {
         .expect("apply");
     assert!(!applied.staged);
     assert!(!applied.reboot_required);
-    assert_eq!(runner.calls().len(), 5);
+    assert_eq!(runner.calls().len(), 6);
 }
 
 #[test]
@@ -475,12 +481,20 @@ NearTree-devel.i686\tDevelopment tools
 NearTree-devel.x86_64\tDevelopment tools
 tree.x86_64\tFile system tree viewer
 ";
-    let runner = StubRunner::new(vec![MockResponse {
-        expect_program: "dnf5",
-        expect_args_contain: &["search", "tree"],
-        expect_elevate: Some(false),
-        output: ok(raw),
-    }]);
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["search", "tree"],
+            expect_elevate: Some(false),
+            output: ok(raw),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["repoquery", "-q", "--qf", "--", "NearTree-devel", "tree"],
+            expect_elevate: Some(false),
+            output: ok("NearTree-devel\tfedora\ntree\tfedora\n"),
+        },
+    ]);
 
     let adapter = adapter_for(
         &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
@@ -1069,12 +1083,20 @@ fn dnf_search_provides_falls_back_to_cache_and_rpm_db_when_offline() {
 
 #[test]
 fn adapters_propagate_offline_mode_to_dnf_and_zypper_queries() {
-    let dnf_runner = StubRunner::new(vec![MockResponse {
-        expect_program: "dnf5",
-        expect_args_contain: &["-C", "search", "-q", "ripgrep"],
-        expect_elevate: Some(false),
-        output: ok("ripgrep.x86_64 : Search tool\n"),
-    }]);
+    let dnf_runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["-C", "search", "-q", "ripgrep"],
+            expect_elevate: Some(false),
+            output: ok("ripgrep.x86_64 : Search tool\n"),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["-C", "repoquery", "-q", "--qf", "--", "ripgrep"],
+            expect_elevate: Some(false),
+            output: ok("ripgrep\tfedora\n"),
+        },
+    ]);
     let dnf = rpmx_core::adapter::adapter_for_settings(
         &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
         Some(5),
@@ -2005,4 +2027,227 @@ fn transactional_update_headerless_snapper_csv_with_number_cleanup_is_not_header
         .expect("plan rollback 5 should succeed on headerless CSV with cleanup=number");
     assert!(plan.staged);
     assert!(plan.reboot_required);
+}
+
+#[test]
+fn dnf5_and_dnf4_search_classify_official_third_party_and_system_repos() {
+    let search_out = "\
+Matched fields: name
+ripgrep.x86_64 : Line search
+htop.x86_64 : Process viewer
+openh264.x86_64 : Codec
+nodejs.x86_64 : JS runtime
+lazygit.x86_64 : Git TUI
+chrome.x86_64 : Browser
+bash.x86_64 : Shell
+unknown-pkg.x86_64 : Unmapped
+";
+    let repoquery_out = "\
+ripgrep\tfedora
+htop\tupdates
+openh264\tfedora-cisco-openh264
+nodejs\tfedora-modular
+lazygit\tcopr:copr.fedorainfracloud.org:atim:lazygit
+chrome\tgoogle-chrome
+bash\t@System
+bash\tupdates
+";
+
+    for pm in [PackageManager::Dnf5, PackageManager::Dnf] {
+        let prog = if pm == PackageManager::Dnf5 {
+            "dnf5"
+        } else {
+            "dnf"
+        };
+        let runner = StubRunner::new(vec![
+            MockResponse {
+                expect_program: prog,
+                expect_args_contain: &["search", "-q", "tool"],
+                expect_elevate: Some(false),
+                output: ok(search_out),
+            },
+            MockResponse {
+                expect_program: prog,
+                expect_args_contain: &["repoquery", "-q", "--qf", "--"],
+                expect_elevate: Some(false),
+                output: ok(repoquery_out),
+            },
+        ]);
+
+        let adapter = adapter_for(&distro(pm, UpgradeMode::Upgrade, false), &runner);
+        let hits = adapter.search("tool").expect("search");
+        assert_eq!(hits.len(), 8);
+        let by_name: std::collections::HashMap<&str, Option<bool>> =
+            hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
+        assert_eq!(by_name["ripgrep"], Some(true));
+        assert_eq!(by_name["htop"], Some(true));
+        assert_eq!(by_name["openh264"], Some(true));
+        assert_eq!(by_name["nodejs"], Some(true));
+        assert_eq!(by_name["lazygit"], Some(false));
+        assert_eq!(by_name["chrome"], Some(false));
+        assert_eq!(by_name["bash"], Some(true));
+        assert_eq!(by_name["unknown-pkg"], None);
+    }
+
+    // `@System`-only must remain `None`, never falsely verified.
+    let sys_only_runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["search", "-q", "bash"],
+            expect_elevate: Some(false),
+            output: ok("bash.x86_64 : Shell\n"),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["repoquery", "-q", "--qf", "--", "bash"],
+            expect_elevate: Some(false),
+            output: ok("bash\t@System\n"),
+        },
+    ]);
+    let sys_adapter = adapter_for(
+        &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+        &sys_only_runner,
+    );
+    let sys_hits = sys_adapter.search("bash").expect("search @System");
+    assert_eq!(sys_hits.len(), 1);
+    assert_eq!(sys_hits[0].verified, None);
+}
+
+#[test]
+fn dnf_search_degrades_to_verified_none_when_repoquery_fails_or_offline_uncached() {
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["-C", "search", "-q", "ripgrep"],
+            expect_elevate: Some(false),
+            output: ok("ripgrep.x86_64 : Search tool\n"),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["-C", "repoquery", "-q", "--qf", "--", "ripgrep"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Cache-only enabled but no cache".to_owned(),
+            },
+        },
+    ]);
+    let adapter = rpmx_core::adapter::adapter_for_settings(
+        &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+        None,
+        true,
+        &runner,
+    );
+    let hits = adapter.search("ripgrep").expect("offline search succeeds");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].verified, None);
+}
+
+#[test]
+fn dnf_search_skips_repoquery_when_search_returns_empty() {
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "dnf5",
+        expect_args_contain: &["search", "-q", "nonexistent"],
+        expect_elevate: Some(false),
+        output: ok("No matches found.\n"),
+    }]);
+    let adapter = adapter_for(
+        &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+        &runner,
+    );
+    let hits = adapter.search("nonexistent").expect("empty search");
+    assert_eq!(hits, Vec::new());
+    assert_eq!(runner.calls().len(), 1);
+}
+
+#[test]
+fn zypper_search_classifies_official_tumbleweed_leap16_cdn_codecs_and_excludes_obs() {
+    let se_xml = r#"<?xml version='1.0'?>
+<stream><search-result><solvable-list>
+<solvable status="not-installed" name="ripgrep" edition="14.1.1-1.1" repository="repo-oss" summary="Official TW"/>
+<solvable status="not-installed" name="vim" edition="9.1-1.1" repository="Main Repository (OSS)" summary="Matched by name"/>
+<solvable status="not-installed" name="openh264" edition="2.4.0-1.1" repository="repo-openh264" summary="Codecs"/>
+<solvable status="not-installed" name="fish" edition="3.7.0-1.1" repository="obs-shells" summary="OBS sharing download.opensuse.org"/>
+<solvable status="not-installed" name="ffmpeg" edition="7.0-1.1" repository="packman" summary="Packman"/>
+<solvable status="installed" name="systemd" edition="256-1.1" repository="@System" summary="Local"/>
+</solvable-list></search-result></stream>"#;
+    let lr_xml = r#"<?xml version='1.0'?>
+<stream><repo-list>
+<repo alias="repo-oss" name="openSUSE:repo-oss" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo>
+<repo alias="leap16-oss" name="Main Repository (OSS)" enabled="1"><url>https://cdn.opensuse.org/distribution/leap/16.0/repo/oss/?foo=1&amp;bar=2</url></repo>
+<repo alias="repo-openh264" name="Open H.264 Codec" enabled="1"><url>https://codecs.opensuse.org/openh264/openSUSE_Tumbleweed/</url></repo>
+<repo alias="obs-shells" name="shells:fish" enabled="1"><url>https://download.opensuse.org/repositories/shells:/fish/openSUSE_Tumbleweed/</url></repo>
+<repo alias="packman" name="Packman" enabled="1"><url>https://ftp.gwdg.de/pub/linux/misc/packman/suse/openSUSE_Tumbleweed/</url></repo>
+</repo-list></stream>"#;
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "se", "-s", "tool"],
+            expect_elevate: Some(false),
+            output: ok(se_xml),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "lr"],
+            expect_elevate: Some(false),
+            output: ok(lr_xml),
+        },
+    ]);
+
+    let adapter = adapter_for(
+        &distro(PackageManager::Zypper, UpgradeMode::Dup, false),
+        &runner,
+    );
+    let hits = adapter.search("tool").expect("zypper search");
+    let by_name: std::collections::HashMap<&str, Option<bool>> =
+        hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
+    assert_eq!(by_name["ripgrep"], Some(true));
+    assert_eq!(by_name["vim"], Some(true));
+    assert_eq!(by_name["openh264"], Some(true));
+    assert_eq!(by_name["fish"], Some(false));
+    assert_eq!(by_name["ffmpeg"], Some(false));
+    assert_eq!(by_name["systemd"], None);
+}
+
+#[test]
+fn zypper_and_transactional_update_degrade_to_verified_none_when_lr_fails() {
+    use rpmx_core::adapter::TransactionalUpdateAdapter;
+
+    let se_xml = r#"<?xml version='1.0'?>
+<stream><search-result><solvable-list>
+<solvable status="not-installed" name="ripgrep" edition="14.1.1-1.1" repository="repo-oss" summary="Grep"/>
+</solvable-list></search-result></stream>"#;
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &[
+                "--non-interactive",
+                "--no-refresh",
+                "--xmlout",
+                "se",
+                "-s",
+                "ripgrep",
+            ],
+            expect_elevate: Some(false),
+            output: ok(se_xml),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--no-refresh", "--xmlout", "lr"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Repository lookup failed".to_owned(),
+            },
+        },
+    ]);
+
+    let tu = TransactionalUpdateAdapter::new(UpgradeMode::Dup, &runner).with_offline(true);
+    let hits = tu.search("ripgrep").expect("search succeeds when lr fails");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].verified, None);
 }

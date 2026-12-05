@@ -201,6 +201,7 @@ fn backpressure_handles_10000_items_and_coalesces_progress_without_dropping_term
             source: "native".to_owned(),
             installed: false,
             summary: Some(format!("Summary {i}")),
+            verified: None,
         };
         batch.push(SchedulerEvent::Item {
             task_id: search_id,
@@ -898,6 +899,7 @@ fn model_tracks_per_query_loading_no_results_pagination_ignore_priority_and_plai
             source: "native".to_owned(),
             installed: true,
             summary: None,
+            verified: None,
         };
         upd_events.push(SchedulerEvent::Item {
             task_id: upd_id,
@@ -1299,6 +1301,7 @@ fn gui_model_filtering_sorting_and_ignored_count() {
                 source: "native".to_owned(),
                 installed: true,
                 summary: None,
+                verified: None,
             })
             .expect("pkg"),
         },
@@ -1311,6 +1314,7 @@ fn gui_model_filtering_sorting_and_ignored_count() {
                 source: "flatpak".to_owned(),
                 installed: true,
                 summary: None,
+                verified: None,
             })
             .expect("pkg"),
         },
@@ -1333,6 +1337,7 @@ fn gui_model_filtering_sorting_and_ignored_count() {
                 source: "native".to_owned(),
                 installed: true,
                 summary: None,
+                verified: None,
             })
             .expect("pkg"),
         },
@@ -1345,6 +1350,7 @@ fn gui_model_filtering_sorting_and_ignored_count() {
                 source: "native".to_owned(),
                 installed: true,
                 summary: None,
+                verified: None,
             })
             .expect("pkg"),
         },
@@ -1507,6 +1513,7 @@ fn soak_25000_package_gui_model_pagination_and_filter_stays_responsive() {
                 source: "native".to_owned(),
                 installed: true,
                 summary: Some(format!("Tool {i}")),
+                verified: None,
             })
             .expect("pkg"),
         });
@@ -1643,6 +1650,7 @@ fn third_party_repo_id_extracts_copr_and_obs_ids_without_prose() {
         source: "copr".to_owned(),
         installed: false,
         summary: Some("Terminal UI for git commands".to_owned()),
+        verified: None,
     };
     assert_eq!(
         third_party_repo_id(&copr_pkg).as_deref(),
@@ -1655,6 +1663,7 @@ fn third_party_repo_id_extracts_copr_and_obs_ids_without_prose() {
         source: "copr".to_owned(),
         installed: false,
         summary: None,
+        verified: None,
     };
     assert_eq!(third_party_repo_id(&copr_bad), None);
 
@@ -1664,6 +1673,7 @@ fn third_party_repo_id_extracts_copr_and_obs_ids_without_prose() {
         source: "obs".to_owned(),
         installed: false,
         summary: Some("OBS project devel:tools".to_owned()),
+        verified: None,
     };
     assert_eq!(
         third_party_repo_id(&obs_collection).as_deref(),
@@ -1676,6 +1686,7 @@ fn third_party_repo_id_extracts_copr_and_obs_ids_without_prose() {
         source: "obs".to_owned(),
         installed: false,
         summary: Some("A simple terminal UI for git commands".to_owned()),
+        verified: None,
     };
     assert_eq!(third_party_repo_id(&obs_prose), None);
 
@@ -1685,6 +1696,7 @@ fn third_party_repo_id_extracts_copr_and_obs_ids_without_prose() {
         source: "native".to_owned(),
         installed: false,
         summary: Some("Fast line-oriented search tool".to_owned()),
+        verified: None,
     };
     assert_eq!(third_party_repo_id(&native_pkg), None);
 }
@@ -1908,6 +1920,7 @@ fn dashboard_queried_flags_distinguish_unqueried_from_zero() {
             source: "native".to_owned(),
             installed: true,
             summary: None,
+            verified: None,
         })
         .expect("pkg"),
     }]);
@@ -1947,6 +1960,7 @@ fn locks_for_updates_covers_exact_pending_sources() {
         source: "flatpak".to_owned(),
         installed: true,
         summary: None,
+        verified: None,
     }];
     assert_eq!(
         locks_for_updates(&flatpak_only, &cfg),
@@ -1961,6 +1975,7 @@ fn locks_for_updates_covers_exact_pending_sources() {
             source: "appimage".to_owned(),
             installed: true,
             summary: None,
+            verified: None,
         },
         PackageSummary {
             name: "ripgrep".to_owned(),
@@ -1968,6 +1983,7 @@ fn locks_for_updates_covers_exact_pending_sources() {
             source: "native".to_owned(),
             installed: true,
             summary: None,
+            verified: None,
         },
     ];
     let mixed_locks = locks_for_updates(&mixed, &cfg);
@@ -1981,6 +1997,7 @@ fn locks_for_updates_covers_exact_pending_sources() {
         source: "tarball".to_owned(),
         installed: true,
         summary: None,
+        verified: None,
     }];
     assert_eq!(locks_for_updates(&tarball_only, &cfg), Vec::new());
 }
@@ -2016,6 +2033,7 @@ fn clear_browse_search_invalidates_active_task_and_ignores_stale_events() {
                 source: "native".to_owned(),
                 installed: false,
                 summary: Some("Stale result".to_owned()),
+                verified: None,
             })
             .expect("pkg"),
         },

@@ -170,7 +170,43 @@ impl DistroAdapter for ZypperAdapter<'_> {
             ],
             false,
         )?;
-        Ok(parse_zypper_solvables(&stdout))
+        let mut pairs = parse_zypper_solvables_with_repos(&stdout);
+        let needs_repo_lookup = pairs.iter().any(|(_, repo)| {
+            repo.as_deref()
+                .is_some_and(|r| !r.trim().is_empty() && !r.trim_start().starts_with('@'))
+        });
+        if needs_repo_lookup {
+            match self.sources_list() {
+                Ok(repos) => {
+                    for (pkg, repo_ref) in &mut pairs {
+                        let Some(repo_key) = repo_ref
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|r| !r.is_empty() && !r.starts_with('@'))
+                        else {
+                            continue;
+                        };
+                        let matched = repos
+                            .iter()
+                            .find(|r| r.id == repo_key || r.name == repo_key)
+                            .or_else(|| {
+                                repos.iter().find(|r| {
+                                    r.id.eq_ignore_ascii_case(repo_key)
+                                        || r.name.eq_ignore_ascii_case(repo_key)
+                                })
+                            });
+                        if let Some(repo) = matched
+                            && let Some(uri) = repo.uri.as_deref()
+                        {
+                            pkg.verified = classify_opensuse_repo_url(uri);
+                        }
+                    }
+                }
+                Err(BackendError::Cancelled(msg)) => return Err(BackendError::Cancelled(msg)),
+                Err(_) => {}
+            }
+        }
+        Ok(pairs.into_iter().map(|(pkg, _)| pkg).collect())
     }
 
     fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
@@ -302,21 +338,74 @@ impl DistroAdapter for ZypperAdapter<'_> {
     }
 }
 
-pub(crate) fn parse_zypper_solvables(xml: &str) -> Vec<PackageSummary> {
+fn parse_zypper_solvables_with_repos(xml: &str) -> Vec<(PackageSummary, Option<String>)> {
     extract_xml_tags(xml, "solvable")
         .into_iter()
         .filter_map(|tag| {
             let name = xml_attr(tag, "name")?;
             let status = xml_attr(tag, "status").unwrap_or_default();
-            Some(PackageSummary {
-                name,
-                version: xml_attr(tag, "edition"),
-                source: "native".to_owned(),
-                installed: status == "installed",
-                summary: xml_attr(tag, "summary"),
-            })
+            let repo = xml_attr(tag, "repository");
+            Some((
+                PackageSummary {
+                    name,
+                    version: xml_attr(tag, "edition"),
+                    source: "native".to_owned(),
+                    installed: status == "installed",
+                    summary: xml_attr(tag, "summary"),
+                    verified: None,
+                },
+                repo,
+            ))
         })
         .collect()
+}
+
+pub(crate) fn parse_zypper_solvables(xml: &str) -> Vec<PackageSummary> {
+    parse_zypper_solvables_with_repos(xml)
+        .into_iter()
+        .map(|(pkg, _)| pkg)
+        .collect()
+}
+
+fn classify_opensuse_repo_url(uri: &str) -> Option<bool> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    let Some(after_scheme) = rest else {
+        return Some(false);
+    };
+    let (host_port, path_raw) = after_scheme
+        .split_once('/')
+        .map_or((after_scheme, "/"), |(h, p)| (h, p));
+    let host = host_port.split(':').next().unwrap_or("");
+    let path = if path_raw.starts_with('/') {
+        path_raw.to_owned()
+    } else {
+        format!("/{path_raw}")
+    };
+    if path.contains("/../") || path.ends_with("/..") {
+        return Some(false);
+    }
+    // Check OBS `/repositories/` exclusion BEFORE official host/path allowlisting.
+    if path.starts_with("/repositories/") || path == "/repositories" {
+        return Some(false);
+    }
+    if matches!(host, "download.opensuse.org" | "cdn.opensuse.org")
+        && ["/tumbleweed/", "/distribution/", "/update/", "/slowroll/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+    {
+        return Some(true);
+    }
+    if host == "codecs.opensuse.org" && path.starts_with("/openh264/") {
+        return Some(true);
+    }
+    Some(false)
 }
 
 fn parse_zypper_updates(xml: &str) -> Vec<PackageSummary> {
@@ -329,6 +418,7 @@ fn parse_zypper_updates(xml: &str) -> Vec<PackageSummary> {
                 source: "native".to_owned(),
                 installed: false,
                 summary: xml_attr(tag, "summary"),
+                verified: None,
             })
         })
         .collect();
@@ -361,7 +451,7 @@ pub(crate) fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
                 if let Some(u_end) = rest.find("</url>") {
                     let raw_url = rest[..u_end].trim();
                     if !raw_url.is_empty() {
-                        uri = Some(raw_url.to_owned());
+                        uri = Some(unescape_xml(raw_url));
                     }
                 }
             }

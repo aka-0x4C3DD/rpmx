@@ -1289,6 +1289,8 @@ fn delete_data_rejects_unsafe_xdg_base_roots_and_dot_prefixed_names() {
     let mut bad_bases = vec![
         PathBuf::from("/"),
         PathBuf::from("/tmp"),
+        PathBuf::from("/var/home"),
+        PathBuf::from("/var/usrlocal"),
         base.join("nested/.."),
     ];
     fs::create_dir_all(base.join("nested")).expect("nested");
@@ -1343,6 +1345,71 @@ fn delete_data_rejects_unsafe_xdg_base_roots_and_dot_prefixed_names() {
             valid_data.join(reserved).is_dir(),
             "protected/dot-prefixed dir `{reserved}` must never be deleted"
         );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+#[test]
+fn appimage_and_tarball_search_always_mark_verified_false() {
+    let base = temp_dir("rpmx-local-verified");
+    let runner = SystemRunner::default();
+
+    #[cfg(feature = "provider-appimage")]
+    {
+        let paths = AppImagePaths {
+            appimages_dir: base.join("appimages"),
+            applications_dir: base.join("applications"),
+            state: StatePaths {
+                user_db: base.join("user.db"),
+                system_db: base.join("sys.db"),
+            },
+        };
+        let stage = base.join("stage");
+        fs::create_dir_all(&stage).expect("stage");
+        let src = stage.join("LocalNotes.AppImage");
+        fs::write(&src, b"\x7fELF-appimage").expect("write appimage");
+        let p = AppImageProvider::with_paths(paths, false, &runner);
+        p.apply(&MutatingOp::Install {
+            target: src.to_string_lossy().into_owned(),
+        })
+        .expect("install appimage");
+        let hits = p.search("LocalNotes").expect("search appimage");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].verified, Some(false));
+    }
+
+    #[cfg(feature = "provider-tarball")]
+    {
+        let paths = TarballPaths {
+            prefix: base.join("prefix"),
+            state: StatePaths {
+                user_db: base.join("tb-user.db"),
+                system_db: base.join("tb-sys.db"),
+            },
+        };
+        let stage = base.join("tb-stage");
+        fs::create_dir_all(stage.join("bin")).expect("mkdir bin");
+        fs::write(stage.join("bin/localtar"), "#!/bin/sh\necho ok\n").expect("write bin");
+        let archive = base.join("localtar-1.0.0.tar.gz");
+        let status = std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive)
+            .args(["-C"])
+            .arg(&stage)
+            .arg(".")
+            .status()
+            .expect("tar");
+        assert!(status.success());
+        let p = TarballProvider::with_paths(StateScope::User, paths, None, &runner);
+        p.apply(&MutatingOp::Install {
+            target: archive.to_string_lossy().into_owned(),
+        })
+        .expect("install tarball");
+        let hits = p.search("localtar").expect("search tarball");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].verified, Some(false));
     }
 
     let _ = fs::remove_dir_all(&base);

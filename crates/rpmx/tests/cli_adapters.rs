@@ -3502,3 +3502,93 @@ exit 0
     let log = fs::read_to_string(&tu_log).expect("transactional-update log");
     assert!(log.contains("--non-interactive rollback 12"), "{log}");
 }
+
+#[test]
+fn cli_search_text_and_json_surface_verified_badge_only_when_true() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script(
+        "dnf5",
+        r#"
+if [ "$1" = "search" ]; then
+  echo "ripgrep.x86_64 : Fast search tool"
+  echo "lazygit.x86_64 : COPR [unofficial] git TUI"
+  echo "unknown-tool.x86_64 : Unresolved tool"
+elif [ "$1" = "repoquery" ]; then
+  printf "ripgrep\tfedora\n"
+  printf "lazygit\tcopr:copr.fedorainfracloud.org:atim:lazygit\n"
+fi
+exit 0
+"#,
+    );
+    let cfg_path = mock.dir.join("config.toml");
+    fs::write(&cfg_path, "[sources]\nenabled = [\"native\"]\n").expect("write cfg");
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    let env_vars = [
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("RPMX_CONFIG", cfg_str.as_str()),
+    ];
+
+    let json_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "search", "tool"],
+    );
+    assert_eq!(json_out.status.code(), Some(0));
+    let events = parse_ndjson(&json_out.stdout);
+    let pkgs: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["type"] == "item" && e["kind"] == "package")
+        .map(|e| &e["data"])
+        .collect();
+    assert_eq!(pkgs.len(), 3);
+    let rg = pkgs
+        .iter()
+        .find(|p| p["name"] == "ripgrep")
+        .expect("ripgrep");
+    let lg = pkgs
+        .iter()
+        .find(|p| p["name"] == "lazygit")
+        .expect("lazygit");
+    let unk = pkgs
+        .iter()
+        .find(|p| p["name"] == "unknown-tool")
+        .expect("unknown-tool");
+    assert_eq!(rg["verified"], serde_json::Value::Bool(true));
+    assert_eq!(lg["verified"], serde_json::Value::Bool(false));
+    assert!(
+        unk.get("verified").is_none(),
+        "expected omitted verified: {unk}"
+    );
+
+    let text_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "text", "search", "tool"],
+    );
+    assert_eq!(text_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    let rg_line = stdout
+        .lines()
+        .find(|l| l.starts_with("ripgrep"))
+        .expect("ripgrep line");
+    let lg_line = stdout
+        .lines()
+        .find(|l| l.starts_with("lazygit"))
+        .expect("lazygit line");
+    let unk_line = stdout
+        .lines()
+        .find(|l| l.starts_with("unknown-tool"))
+        .expect("unknown-tool line");
+    assert!(
+        rg_line.contains("[verified]"),
+        "expected [verified]: {rg_line}"
+    );
+    assert!(
+        !lg_line.contains("[verified]"),
+        "unexpected [verified]: {lg_line}"
+    );
+    assert!(
+        !unk_line.contains("[verified]"),
+        "unexpected [verified]: {unk_line}"
+    );
+}

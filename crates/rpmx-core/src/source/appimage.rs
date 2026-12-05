@@ -408,6 +408,7 @@ impl SourceProvider for AppImageProvider<'_> {
                 source: "appimage".to_owned(),
                 installed: true,
                 summary,
+                verified: Some(false),
             });
         }
         items.sort_by(|a, b| a.name.cmp(&b.name));

@@ -357,7 +357,12 @@ fn print_text_item(kind: &str, data: &serde_json::Value) -> bool {
             let name = data["name"].as_str().unwrap_or("");
             let version = data["version"].as_str().unwrap_or("");
             let summary = data["summary"].as_str().unwrap_or("");
-            write_stdout_line(&format!("{name}  {version}  {summary}"))
+            let badge = if data["verified"].as_bool() == Some(true) {
+                "  [verified]"
+            } else {
+                ""
+            };
+            write_stdout_line(&format!("{name}  {version}{badge}  {summary}"))
         }
         "source" => {
             let id = data["id"].as_str().unwrap_or("");
@@ -556,7 +561,9 @@ fn build_registry<'a>(
             .scope_override()
             .unwrap_or(config.effective_flatpak_scope());
         entries.push(ProviderEntry {
-            provider: Box::new(FlatpakProvider::new(flatpak_scope, runner)),
+            provider: Box::new(
+                FlatpakProvider::new(flatpak_scope, runner).with_offline(config.offline),
+            ),
             auto_usable: is_binary_available("flatpak"),
         });
     }
@@ -2078,6 +2085,7 @@ mod tests {
                         source: self.id.to_owned(),
                         installed: true,
                         summary: None,
+                        verified: None,
                     })
                     .collect())
             }

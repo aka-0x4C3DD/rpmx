@@ -440,3 +440,60 @@ fn obs_normalizes_web_and_repo_urls_on_sources_add() {
         })
         .expect("add OBS project from web URL");
 }
+
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+#[test]
+fn copr_and_obs_search_always_mark_verified_false() {
+    #[cfg(feature = "provider-copr")]
+    {
+        let runner = StubRunner::new(vec![
+            MockResponse {
+                expect_program: "dnf5",
+                expect_args_contain: &["copr", "list"],
+                expect_elevate: Some(false),
+                output: ok(COPR_LIST_OUT),
+            },
+            MockResponse {
+                expect_program: "curl",
+                expect_args_contain: &["-fsSL"],
+                expect_elevate: Some(false),
+                output: ok(r#"{"items":[{"full_name":"atim/lazygit","description":"Git UI"}]}"#),
+            },
+        ]);
+        let hits = CoprProvider::new(true, &runner)
+            .search("lazygit")
+            .expect("copr search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].verified, Some(false));
+    }
+
+    #[cfg(feature = "provider-obs")]
+    {
+        let lr_xml = r#"<?xml version='1.0'?><stream><repo-list>
+<repo alias="obs-tools" name="obs:tools" enabled="1"><url>https://download.opensuse.org/repositories/home:/tools/openSUSE_Tumbleweed/</url></repo>
+</repo-list></stream>"#;
+        let se_xml = r#"<?xml version='1.0'?><stream><search-result><solvable-list>
+<solvable status="not-installed" name="starship" edition="1.21.0" repository="obs-tools" summary="Prompt"/>
+</solvable-list></search-result></stream>"#;
+        let runner = StubRunner::new(vec![
+            MockResponse {
+                expect_program: "zypper",
+                expect_args_contain: &["--xmlout", "lr"],
+                expect_elevate: Some(false),
+                output: ok(lr_xml),
+            },
+            MockResponse {
+                expect_program: "zypper",
+                expect_args_contain: &["--xmlout", "se", "-s", "-r", "obs-tools", "starship"],
+                expect_elevate: Some(false),
+                output: ok(se_xml),
+            },
+        ]);
+        let hits = ObsProvider::new("openSUSE_Tumbleweed", &runner)
+            .search("starship")
+            .expect("obs search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "obs");
+        assert_eq!(hits[0].verified, Some(false));
+    }
+}

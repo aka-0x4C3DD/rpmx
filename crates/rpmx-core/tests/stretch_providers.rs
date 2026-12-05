@@ -1022,3 +1022,42 @@ fn github_releases_rollback_invalid_tx_id_reports_github_releases_source() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn cargo_binstall_and_github_releases_search_always_mark_verified_false() {
+    #[cfg(feature = "provider-cargo-binstall")]
+    {
+        let base = temp_dir("rpmx-binstall-verified");
+        let paths = CargoBinstallPaths {
+            cargo_home: base.join("cargo"),
+            state: StatePaths {
+                user_db: base.join("user.db"),
+                system_db: base.join("sys.db"),
+            },
+        };
+        let runner = MockRunner::new(vec![ok(
+            r#"{"crates":[{"id":"starship","max_stable_version":"1.21.0","description":"Prompt"}]}"#,
+        )]);
+        let hits = CargoBinstallProvider::with_paths(paths, &runner)
+            .search("starship")
+            .expect("cargo-binstall search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].verified, Some(false));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(feature = "provider-github-releases")]
+    {
+        let base = temp_dir("rpmx-gh-verified");
+        let (paths, _payload, _sha, _asset, _rel) = setup_gh_appimage_fixture(&base);
+        let runner = MockRunner::new(vec![ok(
+            r#"{"items":[{"full_name":"starship/starship","description":"Prompt"}]}"#,
+        )]);
+        let hits = GithubReleasesProvider::with_paths(paths, None, &runner)
+            .search("starship")
+            .expect("github-releases search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].verified, Some(false));
+        let _ = fs::remove_dir_all(&base);
+    }
+}

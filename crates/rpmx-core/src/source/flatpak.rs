@@ -1,12 +1,18 @@
 //! Flatpak [`SourceProvider`] implementation (`--user` unprivileged / `--system` elevated).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
+
 use crate::adapter::{
-    ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
-    PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
+    ActionOutcome, BackendError, CommandRequest, CommandRunner, HistoryRecord, ListFilter,
+    MutatingOp, PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
     validate_non_flag, validate_op, validate_query,
 };
 use crate::config::FlatpakScope;
@@ -17,8 +23,10 @@ use crate::state::{JournalEntry, NewJournalEntry, StateScope, StateStore};
 /// Flatpak CLI provider supporting `--user` and `--system` installations.
 pub struct FlatpakProvider<'r> {
     scope: FlatpakScope,
+    offline: bool,
     runner: &'r dyn CommandRunner,
     state_store: Option<StateStore>,
+    appstream_dirs: Option<Vec<PathBuf>>,
 }
 
 impl<'r> FlatpakProvider<'r> {
@@ -26,15 +34,31 @@ impl<'r> FlatpakProvider<'r> {
     pub const fn new(scope: FlatpakScope, runner: &'r dyn CommandRunner) -> Self {
         Self {
             scope,
+            offline: false,
             runner,
             state_store: None,
+            appstream_dirs: None,
         }
+    }
+
+    /// Configures offline mode (disables online Flathub verification API fallback).
+    #[must_use]
+    pub const fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
     }
 
     /// Overrides the split `SQLite` state store (useful for deterministic tests).
     #[must_use]
     pub fn with_state_store(mut self, store: StateStore) -> Self {
         self.state_store = Some(store);
+        self
+    }
+
+    /// Overrides Flathub `AppStream` XML directories (useful for deterministic tests).
+    #[must_use]
+    pub fn with_appstream_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.appstream_dirs = Some(dirs);
         self
     }
 
@@ -143,35 +167,36 @@ impl SourceProvider for FlatpakProvider<'_> {
         validate_query(query)?;
         let args = self.scoped_args(&[
             "search",
-            "--columns=application:f,name:f,version:f,description:f",
+            "--columns=application:f,name:f,version:f,description:f,remotes:f",
             query,
         ]);
         let out = run_checked(self.runner, "flatpak", &args, false)?;
-        let hits = parse_flatpak_table(&out.stdout, false);
-        if !hits.is_empty() {
-            return Ok(hits);
+        let mut entries = parse_flatpak_search_table(&out.stdout, false);
+        if entries.is_empty() {
+            // Fallback for remotes without AppStream search metadata (e.g. minimal/OCI repos).
+            let ls_args = self.scoped_args(&[
+                "remote-ls",
+                "--app",
+                "--columns=application:f,name:f,version:f,description:f,origin:f",
+            ]);
+            let Ok(ls_out) = run_checked(self.runner, "flatpak", &ls_args, false) else {
+                return Ok(Vec::new());
+            };
+            let needle = query.trim().to_ascii_lowercase();
+            entries = parse_flatpak_search_table(&ls_out.stdout, false)
+                .into_iter()
+                .filter(|(item, _)| {
+                    needle.is_empty()
+                        || item.name.to_ascii_lowercase().contains(&needle)
+                        || item
+                            .summary
+                            .as_deref()
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
+                })
+                .collect();
         }
-        // Fallback for remotes without AppStream search metadata (e.g. minimal/OCI repos).
-        let ls_args = self.scoped_args(&[
-            "remote-ls",
-            "--app",
-            "--columns=application:f,name:f,version:f,description:f",
-        ]);
-        let Ok(ls_out) = run_checked(self.runner, "flatpak", &ls_args, false) else {
-            return Ok(Vec::new());
-        };
-        let needle = query.trim().to_ascii_lowercase();
-        Ok(parse_flatpak_table(&ls_out.stdout, false)
-            .into_iter()
-            .filter(|item| {
-                needle.is_empty()
-                    || item.name.to_ascii_lowercase().contains(&needle)
-                    || item
-                        .summary
-                        .as_deref()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
-            })
-            .collect())
+        self.enrich_flathub_verified(&mut entries)?;
+        Ok(entries.into_iter().map(|(item, _)| item).collect())
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
@@ -532,9 +557,352 @@ fn details_from_summary(hit: &PackageSummary, installed: bool) -> PackageDetails
     }
 }
 
-fn parse_flatpak_table(stdout: &str, installed: bool) -> Vec<PackageSummary> {
-    let mut seen = HashSet::new();
-    let mut items = Vec::new();
+const MAX_FLATHUB_APPSTREAM_BYTES: u64 = 128 * 1024 * 1024;
+// shortcut: caps online Flathub verification API lookups at 10 per search, upgrade with batch lookup if needed.
+const MAX_FLATHUB_API_LOOKUPS: usize = 10;
+
+impl FlatpakProvider<'_> {
+    fn enrich_flathub_verified(
+        &self,
+        entries: &mut [(PackageSummary, HashSet<String>)],
+    ) -> Result<(), BackendError> {
+        let target_ids: HashSet<String> = entries
+            .iter()
+            .filter(|(_, remotes)| remotes.contains("flathub"))
+            .map(|(pkg, _)| pkg.name.clone())
+            .collect();
+        if target_ids.is_empty() {
+            return Ok(());
+        }
+
+        let dirs = self
+            .appstream_dirs
+            .clone()
+            .unwrap_or_else(default_flathub_appstream_dirs);
+        let local_map = load_flathub_verification_map(&dirs, &target_ids);
+        let mut api_lookups = 0usize;
+
+        for (pkg, remotes) in entries.iter_mut() {
+            if !remotes.contains("flathub") {
+                continue;
+            }
+            if let Some(&verified) = local_map.get(&pkg.name) {
+                pkg.verified = Some(verified);
+                continue;
+            }
+            if self.offline || api_lookups >= MAX_FLATHUB_API_LOOKUPS {
+                continue;
+            }
+            if !is_safe_flathub_app_id(&pkg.name) {
+                continue;
+            }
+            api_lookups += 1;
+            match self.query_flathub_verification_api(&pkg.name) {
+                Ok(status) => pkg.verified = status,
+                Err(BackendError::Cancelled(msg)) => return Err(BackendError::Cancelled(msg)),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn query_flathub_verification_api(&self, app_id: &str) -> Result<Option<bool>, BackendError> {
+        let base = env::var("RPMX_FLATHUB_API")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://flathub.org/api/v2".to_owned());
+        let url = format!("{base}/verification/{app_id}/status");
+        let out = self.runner.run(&CommandRequest {
+            program: "curl".to_owned(),
+            args: vec!["-fsSL".to_owned(), url],
+            elevate: false,
+        })?;
+        if out.exit_code != 0 {
+            return Ok(None);
+        }
+        let Ok(val) = serde_json::from_str::<Value>(&out.stdout) else {
+            return Ok(None);
+        };
+        Ok(val.get("verified").and_then(Value::as_bool))
+    }
+}
+
+fn is_safe_flathub_app_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn default_flathub_appstream_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(mock_dir) = env::var_os("MOCK_BACKEND").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(mock_dir).join("appstream").join("flathub"));
+        if let Some(xdg_data) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(xdg_data).join("flatpak/appstream/flathub"));
+        }
+        return dirs;
+    }
+    if let Some(xdg_data) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(xdg_data).join("flatpak/appstream/flathub"));
+    } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(home).join(".local/share/flatpak/appstream/flathub"));
+    }
+    dirs.push(PathBuf::from("/var/lib/flatpak/appstream/flathub"));
+    dirs
+}
+
+fn load_flathub_verification_map(
+    dirs: &[PathBuf],
+    target_ids: &HashSet<String>,
+) -> HashMap<String, bool> {
+    let mut out = HashMap::new();
+    for dir in dirs {
+        scan_flathub_appstream_dir(dir, 0, target_ids, &mut out);
+    }
+    out
+}
+
+fn scan_flathub_appstream_dir(
+    dir: &Path,
+    depth: u8,
+    target_ids: &HashSet<String>,
+    out: &mut HashMap<String, bool>,
+) {
+    if depth > 4 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_flathub_appstream_dir(&path, depth + 1, target_ids, out);
+            continue;
+        }
+        let lower_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase);
+        let parsed = if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+        {
+            fs::File::open(&path)
+                .ok()
+                .and_then(|file| stream_flathub_appstream(file, target_ids))
+        } else if lower_name.is_some_and(|n| n.ends_with(".xml.gz")) {
+            read_gzip_appstream_verified(&path, target_ids)
+        } else {
+            None
+        };
+        if let Some(map) = parsed {
+            for (k, v) in map {
+                out.entry(k).and_modify(|e| *e |= v).or_insert(v);
+            }
+        }
+    }
+}
+
+fn read_gzip_appstream_verified(
+    path: &Path,
+    target_ids: &HashSet<String>,
+) -> Option<HashMap<String, bool>> {
+    let mut child = Command::new("gzip")
+        .arg("-dc")
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let parsed = stream_flathub_appstream(stdout, target_ids);
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    parsed
+}
+
+fn stream_flathub_appstream<R: Read>(
+    mut reader: R,
+    target_ids: &HashSet<String>,
+) -> Option<HashMap<String, bool>> {
+    let mut out = HashMap::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut chunk = vec![0_u8; 64 * 1024];
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let n = reader.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if total_bytes > MAX_FLATHUB_APPSTREAM_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+
+        loop {
+            let Some(open_idx) = find_component_open(&buf) else {
+                let keep = buf.len().min(b"<component".len() - 1);
+                let drain_len = buf.len() - keep;
+                if drain_len > 0 {
+                    buf.drain(..drain_len);
+                }
+                break;
+            };
+            let after_open_kw = open_idx + b"<component".len();
+            let Some(&next_byte) = buf.get(after_open_kw) else {
+                if open_idx > 0 {
+                    buf.drain(..open_idx);
+                }
+                break;
+            };
+            if next_byte != b'>' && !next_byte.is_ascii_whitespace() {
+                buf.drain(..after_open_kw);
+                continue;
+            }
+            let Some(gt_rel) = buf[after_open_kw..].iter().position(|&b| b == b'>') else {
+                if open_idx > 0 {
+                    buf.drain(..open_idx);
+                }
+                break;
+            };
+            let body_start = after_open_kw + gt_rel + 1;
+            if buf[after_open_kw..after_open_kw + gt_rel]
+                .trim_ascii_end()
+                .ends_with(b"/")
+            {
+                buf.drain(..body_start);
+                continue;
+            }
+            let Some(close_rel) = find_subslice(&buf[body_start..], b"</component>") else {
+                if open_idx > 0 {
+                    buf.drain(..open_idx);
+                }
+                break;
+            };
+            let body_end = body_start + close_rel;
+            let block = String::from_utf8_lossy(&buf[body_start..body_end]);
+            if let Some(id) = extract_first_tag_text(&block, "id")
+                && target_ids.contains(&id)
+            {
+                let verified = extract_flathub_verified_flag(&block);
+                out.entry(id)
+                    .and_modify(|v| *v |= verified)
+                    .or_insert(verified);
+            }
+            buf.drain(..body_end + b"</component>".len());
+        }
+    }
+
+    Some(out)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn find_component_open(haystack: &[u8]) -> Option<usize> {
+    let needle = b"<component";
+    let mut pos = 0usize;
+    while let Some(rel) = find_subslice(&haystack[pos..], needle) {
+        let abs = pos + rel;
+        let after = abs + needle.len();
+        match haystack.get(after) {
+            Some(&b) if b == b'>' || b.is_ascii_whitespace() => return Some(abs),
+            Some(_) => pos = after,
+            None => return Some(abs),
+        }
+    }
+    None
+}
+
+fn extract_first_tag_text(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut cursor = block;
+    while let Some(idx) = cursor.find(&open) {
+        let after = &cursor[idx + open.len()..];
+        let first_ch = after.chars().next()?;
+        if first_ch != '>' && !first_ch.is_ascii_whitespace() {
+            cursor = after;
+            continue;
+        }
+        let gt_idx = after.find('>')?;
+        if after[..gt_idx].trim_end().ends_with('/') {
+            cursor = &after[gt_idx + 1..];
+            continue;
+        }
+        let inner_start = &after[gt_idx + 1..];
+        let close_idx = inner_start.find(&close)?;
+        let text = unescape_xml(inner_start[..close_idx].trim());
+        return (!text.is_empty()).then_some(text);
+    }
+    None
+}
+
+fn extract_flathub_verified_flag(block: &str) -> bool {
+    let mut cursor = block;
+    while let Some(idx) = cursor.find("<value") {
+        let after = &cursor[idx + "<value".len()..];
+        let Some(first_ch) = after.chars().next() else {
+            break;
+        };
+        if first_ch != '>' && !first_ch.is_ascii_whitespace() {
+            cursor = after;
+            continue;
+        }
+        let Some(gt_idx) = after.find('>') else {
+            break;
+        };
+        let open_attrs = &after[..gt_idx];
+        let inner = &after[gt_idx + 1..];
+        if open_attrs.trim_end().ends_with('/') {
+            cursor = inner;
+            continue;
+        }
+        let Some(close_idx) = inner.find("</value>") else {
+            break;
+        };
+        if open_attrs.contains("key=\"flathub::verification::verified\"")
+            || open_attrs.contains("key='flathub::verification::verified'")
+        {
+            return inner[..close_idx].trim().eq_ignore_ascii_case("true");
+        }
+        cursor = &inner[close_idx + "</value>".len()..];
+    }
+    false
+}
+
+fn unescape_xml(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn parse_remote_tokens(raw: &str) -> HashSet<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty() && *tok != "-")
+        .map(str::to_owned)
+        .collect()
+}
+
+fn parse_flatpak_search_table(
+    stdout: &str,
+    installed: bool,
+) -> Vec<(PackageSummary, HashSet<String>)> {
+    let mut seen_idx: HashMap<String, usize> = HashMap::new();
+    let mut items: Vec<(PackageSummary, HashSet<String>)> = Vec::new();
     for raw in stdout.lines() {
         let line = raw.trim();
         if line.is_empty() || !line.contains('\t') {
@@ -542,9 +910,15 @@ fn parse_flatpak_table(stdout: &str, installed: bool) -> Vec<PackageSummary> {
         }
         let cols: Vec<&str> = line.split('\t').collect();
         let app_id = cols[0].trim();
-        if app_id.is_empty() || !seen.insert(app_id.to_owned()) {
+        if app_id.is_empty() {
             continue;
         }
+        let remotes = parse_remote_tokens(cols.get(4).copied().unwrap_or(""));
+        if let Some(&idx) = seen_idx.get(app_id) {
+            items[idx].1.extend(remotes);
+            continue;
+        }
+        seen_idx.insert(app_id.to_owned(), items.len());
         let display_name = cols.get(1).and_then(|s| non_empty_opt(s));
         let version = cols.get(2).and_then(|s| non_empty_opt(s));
         let description = cols.get(3).and_then(|s| non_empty_opt(s));
@@ -553,15 +927,26 @@ fn parse_flatpak_table(stdout: &str, installed: bool) -> Vec<PackageSummary> {
             (Some(n), _) => Some(n),
             (None, d) => d,
         };
-        items.push(PackageSummary {
-            name: app_id.to_owned(),
-            version,
-            source: "flatpak".to_owned(),
-            installed,
-            summary,
-        });
+        items.push((
+            PackageSummary {
+                name: app_id.to_owned(),
+                version,
+                source: "flatpak".to_owned(),
+                installed,
+                summary,
+                verified: None,
+            },
+            remotes,
+        ));
     }
     items
+}
+
+fn parse_flatpak_table(stdout: &str, installed: bool) -> Vec<PackageSummary> {
+    parse_flatpak_search_table(stdout, installed)
+        .into_iter()
+        .map(|(item, _)| item)
+        .collect()
 }
 
 fn parse_flatpak_info(stdout: &str, requested: &str) -> Option<PackageDetails> {

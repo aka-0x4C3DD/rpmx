@@ -250,4 +250,43 @@ mod tests {
         let val: Value = serde_json::from_str(&serialized).expect("json");
         assert_eq!(val["cancellable"], false);
     }
+
+    #[test]
+    fn package_summary_verified_is_additive_and_omits_none() {
+        use crate::adapter::PackageSummary;
+
+        let none_pkg = PackageSummary {
+            name: "ripgrep".to_owned(),
+            version: Some("14.1.1".to_owned()),
+            source: "native".to_owned(),
+            installed: false,
+            summary: Some("Search tool".to_owned()),
+            verified: None,
+        };
+        let none_val = serde_json::to_value(&none_pkg).expect("serialize none");
+        assert!(
+            none_val.get("verified").is_none(),
+            "verified: None must omit key: {none_val}"
+        );
+
+        let true_pkg = PackageSummary {
+            verified: Some(true),
+            ..none_pkg.clone()
+        };
+        let true_val = serde_json::to_value(&true_pkg).expect("serialize true");
+        assert_eq!(true_val["verified"], Value::Bool(true));
+
+        let false_pkg = PackageSummary {
+            verified: Some(false),
+            ..none_pkg
+        };
+        let false_val = serde_json::to_value(&false_pkg).expect("serialize false");
+        assert_eq!(false_val["verified"], Value::Bool(false));
+
+        let legacy_json =
+            r#"{"name":"fd","version":"10.0","source":"native","installed":true,"summary":"Find"}"#;
+        let parsed: PackageSummary =
+            serde_json::from_str(legacy_json).expect("legacy PackageSummary deserializes");
+        assert_eq!(parsed.verified, None);
+    }
 }

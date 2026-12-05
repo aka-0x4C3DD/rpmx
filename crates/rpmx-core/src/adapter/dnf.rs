@@ -156,6 +156,95 @@ impl<'r> DnfAdapter<'r> {
         prefix_opts.extend(args.into_iter().map(str::to_owned));
         Ok(prefix_opts)
     }
+
+    fn enrich_search_verified(&self, results: &mut [PackageSummary]) -> Result<(), BackendError> {
+        let mut names = Vec::new();
+        let mut seen = HashSet::new();
+        for item in results.iter() {
+            if validate_non_flag(&item.name, "package name").is_ok()
+                && seen.insert(item.name.clone())
+            {
+                names.push(item.name.clone());
+            }
+        }
+        if names.is_empty() {
+            return Ok(());
+        }
+
+        let mut status_by_name: BTreeMap<String, Option<bool>> = BTreeMap::new();
+        for chunk in names.chunks(250) {
+            let mut args = self.query_args(&["repoquery", "-q", "--qf", "%{name}\t%{repoid}\n"]);
+            args.push("--".to_owned());
+            args.extend(chunk.iter().cloned());
+            let out = match self.runner.run(&CommandRequest {
+                program: self.program().to_owned(),
+                args,
+                elevate: false,
+            }) {
+                Ok(out) => out,
+                Err(BackendError::Cancelled(msg)) => return Err(BackendError::Cancelled(msg)),
+                Err(_) => break,
+            };
+            if out.exit_code != 0 {
+                break;
+            }
+            for line in out.stdout.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Some((raw_name, raw_repoid)) = trimmed
+                    .split_once('\t')
+                    .or_else(|| trimmed.split_once("\\t"))
+                else {
+                    continue;
+                };
+                let name = strip_rpm_arch(raw_name.trim());
+                if name.is_empty() {
+                    continue;
+                }
+                let classified = classify_fedora_repoid(raw_repoid);
+                merge_verified_status(status_by_name.entry(name).or_insert(None), classified);
+            }
+        }
+
+        for item in results.iter_mut() {
+            if let Some(&verified) = status_by_name.get(&item.name) {
+                item.verified = verified;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn classify_fedora_repoid(repoid: &str) -> Option<bool> {
+    let trimmed = repoid.trim();
+    if trimmed.is_empty() || trimmed.starts_with('@') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_official = matches!(
+        lower.as_str(),
+        "fedora"
+            | "updates"
+            | "updates-testing"
+            | "fedora-cisco-openh264"
+            | "fedora-modular"
+            | "updates-modular"
+            | "updates-testing-modular"
+            | "rawhide"
+            | "rawhide-modular"
+    );
+    Some(is_official)
+}
+
+fn merge_verified_status(slot: &mut Option<bool>, candidate: Option<bool>) {
+    match (*slot, candidate) {
+        (Some(true), _) => {}
+        (_, Some(true)) => *slot = Some(true),
+        (None, Some(false)) => *slot = Some(false),
+        _ => {}
+    }
 }
 
 impl DistroAdapter for DnfAdapter<'_> {
@@ -175,7 +264,11 @@ impl DistroAdapter for DnfAdapter<'_> {
         validate_query(query)?;
         let args = self.query_args(&["search", "-q", query]);
         let out = run_checked(self.runner, self.program(), &args, false)?;
-        Ok(parse_dnf_search(&out.stdout))
+        let mut results = parse_dnf_search(&out.stdout);
+        if !results.is_empty() {
+            self.enrich_search_verified(&mut results)?;
+        }
+        Ok(results)
     }
 
     fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
@@ -378,6 +471,7 @@ fn parse_dnf_search(stdout: &str) -> Vec<PackageSummary> {
                     source: "native".to_owned(),
                     installed: false,
                     summary: Some(summary.trim().to_owned()),
+                    verified: None,
                 });
             }
         }
@@ -411,6 +505,7 @@ fn parse_dnf_provides(stdout: &str) -> Vec<PackageSummary> {
                 source: "native".to_owned(),
                 installed: false,
                 summary: Some(summary.trim().to_owned()),
+                verified: None,
             });
         }
     }
@@ -525,6 +620,7 @@ fn parse_dnf_package_table(stdout: &str, installed: bool) -> Vec<PackageSummary>
             source: "native".to_owned(),
             installed,
             summary: None,
+            verified: None,
         });
     }
     items

@@ -98,6 +98,7 @@ impl SourceProvider for ObsProvider<'_> {
                 Ok(stdout) => {
                     for mut item in parse_zypper_solvables(&stdout) {
                         "obs".clone_into(&mut item.source);
+                        item.verified = Some(false);
                         results.push(item);
                     }
                 }
@@ -355,6 +356,7 @@ fn parse_obs_collection_xml(xml: &str) -> Vec<PackageSummary> {
                 source: "obs".to_owned(),
                 installed: false,
                 summary: project.map(|p| format!("OBS project {p}")),
+                verified: Some(false),
             })
         })
         .collect()

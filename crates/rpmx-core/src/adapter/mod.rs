@@ -371,6 +371,10 @@ pub struct PackageSummary {
     pub installed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Upstream publisher/repository verification status (`Some(true)` = verified,
+    /// `Some(false)` = explicitly unverified/third-party, `None` = unknown/offline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
 }
 
 /// Detailed package metadata returned by `info`.
@@ -907,6 +911,7 @@ fn parse_rpm_whatprovides(stdout: &str) -> Vec<PackageSummary> {
                 source: "native".to_owned(),
                 installed: true,
                 summary,
+                verified: None,
             });
         }
     }

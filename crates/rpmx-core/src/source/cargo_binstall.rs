@@ -177,6 +177,7 @@ impl SourceProvider for CargoBinstallProvider<'_> {
                 source: "cargo-binstall".to_owned(),
                 installed: true,
                 summary: Some("Installed Cargo binary (~/.cargo/bin)".to_owned()),
+                verified: Some(false),
             })
             .collect())
     }
@@ -369,6 +370,7 @@ fn parse_crates_search_json(
             source: "cargo-binstall".to_owned(),
             installed: installed.contains(&name.to_ascii_lowercase()),
             summary,
+            verified: Some(false),
         });
     }
     Ok(out)

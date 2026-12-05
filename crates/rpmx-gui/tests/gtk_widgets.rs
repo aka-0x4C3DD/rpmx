@@ -302,6 +302,7 @@ fn seed_demo_browse_and_updates(model: &mut GuiModel) {
                 source: if i % 2 == 0 { "native" } else { "flatpak" }.to_owned(),
                 installed: i == 1,
                 summary: Some(format!("Package & summary <{i}>")),
+                verified: None,
             })
             .expect("browse item"),
         })
@@ -338,6 +339,7 @@ fn seed_demo_browse_and_updates(model: &mut GuiModel) {
             .to_owned(),
             installed: true,
             summary: Some("Available update".to_owned()),
+            verified: None,
         })
         .expect("upd"),
     })
@@ -362,6 +364,7 @@ fn seed_demo_installed_sources_history(model: &mut GuiModel) {
                 source: "native".to_owned(),
                 installed: true,
                 summary: None,
+                verified: None,
             })
             .expect("inst"),
         })
@@ -1193,6 +1196,7 @@ impl RunningCommand for DelayedHandle {
                 source: "native".to_owned(),
                 installed: false,
                 summary: Some("Fast line-oriented search tool".to_owned()),
+                verified: None,
             })
             .expect("pkg"),
         }));
@@ -4620,6 +4624,7 @@ fn verify_m4_slice3_slice5_ux_remediations(base_dir: &Path) {
                 source: "copr".to_owned(),
                 installed: false,
                 summary: Some("Terminal UI for git commands".to_owned()),
+                verified: None,
             })
             .expect("copr pkg"),
         },
@@ -5196,6 +5201,7 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
                 source: "native".to_owned(),
                 installed: true,
                 summary: None,
+                verified: None,
             })
             .expect("inst pkg"),
         })
@@ -5213,6 +5219,7 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
                 source: "native".to_owned(),
                 installed: true,
                 summary: None,
+                verified: None,
             })
             .expect("upd pkg"),
         })
@@ -5266,6 +5273,7 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
                 source: "native".to_owned(),
                 installed: false,
                 summary: Some("Demo browse package".to_owned()),
+                verified: None,
             })
             .expect("browse pkg"),
         },

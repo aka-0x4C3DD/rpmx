@@ -417,6 +417,7 @@ impl SourceProvider for TarballProvider<'_> {
                 source: self.source_id.to_owned(),
                 installed: true,
                 summary: Some(format!("{} ({})", row.prefix, row.scope.as_str())),
+                verified: Some(false),
             })
             .collect())
     }
