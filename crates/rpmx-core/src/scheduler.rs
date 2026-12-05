@@ -1021,6 +1021,9 @@ impl ExecutionScheduler {
             }
             if let Some(el) = overrides.requires_elevation {
                 task.requires_elevation = el;
+                if let Some(ref mut plan) = task.confirmed_plan {
+                    plan.requires_elevation = el;
+                }
             } else if let Some(ref mut plan) = task.confirmed_plan {
                 if let Some(scope) = overrides.scope {
                     plan.requires_elevation = scope == ScopeChoice::System;
@@ -2068,6 +2071,139 @@ mod tests {
                 "--delete-data",
                 "org.example.App",
             ]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn confirm_with_explicit_elevation_override_syncs_confirmed_plan_without_reprompt() {
+        struct NoopCancel;
+        impl CancelHandle for NoopCancel {
+            fn cancel(&self) {}
+        }
+        struct StaticExitHandle(i32);
+        impl RunningCommand for StaticExitHandle {
+            fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+                Arc::new(NoopCancel)
+            }
+            fn wait(self: Box<Self>) -> Result<i32, String> {
+                Ok(self.0)
+            }
+        }
+        struct ScopeEscalatingExecutor;
+        impl CommandExecutor for ScopeEscalatingExecutor {
+            fn spawn(
+                &self,
+                invocation: &CommandInvocation,
+                mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+            ) -> Result<Box<dyn RunningCommand>, String> {
+                let is_system = invocation.args.iter().any(|a| a == "--system");
+                let is_yes = invocation.args.iter().any(|a| a == "--yes");
+                if is_yes {
+                    on_event(EventEnvelope::now(Event::Done {
+                        ok: true,
+                        exit_code: 0,
+                        staged: false,
+                        reboot_required: false,
+                        summary: Some("Installed".to_owned()),
+                    }));
+                    Ok(Box::new(StaticExitHandle(0)))
+                } else {
+                    on_event(EventEnvelope::now(Event::ConfirmRequired {
+                        action: "install".to_owned(),
+                        source: "tarball".to_owned(),
+                        requires_elevation: is_system,
+                        reboot_required: false,
+                        summary: "Install demo.tar.gz".to_owned(),
+                        changes: vec![PlannedChange {
+                            action: "install".to_owned(),
+                            name: "demo".to_owned(),
+                            version: Some("1.0".to_owned()),
+                            source: "tarball".to_owned(),
+                        }],
+                    }));
+                    on_event(EventEnvelope::now(Event::Done {
+                        ok: false,
+                        exit_code: 10,
+                        staged: false,
+                        reboot_required: false,
+                        summary: None,
+                    }));
+                    Ok(Box::new(StaticExitHandle(10)))
+                }
+            }
+        }
+
+        let sched = ExecutionScheduler::new(
+            Arc::new(ScopeEscalatingExecutor),
+            SchedulerConfig::default(),
+        );
+        let rx = sched.subscribe();
+        let id = sched.submit(TaskRequest::two_phase(
+            "Install demo".to_owned(),
+            CommandInvocation {
+                program: "rpmx".to_owned(),
+                args: vec![
+                    "--output".into(),
+                    "json".into(),
+                    "install".into(),
+                    "demo.tar.gz".into(),
+                ],
+                env: Vec::new(),
+            },
+            CommandInvocation {
+                program: "rpmx".to_owned(),
+                args: vec![
+                    "--output".into(),
+                    "json".into(),
+                    "--yes".into(),
+                    "install".into(),
+                    "demo.tar.gz".into(),
+                ],
+                env: Vec::new(),
+            },
+            vec![ResourceLock::TarballTarget("demo".to_owned())],
+            true,
+        ));
+        let mut saw_first_confirm = false;
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            if matches!(ev, SchedulerEvent::PlanReady { task_id, .. } if task_id == id) {
+                saw_first_confirm = true;
+                break;
+            }
+        }
+        assert!(saw_first_confirm, "expected initial PlanReady");
+
+        sched
+            .confirm(
+                id,
+                &ConfirmOverrides {
+                    scope: Some(ScopeChoice::System),
+                    sha256: None,
+                    locks: Some(vec![
+                        ResourceLock::NativeSystem,
+                        ResourceLock::TarballTarget("demo".to_owned()),
+                    ]),
+                    requires_elevation: Some(true),
+                },
+            )
+            .expect("confirm with System scope override");
+
+        let mut finished_ok = false;
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            assert!(
+                !matches!(ev, SchedulerEvent::PlanReady { task_id, delta: Some(_), .. } if task_id == id),
+                "unexpected duplicate PlanDelta reprompt after explicit System scope confirmation: {ev:?}"
+            );
+            if matches!(ev, SchedulerEvent::Finished { task_id, state: TaskState::Succeeded, .. } if task_id == id)
+            {
+                finished_ok = true;
+                break;
+            }
+        }
+        assert!(
+            finished_ok,
+            "expected task to complete without duplicate reprompt"
         );
     }
 }

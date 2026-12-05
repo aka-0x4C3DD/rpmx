@@ -436,7 +436,7 @@ fn is_safe_xdg_app_dir_name(name: &str) -> bool {
 }
 
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
-fn strip_version_and_arch_suffix(raw: &str) -> &str {
+pub(crate) fn strip_version_and_arch_suffix(raw: &str) -> &str {
     const PLATFORM_TOKENS: &[&str] = &[
         "-unknown-linux-gnu",
         "-unknown-linux-musl",

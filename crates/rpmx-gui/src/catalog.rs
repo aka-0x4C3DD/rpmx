@@ -114,6 +114,15 @@ impl AppStreamCatalog {
 /// Scans standard offline native `AppStream` & Flatpak `AppStream` cache directories.
 #[must_use]
 pub fn load_default_catalog() -> AppStreamCatalog {
+    if let Some(mock_dir) = env::var_os("MOCK_BACKEND").filter(|v| !v.is_empty()) {
+        let mut mock_dirs = vec![PathBuf::from(mock_dir).join("appstream")];
+        if let Ok(xdg_data) = env::var("XDG_DATA_HOME")
+            && !xdg_data.trim().is_empty()
+        {
+            mock_dirs.push(PathBuf::from(xdg_data).join("flatpak/appstream"));
+        }
+        return load_catalog_from_dirs(&mock_dirs);
+    }
     let mut dirs = vec![
         PathBuf::from("/usr/share/swcatalog/xml"),
         PathBuf::from("/usr/share/app-info/xmls"),

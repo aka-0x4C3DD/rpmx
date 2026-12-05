@@ -905,6 +905,12 @@ fn run_widget_checks() {
         d.close();
         flush_events(4);
     }
+
+    win.close();
+    controller.detach_runtime();
+    flush_events(8);
+
+    verify_m5_s1_gui_a11y_and_layout_fixes(&dir);
     verify_timer_row_error_propagation();
     verify_m1_ux_audit_regressions(&dir);
     verify_m2_polish_regressions(&dir);
@@ -914,8 +920,6 @@ fn run_widget_checks() {
     verify_m3_a11y_stat_strip_contrast_and_layout(&dir);
     verify_r3_gui_uninstall_delete_data(&dir);
 
-    win.close();
-    controller.detach_runtime();
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2888,6 +2892,8 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
     );
 
     // F16 + F18: Installed has no destructive-action on Remove, list_filter_bar is GtkSearchBar, Ctrl+F stays on Installed
+    controller.emit(AppMsg::ViewportCollapsed(false));
+    flush_events(10);
     controller.emit(AppMsg::SelectTab(ViewTab::Installed));
     flush_events(10);
     let rm_btn = find_button_by_label(controller.widgets().content_box.upcast_ref(), "Remove")
@@ -3109,14 +3115,14 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
     // F16 + F15: Compact 320x700 switches Dashboard stat strip to 2x2 gtk::Grid & shrinks pill_progress
     controller.emit(AppMsg::SelectTab(ViewTab::Dashboard));
     win.set_default_size(320, 700);
-    for _ in 0..25 {
-        flush_events(2);
-        if controller.widgets().split_view.is_collapsed()
-            && controller.model().state().is_stat_strip_compact()
-        {
-            break;
-        }
-    }
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || {
+            controller.widgets().split_view.is_collapsed()
+                && controller.model().state().is_stat_strip_compact()
+                && controller.model().state().layout() == rpmx_gui::model::LayoutMode::Compact
+        }),
+        "F16: 320x700 must collapse split_view and reach LayoutMode::Compact"
+    );
     let grid = find_first_grid(controller.widgets().content_box.upcast_ref())
         .expect("Dashboard stat strip must use gtk::Grid");
     let cell = grid.child_at(1, 1);
@@ -5185,9 +5191,9 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
         flush_events(10);
         for (w, h, expect_2x2, expect_collapsed) in [
             (1280, 800, scale_dpi > 96 * 1024, scale_dpi > 96 * 1024),
-            (740, 700, true, scale_dpi > 96 * 1024),
+            (740, 700, scale_dpi > 96 * 1024, scale_dpi > 96 * 1024),
             (360, 700, true, true),
-            (740, 700, true, scale_dpi > 96 * 1024),
+            (740, 700, scale_dpi > 96 * 1024, scale_dpi > 96 * 1024),
         ] {
             win.set_default_size(w, h);
             let expected_layout = if expect_collapsed {
@@ -5223,6 +5229,14 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
                     rpmx_gui::model::LayoutMode::Desktop
                 },
                 "model layout mismatch at {w}x{h} ({scale_tag})"
+            );
+            let (split_min_w, _, _, _) = controller
+                .widgets()
+                .split_view
+                .measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                split_min_w <= w,
+                "AdwNavigationSplitView min width {split_min_w} exceeds {w}x{h} ({scale_tag})"
             );
             if let Some(ref sd) = shots_dir {
                 capture_png(
@@ -5660,7 +5674,13 @@ impl CommandExecutor for RecordingTwoPhaseExecutor {
             .last()
             .cloned()
             .unwrap_or_else(|| "demo".to_owned());
-        let requires_elevation = self.default_requires_elevation;
+        let requires_elevation = if invocation.args.iter().any(|a| a == "--system") {
+            true
+        } else if invocation.args.iter().any(|a| a == "--user") {
+            false
+        } else {
+            self.default_requires_elevation
+        };
         if !is_yes && matches!(cmd.as_str(), "install" | "remove" | "update" | "rollback") {
             on_event(EventEnvelope::now(Event::ConfirmRequired {
                 action: cmd.clone(),
@@ -6164,6 +6184,664 @@ fn verify_r3_gui_uninstall_delete_data(base_dir: &Path) {
     }
 }
 
+fn assert_no_hidden_preceding_siblings(widget: &gtk::Widget, label: &str) {
+    let parent = widget
+        .parent()
+        .unwrap_or_else(|| panic!("{label}: widget has no parent"));
+    let mut sib = parent.first_child();
+    while let Some(s) = sib {
+        if &s == widget {
+            break;
+        }
+        assert!(
+            s.is_visible() && s.is_mapped(),
+            "{label}: hidden/unmapped preceding sibling {} ({:?}) before {}",
+            s.type_().name(),
+            s.widget_name(),
+            widget.type_().name()
+        );
+        sib = s.next_sibling();
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_m5_s1_gui_a11y_and_layout_fixes(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-m5-s1");
+    let _ = fs::create_dir_all(&icon_dir);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let model = seed_demo_model(&icon_dir);
+    let mut controller = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&scheduler)),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m5-s1-config.toml")),
+            cache_dir: Some(base_dir.join("cache")),
+            ..Default::default()
+        })
+        .detach();
+    let win = controller.widgets().window.clone();
+    win.set_default_size(1280, 800);
+    present_and_settle(&win);
+
+    // 1. nav_list must use ListTabBehavior::Item so Tab does not step through all sidebar rows or switch tabs
+    assert_eq!(
+        controller.widgets().nav_list.tab_behavior(),
+        gtk::ListTabBehavior::Item,
+        "nav_list must use ListTabBehavior::Item to prevent Tab focus trap and accidental tab switches"
+    );
+    let sidebar_chain = walk_focus_forward(&win, controller.widgets().nav_list.upcast_ref(), 16);
+    let nav_row_stops = sidebar_chain
+        .iter()
+        .filter(|w| w.is::<gtk::ListBoxRow>())
+        .count();
+    assert!(
+        nav_row_stops <= 1,
+        "nav_list Tab traversal must stop at most once on active row, visited {nav_row_stops} rows"
+    );
+    assert_eq!(
+        controller.model().state().tab(),
+        ViewTab::Dashboard,
+        "Tabbing through nav_list must not switch active view away from Dashboard"
+    );
+    let browse_row = controller
+        .widgets()
+        .nav_list
+        .row_at_index(1)
+        .expect("Browse nav row");
+    controller.widgets().nav_list.select_row(Some(&browse_row));
+    flush_events(6);
+    assert_eq!(
+        controller.model().state().tab(),
+        ViewTab::Browse,
+        "selecting nav_list row 1 must still switch tab to Browse"
+    );
+    let dash_row = controller
+        .widgets()
+        .nav_list
+        .row_at_index(0)
+        .expect("Dashboard nav row");
+    controller.widgets().nav_list.select_row(Some(&dash_row));
+    flush_events(6);
+    assert_eq!(
+        controller.model().state().tab(),
+        ViewTab::Dashboard,
+        "selecting nav_list row 0 must still switch tab back to Dashboard"
+    );
+
+    // 2a. PreferencesDialog must have zero hidden PreferencesGroup siblings preceding visible groups
+    let cfg_snap = controller.model().state().config().clone();
+    let prefs = dialogs::present_preferences_dialog_with_path(
+        &win,
+        &cfg_snap,
+        None,
+        Some(base_dir.join("m5-s1-prefs.toml")),
+        |_| {},
+    );
+    flush_events(10);
+    for page_name in ["sources", "appearance", "updates", "advanced"] {
+        prefs.set_visible_page_name(page_name);
+        flush_events(4);
+        let groups = find_all_matching(
+            prefs.upcast_ref(),
+            glib::object::ObjectExt::is::<adw::PreferencesGroup>,
+        );
+        for grp in groups {
+            if grp.is_visible() && grp.is_mapped() {
+                let parent = grp.parent().expect("PreferencesGroup parent");
+                let mut sib = parent.first_child();
+                while let Some(s) = sib {
+                    if s == grp {
+                        break;
+                    }
+                    if s.is::<adw::PreferencesGroup>() {
+                        assert!(
+                            s.is_visible() && s.is_mapped(),
+                            "Preferences page '{page_name}': hidden/unmapped preceding AdwPreferencesGroup before visible group"
+                        );
+                    }
+                    sib = s.next_sibling();
+                }
+            }
+        }
+    }
+    prefs.close();
+    flush_events(6);
+
+    // 2b. Installed & Updates list_filter_bar must have zero hidden preceding siblings in content_toolbar
+    for tab in [ViewTab::Installed, ViewTab::Updates] {
+        controller.emit(AppMsg::SelectTab(tab));
+        flush_events(8);
+        assert!(
+            controller.widgets().list_filter_bar.is_visible(),
+            "{tab:?}: precondition list_filter_bar visible"
+        );
+        assert_no_hidden_preceding_siblings(
+            controller.widgets().list_filter_bar.upcast_ref(),
+            &format!("{tab:?} list_filter_bar"),
+        );
+    }
+
+    // 2c. Browse empty/status state must have zero unmapped preceding siblings in content_stack
+    controller.emit(AppMsg::SelectTab(ViewTab::Browse));
+    controller.emit(AppMsg::ClearSearch);
+    flush_events(10);
+    assert!(
+        controller.widgets().status_box.is_mapped(),
+        "Browse Day-1 status_box must be mapped"
+    );
+    assert_no_hidden_preceding_siblings(
+        controller.widgets().status_box.upcast_ref(),
+        "Browse status_box in content_stack",
+    );
+
+    // 2d. Sources focus traversal must step cleanly past Source Provider AdwComboRow to Add Source controls
+    controller.emit(AppMsg::SelectTab(ViewTab::Sources));
+    flush_events(10);
+    let src_add_btn =
+        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Add Source")
+            .expect("Sources Add Source button");
+    let src_chain = walk_focus_forward(&win, controller.widgets().content_stack.upcast_ref(), 40);
+    assert!(
+        src_chain
+            .iter()
+            .any(|w| w == src_add_btn.upcast_ref::<gtk::Widget>()),
+        "Sources Tab traversal must reach Add Source past Source Provider AdwComboRow"
+    );
+
+    // 3. 360x700 at 2.0x DPI must keep AdwNavigationSplitView min width <= 360px across ALL 6 tabs
+    let gtk_settings = gtk::Settings::default().expect("gtk::Settings");
+    let orig_dpi = gtk_settings.gtk_xft_dpi();
+    let _dpi_guard = DpiResetGuard(gtk_settings.clone(), orig_dpi);
+    gtk_settings.set_gtk_xft_dpi(96 * 1024 * 2);
+    win.set_default_size(360, 700);
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || {
+            win.width() == 360
+                && controller.widgets().split_view.is_collapsed()
+                && controller.model().state().layout() == rpmx_gui::model::LayoutMode::Compact
+        }),
+        "360x700 at 2.0x DPI must collapse split_view and reach LayoutMode::Compact"
+    );
+    for tab in [
+        ViewTab::Dashboard,
+        ViewTab::Browse,
+        ViewTab::Installed,
+        ViewTab::Updates,
+        ViewTab::Sources,
+        ViewTab::Activity,
+    ] {
+        controller.emit(AppMsg::SelectTab(tab));
+        flush_events(8);
+        let (split_min_w, _, _, _) = controller
+            .widgets()
+            .split_view
+            .measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            split_min_w <= 360,
+            "AdwNavigationSplitView min width on {tab:?} at 360x700 (2.0x DPI) must be <= 360px, got {split_min_w}px"
+        );
+    }
+    gtk_settings.set_gtk_xft_dpi(orig_dpi);
+    flush_events(6);
+
+    verify_dialogs_fit_360px_at_1x_and_2x(&win, &cfg_snap, &scheduler, base_dir);
+
+    win.close();
+    controller.detach_runtime();
+    flush_events(6);
+
+    verify_m5_remaining_pill_accent_and_scope_header(base_dir);
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_dialogs_fit_360px_at_1x_and_2x(
+    win: &adw::ApplicationWindow,
+    cfg: &RpmxConfig,
+    scheduler: &Arc<ExecutionScheduler>,
+    base_dir: &Path,
+) {
+    struct LogHandlerGuard(Option<glib::LogHandlerId>);
+    impl Drop for LogHandlerGuard {
+        fn drop(&mut self) {
+            if let Some(id) = self.0.take() {
+                glib::log_remove_handler(Some("Adwaita"), id);
+            }
+        }
+    }
+
+    let gtk_settings = gtk::Settings::default().expect("gtk::Settings");
+    let orig_dpi = gtk_settings.gtk_xft_dpi();
+    let _dpi_guard = DpiResetGuard(gtk_settings.clone(), orig_dpi);
+
+    win.set_default_size(360, 700);
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || win.width() == 360),
+        "window must resize to 360px width for dialog checks"
+    );
+
+    let adw_warnings = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let adw_warnings_cb = Arc::clone(&adw_warnings);
+    let log_handler_id = glib::log_set_handler(
+        Some("Adwaita"),
+        glib::LogLevels::LEVEL_WARNING,
+        false,
+        false,
+        move |domain, _level, msg| {
+            let text = format!("{}: {msg}", domain.unwrap_or("Adwaita"));
+            eprintln!("captured {text}");
+            adw_warnings_cb.lock().expect("adw_warnings").push(text);
+        },
+    );
+    let _log_guard = LogHandlerGuard(Some(log_handler_id));
+
+    let wait_for_dialog = |label: &str| -> adw::Dialog {
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                win.visible_dialog()
+                    .is_some_and(|d| d.width() > 0 && d.width() <= 360)
+            }),
+            "{label}: visible_dialog did not appear and allocate <= 360px (visible={}, width={:?})",
+            win.visible_dialog().is_some(),
+            win.visible_dialog().map(|d| d.width())
+        );
+        win.visible_dialog().expect(label)
+    };
+
+    let close_dialog = |dlg: &adw::Dialog, label: &str| {
+        dlg.close();
+        assert!(
+            wait_for_condition(Duration::from_secs(2), || win.visible_dialog().is_none()),
+            "{label}: dialog did not close cleanly"
+        );
+    };
+
+    let assert_dialog_fits_360 = |dlg: &adw::Dialog, name: &str, scale_tag: &str| {
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                win.visible_dialog().as_ref() == Some(dlg) && dlg.width() > 0 && dlg.width() <= 360
+            }),
+            "{name} at 360x700 ({scale_tag}): dialog did not become visible and allocated <= 360px (visible={}, width={})",
+            win.visible_dialog().is_some(),
+            dlg.width()
+        );
+        flush_events(10);
+        let (dlg_min_w, _, _, _) = dlg.measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            dlg_min_w <= 360,
+            "{name} at 360x700 ({scale_tag}): dialog.measure(Horizontal, -1).0 = {dlg_min_w}px > 360px"
+        );
+        for tv in find_all_matching(
+            dlg.upcast_ref(),
+            glib::object::ObjectExt::is::<adw::ToolbarView>,
+        ) {
+            let (tv_min_w, _, _, _) = tv.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                tv_min_w <= 360,
+                "{name} at 360x700 ({scale_tag}): AdwToolbarView min width = {tv_min_w}px > 360px"
+            );
+        }
+        let alloc_w = dlg.width();
+        assert!(
+            alloc_w > 0 && alloc_w <= 360,
+            "{name} at 360x700 ({scale_tag}): allocated dialog width = {alloc_w}px (expected 1..=360)"
+        );
+        for btn in find_all_matching(dlg.upcast_ref(), |w| {
+            w.is_visible() && w.is_mapped() && w.is::<gtk::Button>()
+        }) {
+            if let Some(b) = btn.compute_bounds(dlg) {
+                assert!(
+                    b.x() >= -0.5 && b.x() + b.width() <= 360.5,
+                    "{name} at 360x700 ({scale_tag}): button {:?} clipped outside 360px: bounds={b:?}",
+                    btn.clone()
+                        .downcast::<gtk::Button>()
+                        .ok()
+                        .and_then(|bt| bt.label())
+                );
+            }
+        }
+    };
+
+    let mut rich_cfg = cfg.clone();
+    rich_cfg.ui.accent_color = Some("#1c71d8".to_owned());
+    rich_cfg.appimage.dir = Some("/home/user/Applications".to_owned());
+    rich_cfg.updates.ignored = vec!["firefox".to_owned()];
+
+    for (scale_dpi, scale_tag) in [(96 * 1024, "1.0x"), (96 * 1024 * 2, "2.0x")] {
+        gtk_settings.set_gtk_xft_dpi(scale_dpi);
+        flush_events(10);
+
+        // 1. Preferences (all 4 tabs)
+        let prefs = dialogs::present_preferences_dialog_with_path(
+            win,
+            &rich_cfg,
+            None,
+            Some(base_dir.join(format!("m5-s1-prefs-{scale_tag}.toml"))),
+            |_| {},
+        );
+        let _ = wait_for_dialog("Preferences (initial)");
+        assert_dialog_fits_360(prefs.upcast_ref(), "Preferences (initial)", scale_tag);
+        for page_name in ["sources", "appearance", "updates", "advanced"] {
+            prefs.set_visible_page_name(page_name);
+            flush_events(6);
+            assert_dialog_fits_360(
+                prefs.upcast_ref(),
+                &format!("Preferences ({page_name})"),
+                scale_tag,
+            );
+        }
+        prefs.set_visible_page_name("updates");
+        flush_events(6);
+        if let Some(timer_row) =
+            find_action_row_by_title(prefs.upcast_ref(), "Background Update Check Timer")
+            && let (Some(ib), Some(db), Some(rb)) = (
+                find_button_by_label(timer_row.upcast_ref(), "Enable Timer")
+                    .or_else(|| find_button_by_label(timer_row.upcast_ref(), "Update Interval")),
+                find_button_by_label(timer_row.upcast_ref(), "Disable"),
+                find_button_by_label(timer_row.upcast_ref(), "Remove"),
+            )
+        {
+            dialogs::apply_timer_ui_status(
+                &timer_row,
+                &ib,
+                &db,
+                &rb,
+                &Ok(rpmx_gui::systemd::TimerStatus::Enabled),
+                None,
+            );
+            flush_events(6);
+            assert_dialog_fits_360(
+                prefs.upcast_ref(),
+                "Preferences (updates, timer enabled)",
+                scale_tag,
+            );
+        }
+        close_dialog(prefs.upcast_ref(), "Preferences");
+
+        // 2. Task Centre (empty + populated active task)
+        dialogs::present_task_centre_dialog(win, scheduler);
+        let tc_dlg = wait_for_dialog("Task Centre (empty)");
+        assert_dialog_fits_360(&tc_dlg, "Task Centre (empty)", scale_tag);
+        close_dialog(&tc_dlg, "Task Centre (empty)");
+
+        let gate = Arc::new(DelayedGate {
+            pair: std::sync::Mutex::new((false, false)),
+            cv: std::sync::Condvar::new(),
+        });
+        let active_sched = Arc::new(ExecutionScheduler::new(
+            Arc::new(DelayedSearchExecutor(Arc::clone(&gate))),
+            SchedulerConfig::default(),
+        ));
+        let _ = active_sched.submit(TaskRequest::direct(
+            "Refresh repository metadata for Fedora and Flathub".to_owned(),
+            CommandInvocation {
+                program: "rpmx".to_owned(),
+                args: vec!["--output".into(), "json".into(), "update".into()],
+                env: Vec::new(),
+            },
+            Vec::new(),
+            false,
+        ));
+        flush_events(4);
+        dialogs::present_task_centre_dialog(win, &active_sched);
+        let tc_active_dlg = wait_for_dialog("Task Centre (active)");
+        assert_dialog_fits_360(&tc_active_dlg, "Task Centre (active)", scale_tag);
+        close_dialog(&tc_active_dlg, "Task Centre (active)");
+        {
+            let mut st = gate.pair.lock().expect("gate lock");
+            st.0 = true;
+            gate.cv.notify_all();
+        }
+        flush_events(6);
+
+        // 3. Confirmation (Ask scope + delete-data switch + action buttons)
+        let ask_cfg = RpmxConfig {
+            flatpak_scope_setting: ScopeSetting::Ask,
+            ..cfg.clone()
+        };
+        let confirm_draft = ConfirmationDraft::from_plan(
+            TaskId(991),
+            ConfirmPlan {
+                action: "remove".to_owned(),
+                source: "flatpak".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: "Remove org.gimp.GIMP".to_owned(),
+                changes: vec![PlannedChange {
+                    action: "remove".to_owned(),
+                    name: "org.gimp.GIMP".to_owned(),
+                    version: Some("2.10".to_owned()),
+                    source: "flatpak".to_owned(),
+                }],
+            },
+            None,
+            &ask_cfg,
+        );
+        dialogs::present_confirmation_dialog(win, &confirm_draft, scheduler, |_| {});
+        let conf_dlg = wait_for_dialog("Confirmation");
+        assert_dialog_fits_360(&conf_dlg, "Confirmation", scale_tag);
+        close_dialog(&conf_dlg, "Confirmation");
+
+        // 4. Report Issue / Send Feedback
+        dialogs::present_feedback_dialog(win, cfg);
+        let fb_dlg = wait_for_dialog("Report Issue");
+        assert_dialog_fits_360(&fb_dlg, "Report Issue", scale_tag);
+        close_dialog(&fb_dlg, "Report Issue");
+
+        // 5. Keyboard Shortcuts
+        dialogs::present_shortcuts_dialog(win);
+        let sc_dlg = wait_for_dialog("Shortcuts");
+        assert_dialog_fits_360(&sc_dlg, "Shortcuts", scale_tag);
+        close_dialog(&sc_dlg, "Shortcuts");
+
+        // 6. About
+        dialogs::present_about_dialog(win);
+        let ab_dlg = wait_for_dialog("About");
+        assert_dialog_fits_360(&ab_dlg, "About", scale_tag);
+        close_dialog(&ab_dlg, "About");
+    }
+
+    let captured = adw_warnings.lock().expect("adw_warnings").clone();
+    assert!(
+        captured.is_empty(),
+        "Zero Adwaita-WARNING width overflows expected, captured: {captured:?}"
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_m5_remaining_pill_accent_and_scope_header(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-m5-rem");
+    let _ = fs::create_dir_all(&icon_dir);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(RecordingTwoPhaseExecutor {
+            calls: Arc::clone(&calls),
+            default_requires_elevation: false,
+        }),
+        SchedulerConfig::default(),
+    ));
+    let cfg = RpmxConfig {
+        flatpak_scope_setting: ScopeSetting::Ask,
+        ..RpmxConfig::default()
+    };
+    let model = GuiModel::new(
+        cfg.clone(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let mut ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&sched)),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("m5-rem.toml")),
+            cache_dir: Some(base_dir.join("cache-rem")),
+            ..Default::default()
+        })
+        .detach();
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    present_and_settle(&win);
+
+    // A-05: Idle pill_revealer must be hidden (.visible == false) so offscreen child isn't flagged in AT-SPI
+    assert!(
+        !ctrl.widgets().pill_revealer.is_visible(),
+        "A-05: idle pill_revealer must be invisible when no tasks are active"
+    );
+
+    // A-04: Two concurrent queued confirmations must display FIFO (appimage-one) in progress pill
+    ctrl.emit(AppMsg::Remove {
+        source: "appimage".to_owned(),
+        pkg: "appimage-one".to_owned(),
+    });
+    ctrl.emit(AppMsg::Remove {
+        source: "appimage".to_owned(),
+        pkg: "appimage-two".to_owned(),
+    });
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || {
+            ctrl.widgets().pill_revealer.is_visible()
+                && ctrl.widgets().pill_revealer.reveals_child()
+                && win.visible_dialog().is_some()
+        }),
+        "A-04/A-05: pill_revealer and first confirmation dialog must appear"
+    );
+    let pill_text = ctrl.widgets().pill_label.text().to_string();
+    assert!(
+        pill_text.contains("appimage-one"),
+        "A-04: progress pill must show FIFO confirmation task (appimage-one), got: {pill_text}"
+    );
+    if let Some(dlg) = win.visible_dialog() {
+        dlg.close();
+    }
+    for task in sched.snapshot().tasks {
+        let _ = sched.cancel(task.id);
+    }
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || {
+            !ctrl.widgets().pill_revealer.is_visible() && win.visible_dialog().is_none()
+        }),
+        "A-05: pill_revealer must return to visible=false once all tasks finish/cancel"
+    );
+
+    // A-08: ColorDialogButton inner GtkButton must expose accessible label and tooltip
+    let prefs = dialogs::present_preferences_dialog_with_path(
+        &win,
+        &cfg,
+        None,
+        Some(base_dir.join("m5-rem-prefs.toml")),
+        |_| {},
+    );
+    flush_events(8);
+    prefs.set_visible_page_name("appearance");
+    flush_events(6);
+    let color_btn = find_all_matching(
+        prefs.upcast_ref(),
+        glib::object::ObjectExt::is::<gtk::ColorDialogButton>,
+    )
+    .into_iter()
+    .next()
+    .expect("ColorDialogButton in Appearance");
+    assert_eq!(
+        color_btn.tooltip_text().as_deref(),
+        Some("Pick custom accent color"),
+        "A-08: ColorDialogButton must set tooltip_text"
+    );
+    let inner_color_btn = color_btn
+        .first_child()
+        .expect("ColorDialogButton inner button");
+    assert_eq!(
+        inner_color_btn.tooltip_text().as_deref(),
+        Some("Pick custom accent color"),
+        "A-08: ColorDialogButton inner button must set tooltip_text"
+    );
+    assert!(
+        gtk::test_accessible_has_property(&inner_color_btn, gtk::AccessibleProperty::Label),
+        "A-08: ColorDialogButton inner button must set AccessibleProperty::Label"
+    );
+    prefs.close();
+    assert!(
+        wait_for_condition(Duration::from_secs(2), || win.visible_dialog().is_none()),
+        "Preferences dialog must close cleanly"
+    );
+
+    // P-09: Review Transaction header subtitle must update Elevation live on ask-scope ComboRow toggle
+    let ask_draft = ConfirmationDraft::from_plan(
+        TaskId(992),
+        ConfirmPlan {
+            action: "remove".to_owned(),
+            source: "flatpak".to_owned(),
+            requires_elevation: false,
+            reboot_required: false,
+            summary: "Remove org.gimp.GIMP".to_owned(),
+            changes: vec![PlannedChange {
+                action: "remove".to_owned(),
+                name: "org.gimp.GIMP".to_owned(),
+                version: Some("2.10".to_owned()),
+                source: "flatpak".to_owned(),
+            }],
+        },
+        None,
+        &cfg,
+    );
+    dialogs::present_confirmation_dialog(&win, &ask_draft, &sched, |_| {});
+    assert!(
+        wait_for_condition(Duration::from_secs(2), || win.visible_dialog().is_some()),
+        "Ask-scope confirmation dialog must appear"
+    );
+    let conf_dlg = win.visible_dialog().expect("confirm dialog");
+    let hdr_row = find_action_row_by_title(conf_dlg.upcast_ref(), "Remove org.gimp.GIMP")
+        .expect("Confirmation header ActionRow");
+    assert!(
+        hdr_row
+            .subtitle()
+            .unwrap_or_default()
+            .contains("Elevation: Unprivileged"),
+        "P-09: initial User scope subtitle must say Unprivileged: {:?}",
+        hdr_row.subtitle()
+    );
+    let scope_combo = find_all_matching(
+        conf_dlg.upcast_ref(),
+        glib::object::ObjectExt::is::<adw::ComboRow>,
+    )
+    .into_iter()
+    .find_map(|w| w.downcast::<adw::ComboRow>().ok())
+    .expect("Transaction Scope ComboRow");
+    scope_combo.set_selected(1);
+    flush_events(4);
+    assert!(
+        hdr_row
+            .subtitle()
+            .unwrap_or_default()
+            .contains("Elevation: Administrator (Polkit)"),
+        "P-09: selecting System scope must update subtitle to Administrator (Polkit): {:?}",
+        hdr_row.subtitle()
+    );
+    scope_combo.set_selected(0);
+    flush_events(4);
+    assert!(
+        hdr_row
+            .subtitle()
+            .unwrap_or_default()
+            .contains("Elevation: Unprivileged"),
+        "P-09: switching back to User scope must restore Unprivileged subtitle: {:?}",
+        hdr_row.subtitle()
+    );
+    conf_dlg.close();
+    flush_events(6);
+
+    win.close();
+    ctrl.detach_runtime();
+}
+
 fn acquire_display_test_lock() -> Option<fs::File> {
     let lock_dir = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -6183,7 +6861,39 @@ fn acquire_display_test_lock() -> Option<fs::File> {
 }
 
 fn main() {
-    let _display_lock = acquire_display_test_lock();
+    if env::var_os("RPMX_GTK_TEST_ISOLATED").is_none() {
+        let _display_lock = acquire_display_test_lock();
+        let iso_dir = env::temp_dir().join(format!("rpmx-gtk-iso-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&iso_dir);
+        let cache_dir = iso_dir.join("cache");
+        let config_dir = iso_dir.join("config");
+        let gtk4_dir = config_dir.join("gtk-4.0");
+        let data_dir = iso_dir.join("data");
+        let state_dir = iso_dir.join("state");
+        for d in [&cache_dir, &gtk4_dir, &data_dir, &state_dir] {
+            let _ = fs::create_dir_all(d);
+        }
+        let _ = fs::write(
+            gtk4_dir.join("settings.ini"),
+            "[Settings]\ngtk-enable-animations=0\n",
+        );
+        let exe = env::current_exe().expect("current_exe for gtk_widgets isolation");
+        let status = std::process::Command::new(exe)
+            .args(env::args_os().skip(1))
+            .env("RPMX_GTK_TEST_ISOLATED", "1")
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .env("XDG_CONFIG_HOME", &config_dir)
+            .env("XDG_DATA_HOME", &data_dir)
+            .env("XDG_STATE_HOME", &state_dir)
+            .status()
+            .expect("spawn isolated gtk_widgets");
+        let _ = fs::remove_dir_all(&iso_dir);
+        if !status.success() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        return;
+    }
+
     if adw::init().is_err() {
         assert!(
             env::var_os("RPMX_REQUIRE_DISPLAY").is_none(),
@@ -6191,6 +6901,9 @@ fn main() {
         );
         eprintln!("skipping gtk_widgets live display checks (no Wayland/X11 socket reachable)");
         return;
+    }
+    if let Some(s) = gtk::Settings::default() {
+        s.set_gtk_enable_animations(false);
     }
     run_widget_checks();
 }

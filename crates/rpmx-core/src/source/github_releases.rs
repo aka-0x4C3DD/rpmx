@@ -88,6 +88,7 @@ pub struct GithubReleasesProvider<'r> {
     paths: GithubReleasePaths,
     xdg_dirs: UserXdgDirs,
     expected_sha256: Option<String>,
+    desktop_entry: bool,
     accelerator: DownloadAccelerator,
     parallel_downloads: u8,
     backup_on_overwrite: bool,
@@ -102,6 +103,7 @@ impl<'r> GithubReleasesProvider<'r> {
             paths: resolve_github_release_paths(),
             xdg_dirs: resolve_user_xdg_dirs(),
             expected_sha256,
+            desktop_entry: true,
             accelerator: DownloadAccelerator::Auto,
             parallel_downloads: 5,
             backup_on_overwrite: true,
@@ -123,12 +125,34 @@ impl<'r> GithubReleasesProvider<'r> {
                 cache_home: None,
             },
             expected_sha256,
+            desktop_entry: true,
             accelerator: DownloadAccelerator::Auto,
             parallel_downloads: 5,
             backup_on_overwrite: true,
             max_backups: 5,
             runner,
         }
+    }
+
+    /// Applies `config.appimage` directory (unless `$RPMX_APPIMAGE_DIR` overrides it) and `.desktop` policy.
+    #[must_use]
+    pub fn with_appimage_config(mut self, dir: Option<&str>, desktop_entry: bool) -> Self {
+        if env::var_os("RPMX_APPIMAGE_DIR")
+            .as_deref()
+            .is_none_or(std::ffi::OsStr::is_empty)
+            && let Some(custom) = dir.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let expanded = if let Some(rest) = custom.strip_prefix("~/")
+                && let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty())
+            {
+                PathBuf::from(home).join(rest)
+            } else {
+                PathBuf::from(custom)
+            };
+            self.paths.appimages_dir = expanded;
+        }
+        self.desktop_entry = desktop_entry;
+        self
     }
 
     /// Configures optional XDG data/cache directories (primarily for deterministic tests).
@@ -202,6 +226,7 @@ impl<'r> GithubReleasesProvider<'r> {
             false,
             self.runner,
         )
+        .with_desktop_entry(self.desktop_entry)
         .with_xdg_dirs(
             self.xdg_dirs.data_home.clone(),
             self.xdg_dirs.cache_home.clone(),

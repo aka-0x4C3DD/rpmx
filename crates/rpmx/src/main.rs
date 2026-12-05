@@ -578,10 +578,17 @@ fn build_registry<'a>(
 
     #[cfg(feature = "provider-appimage")]
     entries.push(ProviderEntry {
-        provider: Box::new(AppImageProvider::from_env(runner).with_backup_policy(
-            config.rollback.backup_on_overwrite,
-            usize::try_from(config.rollback.max_backups).unwrap_or(usize::MAX),
-        )),
+        provider: Box::new(
+            AppImageProvider::from_env(runner)
+                .with_appimage_config(
+                    config.appimage.dir.as_deref(),
+                    config.appimage.desktop_entry,
+                )
+                .with_backup_policy(
+                    config.rollback.backup_on_overwrite,
+                    usize::try_from(config.rollback.max_backups).unwrap_or(usize::MAX),
+                ),
+        ),
         auto_usable: true,
     });
 
@@ -606,6 +613,10 @@ fn build_registry<'a>(
     entries.push(ProviderEntry {
         provider: Box::new(
             GithubReleasesProvider::from_env(sha256.map(str::to_owned), runner)
+                .with_appimage_config(
+                    config.appimage.dir.as_deref(),
+                    config.appimage.desktop_entry,
+                )
                 .with_accelerator(config.downloads.accelerator, config.downloads.parallel)
                 .with_backup_policy(
                     config.rollback.backup_on_overwrite,
@@ -1125,15 +1136,32 @@ fn resolve_mutating_provider<'a>(
     match op {
         MutatingOp::Install { .. } => {
             for provider in providers {
-                if provider.plan(op).is_ok() {
-                    return *provider;
+                match provider.plan(op) {
+                    Ok(_) => return *provider,
+                    Err(
+                        BackendError::CommandFailed { .. }
+                        | BackendError::ElevationFailed(_)
+                        | BackendError::Cancelled(_),
+                    ) if provider.id() == "native" => return *provider,
+                    Err(_) => {}
                 }
             }
         }
         MutatingOp::Remove { pkg, .. } | MutatingOp::Update { pkg: Some(pkg) } => {
+            let trimmed = pkg.trim();
             for provider in providers {
-                if provider.info(pkg).is_ok_and(|d| d.installed) {
-                    return *provider;
+                match provider.info(pkg) {
+                    Ok(d) if d.installed => return *provider,
+                    Err(_) if provider.id() != "native" => {
+                        if provider.list(ListFilter::Installed).is_ok_and(|items| {
+                            items.iter().any(|item| {
+                                item.installed && item.name.eq_ignore_ascii_case(trimmed)
+                            })
+                        }) {
+                            return *provider;
+                        }
+                    }
+                    Ok(_) | Err(_) => {}
                 }
             }
         }
@@ -1993,5 +2021,75 @@ mod tests {
             Cli::try_parse_from(["rpmx", "install", "--delete-data", "DemoApp"]).is_err(),
             "--delete-data must only be valid on `remove`"
         );
+    }
+
+    #[test]
+    fn resolve_mutating_provider_falls_back_to_installed_list_when_info_fails_offline() {
+        use rpmx_core::adapter::{ActionOutcome, RepoSource};
+
+        struct StubProvider {
+            id: &'static str,
+            info_res: Result<PackageDetails, BackendError>,
+            installed_names: &'static [&'static str],
+        }
+        impl SourceProvider for StubProvider {
+            fn id(&self) -> &'static str {
+                self.id
+            }
+            fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
+                self.id == "native"
+            }
+            fn search(&self, _q: &str) -> Result<Vec<PackageSummary>, BackendError> {
+                Ok(Vec::new())
+            }
+            fn info(&self, _pkg: &str) -> Result<PackageDetails, BackendError> {
+                self.info_res.clone()
+            }
+            fn list(&self, _filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
+                Ok(self
+                    .installed_names
+                    .iter()
+                    .map(|n| PackageSummary {
+                        name: (*n).to_owned(),
+                        version: Some("1.0".to_owned()),
+                        source: self.id.to_owned(),
+                        installed: true,
+                        summary: None,
+                    })
+                    .collect())
+            }
+            fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
+                Ok(Vec::new())
+            }
+            fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
+                Ok(Vec::new())
+            }
+            fn plan(&self, _op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+                Err(BackendError::NotFound("stub".to_owned()))
+            }
+            fn apply(&self, _op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+                Err(BackendError::NotFound("stub".to_owned()))
+            }
+        }
+
+        let native = StubProvider {
+            id: "native",
+            info_res: Err(BackendError::NotFound("acme/demo".to_owned())),
+            installed_names: &["acme/demo"],
+        };
+        let gh = StubProvider {
+            id: "github-releases",
+            info_res: Err(BackendError::Io("curl offline".to_owned())),
+            installed_names: &["acme/demo"],
+        };
+        let providers: Vec<&dyn SourceProvider> = vec![&native, &gh];
+        let resolved = resolve_mutating_provider(
+            &providers,
+            &MutatingOp::Remove {
+                pkg: "acme/demo".to_owned(),
+                delete_data: false,
+            },
+        );
+        assert_eq!(resolved.id(), "github-releases");
     }
 }

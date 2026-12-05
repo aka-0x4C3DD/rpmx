@@ -64,6 +64,7 @@ pub struct AppImageProvider<'r> {
     paths: AppImagePaths,
     xdg_dirs: UserXdgDirs,
     has_updater: bool,
+    desktop_entry: bool,
     backup_on_overwrite: bool,
     max_backups: usize,
     runner: &'r dyn CommandRunner,
@@ -76,6 +77,7 @@ impl<'r> AppImageProvider<'r> {
             paths: resolve_appimage_paths(),
             xdg_dirs: resolve_user_xdg_dirs(),
             has_updater: is_binary_available("AppImageUpdate"),
+            desktop_entry: true,
             backup_on_overwrite: true,
             max_backups: 5,
             runner,
@@ -95,10 +97,32 @@ impl<'r> AppImageProvider<'r> {
                 cache_home: None,
             },
             has_updater,
+            desktop_entry: true,
             backup_on_overwrite: true,
             max_backups: 5,
             runner,
         }
+    }
+
+    /// Applies `config.appimage` directory (unless `$RPMX_APPIMAGE_DIR` overrides it) and `.desktop` policy.
+    #[must_use]
+    pub fn with_appimage_config(mut self, dir: Option<&str>, desktop_entry: bool) -> Self {
+        if env::var_os("RPMX_APPIMAGE_DIR")
+            .as_deref()
+            .is_none_or(std::ffi::OsStr::is_empty)
+            && let Some(custom) = dir.map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.paths.appimages_dir = expand_tilde_path(custom);
+        }
+        self.desktop_entry = desktop_entry;
+        self
+    }
+
+    /// Sets whether `.desktop` launcher shortcuts are written during `install`.
+    #[must_use]
+    pub const fn with_desktop_entry(mut self, desktop_entry: bool) -> Self {
+        self.desktop_entry = desktop_entry;
+        self
     }
 
     /// Configures optional XDG data/cache directories (primarily for deterministic tests).
@@ -521,12 +545,14 @@ impl AppImageProvider<'_> {
                 self.paths.appimages_dir.display()
             ))
         })?;
-        fs::create_dir_all(&self.paths.applications_dir).map_err(|e| {
-            BackendError::Io(format!(
-                "failed creating {}: {e}",
-                self.paths.applications_dir.display()
-            ))
-        })?;
+        if self.desktop_entry {
+            fs::create_dir_all(&self.paths.applications_dir).map_err(|e| {
+                BackendError::Io(format!(
+                    "failed creating {}: {e}",
+                    self.paths.applications_dir.display()
+                ))
+            })?;
+        }
 
         let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
         let downloaded_tmp = if is_http_url(target) {
@@ -578,9 +604,11 @@ impl AppImageProvider<'_> {
             ))
         })?;
 
-        let desktop = render_desktop_entry(&id, &dest_bin, target);
-        fs::write(self.desktop_path(&id), desktop)
-            .map_err(|e| BackendError::Io(format!("failed writing .desktop entry: {e}")))?;
+        if self.desktop_entry {
+            let desktop = render_desktop_entry(&id, &dest_bin, target);
+            fs::write(self.desktop_path(&id), desktop)
+                .map_err(|e| BackendError::Io(format!("failed writing .desktop entry: {e}")))?;
+        }
 
         self.record_history_best_effort(&format!("install {id}"), Some(target));
         let (_action, _, changes) = op_action_and_changes(op, "appimage");
@@ -790,4 +818,74 @@ fn read_desktop_field(path: &Path, key: &str) -> Option<String> {
     let prefix = format!("{key}=");
     raw.lines()
         .find_map(|line| line.strip_prefix(&prefix).map(|v| v.trim().to_owned()))
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::{CommandOutput, CommandRequest};
+    use crate::state::StatePaths;
+
+    struct NoopRunner;
+    impl CommandRunner for NoopRunner {
+        fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            Err(BackendError::UnsupportedOp(
+                "unexpected subprocess".to_owned(),
+            ))
+        }
+    }
+
+    #[test]
+    fn with_appimage_config_honors_custom_dir_and_disables_desktop_shortcut() {
+        let root = env::temp_dir().join(format!("rpmx-ai-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let default_dir = root.join("default-appimages");
+        let custom_dir = root.join("custom-appimages");
+        let apps_dir = root.join("applications");
+        let src_file = root.join("DemoTool.AppImage");
+        fs::create_dir_all(&root).expect("create root");
+        fs::write(&src_file, b"\x7fELF\x02\x01\x01AppImagePayload").expect("write appimage");
+
+        let paths = AppImagePaths {
+            appimages_dir: default_dir.clone(),
+            applications_dir: apps_dir.clone(),
+            state: StatePaths {
+                user_db: root.join("state/user.db"),
+                system_db: root.join("state/system.db"),
+            },
+        };
+        let runner = NoopRunner;
+        let mut provider =
+            AppImageProvider::with_paths(paths, false, &runner).with_desktop_entry(false);
+        if env::var_os("RPMX_APPIMAGE_DIR").is_none() {
+            provider = provider.with_appimage_config(Some(&custom_dir.to_string_lossy()), false);
+            provider
+                .apply(&MutatingOp::Install {
+                    target: src_file.to_string_lossy().into_owned(),
+                })
+                .expect("install to custom dir");
+            assert!(custom_dir.join("DemoTool.AppImage").is_file());
+            assert!(!default_dir.join("DemoTool.AppImage").exists());
+        } else {
+            provider
+                .apply(&MutatingOp::Install {
+                    target: src_file.to_string_lossy().into_owned(),
+                })
+                .expect("install without desktop shortcut");
+        }
+        assert!(
+            !apps_dir.join("rpmx-appimage-DemoTool.desktop").exists(),
+            "desktop_entry = false must skip .desktop shortcut creation"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

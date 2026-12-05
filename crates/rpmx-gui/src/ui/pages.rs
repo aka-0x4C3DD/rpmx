@@ -136,7 +136,7 @@ fn build_dashboard_hero<C: PageCallbacks>(
         .valign(gtk::Align::Start)
         .build();
     let emblem_img = gtk::Image::builder()
-        .icon_name("computer-symbolic")
+        .icon_name("emblem-system-symbolic")
         .pixel_size(28)
         .build();
     emblem_img.set_accessible_role(gtk::AccessibleRole::Presentation);
@@ -1615,6 +1615,14 @@ pub fn populate_activity<C: PageCallbacks>(
     clear_children(container);
 
     let export_btn = styled_button("Diagnostics & Feedback…");
+    if let Some(lbl) = export_btn
+        .child()
+        .and_then(|c| c.downcast::<gtk::Label>().ok())
+    {
+        lbl.set_wrap(true);
+        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        lbl.set_justify(gtk::Justification::Center);
+    }
     export_btn.set_tooltip_text(Some("Export redacted diagnostics or open a GitHub issue"));
     {
         let c = cb.clone();
@@ -2125,6 +2133,9 @@ pub(super) fn set_button_a11y_label(
     let widget = btn.as_ref();
     widget.reset_relation(gtk::AccessibleRelation::LabelledBy);
     widget.update_property(&[gtk::accessible::Property::Label(label)]);
+    if widget.tooltip_text().is_none() {
+        widget.set_tooltip_text(Some(label));
+    }
     if let Some(desc) = described_by {
         widget.update_relation(&[gtk::accessible::Relation::DescribedBy(&[desc.upcast_ref()])]);
     }

@@ -199,6 +199,7 @@ pub struct AppModel {
     toast_queue: Vec<ToastItem>,
     config_path: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
+    skip_startup_queries: bool,
     sender: ComponentSender<Self>,
 }
 
@@ -210,6 +211,7 @@ pub struct AppWidgets {
     pub nav_list: gtk::ListBox,
     pub nav_updates_badge: gtk::Label,
     pub nav_activity_badge: gtk::Label,
+    pub top_bar_slot: adw::Bin,
     pub search_bar: gtk::SearchBar,
     pub search_entry: gtk::SearchEntry,
     pub syncing_search_entry: Rc<Cell<bool>>,
@@ -222,6 +224,7 @@ pub struct AppWidgets {
     pub syncing_nav_list: Rc<Cell<bool>>,
     pub banner: adw::Banner,
     pub content_stack: gtk::Stack,
+    pub content_scroll: gtk::ScrolledWindow,
     pub status_box: gtk::Box,
     pub content_box: gtk::Box,
     pub sources_widgets: pages::SourcesWidgets,
@@ -465,10 +468,13 @@ impl Component for AppModel {
         sender.spawn_command(move |out| {
             while let Ok(first) = rx.recv() {
                 let mut batch = vec![first];
-                while batch.len() < 256 {
+                while batch.len() < 2048 {
                     match rx.try_recv() {
                         Ok(ev) => batch.push(ev),
-                        Err(_) => break,
+                        Err(_) => match rx.recv_timeout(Duration::from_millis(4)) {
+                            Ok(ev) => batch.push(ev),
+                            Err(_) => break,
+                        },
                     }
                 }
                 if out.send(AppCmd::SchedulerBatch(batch)).is_err() {
@@ -488,6 +494,7 @@ impl Component for AppModel {
             toast_queue: Vec::new(),
             config_path: init.config_path,
             cache_dir: init.cache_dir,
+            skip_startup_queries: init.skip_startup_queries,
             sender: sender.clone(),
         };
 
@@ -592,10 +599,14 @@ impl Component for AppModel {
         let is_browse = self.model.tab() == ViewTab::Browse;
         let show_list_filter = should_show_list_filter(&self.model);
         widgets.content_page.set_title(tab_title(self.model.tab()));
-        widgets.search_bar.set_visible(is_browse);
-        widgets.search_bar.set_search_mode(is_browse);
-        widgets.list_filter_bar.set_visible(show_list_filter);
-        widgets.list_filter_bar.set_search_mode(show_list_filter);
+        ensure_back_button_a11y(widgets.content_page.upcast_ref());
+        sync_top_bar_slot(
+            &widgets.top_bar_slot,
+            &widgets.search_bar,
+            &widgets.list_filter_bar,
+            is_browse,
+            show_list_filter,
+        );
         if show_list_filter {
             let (expected_filter, expected_sort) = match self.model.tab() {
                 ViewTab::Installed => (self.model.installed_filter(), self.model.installed_sort()),
@@ -668,6 +679,7 @@ impl Component for AppModel {
         }
         sync_content_stack(
             &widgets.content_stack,
+            &widgets.content_scroll,
             &widgets.content_box,
             &widgets.status_box,
         );
@@ -801,6 +813,7 @@ fn widgets_clone_ref(w: &AppWidgets) -> AppWidgets {
         nav_list: w.nav_list.clone(),
         nav_updates_badge: w.nav_updates_badge.clone(),
         nav_activity_badge: w.nav_activity_badge.clone(),
+        top_bar_slot: w.top_bar_slot.clone(),
         search_bar: w.search_bar.clone(),
         search_entry: w.search_entry.clone(),
         syncing_search_entry: Rc::clone(&w.syncing_search_entry),
@@ -813,6 +826,7 @@ fn widgets_clone_ref(w: &AppWidgets) -> AppWidgets {
         syncing_nav_list: Rc::clone(&w.syncing_nav_list),
         banner: w.banner.clone(),
         content_stack: w.content_stack.clone(),
+        content_scroll: w.content_scroll.clone(),
         status_box: w.status_box.clone(),
         content_box: w.content_box.clone(),
         sources_widgets: w.sources_widgets.clone(),
@@ -1266,6 +1280,19 @@ impl AppModel {
                             "List sources",
                             &["sources", "list"],
                             QueryKind::Sources,
+                        );
+                    }
+                    ViewTab::Updates
+                        if !self.skip_startup_queries
+                            && !self.model.is_updates_loading()
+                            && !self.model.has_queried_updates()
+                            && self.model.updates_error().is_none()
+                            && !self.model.is_effective_offline() =>
+                    {
+                        self.dispatch_query(
+                            "Check updates",
+                            &["list", "--updates"],
+                            QueryKind::Updates,
                         );
                     }
                     ViewTab::Activity
@@ -1997,6 +2024,12 @@ fn register_app_accels(app: &gtk::Application) {
     app.set_accels_for_action("win.open-local", &["<Primary>o"]);
     app.set_accels_for_action("win.focus-search", &["<Primary>f"]);
     app.set_accels_for_action("win.quit", &["<Primary>q"]);
+    app.set_accels_for_action("win.tab-1", &["<Alt>1"]);
+    app.set_accels_for_action("win.tab-2", &["<Alt>2"]);
+    app.set_accels_for_action("win.tab-3", &["<Alt>3"]);
+    app.set_accels_for_action("win.tab-4", &["<Alt>4"]);
+    app.set_accels_for_action("win.tab-5", &["<Alt>5"]);
+    app.set_accels_for_action("win.tab-6", &["<Alt>6"]);
 }
 
 fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::HeaderBar {
@@ -2017,7 +2050,7 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
         .build();
     menu_btn.update_property(&[gtk::accessible::Property::Label("Main menu")]);
 
-    let actions: [(&str, u8); 9] = [
+    let actions: [(&str, u8); 15] = [
         ("tasks", 0),
         ("preferences", 1),
         ("shortcuts", 2),
@@ -2027,6 +2060,12 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
         ("open-local", 6),
         ("focus-search", 7),
         ("quit", 8),
+        ("tab-1", 9),
+        ("tab-2", 10),
+        ("tab-3", 11),
+        ("tab-4", 12),
+        ("tab-5", 13),
+        ("tab-6", 14),
     ];
     for (name, kind) in actions {
         let act = gio::SimpleAction::new(name, None);
@@ -2041,6 +2080,12 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
                 5 => AppMsg::RefreshActiveTab,
                 6 => AppMsg::OpenLocalFileChooser,
                 7 => AppMsg::FocusSearch,
+                9 => AppMsg::SelectTab(ViewTab::Dashboard),
+                10 => AppMsg::SelectTab(ViewTab::Browse),
+                11 => AppMsg::SelectTab(ViewTab::Installed),
+                12 => AppMsg::SelectTab(ViewTab::Updates),
+                13 => AppMsg::SelectTab(ViewTab::Sources),
+                14 => AppMsg::SelectTab(ViewTab::Activity),
                 _ => AppMsg::QuitApp,
             };
             let _ = t.send(msg);
@@ -2088,9 +2133,9 @@ fn build_search_widgets() -> (
         .build();
     search_entry.update_property(&[gtk::accessible::Property::Label("Search packages")]);
 
-    let filter_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
+    let filter_box = adw::WrapBox::builder()
+        .child_spacing(6)
+        .line_spacing(6)
         .build();
     let provides_toggle = gtk::ToggleButton::with_label("Match Files");
     provides_toggle.add_css_class("rpmx-btn");
@@ -2130,11 +2175,53 @@ fn build_search_widgets() -> (
     )
 }
 
+fn label_buttons_recursive(root: &gtk::Widget, label: &str) {
+    if root.is::<gtk::Button>() {
+        root.set_tooltip_text(Some(label));
+        root.update_property(&[gtk::accessible::Property::Label(label)]);
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        label_buttons_recursive(&c, label);
+        child = c.next_sibling();
+    }
+}
+
+fn ensure_back_button_a11y(root: &gtk::Widget) {
+    if root.type_().name() == "AdwBackButton" {
+        root.set_tooltip_text(Some("Back"));
+        root.update_property(&[gtk::accessible::Property::Label("Back")]);
+        label_buttons_recursive(root, "Back");
+        return;
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        ensure_back_button_a11y(&c);
+        child = c.next_sibling();
+    }
+}
+
+fn new_named_navigation_page(
+    id: &str,
+    title: &str,
+    child: &impl IsA<gtk::Widget>,
+) -> adw::NavigationPage {
+    let _ = adw::NavigationPage::static_type();
+    let xml = format!(r#"<interface><object class="AdwNavigationPage" id="{id}"/></interface>"#);
+    let page: adw::NavigationPage = gtk::Builder::from_string(&xml)
+        .object(id)
+        .expect("valid AdwNavigationPage builder XML");
+    page.set_title(title);
+    page.set_child(Some(child));
+    page
+}
+
 fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox, gtk::Label, gtk::Label) {
     let nav_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .activate_on_single_click(true)
         .build();
+    nav_list.set_tab_behavior(gtk::ListTabBehavior::Item);
     nav_list.add_css_class("navigation-sidebar");
     nav_list.add_css_class("rpmx-sidebar-list");
     nav_list.update_property(&[gtk::accessible::Property::Label("Primary sections")]);
@@ -2210,10 +2297,7 @@ fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox, gtk::Label, gtk::
     let sidebar_toolbar = adw::ToolbarView::new();
     sidebar_toolbar.add_top_bar(&side_hb);
     sidebar_toolbar.set_content(Some(&nav_list));
-    let sidebar_page = adw::NavigationPage::builder()
-        .title("YAPA")
-        .child(&sidebar_toolbar)
-        .build();
+    let sidebar_page = new_named_navigation_page("nav-page-sidebar", "YAPA", &sidebar_toolbar);
     (
         sidebar_page,
         nav_list,
@@ -2282,9 +2366,8 @@ fn build_shell_widgets(
     let syncing_search_entry = Rc::new(Cell::new(false));
     let syncing_list_bar = Rc::new(Cell::new(false));
     let syncing_nav_list = Rc::new(Cell::new(false));
-
-    content_toolbar.add_top_bar(&search_bar);
-    content_toolbar.add_top_bar(&list_filter_bar);
+    let top_bar_slot = adw::Bin::builder().visible(false).build();
+    content_toolbar.add_top_bar(&top_bar_slot);
 
     let main_col = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -2320,7 +2403,6 @@ fn build_shell_widgets(
         .build();
     let content_stack = gtk::Stack::builder().vexpand(true).build();
     content_stack.add_named(&content_scroll, Some("content"));
-    content_stack.add_named(&status_box, Some("status"));
     content_stack.set_visible_child_name("content");
     main_col.append(&content_stack);
 
@@ -2329,6 +2411,7 @@ fn build_shell_widgets(
 
     let sb_ref = search_box.clone();
     let lfb_ref = list_filter_box.clone();
+    let cb_ref = content_box.clone();
     let pill_row_ref = pill_row;
     let pill_label_ref = pill_label.clone();
     let pp_ref = pill_progress.clone();
@@ -2340,6 +2423,18 @@ fn build_shell_widgets(
         } else {
             gtk::Orientation::Horizontal
         };
+        let margin_x = if collapsed { 8 } else { 12 };
+        cb_ref.set_margin_start(margin_x);
+        cb_ref.set_margin_end(margin_x);
+        sb_ref.set_margin_start(margin_x);
+        sb_ref.set_margin_end(margin_x);
+        lfb_ref.set_margin_start(margin_x);
+        lfb_ref.set_margin_end(margin_x);
+        if collapsed {
+            cb_ref.add_css_class("rpmx-collapsed");
+        } else {
+            cb_ref.remove_css_class("rpmx-collapsed");
+        }
         sb_ref.set_orientation(orient);
         lfb_ref.set_orientation(orient);
         pill_row_ref.set_orientation(orient);
@@ -2351,6 +2446,7 @@ fn build_shell_widgets(
             relm4::gtk::pango::EllipsizeMode::End
         });
         pp_ref.set_width_request(if collapsed { 72 } else { 110 });
+        ensure_back_button_a11y(sv.upcast_ref());
         let _ = sv_tx.send(AppMsg::ViewportCollapsed(collapsed));
     });
 
@@ -2363,7 +2459,7 @@ fn build_shell_widgets(
         .build();
     let stat_bp_cond = adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        660.0,
+        480.0,
         adw::LengthUnit::Sp,
     );
     let stat_bp = adw::Breakpoint::new(stat_bp_cond);
@@ -2387,13 +2483,11 @@ fn build_shell_widgets(
     let toast_overlay = adw::ToastOverlay::new();
     toast_overlay.set_child(Some(&content_toolbar));
 
-    let content_page = adw::NavigationPage::builder()
-        .title("Dashboard")
-        .child(&toast_overlay)
-        .build();
+    let content_page = new_named_navigation_page("nav-page-content", "Dashboard", &toast_overlay);
     split_view.set_sidebar(Some(&sidebar_page));
     split_view.set_content(Some(&content_page));
     split_view.set_show_content(true);
+    ensure_back_button_a11y(split_view.upcast_ref());
     root.set_content(Some(&split_view));
 
     wire_shell_events(
@@ -2421,6 +2515,7 @@ fn build_shell_widgets(
         nav_list,
         nav_updates_badge,
         nav_activity_badge,
+        top_bar_slot,
         search_bar,
         search_entry,
         syncing_search_entry,
@@ -2433,6 +2528,7 @@ fn build_shell_widgets(
         syncing_nav_list,
         banner,
         content_stack,
+        content_scroll,
         status_box,
         content_box,
         sources_widgets,
@@ -2451,7 +2547,7 @@ fn build_progress_pill() -> (
     gtk::Label,
     gtk::ProgressBar,
 ) {
-    let pill_revealer = gtk::Revealer::new();
+    let pill_revealer = gtk::Revealer::builder().visible(false).build();
     let pill_btn = gtk::Button::builder()
         .margin_top(6)
         .margin_bottom(10)
@@ -2702,7 +2798,7 @@ fn install_escape_stop_search_guard(entry: &gtk::SearchEntry) {
 
 fn install_shortcuts(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) {
     let ctrl = gtk::ShortcutController::new();
-    ctrl.set_scope(gtk::ShortcutScope::Local);
+    ctrl.set_scope(gtk::ShortcutScope::Global);
     let pairs: [(&str, u8); 14] = [
         ("<Primary>f", 0),
         ("<Primary>comma", 1),
@@ -2764,7 +2860,49 @@ fn should_show_list_filter(model: &GuiModel) -> bool {
     }
 }
 
-fn sync_content_stack(stack: &gtk::Stack, content_box: &gtk::Box, status_box: &gtk::Box) {
+fn sync_top_bar_slot(
+    slot: &adw::Bin,
+    search_bar: &gtk::SearchBar,
+    list_filter_bar: &gtk::SearchBar,
+    is_browse: bool,
+    show_list_filter: bool,
+) {
+    if is_browse {
+        list_filter_bar.set_visible(false);
+        list_filter_bar.set_search_mode(false);
+        if slot.child().as_ref() != Some(search_bar.upcast_ref()) {
+            slot.set_child(Some(search_bar));
+        }
+        search_bar.set_visible(true);
+        search_bar.set_search_mode(true);
+        slot.set_visible(true);
+    } else if show_list_filter {
+        search_bar.set_visible(false);
+        search_bar.set_search_mode(false);
+        if slot.child().as_ref() != Some(list_filter_bar.upcast_ref()) {
+            slot.set_child(Some(list_filter_bar));
+        }
+        list_filter_bar.set_visible(true);
+        list_filter_bar.set_search_mode(true);
+        slot.set_visible(true);
+    } else {
+        search_bar.set_visible(false);
+        search_bar.set_search_mode(false);
+        list_filter_bar.set_visible(false);
+        list_filter_bar.set_search_mode(false);
+        if slot.child().is_some() {
+            slot.set_child(None::<&gtk::Widget>);
+        }
+        slot.set_visible(false);
+    }
+}
+
+fn sync_content_stack(
+    stack: &gtk::Stack,
+    content_scroll: &gtk::ScrolledWindow,
+    content_box: &gtk::Box,
+    status_box: &gtk::Box,
+) {
     while let Some(child) = status_box.first_child() {
         status_box.remove(&child);
     }
@@ -2775,8 +2913,20 @@ fn sync_content_stack(stack: &gtk::Stack, content_box: &gtk::Box, status_box: &g
         content_box.remove(&first);
         first.set_vexpand(true);
         status_box.append(&first);
+        if content_scroll.parent().is_some() {
+            stack.remove(content_scroll);
+        }
+        if status_box.parent().is_none() {
+            stack.add_named(status_box, Some("status"));
+        }
         stack.set_visible_child_name("status");
     } else {
+        if status_box.parent().is_some() {
+            stack.remove(status_box);
+        }
+        if content_scroll.parent().is_none() {
+            stack.add_named(content_scroll, Some("content"));
+        }
         stack.set_visible_child_name("content");
     }
 }
@@ -2857,7 +3007,19 @@ fn sync_progress_pill(
     progress: &gtk::ProgressBar,
     snap: &rpmx_core::scheduler::SchedulerSnapshot,
 ) {
-    if let Some(task) = snap.tasks.iter().rev().find(|t| !t.state.is_terminal()) {
+    let active_task = snap
+        .tasks
+        .iter()
+        .find(|t| {
+            matches!(
+                t.state,
+                TaskState::Running
+                    | TaskState::RunningNonInterruptible
+                    | TaskState::AwaitingAuthorization
+            )
+        })
+        .or_else(|| snap.tasks.iter().find(|t| !t.state.is_terminal()));
+    if let Some(task) = active_task {
         let text = task.progress_message.as_deref().map_or_else(
             || format!("{} — {}", task.label, format_task_state_label(task.state)),
             |msg| format!("{}: {msg}", task.label),
@@ -2869,10 +3031,12 @@ fn sync_progress_pill(
         } else {
             progress.pulse();
         }
+        revealer.set_visible(true);
         revealer.set_reveal_child(true);
     } else {
         btn.reset_property(gtk::AccessibleProperty::Description);
         revealer.set_reveal_child(false);
+        revealer.set_visible(false);
     }
 }
 

@@ -23,6 +23,5 @@ serde_json = "1"
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
-all = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
-module_name_repetitions = "allow"
+all = "warn"
+pedantic = "warn"

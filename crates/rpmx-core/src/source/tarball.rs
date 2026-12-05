@@ -20,7 +20,8 @@ use crate::events::{PlannedChange, unix_now_secs};
 use crate::source::{
     SourceProvider, UserXdgDirs, cleanup_user_xdg_dirs, copy_regular_file_no_symlinks,
     ensure_unprivileged_for_data_cleanup, parse_rollback_id, preflight_user_xdg_dirs,
-    resolve_user_xdg_dirs, safe_single_component, verified_backup_dir, xdg_candidates_for_name,
+    resolve_user_xdg_dirs, safe_single_component, strip_version_and_arch_suffix,
+    verified_backup_dir, xdg_candidates_for_name,
 };
 use crate::state::{
     InstalledFileEntry, InstalledTarball, NewJournalEntry, StatePaths, StateScope, StateStore,
@@ -283,6 +284,65 @@ impl<'r> TarballProvider<'r> {
 
         inspect_extracted_stage(stage_guard)
     }
+
+    fn resolve_installed_manifest(
+        &self,
+        store: &StateStore,
+        pkg: &str,
+    ) -> Result<Option<(InstalledTarball, Vec<InstalledFileEntry>)>, BackendError> {
+        if let Some(exact) = store.find_manifest_for_source(self.scope, self.source_id, pkg)? {
+            return Ok(Some(exact));
+        }
+        let needle = pkg.trim();
+        if needle.is_empty() {
+            return Ok(None);
+        }
+        let rows = store.list_manifests_for_source(Some(self.scope), self.source_id)?;
+        let mut matched: Option<(InstalledTarball, Vec<InstalledFileEntry>)> = None;
+        for row in rows {
+            let stem = strip_version_and_arch_suffix(&row.name);
+            let stem_matches = stem.eq_ignore_ascii_case(needle);
+            let Some((full_row, files)) =
+                store.find_manifest_for_source(self.scope, self.source_id, &row.name)?
+            else {
+                continue;
+            };
+            let bin_suffix = format!("/bin/{needle}");
+            let bin_matches = files.iter().any(|f| {
+                f.path
+                    .to_ascii_lowercase()
+                    .ends_with(&bin_suffix.to_ascii_lowercase())
+            });
+            if stem_matches || bin_matches {
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                matched = Some((full_row, files));
+            }
+        }
+        Ok(matched)
+    }
+
+    fn tarball_xdg_candidates(&self, row_name: &str, files: &[InstalledFileEntry]) -> Vec<String> {
+        let is_gh = self.source_id == "github-releases";
+        let mut out = xdg_candidates_for_name(row_name, is_gh);
+        if !is_gh {
+            for file in files {
+                if let Some(parent) = Path::new(&file.path).parent()
+                    && parent.file_name().and_then(|s| s.to_str()) == Some("bin")
+                    && let Some(bin_name) =
+                        Path::new(&file.path).file_name().and_then(|s| s.to_str())
+                {
+                    for cand in xdg_candidates_for_name(bin_name, false) {
+                        if !out.iter().any(|e| e == &cand) {
+                            out.push(cand);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 impl SourceProvider for TarballProvider<'_> {
@@ -317,10 +377,8 @@ impl SourceProvider for TarballProvider<'_> {
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         validate_non_flag(pkg, "tarball package name")?;
-        let Some((row, files)) =
-            self.state_store()
-                .find_manifest_for_source(self.scope, self.source_id, pkg)?
-        else {
+        let store = self.state_store();
+        let Some((row, files)) = self.resolve_installed_manifest(&store, pkg)? else {
             return Err(BackendError::NotFound(pkg.to_owned()));
         };
         Ok(PackageDetails {
@@ -430,15 +488,12 @@ impl SourceProvider for TarballProvider<'_> {
                     }
                     ensure_unprivileged_for_data_cleanup()?;
                 }
-                let Some((row, _)) = self
-                    .state_store()
-                    .find_manifest_for_source(self.scope, self.source_id, pkg)?
-                else {
+                let store = self.state_store();
+                let Some((row, files)) = self.resolve_installed_manifest(&store, pkg)? else {
                     return Err(BackendError::NotFound(pkg.clone()));
                 };
                 if *delete_data {
-                    let candidates =
-                        xdg_candidates_for_name(&row.name, self.source_id == "github-releases");
+                    let candidates = self.tarball_xdg_candidates(&row.name, &files);
                     preflight_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
                 }
                 let (_action, _, changes) = op_action_and_changes(op, self.source_id);
@@ -719,12 +774,11 @@ impl TarballProvider<'_> {
             ensure_unprivileged_for_data_cleanup()?;
         }
         let store = self.state_store();
-        let Some((row, files)) = store.find_manifest_for_source(self.scope, self.source_id, pkg)?
-        else {
+        let Some((row, files)) = self.resolve_installed_manifest(&store, pkg)? else {
             return Err(BackendError::NotFound(pkg.to_owned()));
         };
         let candidates = if delete_data {
-            let cands = xdg_candidates_for_name(&row.name, self.source_id == "github-releases");
+            let cands = self.tarball_xdg_candidates(&row.name, &files);
             preflight_user_xdg_dirs(&self.xdg_dirs, &cands)?;
             cands
         } else {

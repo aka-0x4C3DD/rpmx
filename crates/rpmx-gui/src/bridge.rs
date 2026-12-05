@@ -167,6 +167,14 @@ pub fn infer_locks_for_action(
                 ScopeSetting::User | ScopeSetting::Ask => vec![ResourceLock::TarballTarget(key)],
             }
         }
+        "github-releases" => {
+            let key = normalize_target_key(clean);
+            vec![
+                ResourceLock::TarballTarget(key.clone()),
+                ResourceLock::AppImageTarget(key),
+            ]
+        }
+        "cargo-binstall" => vec![ResourceLock::TarballTarget("cargo-binstall".to_owned())],
         _ => vec![ResourceLock::NativeSystem],
     }
 }
@@ -276,5 +284,30 @@ mod tests {
         assert!(native_missing.invocation(&["detect"]).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infer_locks_maps_github_releases_and_cargo_binstall_to_unprivileged_locks() {
+        let gh_locks = infer_locks_for_action(
+            "github-releases",
+            ScopeSetting::System,
+            ScopeSetting::System,
+            "acme/demo",
+        );
+        assert!(!gh_locks.contains(&ResourceLock::NativeSystem));
+        assert!(gh_locks.contains(&ResourceLock::TarballTarget("demo".to_owned())));
+        assert!(gh_locks.contains(&ResourceLock::AppImageTarget("demo".to_owned())));
+
+        let cargo_locks = infer_locks_for_action(
+            "cargo-binstall",
+            ScopeSetting::System,
+            ScopeSetting::System,
+            "ripgrep",
+        );
+        assert!(!cargo_locks.contains(&ResourceLock::NativeSystem));
+        assert_eq!(
+            cargo_locks,
+            vec![ResourceLock::TarballTarget("cargo-binstall".to_owned())]
+        );
     }
 }

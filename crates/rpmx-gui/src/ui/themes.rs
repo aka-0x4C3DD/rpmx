@@ -34,6 +34,11 @@ impl ThemeCssController {
     /// Registers static layout kit + dynamic token providers for `display`.
     #[must_use]
     pub fn install(display: &gdk::Display) -> Self {
+        let icon_theme = gtk::IconTheme::for_display(display);
+        if !icon_theme.has_icon("application-x-addon-symbolic") {
+            gtk::Settings::for_display(display).set_gtk_icon_theme_name(Some("Adwaita"));
+        }
+
         let kit = gtk::CssProvider::new();
         kit.load_from_string(KIT_CSS);
         gtk::style_context_add_provider_for_display(
@@ -575,6 +580,9 @@ label.error {
   background-image: linear-gradient(135deg, @rpmx_hero_top, @rpmx_hero_bottom);
   box-shadow: 0 2px 10px @rpmx_hero_shadow;
 }
+.rpmx-collapsed .rpmx-hero-card {
+  padding: 12px;
+}
 .rpmx-vivid .rpmx-hero-card {
   box-shadow: 0 6px 20px alpha(@rpmx_accent_bg, 0.14);
 }
@@ -603,12 +611,16 @@ button.rpmx-stat-cell {
   min-width: 0;
   min-height: 0;
   border-radius: 8px;
-  padding: 8px 6px;
+  padding: 10px 6px;
+  color: @window_fg_color;
   background-color: transparent;
   background-image: none;
   border: 1px solid transparent;
   box-shadow: none;
   transition: all 140ms ease;
+}
+.rpmx-compact button.rpmx-stat-cell {
+  padding: 8px 6px;
 }
 button.rpmx-stat-cell:hover {
   background-color: alpha(@rpmx_accent_bg, 0.10);
@@ -620,9 +632,11 @@ button.rpmx-stat-cell:focus-visible {
 }
 .rpmx-stat-value {
   font-size: 1.38em;
-  line-height: 1.2;
+  line-height: 1.35;
   font-weight: 700;
+  color: @window_fg_color;
 }
+.rpmx-stat-value.rpmx-stat-value-accent,
 .rpmx-stat-value-accent {
   color: @rpmx_accent;
 }
@@ -771,14 +785,6 @@ button.rpmx-category-card:hover {
 .rpmx-vivid row.expander:hover,
 .rpmx-vivid row.action:hover {
   background-color: alpha(@rpmx_accent_bg, 0.04);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .rpmx-btn,
-  button.rpmx-stat-cell,
-  button.rpmx-category-card {
-    transition: none;
-  }
 }
 ";
 
@@ -1062,8 +1068,12 @@ mod tests {
 
         assert!(KIT_CSS.contains(".rpmx-pill {\n  border-radius: 8px;"));
         assert!(KIT_CSS.contains("button.rpmx-category-card {\n  border-radius: 8px;"));
-        assert!(KIT_CSS.contains("@media (prefers-reduced-motion: reduce)"));
-        assert!(KIT_CSS.contains("transition: none;"));
+        assert!(
+            !KIT_CSS.contains("@media"),
+            "KIT_CSS must not use @media rules unsupported on GTK < 4.22"
+        );
+        assert!(KIT_CSS.contains("line-height: 1.35;"));
+        assert!(KIT_CSS.contains("color: @window_fg_color;"));
 
         let mut cfg = RpmxConfig::default();
         cfg.ui.accent_color = Some("#57e389".to_owned());

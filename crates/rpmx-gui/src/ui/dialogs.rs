@@ -33,6 +33,29 @@ use crate::model::{
 };
 use crate::systemd::{TimerOperation, TimerStatus, apply_timer_operation, query_timer_status};
 
+fn wrapping_suffix_box() -> adw::WrapBox {
+    adw::WrapBox::builder()
+        .child_spacing(6)
+        .line_spacing(6)
+        .align(1.0)
+        .valign(gtk::Align::Center)
+        .build()
+}
+
+fn enable_button_wrap(btn: &gtk::Button) {
+    if let Some(lbl) = btn.child().and_then(|c| c.downcast::<gtk::Label>().ok()) {
+        lbl.set_wrap(true);
+        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        lbl.set_justify(gtk::Justification::Center);
+    }
+}
+
+fn set_row_a11y_description(row: &impl IsA<gtk::Widget>, description: &str) {
+    let w = row.as_ref();
+    w.set_tooltip_text(Some(description));
+    w.update_property(&[gtk::accessible::Property::Description(description)]);
+}
+
 /// Shows the multi-row Task Centre dialog listing queued, active, and recent tasks.
 pub fn present_task_centre_dialog(
     parent: &adw::ApplicationWindow,
@@ -219,7 +242,7 @@ pub fn present_confirmation_dialog<F>(
         .margin_start(16)
         .margin_end(16)
         .build();
-    append_confirmation_header(&header_box, draft);
+    let header_row = append_confirmation_header(&header_box, draft);
     outer.append(&header_box);
 
     let body = gtk::Box::builder()
@@ -237,7 +260,8 @@ pub fn present_confirmation_dialog<F>(
     }
 
     let state = Rc::new(RefCell::new(draft.clone()));
-    let (sha_err_lbl, sha_err_row, sha_row) = append_confirmation_options(&body, draft, &state);
+    let (sha_err_lbl, sha_err_row, sha_row) =
+        append_confirmation_options(&body, &header_row, draft, &state);
     let actions = build_confirmation_actions(
         &dialog,
         draft,
@@ -292,17 +316,24 @@ fn confirmation_scope_labels(source: &str) -> [&'static str; 2] {
     }
 }
 
-fn append_confirmation_header(container: &gtk::Box, draft: &ConfirmationDraft) {
+fn format_confirmation_header_subtitle(source: &str, requires_elevation: bool) -> String {
+    format!(
+        "Source: {} • Elevation: {}",
+        source_badge_label(source),
+        if requires_elevation {
+            "Administrator (Polkit)"
+        } else {
+            "Unprivileged"
+        }
+    )
+}
+
+fn append_confirmation_header(container: &gtk::Box, draft: &ConfirmationDraft) -> adw::ActionRow {
     let header = adw::ActionRow::builder()
         .title(&draft.plan.summary)
-        .subtitle(format!(
-            "Source: {} • Elevation: {}",
-            source_badge_label(&draft.plan.source),
-            if draft.plan.requires_elevation {
-                "Administrator (Polkit)"
-            } else {
-                "Unprivileged"
-            }
+        .subtitle(format_confirmation_header_subtitle(
+            &draft.plan.source,
+            draft.plan.requires_elevation,
         ))
         .use_markup(false)
         .build();
@@ -310,6 +341,7 @@ fn append_confirmation_header(container: &gtk::Box, draft: &ConfirmationDraft) {
     let header_group = adw::PreferencesGroup::new();
     header_group.add(&header);
     container.append(&header_group);
+    header
 }
 
 fn append_confirmation_changes(body: &gtk::Box, draft: &ConfirmationDraft) {
@@ -417,6 +449,7 @@ fn sync_delete_data_row_state(sw: &adw::SwitchRow, can_delete: bool, source: &st
 
 fn append_confirmation_options(
     body: &gtk::Box,
+    header: &adw::ActionRow,
     draft: &ConfirmationDraft,
     state: &Rc<RefCell<ConfirmationDraft>>,
 ) -> (gtk::Label, adw::PreferencesRow, Option<adw::EntryRow>) {
@@ -453,6 +486,7 @@ fn append_confirmation_options(
         }
         let st_ref = Rc::clone(state);
         let sw_opt = delete_sw.clone();
+        let hdr_ref = header.clone();
         let src_owned = draft.plan.source.clone();
         combo.connect_selected_notify(move |c| {
             let scope = if c.selected() == 1 {
@@ -465,6 +499,10 @@ fn append_confirmation_options(
                 st.set_selected_scope(Some(scope));
                 st.can_delete_data()
             };
+            hdr_ref.set_subtitle(&format_confirmation_header_subtitle(
+                &src_owned,
+                scope == ScopeChoice::System,
+            ));
             if let Some(ref sw) = sw_opt {
                 sync_delete_data_row_state(sw, can_del, &src_owned);
             }
@@ -529,13 +567,14 @@ fn build_confirmation_actions<F>(
     sha_row: Option<&adw::EntryRow>,
     scheduler: &Arc<ExecutionScheduler>,
     on_complete: F,
-) -> gtk::Box
+) -> adw::WrapBox
 where
     F: Fn(bool) + 'static,
 {
-    let actions = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
+    let actions = adw::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(8)
+        .align(1.0)
         .margin_top(10)
         .margin_bottom(12)
         .margin_start(16)
@@ -553,6 +592,7 @@ where
         "suggested-action"
     });
     confirm_btn.add_css_class("rpmx-btn");
+    enable_button_wrap(&confirm_btn);
     set_button_a11y_label(&confirm_btn, confirm_label, None);
     confirm_btn.update_property(&[gtk::accessible::Property::Description(&draft.plan.summary)]);
 
@@ -676,24 +716,10 @@ const KNOWN_PROVIDERS: [(&str, &str, &str); 8] = [
     ),
 ];
 
-#[derive(Clone)]
-struct ErrorBannerSet([(adw::Banner, adw::PreferencesGroup); 4]);
-
-impl ErrorBannerSet {
-    fn show(&self, message: &str) {
-        for (banner, group) in &self.0 {
-            group.set_visible(true);
-            banner.set_title(message);
-            banner.set_revealed(true);
-        }
-    }
-
-    fn clear(&self) {
-        for (banner, group) in &self.0 {
-            banner.set_revealed(false);
-            group.set_visible(false);
-        }
-    }
+fn show_pref_toast(dialog: &adw::PreferencesDialog, msg: &str) {
+    let toast = adw::Toast::new(msg);
+    toast.set_use_markup(false);
+    dialog.add_toast(toast);
 }
 
 struct PrefState {
@@ -702,7 +728,6 @@ struct PrefState {
     config_path: Option<PathBuf>,
     syncing: bool,
     on_saved: Rc<dyn Fn(RpmxConfig)>,
-    banners: ErrorBannerSet,
     dialog: adw::PreferencesDialog,
 }
 
@@ -721,17 +746,13 @@ impl PrefState {
         };
         match save_res {
             Ok(()) => {
-                self.banners.clear();
                 self.cfg = next.clone();
                 (self.on_saved)(next);
                 true
             }
             Err(err) => {
                 let msg = format!("Could not save configuration: {err}");
-                self.banners.show(&msg);
-                let toast = adw::Toast::new(&msg);
-                toast.set_use_markup(false);
-                self.dialog.add_toast(toast);
+                show_pref_toast(&self.dialog, &msg);
                 false
             }
         }
@@ -873,15 +894,6 @@ where
         .title("Preferences")
         .search_enabled(true)
         .build();
-    let b_src = make_page_banner();
-    let b_app = make_page_banner();
-    let b_upd = make_page_banner();
-    let b_adv = make_page_banner();
-    let banners = ErrorBannerSet([b_src.clone(), b_app.clone(), b_upd.clone(), b_adv.clone()]);
-    for (banner, _) in &banners.0 {
-        let all = banners.clone();
-        banner.connect_button_clicked(move |_| all.clear());
-    }
 
     let state = Rc::new(RefCell::new(PrefState {
         cfg: initial_config.clone(),
@@ -889,14 +901,13 @@ where
         config_path,
         syncing: false,
         on_saved: Rc::new(on_saved),
-        banners,
         dialog: dialog.clone(),
     }));
 
-    let src_parts = build_sources_page(initial_config, &b_src);
-    let app_parts = build_appearance_page(initial_config, distro, &b_app);
-    let upd_parts = build_updates_page(initial_config, &b_upd);
-    let adv_parts = build_advanced_page(initial_config, &b_adv);
+    let src_parts = build_sources_page(initial_config);
+    let app_parts = build_appearance_page(initial_config, distro);
+    let upd_parts = build_updates_page(initial_config);
+    let adv_parts = build_advanced_page(initial_config);
 
     let controls = PrefControls {
         provider_switches: src_parts.provider_switches,
@@ -967,6 +978,109 @@ where
     dialog.add(&adv_parts.page);
     dialog.present(Some(parent));
     dialog
+}
+
+fn new_named_preferences_page(
+    id: &str,
+    name: &str,
+    title: &str,
+    icon_name: &str,
+) -> adw::PreferencesPage {
+    let _ = adw::PreferencesPage::static_type();
+    let xml = format!(r#"<interface><object class="AdwPreferencesPage" id="{id}"/></interface>"#);
+    let page: adw::PreferencesPage = gtk::Builder::from_string(&xml)
+        .object(id)
+        .expect("valid AdwPreferencesPage builder XML");
+    page.set_name(Some(name));
+    page.set_title(title);
+    page.set_icon_name(Some(icon_name));
+    page
+}
+
+fn new_named_preferences_group(
+    id: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+) -> adw::PreferencesGroup {
+    let _ = adw::PreferencesGroup::static_type();
+    let xml = format!(r#"<interface><object class="AdwPreferencesGroup" id="{id}"/></interface>"#);
+    let grp: adw::PreferencesGroup = gtk::Builder::from_string(&xml)
+        .object(id)
+        .expect("valid AdwPreferencesGroup builder XML");
+    if let Some(t) = title {
+        grp.set_title(t);
+    }
+    if let Some(d) = description {
+        grp.set_description(Some(d));
+    }
+    grp
+}
+
+fn new_named_combo_row(
+    id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    model: &gtk::StringList,
+    selected: u32,
+) -> adw::ComboRow {
+    let _ = adw::ComboRow::static_type();
+    let xml = format!(r#"<interface><object class="AdwComboRow" id="{id}"/></interface>"#);
+    let row: adw::ComboRow = gtk::Builder::from_string(&xml)
+        .object(id)
+        .expect("valid AdwComboRow builder XML");
+    row.set_title(title);
+    if let Some(sub) = subtitle {
+        row.set_subtitle(sub);
+    }
+    row.set_model(Some(model));
+    row.set_selected(selected);
+    row
+}
+
+fn new_named_spin_row(
+    id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    min: f64,
+    max: f64,
+    step: f64,
+    value: f64,
+) -> adw::SpinRow {
+    let _ = adw::SpinRow::static_type();
+    let xml = format!(r#"<interface><object class="AdwSpinRow" id="{id}"/></interface>"#);
+    let row: adw::SpinRow = gtk::Builder::from_string(&xml)
+        .object(id)
+        .expect("valid AdwSpinRow builder XML");
+    let adj = gtk::Adjustment::new(value, min, max, step, step * 10.0, 0.0);
+    row.set_adjustment(Some(&adj));
+    row.set_digits(0);
+    row.set_title(title);
+    if let Some(sub) = subtitle {
+        row.set_subtitle(sub);
+    }
+    row.set_value(value);
+    row
+}
+
+fn new_named_entry_row(id: &str, title: &str) -> adw::EntryRow {
+    let _ = adw::EntryRow::static_type();
+    let xml = format!(r#"<interface><object class="AdwEntryRow" id="{id}"/></interface>"#);
+    let row: adw::EntryRow = gtk::Builder::from_string(&xml)
+        .object(id)
+        .expect("valid AdwEntryRow builder XML");
+    row.set_title(title);
+    row
+}
+
+fn new_named_expander_row(id: &str, title: &str, subtitle: &str) -> adw::ExpanderRow {
+    let _ = adw::ExpanderRow::static_type();
+    let xml = format!(r#"<interface><object class="AdwExpanderRow" id="{id}"/></interface>"#);
+    let row: adw::ExpanderRow = gtk::Builder::from_string(&xml)
+        .object(id)
+        .expect("valid AdwExpanderRow builder XML");
+    row.set_title(title);
+    row.set_subtitle(subtitle);
+    row
 }
 
 fn connect_preferences_dark_notify(
@@ -1046,17 +1160,6 @@ fn wire_all_preferences(
     }
 }
 
-fn make_page_banner() -> (adw::Banner, adw::PreferencesGroup) {
-    let b = adw::Banner::new("");
-    b.set_use_markup(false);
-    b.set_button_label(Some("Dismiss"));
-    b.set_revealed(false);
-    let g = adw::PreferencesGroup::new();
-    g.add(&b);
-    g.set_visible(false);
-    (b, g)
-}
-
 struct SourcesPageParts {
     page: adw::PreferencesPage,
     provider_switches: Vec<(String, adw::SwitchRow)>,
@@ -1065,21 +1168,19 @@ struct SourcesPageParts {
     reset_btn: gtk::Button,
 }
 
-fn build_sources_page(
-    cfg: &RpmxConfig,
-    banner: &(adw::Banner, adw::PreferencesGroup),
-) -> SourcesPageParts {
-    let page = adw::PreferencesPage::builder()
-        .name("sources")
-        .title("Sources")
-        .icon_name("network-server-symbolic")
-        .build();
-    page.add(&banner.1);
+fn build_sources_page(cfg: &RpmxConfig) -> SourcesPageParts {
+    let page = new_named_preferences_page(
+        "pref-page-sources",
+        "sources",
+        "Sources",
+        "network-server-symbolic",
+    );
 
-    let prov_group = adw::PreferencesGroup::builder()
-        .title("Enabled Sources")
-        .description("Toggle native, Flatpak, COPR, OBS, AppImage, and tarball backends.")
-        .build();
+    let prov_group = new_named_preferences_group(
+        "pref-grp-providers",
+        Some("Enabled Sources"),
+        Some("Toggle native, Flatpak, COPR, OBS, AppImage, and tarball backends."),
+    );
     let mut switches = Vec::new();
     for (id, title, subtitle) in KNOWN_PROVIDERS {
         let sw = adw::SwitchRow::builder()
@@ -1092,21 +1193,23 @@ fn build_sources_page(
     }
     page.add(&prov_group);
 
-    let priority_group = adw::PreferencesGroup::builder()
-        .title("Source Priority Order")
-        .description("Search and default install precedence when no specific source is chosen.")
-        .build();
+    let priority_group = new_named_preferences_group(
+        "pref-grp-priority",
+        Some("Source Priority Order"),
+        Some("Search and default install precedence when no specific source is chosen."),
+    );
     page.add(&priority_group);
 
     let reset_btn = gtk::Button::with_label("Reset Sources to Defaults");
     reset_btn.add_css_class("rpmx-btn");
     reset_btn.set_valign(gtk::Align::Center);
+    enable_button_wrap(&reset_btn);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Source Defaults")
         .build();
     reset_row.set_focusable(false);
     bind_row_action_button(&reset_row, &reset_btn, "Reset Sources to Defaults");
-    let reset_group = adw::PreferencesGroup::new();
+    let reset_group = new_named_preferences_group("pref-grp-sources-reset", None, None);
     reset_group.add(&reset_row);
     page.add(&reset_group);
 
@@ -1211,28 +1314,25 @@ struct AppearancePageParts {
     reset_btn: gtk::Button,
 }
 
-fn build_appearance_page(
-    cfg: &RpmxConfig,
-    distro: Option<&DistroInfo>,
-    banner: &(adw::Banner, adw::PreferencesGroup),
-) -> AppearancePageParts {
-    let page = adw::PreferencesPage::builder()
-        .name("appearance")
-        .title("Appearance")
-        .icon_name("applications-graphics-symbolic")
-        .build();
-    page.add(&banner.1);
+fn build_appearance_page(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> AppearancePageParts {
+    let page = new_named_preferences_page(
+        "pref-page-appearance",
+        "appearance",
+        "Appearance",
+        "applications-graphics-symbolic",
+    );
 
     let appear = build_appearance_group(cfg, distro);
     let reset_btn = gtk::Button::with_label("Reset Appearance to Defaults");
     reset_btn.add_css_class("rpmx-btn");
     reset_btn.set_valign(gtk::Align::Center);
+    enable_button_wrap(&reset_btn);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Appearance Defaults")
         .build();
     reset_row.set_focusable(false);
     bind_row_action_button(&reset_row, &reset_btn, "Reset Appearance to Defaults");
-    let reset_group = adw::PreferencesGroup::new();
+    let reset_group = new_named_preferences_group("pref-grp-appearance-reset", None, None);
     reset_group.add(&reset_row);
 
     page.add(&appear.group);
@@ -1270,16 +1370,13 @@ struct UpdatesPageParts {
     reset_btn: gtk::Button,
 }
 
-fn build_updates_page(
-    cfg: &RpmxConfig,
-    banner: &(adw::Banner, adw::PreferencesGroup),
-) -> UpdatesPageParts {
-    let page = adw::PreferencesPage::builder()
-        .name("updates")
-        .title("Updates")
-        .icon_name("software-update-available-symbolic")
-        .build();
-    page.add(&banner.1);
+fn build_updates_page(cfg: &RpmxConfig) -> UpdatesPageParts {
+    let page = new_named_preferences_page(
+        "pref-page-updates",
+        "updates",
+        "Updates",
+        "software-update-available-symbolic",
+    );
 
     let (
         scope_group,
@@ -1298,12 +1395,13 @@ fn build_updates_page(
     let reset_btn = gtk::Button::with_label("Reset Updates to Defaults");
     reset_btn.add_css_class("rpmx-btn");
     reset_btn.set_valign(gtk::Align::Center);
+    enable_button_wrap(&reset_btn);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Updates Defaults")
         .build();
     reset_row.set_focusable(false);
     bind_row_action_button(&reset_row, &reset_btn, "Reset Updates to Defaults");
-    let reset_group = adw::PreferencesGroup::new();
+    let reset_group = new_named_preferences_group("pref-grp-updates-reset", None, None);
     reset_group.add(&reset_row);
 
     page.add(&scope_group);
@@ -1349,29 +1447,34 @@ struct AppearanceGroupParts {
     browse_suggestions: adw::SwitchRow,
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> AppearanceGroupParts {
-    let group = adw::PreferencesGroup::builder()
-        .title("Appearance and Startup")
-        .build();
-    let startup_tab = adw::ComboRow::builder()
-        .title("Startup Tab")
-        .model(&gtk::StringList::new(&[
-            "Dashboard",
-            "Browse",
-            "Installed",
-            "Updates",
-        ]))
-        .selected(startup_to_index(cfg.ui.startup_tab))
-        .build();
-    let color_scheme = adw::ComboRow::builder()
-        .title("Color Scheme")
-        .model(&gtk::StringList::new(&["System", "Light", "Dark"]))
-        .selected(scheme_to_index(cfg.ui.color_scheme))
-        .build();
-    let theme = adw::ComboRow::builder()
-        .title("Theme")
-        .subtitle("Built-in color palette preset (distro-adaptive by default)")
-        .model(&gtk::StringList::new(&[
+    let group =
+        new_named_preferences_group("pref-grp-appearance", Some("Appearance and Startup"), None);
+    let startup_tab = new_named_combo_row(
+        "pref-startup-tab",
+        "Startup Tab",
+        None,
+        &gtk::StringList::new(&["Dashboard", "Browse", "Installed", "Updates"]),
+        startup_to_index(cfg.ui.startup_tab),
+    );
+    set_row_a11y_description(
+        &startup_tab,
+        "Select initial view opened when YAPA launches",
+    );
+    let color_scheme = new_named_combo_row(
+        "pref-color-scheme",
+        "Color Scheme",
+        None,
+        &gtk::StringList::new(&["System", "Light", "Dark"]),
+        scheme_to_index(cfg.ui.color_scheme),
+    );
+    set_row_a11y_description(&color_scheme, "Select system, light, or dark color scheme");
+    let theme = new_named_combo_row(
+        "pref-theme",
+        "Theme",
+        Some("Built-in color palette preset (distro-adaptive by default)"),
+        &gtk::StringList::new(&[
             "Distro Auto",
             "System Adwaita",
             "Cobalt Blue",
@@ -1380,15 +1483,21 @@ fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> Appe
             "Catppuccin Mauve",
             "Sunset Amber",
             "Graphite Mono",
-        ]))
-        .selected(theme_to_index(cfg.ui.theme))
-        .build();
-    let surface = adw::ComboRow::builder()
-        .title("Surface Style")
-        .subtitle("Subtle tonal washes or vivid tinted surfaces across sidebars and cards")
-        .model(&gtk::StringList::new(&["Subtle Tonal", "Vivid Tinted"]))
-        .selected(surface_to_index(cfg.ui.surface))
-        .build();
+        ]),
+        theme_to_index(cfg.ui.theme),
+    );
+    set_row_a11y_description(&theme, "Select built-in color palette preset");
+    let surface = new_named_combo_row(
+        "pref-surface-style",
+        "Surface Style",
+        Some("Subtle tonal washes or vivid tinted surfaces across sidebars and cards"),
+        &gtk::StringList::new(&["Subtle Tonal", "Vivid Tinted"]),
+        surface_to_index(cfg.ui.surface),
+    );
+    set_row_a11y_description(
+        &surface,
+        "Select subtle tonal or vivid tinted surface style",
+    );
 
     let color_dlg = gtk::ColorDialog::builder()
         .title("Custom Accent Color")
@@ -1396,16 +1505,17 @@ fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> Appe
         .build();
     let accent_btn = gtk::ColorDialogButton::new(Some(color_dlg));
     accent_btn.set_valign(gtk::Align::Center);
+    accent_btn.set_tooltip_text(Some("Pick custom accent color"));
     accent_btn.update_property(&[gtk::accessible::Property::Label("Pick custom accent color")]);
+    if let Some(inner) = accent_btn.first_child() {
+        inner.set_tooltip_text(Some("Pick custom accent color"));
+        inner.update_property(&[gtk::accessible::Property::Label("Pick custom accent color")]);
+    }
     let accent_reset_btn = gtk::Button::with_label("Default");
     accent_reset_btn.add_css_class("rpmx-btn");
     accent_reset_btn.set_valign(gtk::Align::Center);
     accent_reset_btn.set_tooltip_text(Some("Reset custom accent color to theme default"));
-    let accent_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
-        .valign(gtk::Align::Center)
-        .build();
+    let accent_box = wrapping_suffix_box();
     accent_box.append(&accent_btn);
     accent_box.append(&accent_reset_btn);
     let accent_row = adw::ActionRow::builder()
@@ -1421,11 +1531,14 @@ fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> Appe
     );
     sync_accent_controls(&accent_row, &accent_btn, &accent_reset_btn, cfg, distro);
 
-    let density = adw::ComboRow::builder()
-        .title("Layout Density")
-        .model(&gtk::StringList::new(&["Comfortable", "Compact"]))
-        .selected(density_to_index(cfg.ui.density))
-        .build();
+    let density = new_named_combo_row(
+        "pref-layout-density",
+        "Layout Density",
+        None,
+        &gtk::StringList::new(&["Comfortable", "Compact"]),
+        density_to_index(cfg.ui.density),
+    );
+    set_row_a11y_description(&density, "Select comfortable or compact list spacing");
     let browse_suggestions = adw::SwitchRow::builder()
         .title("Day-1 Category Suggestions")
         .subtitle("Show local AppStream category chips on Browse before searching")
@@ -1465,34 +1578,45 @@ fn build_scopes_appimage_group(
     adw::SwitchRow,
     adw::SwitchRow,
 ) {
-    let scope_group = adw::PreferencesGroup::builder()
-        .title("Scopes and AppImage Integration")
-        .build();
+    let scope_group = new_named_preferences_group(
+        "pref-grp-scopes",
+        Some("Scopes and AppImage Integration"),
+        None,
+    );
     let fp_scope_model = gtk::StringList::new(&["User", "System", "Ask Every Time"]);
     let tb_scope_model =
         gtk::StringList::new(&["User (~/.local)", "System (/usr/local)", "Ask Every Time"]);
-    let fp_scope = adw::ComboRow::builder()
-        .title("Flatpak Scope")
-        .model(&fp_scope_model)
-        .selected(scope_to_index(cfg.flatpak_scope_setting))
-        .build();
-    let tb_scope = adw::ComboRow::builder()
-        .title("Tarball Scope")
-        .model(&tb_scope_model)
-        .selected(scope_to_index(cfg.tarball_scope_setting))
-        .build();
+    let fp_scope = new_named_combo_row(
+        "pref-flatpak-scope",
+        "Flatpak Scope",
+        None,
+        &fp_scope_model,
+        scope_to_index(cfg.flatpak_scope_setting),
+    );
+    set_row_a11y_description(
+        &fp_scope,
+        "Select user, system, or per-transaction Flatpak scope",
+    );
+    let tb_scope = new_named_combo_row(
+        "pref-tarball-scope",
+        "Tarball Scope",
+        None,
+        &tb_scope_model,
+        scope_to_index(cfg.tarball_scope_setting),
+    );
+    set_row_a11y_description(
+        &tb_scope,
+        "Select user, system, or per-transaction tarball scope",
+    );
     let ai_dir_row = adw::ActionRow::builder()
         .title("AppImage Folder")
         .use_markup(false)
         .build();
     ai_dir_row.set_focusable(false);
-    let ai_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
-        .valign(gtk::Align::Center)
-        .build();
+    let ai_box = wrapping_suffix_box();
     let ai_choose_btn = gtk::Button::with_label("Choose Folder…");
     ai_choose_btn.add_css_class("rpmx-btn");
+    enable_button_wrap(&ai_choose_btn);
     set_button_a11y_label(
         &ai_choose_btn,
         "Choose AppImage storage folder",
@@ -1545,20 +1669,29 @@ fn build_schedule_group(
     adw::SwitchRow,
     adw::SwitchRow,
 ) {
-    let upd_group = adw::PreferencesGroup::builder()
-        .title("Update Schedule and Notifications")
-        .build();
+    let upd_group = new_named_preferences_group(
+        "pref-grp-schedule",
+        Some("Update Schedule and Notifications"),
+        None,
+    );
     let check_on_startup = adw::SwitchRow::builder()
         .title("Check Updates on Launch")
         .subtitle("Refresh updates automatically on startup when cached results expire")
         .active(cfg.updates.check_on_startup)
         .build();
-    let interval = adw::SpinRow::with_range(0.0, 10080.0, 30.0);
-    interval.set_title("Check Interval (minutes)");
-    interval.set_subtitle(
-        "0 disables background checks; background timers require at least 15 minutes",
+    let interval = new_named_spin_row(
+        "pref-check-interval",
+        "Check Interval (minutes)",
+        Some("0 disables background checks; background timers require at least 15 minutes"),
+        0.0,
+        10080.0,
+        30.0,
+        f64::from(cfg.updates.check_interval),
     );
-    interval.set_value(f64::from(cfg.updates.check_interval));
+    set_row_a11y_description(
+        &interval,
+        "Configure background update check interval in minutes",
+    );
     let notif = adw::SwitchRow::builder()
         .title("Desktop Update Notifications")
         .active(cfg.updates.notifications)
@@ -1583,13 +1716,12 @@ fn build_ignored_group() -> (
     gtk::Label,
     adw::PreferencesRow,
 ) {
-    let ignored_group = adw::PreferencesGroup::builder()
-        .title("Ignored Packages")
-        .description("Packages suppressed from pending update prompts.")
-        .build();
-    let ignored_add_entry = adw::EntryRow::builder()
-        .title("Add Package Name to Ignore")
-        .build();
+    let ignored_group = new_named_preferences_group(
+        "pref-grp-ignored",
+        Some("Ignored Packages"),
+        Some("Packages suppressed from pending update prompts."),
+    );
+    let ignored_add_entry = new_named_entry_row("pref-ignored-entry", "Add Package Name to Ignore");
     let ignored_add_btn = gtk::Button::with_label("Add");
     ignored_add_btn.add_css_class("rpmx-btn");
     ignored_add_btn.set_valign(gtk::Align::Center);
@@ -1694,6 +1826,7 @@ pub fn apply_timer_ui_status(
         Ok(TimerStatus::Enabled) => {
             row.set_subtitle("Active — checks periodically in the background");
             install_btn.set_label("Update Interval");
+            enable_button_wrap(install_btn);
             set_button_a11y_label(
                 install_btn,
                 "Update background timer interval",
@@ -1706,6 +1839,7 @@ pub fn apply_timer_ui_status(
         Ok(TimerStatus::Disabled) => {
             row.set_subtitle("Installed but disabled");
             install_btn.set_label("Enable Timer");
+            enable_button_wrap(install_btn);
             set_button_a11y_label(
                 install_btn,
                 "Enable background update timer",
@@ -1718,6 +1852,7 @@ pub fn apply_timer_ui_status(
         Ok(TimerStatus::NotInstalled) => {
             row.set_subtitle("Not installed (opt-in background timer)");
             install_btn.set_label("Enable Timer");
+            enable_button_wrap(install_btn);
             set_button_a11y_label(
                 install_btn,
                 "Enable background update timer",
@@ -1764,12 +1899,9 @@ pub fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
         .use_markup(false)
         .build();
     systemd_row.set_focusable(false);
-    let timer_btns = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
-        .valign(gtk::Align::Center)
-        .build();
+    let timer_btns = wrapping_suffix_box();
     let install_btn = gtk::Button::with_label("Enable Timer");
+    enable_button_wrap(&install_btn);
     set_button_a11y_label(
         &install_btn,
         "Enable background update timer",
@@ -1869,48 +2001,75 @@ struct AdvPageParts {
     import_btn: gtk::Button,
 }
 
-fn build_advanced_page(
-    cfg: &RpmxConfig,
-    banner: &(adw::Banner, adw::PreferencesGroup),
-) -> AdvPageParts {
-    let page = adw::PreferencesPage::builder()
-        .name("advanced")
-        .title("Advanced")
-        .icon_name("preferences-system-symbolic")
-        .build();
-    page.add(&banner.1);
+#[allow(clippy::too_many_lines)]
+fn build_advanced_page(cfg: &RpmxConfig) -> AdvPageParts {
+    let page = new_named_preferences_page(
+        "pref-page-advanced",
+        "advanced",
+        "Advanced",
+        "preferences-system-symbolic",
+    );
 
-    let group = adw::PreferencesGroup::builder()
-        .title("Network, Parallel Downloads, and Cache")
-        .build();
+    let group = new_named_preferences_group(
+        "pref-grp-network",
+        Some("Network, Parallel Downloads, and Cache"),
+        None,
+    );
     let offline = adw::SwitchRow::builder()
         .title("Offline Mode")
         .active(cfg.offline)
         .build();
-    let parallel = adw::SpinRow::with_range(1.0, 20.0, 1.0);
-    parallel.set_title("Parallel Downloads");
-    parallel.set_value(f64::from(cfg.downloads.parallel));
+    let parallel = new_named_spin_row(
+        "pref-parallel-downloads",
+        "Parallel Downloads",
+        None,
+        1.0,
+        20.0,
+        1.0,
+        f64::from(cfg.downloads.parallel),
+    );
+    set_row_a11y_description(&parallel, "Configure maximum concurrent package downloads");
     let accel_model = gtk::StringList::new(&["Automatic", "curl", "aria2c"]);
-    let accel = adw::ComboRow::builder()
-        .title("Download Accelerator")
-        .model(&accel_model)
-        .selected(match cfg.downloads.accelerator {
+    let accel = new_named_combo_row(
+        "pref-download-accel",
+        "Download Accelerator",
+        None,
+        &accel_model,
+        match cfg.downloads.accelerator {
             DownloadAccelerator::Auto => 0,
             DownloadAccelerator::Curl => 1,
             DownloadAccelerator::Aria2c => 2,
-        })
-        .build();
+        },
+    );
+    set_row_a11y_description(&accel, "Select archive download backend");
     let icons = adw::SwitchRow::builder()
         .title("Allow Remote HTTPS Icon Downloads")
         .active(cfg.downloads.icons)
         .build();
-    let ttl = adw::SpinRow::with_range(0.0, 10080.0, 15.0);
-    ttl.set_title("Metadata Cache Lifetime (minutes)");
-    ttl.set_value(f64::from(cfg.cache_ttl_minutes));
+    let ttl = new_named_spin_row(
+        "pref-cache-ttl",
+        "Metadata Cache Lifetime (minutes)",
+        None,
+        0.0,
+        10080.0,
+        15.0,
+        f64::from(cfg.cache_ttl_minutes),
+    );
+    set_row_a11y_description(&ttl, "Configure local metadata cache lifetime in minutes");
 
-    let timeout_secs = adw::SpinRow::with_range(5.0, 3600.0, 5.0);
-    timeout_secs.set_title("Command Timeout (seconds)");
-    timeout_secs.set_value(f64::from(cfg.network.timeout_secs));
+    let timeout_secs = new_named_spin_row(
+        "pref-command-timeout",
+        "Command Timeout (seconds)",
+        None,
+        5.0,
+        3600.0,
+        5.0,
+        f64::from(cfg.network.timeout_secs),
+    );
+    set_row_a11y_description(
+        &timeout_secs,
+        "Configure subprocess execution timeout in seconds",
+    );
 
     let sec = build_security_expander(cfg);
 
@@ -1923,6 +2082,7 @@ fn build_advanced_page(
     let clear_btn = gtk::Button::with_label("Clear Cache");
     clear_btn.add_css_class("rpmx-btn");
     clear_btn.set_valign(gtk::Align::Center);
+    enable_button_wrap(&clear_btn);
     sync_cache_row(&cache_row, &clear_btn);
     {
         let cr = cache_row.clone();
@@ -1983,6 +2143,7 @@ fn build_advanced_page(
 fn sync_cache_row(row: &adw::ActionRow, clear_btn: &gtk::Button) {
     row.set_subtitle(&format_cache_subtitle());
     clear_btn.set_label("Clear Cache");
+    enable_button_wrap(clear_btn);
     set_button_a11y_label(
         clear_btn,
         "Clear local metadata and icon cache",
@@ -1993,22 +2154,18 @@ fn sync_cache_row(row: &adw::ActionRow, clear_btn: &gtk::Button) {
 }
 
 fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gtk::Button) {
-    let profile_group = adw::PreferencesGroup::builder()
-        .title("Configuration Profile")
-        .build();
+    let profile_group =
+        new_named_preferences_group("pref-grp-profile", Some("Configuration Profile"), None);
     let profile_row = adw::ActionRow::builder()
         .title("Export or Import Settings")
         .subtitle("Back up settings or migrate between machines cleanly")
         .use_markup(false)
         .build();
     profile_row.set_focusable(false);
-    let profile_btns = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
-        .valign(gtk::Align::Center)
-        .build();
+    let profile_btns = wrapping_suffix_box();
     let export_btn = gtk::Button::with_label("Export Config…");
     export_btn.add_css_class("rpmx-btn");
+    enable_button_wrap(&export_btn);
     set_button_a11y_label(
         &export_btn,
         "Export configuration profile",
@@ -2016,6 +2173,7 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
     );
     let import_btn = gtk::Button::with_label("Import Config…");
     import_btn.add_css_class("rpmx-btn");
+    enable_button_wrap(&import_btn);
     set_button_a11y_label(
         &import_btn,
         "Import configuration profile",
@@ -2029,6 +2187,7 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
     let reset = gtk::Button::with_label("Reset Advanced to Defaults");
     reset.add_css_class("rpmx-btn");
     reset.set_valign(gtk::Align::Center);
+    enable_button_wrap(&reset);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Advanced Defaults")
         .build();
@@ -2039,10 +2198,11 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
 }
 
 fn build_security_expander(cfg: &RpmxConfig) -> SecurityExpanderWidgets {
-    let exp = adw::ExpanderRow::builder()
-        .title("Security, Rollback, and Diagnostics")
-        .subtitle("Trust prompts, SHA256 policy, backup retention, and redacted logs")
-        .build();
+    let exp = new_named_expander_row(
+        "pref-security-expander",
+        "Security, Rollback, and Diagnostics",
+        "Trust prompts, SHA256 policy, backup retention, and redacted logs",
+    );
     let req_sha = adw::SwitchRow::builder()
         .title("Require SHA256 for Tarballs")
         .active(cfg.security.require_sha256)
@@ -2059,12 +2219,29 @@ fn build_security_expander(cfg: &RpmxConfig) -> SecurityExpanderWidgets {
         .title("Backup on Overwrite")
         .active(cfg.rollback.backup_on_overwrite)
         .build();
-    let max_bk = adw::SpinRow::with_range(0.0, 100.0, 1.0);
-    max_bk.set_title("Max Rollback Backups");
-    max_bk.set_value(f64::from(cfg.rollback.max_backups));
-    let log_ret = adw::SpinRow::with_range(0.0, 50.0, 1.0);
-    log_ret.set_title("Diagnostic Log Retention");
-    log_ret.set_value(f64::from(cfg.logs.retention));
+    let max_bk = new_named_spin_row(
+        "pref-max-backups",
+        "Max Rollback Backups",
+        None,
+        0.0,
+        100.0,
+        1.0,
+        f64::from(cfg.rollback.max_backups),
+    );
+    set_row_a11y_description(&max_bk, "Configure maximum retained rollback backups");
+    let log_ret = new_named_spin_row(
+        "pref-log-retention",
+        "Diagnostic Log Retention",
+        None,
+        0.0,
+        50.0,
+        1.0,
+        f64::from(cfg.logs.retention),
+    );
+    set_row_a11y_description(
+        &log_ret,
+        "Configure maximum retained rotated diagnostic logs",
+    );
     let log_verb = adw::SwitchRow::builder()
         .title("Verbose Diagnostic Logs")
         .active(cfg.logs.verbose)
@@ -2496,13 +2673,11 @@ fn wire_import_export(
             {
                 let guard = st.borrow();
                 match guard.cfg.save_to(&path) {
-                    Ok(()) => {
-                        let toast =
-                            adw::Toast::new(&format!("Exported config to {}", path.display()));
-                        toast.set_use_markup(false);
-                        guard.dialog.add_toast(toast);
-                    }
-                    Err(err) => guard.banners.show(&format!("Export failed: {err}")),
+                    Ok(()) => show_pref_toast(
+                        &guard.dialog,
+                        &format!("Exported config to {}", path.display()),
+                    ),
+                    Err(err) => show_pref_toast(&guard.dialog, &format!("Export failed: {err}")),
                 }
             }
         });
@@ -2536,15 +2711,15 @@ fn wire_import_export(
                         let snap = st.borrow().cfg.clone();
                         ctrl.sync_from_config(&snap, &st);
                         if saved {
-                            let toast = adw::Toast::new(&format!(
-                                "Imported config from {}",
-                                path.display()
-                            ));
-                            toast.set_use_markup(false);
-                            st.borrow().dialog.add_toast(toast);
+                            show_pref_toast(
+                                &st.borrow().dialog,
+                                &format!("Imported config from {}", path.display()),
+                            );
                         }
                     }
-                    Err(err) => st.borrow().banners.show(&format!("Import failed: {err}")),
+                    Err(err) => {
+                        show_pref_toast(&st.borrow().dialog, &format!("Import failed: {err}"));
+                    }
                 }
             }
         });
@@ -2704,10 +2879,11 @@ fn build_feedback_buttons(
     config: &RpmxConfig,
     draft: &Rc<RefCell<FeedbackDraft>>,
     export_status: gtk::Label,
-) -> gtk::Box {
-    let btns = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
+) -> adw::WrapBox {
+    let btns = adw::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(8)
+        .align(1.0)
         .margin_top(10)
         .margin_bottom(12)
         .margin_start(16)
@@ -2716,9 +2892,11 @@ fn build_feedback_buttons(
         .build();
     let export_btn = gtk::Button::with_label("Export Redacted Logs");
     export_btn.add_css_class("rpmx-btn");
+    enable_button_wrap(&export_btn);
     let open_btn = gtk::Button::with_label("Open on GitHub");
     open_btn.add_css_class("suggested-action");
     open_btn.add_css_class("rpmx-btn");
+    enable_button_wrap(&open_btn);
 
     let cfg1 = config.clone();
     let dr1 = Rc::clone(draft);
