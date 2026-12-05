@@ -583,6 +583,16 @@ label.error {
 .rpmx-collapsed .rpmx-hero-card {
   padding: 12px;
 }
+.rpmx-collapsed .rpmx-icon-frame {
+  padding: 2px;
+}
+.rpmx-collapsed list.boxed-list:not(.navigation-sidebar) box.header {
+  margin-left: 6px;
+  margin-right: 6px;
+}
+.rpmx-collapsed list.boxed-list:not(.navigation-sidebar) box.header button.rpmx-btn {
+  padding: 4px 8px;
+}
 .rpmx-vivid .rpmx-hero-card {
   box-shadow: 0 6px 20px alpha(@rpmx_accent_bg, 0.14);
 }

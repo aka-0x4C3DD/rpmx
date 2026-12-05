@@ -1989,7 +1989,7 @@ fn build_package_expander_row(
     }
     row.set_title(display_name);
     row.set_subtitle(&subtitle);
-    let icon = package_icon_widget(comp, &pkg.source, icon_dirs, model);
+    let icon = package_icon_widget(comp, &pkg.source, icon_dirs, model, compact);
     row.add_prefix(&icon_frame(&icon));
     row.add_suffix(suffix);
     if !compact {
@@ -2055,6 +2055,7 @@ fn package_icon_widget(
     source: &str,
     icon_dirs: &[PathBuf],
     model: &GuiModel,
+    compact: bool,
 ) -> gtk::Image {
     let fallback = source_icon_name(source);
     let force_offline = model.is_effective_offline();
@@ -2069,7 +2070,7 @@ fn package_icon_widget(
             gtk::Image::from_icon_name(fallback)
         }
     };
-    img.set_pixel_size(32);
+    img.set_pixel_size(if compact { 24 } else { 32 });
     img.set_valign(gtk::Align::Center);
     img
 }

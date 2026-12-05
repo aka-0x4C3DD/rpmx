@@ -2423,7 +2423,7 @@ fn build_shell_widgets(
         } else {
             gtk::Orientation::Horizontal
         };
-        let margin_x = if collapsed { 8 } else { 12 };
+        let margin_x = if collapsed { 6 } else { 12 };
         cb_ref.set_margin_start(margin_x);
         cb_ref.set_margin_end(margin_x);
         sb_ref.set_margin_start(margin_x);
