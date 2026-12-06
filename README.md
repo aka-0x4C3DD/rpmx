@@ -58,7 +58,7 @@ Linux desktops split software across native repositories, OSTree/Btrfs deploymen
 
 ## Download & Installation
 
-Download pre-built packages for `x86_64` and `aarch64` from [GitHub Releases](https://github.com/aka-0x4C3DD/rpmx/releases). GitHub Releases publish end-user installable packages and `SHA256SUMS.txt` (internal source archives, vendored crate bundles, and `.src.rpm` files stay inside CI, COPR, and OBS build pipelines).
+Download pre-built packages for `x86_64` (and portable `aarch64` archives) from [GitHub Releases](https://github.com/aka-0x4C3DD/rpmx/releases). GitHub Releases publish end-user installable packages and `SHA256SUMS.txt` (internal source archives, vendored crate bundles, and `.src.rpm` files stay inside CI, COPR, and OBS build pipelines).
 
 ### Choosing between `yapa-gui` and `yapa-cli`
 
@@ -70,10 +70,13 @@ Download pre-built packages for `x86_64` and `aarch64` from [GitHub Releases](ht
 ### Release assets (`v0.1.0`)
 
 - **Portable archives (`x86_64`, `aarch64`):** `yapa-gui-v0.1.0-linux-x86_64.tar.gz`, `yapa-gui-v0.1.0-linux-aarch64.tar.gz`, `yapa-cli-v0.1.0-linux-x86_64.tar.gz`, `yapa-cli-v0.1.0-linux-aarch64.tar.gz`
-- **Fedora RPMs (`x86_64`, `aarch64`):** `yapa-gui-0.1.0-1.fedora.x86_64.rpm`, `yapa-cli-0.1.0-1.fedora.x86_64.rpm` (and `.fedora.aarch64.rpm`)
-- **openSUSE RPMs (`x86_64`, `aarch64`):** `yapa-gui-0.1.0-1.opensuse.x86_64.rpm`, `yapa-cli-0.1.0-1.opensuse.x86_64.rpm` (and `.opensuse.aarch64.rpm`)
+- **Fedora RPMs (`x86_64`):** `yapa-gui-0.1.0-1.fedora.x86_64.rpm`, `yapa-cli-0.1.0-1.fedora.x86_64.rpm`
+- **openSUSE RPMs (`x86_64`):** `yapa-gui-0.1.0-1.opensuse.x86_64.rpm`, `yapa-cli-0.1.0-1.opensuse.x86_64.rpm`
 - **Flatpak bundle (`x86_64`):** `yapa-gui-v0.1.0.flatpak`
 - **Checksums:** `SHA256SUMS.txt`
+
+> [!NOTE]
+> Pre-built `.rpm` and `.flatpak` release assets target `x86_64` only. ARM64 (`aarch64`) users should use the portable `yapa-gui-v0.1.0-linux-aarch64.tar.gz` / `yapa-cli-v0.1.0-linux-aarch64.tar.gz` archives (or build RPMs locally on `aarch64` via `rpmbuild` from [`dist/rpm/rpmx.spec`](dist/rpm/rpmx.spec)).
 
 ### Verify checksums
 
@@ -86,7 +89,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 ### Fedora (`.rpm`)
 
 ```bash
-# Desktop GUI + bundled rpmx CLI (replace x86_64 with aarch64 on ARM64)
+# Desktop GUI + bundled rpmx CLI
 sudo dnf install ./yapa-gui-0.1.0-1.fedora.x86_64.rpm
 
 # Or headless CLI only
@@ -101,7 +104,7 @@ sudo rpm-ostree install ./yapa-gui-0.1.0-1.fedora.x86_64.rpm
 GitHub Release RPMs are unsigned; pass `--no-gpg-checks` (or confirm interactively with `sudo zypper install ...`):
 
 ```bash
-# Desktop GUI + bundled rpmx CLI (replace x86_64 with aarch64 on ARM64)
+# Desktop GUI + bundled rpmx CLI
 sudo zypper --no-gpg-checks install ./yapa-gui-0.1.0-1.opensuse.x86_64.rpm
 
 # Or headless CLI only
@@ -128,7 +131,7 @@ mkdir -p yapa-cli && tar -xzf yapa-cli-v0.1.0-linux-x86_64.tar.gz -C yapa-cli
 ```
 
 > [!NOTE]
-> Native distro backends (`dnf`, `dnf5`, `zypper`, `rpm-ostree`, `transactional-update`, `flatpak --system`) elevate directly via `/usr/bin/pkexec /usr/bin/<pm>`. System-scoped tarball operations (`rpmx --system --from tarball ...`) use Polkit action `io.github.aka_0x4C3DD.rpmx.pkexec`, which requires `/usr/bin/rpmx` and `/usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy` to be installed at those fixed system paths (as done by the `.rpm` packages).
+> Native distro backends (`dnf`, `dnf5`, `zypper`, `rpm-ostree`, `transactional-update`, `flatpak --system`) elevate directly via `/usr/bin/pkexec /usr/bin/<pm>`. System-scoped tarball operations (`rpmx --system install --from tarball ...`) use Polkit action `io.github.aka_0x4C3DD.rpmx.pkexec`, which requires `/usr/bin/rpmx` and `/usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy` to be installed at those fixed system paths (as done by the `.rpm` packages).
 
 ### Flatpak (`.flatpak`)
 
