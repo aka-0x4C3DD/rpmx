@@ -307,6 +307,7 @@ jobs:
       - name: Create GitHub Release with SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           mkdir -p /tmp/release-upload
           find /tmp/all-artifacts -type f ! -name "release-notes.md" ! -name "*.sha256" -exec cp {} /tmp/release-upload/ \;
@@ -324,6 +325,7 @@ jobs:
               ;;
           esac
           gh release create "${{ needs.verify-and-source.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
             --title "YAPA / rpmx ${{ needs.verify-and-source.outputs.tag }}" \
             --notes-file /tmp/release-notes.md \
             $PRE_FLAG \
