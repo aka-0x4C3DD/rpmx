@@ -53,6 +53,14 @@
   </branding>
 
   <releases>
+    <release version="0.1.1" date="2026-12-06">
+      <description>
+        <p>
+          YAPA v0.1.1 pre-release synchronizing workspace crate versions, HTTP User-Agent metadata,
+          and end-user yapa-cli and standalone yapa-gui distribution assets.
+        </p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-06">
       <description>
         <p>

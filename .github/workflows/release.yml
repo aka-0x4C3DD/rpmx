@@ -10,7 +10,7 @@ on:
         description: "Tag or label to package (dry-run; skips publishing GitHub Release/COPR/OBS)"
         type: string
         required: false
-        default: "v0.1.0"
+        default: "v0.1.1"
       prerelease:
         description: "Mark GitHub Release as prerelease (auto-enabled for v0.* and -alpha/-beta/-rc tags)"
         type: boolean

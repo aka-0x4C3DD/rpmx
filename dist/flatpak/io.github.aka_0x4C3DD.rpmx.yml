@@ -53,6 +53,6 @@ modules:
     sources:
       - type: git
         url: https://github.com/aka-0x4C3DD/rpmx.git
-        tag: v0.1.0
+        tag: v0.1.1
       # For offline Flathub submissions, generate cargo-sources.json via flatpak-cargo-generator
       # against Cargo.lock and include it cleanly in `sources`.

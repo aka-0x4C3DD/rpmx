@@ -17,7 +17,11 @@ use crate::source::{SourceProvider, encode_query_component};
 use crate::state::{StatePaths, StateScope, StateStore, resolve_state_paths};
 
 const DEFAULT_CRATES_API: &str = "https://crates.io/api/v1";
-const CRATES_USER_AGENT: &str = "rpmx/0.1.0 (https://github.com/aka-0x4C3DD/rpmx)";
+const CRATES_USER_AGENT: &str = concat!(
+    "rpmx/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/aka-0x4C3DD/rpmx)"
+);
 
 /// Resolved Cargo binary metadata paths and split `SQLite` state storage.
 #[derive(Debug, Clone, PartialEq, Eq)]

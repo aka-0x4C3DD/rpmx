@@ -198,7 +198,7 @@ class TestTier3DocsFeedbackReleasePairwise(unittest.TestCase):
         cargo = tomllib.loads((PROJECT_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
         version = cargo["workspace"]["package"]["version"]
         lic = cargo["workspace"]["package"]["license"]
-        self.assertEqual(version, "0.1.0")
+        self.assertEqual(version, "0.1.1")
         self.assertEqual(lic, "MIT OR Apache-2.0")
 
         app_id = "io.github.aka_0x4C3DD.rpmx"

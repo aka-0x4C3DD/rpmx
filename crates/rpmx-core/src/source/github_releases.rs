@@ -26,7 +26,11 @@ use crate::source::{
 use crate::state::{InstalledFileEntry, InstalledTarball, StateScope, StateStore};
 
 const DEFAULT_GITHUB_API: &str = "https://api.github.com";
-const GITHUB_USER_AGENT: &str = "rpmx/0.1.0 (https://github.com/aka-0x4C3DD/rpmx)";
+const GITHUB_USER_AGENT: &str = concat!(
+    "rpmx/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/aka-0x4C3DD/rpmx)"
+);
 static DL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Resolved installation prefixes and DB paths for user-scoped GitHub Releases.

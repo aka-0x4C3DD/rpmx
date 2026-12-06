@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
+Synchronized **`v0.1.1`** pre-release of **YAPA** (`yapa-gui` and `yapa-cli`) aligning crate versions, provider HTTP `User-Agent` headers, and distribution metadata.
+
+### Changed
+
+- Bumped workspace and crate versions (`rpmx-core`, `rpmx`, `rpmx-gui`) to `0.1.1`, synchronized `rpmx.spec`, AppStream metainfo, Flatpak manifest (`v0.1.1`), issue templates, E2E metadata checks, and `README.md` installation examples.
+- Derived `CRATES_USER_AGENT` and `GITHUB_USER_AGENT` dynamically from `CARGO_PKG_VERSION` via `env!("CARGO_PKG_VERSION")`.
+
 ## [0.1.0] - 2026-12-06
 
 Initial **`v0.1.0`** pre-release of **YAPA** (*Yet Another Package management Application* — `yapa-gui` GTK4/Libadwaita desktop app + `yapa-cli` hardened multi-source `rpmx` CLI).
@@ -35,5 +44,6 @@ Initial **`v0.1.0`** pre-release of **YAPA** (*Yet Another Package management Ap
 - Enforced workspace-wide `#![forbid(unsafe_code)]` and `cargo-deny` (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Unicode-3.0`; zero ignored advisories).
 - Restricted Polkit action `io.github.aka_0x4C3DD.rpmx.pkexec` to `/usr/bin/rpmx --elevated-worker` (`auth_admin_keep`/`no`/`no`), `FIXED_SYSTEM_DIRS` backend resolution, `/etc/passwd` `PKEXEC_UID` lookup with zero root-owned files in `$HOME`, `validate_non_flag` option-injection guards, tarball symlink/hardlink/ancestor-symlink rejection, and automatic `$USER`/`$HOME`/credential/token redaction (`SECURITY.md`).
 
-[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/aka-0x4C3DD/rpmx/releases/tag/v0.1.0

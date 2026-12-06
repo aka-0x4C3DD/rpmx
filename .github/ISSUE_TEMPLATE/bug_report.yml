@@ -11,7 +11,7 @@ body:
     id: rpmx_version
     attributes:
       label: rpmX version
-      placeholder: e.g. 0.1.0
+      placeholder: e.g. 0.1.1
     validations:
       required: true
   - type: input
