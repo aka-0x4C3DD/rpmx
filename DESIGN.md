@@ -16,10 +16,10 @@ Every screen and dialog exists for one mapped user job:
 | Review pending updates cleanly | **Updates** | What has updates waiting, and which should update now? | Inline filter/sort + **Update All** / **Update** (or **Ignore**) |
 | Inspect, add, toggle, remove & prioritize package sources | **Sources** | Which repositories/remotes are active and in what priority order? | **Add Source** (validated) / **Move Up** / **Move Down** / **Enable** / **Disable** / **Remove** |
 | Track running/queued tasks & cancel safely | **Progress Pill -> Task Centre** | What is running right now and can it be cancelled safely? | **Cancel** (disabled cleanly during commit stages) |
-| Inspect operation history, revert changes, & export scrubbed diagnostics | **Activity & History** | What happened recently and which transactions can roll back or export safely? | **Roll Back** (two-phase confirmation) / **Export Diagnostics** |
+| Inspect operation history, revert changes, & export scrubbed diagnostics | **Activity & History** | What happened recently and which transactions can roll back or export safely? | **Roll Back** (two-phase confirmation) / **Diagnostics & Feedback** |
 | Confirm scope/checksum/drift before any mutation commits | **Review Transaction Sheet** | Exactly what will change on my system before proceeding? | **Apply** (or **Cancel**) |
-| Configure sources, scopes, updates, appearance, parallel downloads & security | **Preferences Dialog** (`3 pages`) | How should YAPA behave across `config.toml` settings? | Instant-apply HIG controls (validated text **Apply**, **Export/Import**, in-page **Reset**) |
-| Send redacted bug report / feedback without silent telemetry | **Report Issue / Send Feedback** (via **Diagnostics & Feedback** on Activity) | What info gets shared when I open GitHub? | **Export Redacted Logs** / **Open on GitHub** |
+| Configure sources, scopes, updates, appearance, parallel downloads & security | **Preferences Dialog** (`4 pages`) | How should YAPA behave across `config.toml` settings? | Instant-apply HIG controls (validated text **Apply**, **Export/Import**, in-page **Reset**) |
+| Send redacted bug report / feedback without silent telemetry | **Report Issue / Send Feedback** (via **Diagnostics & Feedback** on Activity) | What info gets shared when I open GitHub? | **Copy Redacted Bundle** / **Save Redacted Bundle…** / **Open on GitHub** |
 
 ---
 

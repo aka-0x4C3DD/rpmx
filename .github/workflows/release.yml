@@ -71,11 +71,15 @@ jobs:
           sed -i "s/^Version:.*/Version:        ${{ steps.meta.outputs.version }}/" dist/rpm/rpmx.spec
           sh dist/rpm/build-vendor-tarball.sh "${{ steps.meta.outputs.version }}" /tmp/release-sources
 
+      - name: Install git-cliff
+        continue-on-error: true
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2
+        with:
+          tool: git-cliff
+
       - name: Generate changelog notes
         run: |
-          if command -v git-cliff >/dev/null 2>&1; then
-            git-cliff --config cliff.toml --tag "${{ steps.meta.outputs.tag }}" -o /tmp/release-sources/release-notes.md
-          else
+          if ! command -v git-cliff >/dev/null 2>&1 || ! git-cliff --config cliff.toml --tag "${{ steps.meta.outputs.tag }}" -o /tmp/release-sources/release-notes.md; then
             cat <<EOF > /tmp/release-sources/release-notes.md
           ## YAPA / rpmx ${{ steps.meta.outputs.tag }}
 
@@ -258,7 +262,7 @@ jobs:
             '
           APP_DIR=/tmp/fp-app
           REPO_DIR=/tmp/fp-repo
-          mkdir -p "$APP_DIR/files/bin" "$APP_DIR/files/share/applications" "$APP_DIR/files/share/metainfo" "$APP_DIR/files/share/icons/hicolor/scalable/apps" "$REPO_DIR"
+          mkdir -p "$APP_DIR/files/bin" "$APP_DIR/files/share/applications" "$APP_DIR/files/share/metainfo" "$APP_DIR/files/share/icons/hicolor/scalable/apps" "$APP_DIR/files/share/licenses/io.github.aka_0x4C3DD.rpmx" "$REPO_DIR"
           cp /tmp/fp-stage/rpmx-gui "$APP_DIR/files/bin/rpmx-gui"
           chmod 755 "$APP_DIR/files/bin/rpmx-gui"
           printf '#!/bin/sh\nexec flatpak-spawn --host rpmx "$@"\n' > "$APP_DIR/files/bin/rpmx-via-host"
@@ -266,6 +270,7 @@ jobs:
           cp dist/applications/io.github.aka_0x4C3DD.rpmx.desktop "$APP_DIR/files/share/applications/"
           cp dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml "$APP_DIR/files/share/metainfo/"
           cp assets/icon.svg "$APP_DIR/files/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg"
+          cp LICENSE-MIT LICENSE-APACHE "$APP_DIR/files/share/licenses/io.github.aka_0x4C3DD.rpmx/"
           cat <<'EOF' > "$APP_DIR/metadata"
           [Application]
           name=io.github.aka_0x4C3DD.rpmx

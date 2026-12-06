@@ -1,4 +1,5 @@
 %{!?_userunitdir:%global _userunitdir %{_prefix}/lib/systemd/user}
+%{!?tag_prefix:%global tag_prefix gui-v}
 
 Name:           rpmx
 Version:        0.1.0
@@ -7,7 +8,11 @@ Summary:        YAPA headless multi-source package manager CLI and Polkit worker
 
 License:        MIT OR Apache-2.0
 URL:            https://github.com/aka-0x4C3DD/rpmx
-Source0:        https://github.com/aka-0x4C3DD/rpmx/archive/refs/tags/cli-v%{version}/%{name}-%{version}.tar.gz
+%if "%{tag_prefix}" == "gui-v"
+Source0:        https://github.com/aka-0x4C3DD/rpmx/archive/refs/tags/gui-v%{version}/%{name}-%{version}.tar.gz
+%else
+Source0:        https://github.com/aka-0x4C3DD/rpmx/archive/refs/tags/%{tag_prefix}%{version}/%{name}-%{version}.tar.gz
+%endif
 Source1:        %{name}-%{version}-vendor.tar.xz
 
 ExclusiveArch:  x86_64 aarch64
@@ -101,5 +106,5 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.aka_0x4C3DD
 %{_userunitdir}/rpmx-update-check.timer
 
 %changelog
-* Thu Dec 03 2026 aka-0x4C3DD <noreply@github.com> - 0.1.0-1
+* Sun Dec 06 2026 aka-0x4C3DD <noreply@github.com> - 0.1.0-1
 - Initial split rpmx (CLI/Polkit) and rpmx-gui (YAPA GTK4/Libadwaita UI) RPM packaging

@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for reporting an issue! Run `rpmx diagnostics --export report.md` to generate a redacted bundle you can attach below.
+        Thank you for reporting an issue! In `rpmx-gui`, open Activity -> **Diagnostics & Feedback** and click **Save Redacted Bundle…** (saves `rpmx-diagnostics.md`) or **Copy Redacted Bundle**, or run `rpmx diagnostics --export rpmx-diagnostics.md` (use `--export -` for stdout).
   - type: input
     id: rpmx_version
     attributes:
@@ -39,5 +39,5 @@ body:
     id: diagnostics
     attributes:
       label: Diagnostics & redacted logs
-      description: Pre-filled by `rpmx diagnostics`, or drag-and-drop your exported `report.md`.
+      description: Pre-filled by `rpmx diagnostics` / **Open on GitHub**, or paste (`Copy Redacted Bundle`) / drag-and-drop your exported `rpmx-diagnostics.md` (**Save Redacted Bundle…** or `rpmx diagnostics --export rpmx-diagnostics.md`).
       render: text

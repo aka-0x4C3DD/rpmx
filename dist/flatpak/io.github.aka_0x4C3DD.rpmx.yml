@@ -36,6 +36,8 @@ modules:
       - install -Dm644 dist/applications/io.github.aka_0x4C3DD.rpmx.desktop /app/share/applications/io.github.aka_0x4C3DD.rpmx.desktop
       - install -Dm644 dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml /app/share/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml
       - install -Dm644 assets/icon.svg /app/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg
+      - install -Dm644 LICENSE-MIT /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-MIT
+      - install -Dm644 LICENSE-APACHE /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-APACHE
       - |
         cat << 'EOF' > /app/bin/rpmx-via-host
         #!/bin/sh

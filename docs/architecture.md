@@ -17,7 +17,7 @@ User / GUI ──▶ rpmx (unprivileged)
                                ├─ system backend (dnf, zypper, rpm-ostree, transactional-update, flatpak --system)
                                │    └─ pkexec /usr/bin/<allowlisted-backend> ...
                                └─ tarball --system
-                                    └─ pkexec /usr/bin/rpmx --elevated-worker --system --yes install|remove --from tarball ...
+                                    └─ pkexec /usr/bin/rpmx --elevated-worker --system --yes install|remove|rollback --from tarball ...
 ```
 
 ### Generic vs App-Specific Polkit Actions
@@ -30,7 +30,7 @@ When running privileged operations via `pkexec`, Linux systems match either Polk
 | Default authorization | `auth_admin` (often prompts repeatedly per binary invocation) | `allow_any=no`, `allow_inactive=no`, `allow_active=auth_admin_keep` |
 | Binary restriction | Any binary allowed by local policy unless constrained | Strictly `/usr/bin/rpmx` via `org.freedesktop.policykit.exec.path` |
 | Argument boundary | Arbitrary CLI arguments forwarded to root | Restricted to `org.freedesktop.policykit.exec.argv1 = "--elevated-worker"` |
-| Abuse resistance | Broad surface if applied to multi-purpose CLIs | Minimal attack surface: [`validate_elevated_worker`](../crates/rpmx/src/main.rs) rejects every flag/subcommand except `--system --yes install|remove --from tarball` and skips user `config.toml` |
+| Abuse resistance | Broad surface if applied to multi-purpose CLIs | Minimal attack surface: [`validate_elevated_worker`](../crates/rpmx/src/main.rs) rejects every flag/subcommand except `--system --yes install|remove|rollback --from tarball` and skips user `config.toml` |
 
 **Boundary design:**
 - System package managers (`dnf`, `dnf5`, `zypper`, `rpm-ostree`, `transactional-update`, `flatpak --system`) elevate directly via `ELEVATED_BACKENDS` resolved inside `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` (never `$PATH`).

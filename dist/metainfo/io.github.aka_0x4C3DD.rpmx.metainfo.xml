@@ -48,7 +48,7 @@
   </branding>
 
   <releases>
-    <release version="0.1.0" date="2026-12-03">
+    <release version="0.1.0" date="2026-12-06">
       <description>
         <p>
           Initial YAPA release featuring native Fedora and openSUSE distro detection, mutable and

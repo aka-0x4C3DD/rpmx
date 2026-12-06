@@ -4,8 +4,8 @@ Thank you for helping build rpmX (`io.github.aka_0x4C3DD.rpmx`)! Both human cont
 
 ## Development Setup
 
-- **Rust toolchain:** Rust `1.93` or newer (`rust-version = "1.93"` in [`Cargo.toml`](Cargo.toml); [`rust-toolchain.toml`](rust-toolchain.toml) defaults local dev/IDE to `stable`, while CI enforces MSRV `1.93.0`).
-- **Native build dependencies:** a C compiler (`gcc`) for the bundled `sqlite3` compilation inside `rusqlite`, `gtk4` + `libadwaita` dev headers when building `--features gtk`, plus `tar`, `sha256sum`, and `rpm` for integration tests.
+- **Rust toolchain:** Rust `1.93.0` MSRV or newer (`rust-version = "1.93"` in [`Cargo.toml`](Cargo.toml); [`rust-toolchain.toml`](rust-toolchain.toml) defaults local dev/IDE to `stable`, while CI enforces MSRV `1.93.0`).
+- **Native build dependencies:** a C compiler (`gcc`) for the bundled `sqlite3` compilation inside `rusqlite`, GTK4 + Libadwaita dev headers and `pkg-config`/`pkgconf` when building `--features gtk` (`libgtk-4-dev libadwaita-1-dev pkg-config` plus `xvfb dbus-x11` for headless widget tests on Ubuntu/Debian; `gtk4-devel libadwaita-devel pkgconf` on Fedora/openSUSE), plus `tar`, `sha256sum`, and `rpm` for integration tests.
 - **License & supply-chain checks:** [`deny.toml`](deny.toml) restricts workspace dependencies to `MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, and `Unicode-3.0`. Install `cargo-deny` (`cargo install cargo-deny`) before adding or upgrading crates.
 
 ## Coding Standards
@@ -21,21 +21,30 @@ Thank you for helping build rpmX (`io.github.aka_0x4C3DD.rpmx`)! Both human cont
 
 ## Running Checks Locally
 
-Run the full verification suite before opening a PR:
+Run the full verification suite before opening a PR (and verify against MSRV `1.93.0` as well as `stable` when possible):
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p rpmx --no-default-features -- -D warnings
+cargo clippy -p rpmx-gui --no-default-features -- -D warnings
 cargo test --workspace --all-features
 cargo test -p rpmx-core --no-default-features
 cargo-deny --offline --all-features check
 ```
 
-Most tests use `MOCK_BACKEND` and temp paths so they run fast, offline, and root-free. Never edit `/etc/os-release` or run mutating host tests directly against your workstation unless explicitly following [docs/release-checklist.md](docs/release-checklist.md).
+To run `--features gtk` widget tests headlessly on Linux, use `xvfb-run` and `dbus-run-session` with the software renderer:
+
+```bash
+RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1440x900x24" \
+  dbus-run-session -- cargo test -p rpmx-gui --features gtk --test gtk_widgets
+```
+
+Most tests set `MOCK_BACKEND=<dir>` to prepend mock backend executables on `PATH` and use temporary XDG/state paths so they run fast, offline, and root-free. For opaque-box E2E and live container/host harnesses, see [`tests/e2e/`](tests/e2e/) ([`scripts/run-e2e-suite.sh`](scripts/run-e2e-suite.sh) and [`scripts/verify-realworld-e2e.sh`](scripts/verify-realworld-e2e.sh)). Never edit `/etc/os-release` or run mutating host tests directly against your workstation unless explicitly following [`docs/release-checklist.md`](docs/release-checklist.md).
 
 ## Pull Requests & Commits
 
-- Open a focused branch off `main` (never commit directly to `main`).
-- Follow Conventional Commits (`feat(scope): ...`, `fix(scope): ...`, `ref(scope): ...`, `test(scope): ...`, `docs(scope): ...`).
-- Use the [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md) and attach redacted diagnostics if fixing a bug (`rpmx diagnostics --export report.md`).
+- Open a focused branch off `main` (never commit or push directly to `main`; AI contributors should also follow [`AGENTS.md`](AGENTS.md) and [`GEMINI.md`](GEMINI.md)).
+- Follow Conventional Commits matching [`cliff.toml`](cliff.toml) (`feat(scope): ...`, `fix(scope): ...`, `refactor(scope): ...`, `perf(scope): ...`, `test(scope): ...`, `docs(scope): ...`, `build(scope): ...`, `ci(scope): ...`).
+- Follow [`DESIGN.md`](DESIGN.md) for GUI changes, append a concise `Before / During / End` milestone entry to [`docs/journal.md`](docs/journal.md), and use the [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md).
+- Attach redacted diagnostics when reporting or fixing bugs: in `rpmx-gui` open Activity -> **Diagnostics & Feedback** (`Copy Redacted Bundle`, `Save Redacted Bundle…` saving `rpmx-diagnostics.md`, or `Open on GitHub` zero-auth flow with `Copy Issue URL` fallback), or run `rpmx diagnostics --export rpmx-diagnostics.md` (or `--export -` for stdout).

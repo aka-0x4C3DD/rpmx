@@ -63,7 +63,7 @@ Linux desktops split software across native repositories, OSTree/Btrfs deploymen
 <details open>
 <summary><h3>Build from source</h3></summary>
 
-Install **Rust `1.93+`**, **`gcc`** (for bundled `rusqlite`), and GTK4 / Libadwaita development headers (`gtk4-devel libadwaita-devel` on Fedora/openSUSE):
+Install **Rust `1.93+`**, **`gcc`** (for bundled `rusqlite`), and GTK4 / Libadwaita development headers with `pkgconf` / `pkg-config` (`gtk4-devel libadwaita-devel pkgconf` on Fedora/openSUSE; `libgtk-4-dev libadwaita-1-dev pkg-config` on Debian/Ubuntu):
 
 ```bash
 git clone https://github.com/aka-0x4C3DD/rpmx.git
@@ -140,10 +140,10 @@ rpmx sources list
 rpmx config list
 rpmx config set ui.theme system
 
-# View merged user + system history, roll back, or export redacted diagnostics
+# View merged user + system history, roll back, or export redacted diagnostics (`--export -` writes to stdout)
 rpmx history
 rpmx --dry-run rollback --from flatpak
-rpmx diagnostics --export yapa-diagnostics.md
+rpmx diagnostics --export rpmx-diagnostics.md
 ```
 
 > [!NOTE]
@@ -162,7 +162,7 @@ rpmx-gui --headless-smoke       # Realize GTK window inside Xvfb/Wayland smoke t
 rpmx-gui ./example.rpm          # Open a local .rpm, .AppImage, .tar.*, or .flatpak file
 ```
 
-Keyboard shortcuts inside the app: `Ctrl+F` search/filter, `Alt+1`–`Alt+6` switch section tab, `Ctrl+O` open local package file, `F5` / `Ctrl+R` refresh active view, `Ctrl+,` preferences, `Ctrl+?` / `Ctrl+Shift+/` keyboard shortcuts dialog, `Esc` dismiss dialog, `Ctrl+Q` quit. Export redacted logs or open an issue template from Activity via **Diagnostics & Feedback**.
+Keyboard shortcuts inside the app: `Ctrl+F` search/filter, `Alt+1`–`Alt+6` switch section tab, `Ctrl+O` open local package file, `F5` / `Ctrl+R` refresh active view, `Ctrl+,` preferences, `Ctrl+?` / `Ctrl+Shift+/` keyboard shortcuts dialog, `Esc` dismiss dialog, `Ctrl+Q` quit. Copy or save redacted diagnostics (`Copy Redacted Bundle`, `Save Redacted Bundle…` -> `rpmx-diagnostics.md`) or open a pre-filled zero-auth GitHub issue (`Open on GitHub` with `Copy Issue URL` fallback) from Activity via **Diagnostics & Feedback**.
 
 ## Architecture
 
@@ -323,6 +323,7 @@ Workspace quality gates (verified against MSRV `1.93.0` and `stable`):
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p rpmx --no-default-features -- -D warnings
+cargo clippy -p rpmx-gui --no-default-features -- -D warnings
 cargo test --workspace --all-features
 cargo test -p rpmx-core --no-default-features
 cargo-deny --offline --all-features check

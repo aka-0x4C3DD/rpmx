@@ -31,9 +31,10 @@ Always verify against the MSRV toolchain (`1.93.0`) and `stable` when possible:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy -p rpmx --no-default-features -- -D warnings
+cargo clippy -p rpmx-gui --no-default-features -- -D warnings
 cargo test --workspace --all-features
 cargo test -p rpmx-core --no-default-features
 cargo-deny --offline --all-features check
 ```
 
-Do not claim checks passed unless you executed them after your final edit and observed zero failures. Append a brief `Before / During / End` entry to [`docs/journal.md`](docs/journal.md) when completing a task milestone.
+Work on focused topic branches off `main` using Conventional Commits (never commit or push directly to `main`; see [`GEMINI.md`](GEMINI.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md)). Do not claim checks passed unless you executed them after your final edit and observed zero failures. Append a brief `Before / During / End` entry to [`docs/journal.md`](docs/journal.md) when completing a task milestone.
