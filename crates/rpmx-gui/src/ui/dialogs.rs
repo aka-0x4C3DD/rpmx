@@ -52,6 +52,22 @@ fn configure_button_wrap(btn: &gtk::Button, narrow: bool) {
     }
 }
 
+fn configure_row_suffix_button(btn: &gtk::Button, narrow: bool) {
+    if narrow {
+        btn.add_css_class("rpmx-narrow-wrap");
+    } else {
+        btn.remove_css_class("rpmx-narrow-wrap");
+    }
+    if let Some(lbl) = btn.child().and_then(|c| c.downcast::<gtk::Label>().ok()) {
+        lbl.set_wrap(narrow);
+        if narrow {
+            // shortcut: WordChar min-width in ActionRow suffixes at <=520px, replace if GTK adds flex-wrapping ActionRow suffixes
+            lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            lbl.set_justify(gtk::Justification::Center);
+        }
+    }
+}
+
 fn set_row_a11y_description(row: &impl IsA<gtk::Widget>, description: &str) {
     let w = row.as_ref();
     w.set_tooltip_text(Some(description));
@@ -1207,9 +1223,10 @@ fn build_sources_page(cfg: &RpmxConfig, narrow: bool) -> SourcesPageParts {
     let reset_btn = gtk::Button::with_label("Reset Sources to Defaults");
     reset_btn.add_css_class("rpmx-btn");
     reset_btn.set_valign(gtk::Align::Center);
-    configure_button_wrap(&reset_btn, narrow);
+    configure_row_suffix_button(&reset_btn, narrow);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Source Defaults")
+        .title_lines(2)
         .build();
     reset_row.set_focusable(false);
     bind_row_action_button(&reset_row, &reset_btn, "Reset Sources to Defaults");
@@ -1334,9 +1351,10 @@ fn build_appearance_page(
     let reset_btn = gtk::Button::with_label("Reset Appearance to Defaults");
     reset_btn.add_css_class("rpmx-btn");
     reset_btn.set_valign(gtk::Align::Center);
-    configure_button_wrap(&reset_btn, narrow);
+    configure_row_suffix_button(&reset_btn, narrow);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Appearance Defaults")
+        .title_lines(2)
         .build();
     reset_row.set_focusable(false);
     bind_row_action_button(&reset_row, &reset_btn, "Reset Appearance to Defaults");
@@ -1403,9 +1421,10 @@ fn build_updates_page(cfg: &RpmxConfig, narrow: bool) -> UpdatesPageParts {
     let reset_btn = gtk::Button::with_label("Reset Updates to Defaults");
     reset_btn.add_css_class("rpmx-btn");
     reset_btn.set_valign(gtk::Align::Center);
-    configure_button_wrap(&reset_btn, narrow);
+    configure_row_suffix_button(&reset_btn, narrow);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Updates Defaults")
+        .title_lines(2)
         .build();
     reset_row.set_focusable(false);
     bind_row_action_button(&reset_row, &reset_btn, "Reset Updates to Defaults");
@@ -1533,7 +1552,7 @@ fn build_appearance_group(
         .halign(gtk::Align::End)
         .valign(gtk::Align::Center)
         .build();
-    configure_button_wrap(&accent_reset_btn, narrow);
+    configure_row_suffix_button(&accent_reset_btn, narrow);
     accent_box.append(&accent_btn);
     accent_box.append(&accent_reset_btn);
     let accent_row = adw::ActionRow::builder()
@@ -1644,7 +1663,7 @@ fn build_scopes_appimage_group(
         .build();
     let ai_choose_btn = gtk::Button::with_label("Choose Folder…");
     ai_choose_btn.add_css_class("rpmx-btn");
-    configure_button_wrap(&ai_choose_btn, narrow);
+    configure_row_suffix_button(&ai_choose_btn, narrow);
     set_button_a11y_label(
         &ai_choose_btn,
         "Choose AppImage storage folder",
@@ -1652,7 +1671,7 @@ fn build_scopes_appimage_group(
     );
     let ai_reset_btn = gtk::Button::with_label("Default");
     ai_reset_btn.add_css_class("rpmx-btn");
-    configure_button_wrap(&ai_reset_btn, narrow);
+    configure_row_suffix_button(&ai_reset_btn, narrow);
     ai_reset_btn.set_tooltip_text(Some("Reset AppImage folder to default"));
     set_button_a11y_label(
         &ai_reset_btn,
@@ -1857,7 +1876,7 @@ pub fn apply_timer_ui_status(
         Ok(TimerStatus::Enabled) => {
             row.set_subtitle("Active — checks periodically in the background");
             install_btn.set_label("Update Interval");
-            configure_button_wrap(install_btn, narrow);
+            configure_row_suffix_button(install_btn, narrow);
             set_button_a11y_label(
                 install_btn,
                 "Update background timer interval",
@@ -1870,7 +1889,7 @@ pub fn apply_timer_ui_status(
         Ok(TimerStatus::Disabled) => {
             row.set_subtitle("Installed but disabled");
             install_btn.set_label("Enable Timer");
-            configure_button_wrap(install_btn, narrow);
+            configure_row_suffix_button(install_btn, narrow);
             set_button_a11y_label(
                 install_btn,
                 "Enable background update timer",
@@ -1883,7 +1902,7 @@ pub fn apply_timer_ui_status(
         Ok(TimerStatus::NotInstalled) => {
             row.set_subtitle("Not installed (opt-in background timer)");
             install_btn.set_label("Enable Timer");
-            configure_button_wrap(install_btn, narrow);
+            configure_row_suffix_button(install_btn, narrow);
             set_button_a11y_label(
                 install_btn,
                 "Enable background update timer",
@@ -1947,21 +1966,21 @@ fn build_timer_row_with_wrap(interval: &adw::SpinRow, narrow: bool) -> adw::Acti
         .halign(gtk::Align::End)
         .build();
     let install_btn = gtk::Button::with_label("Enable Timer");
-    configure_button_wrap(&install_btn, narrow);
+    configure_row_suffix_button(&install_btn, narrow);
     set_button_a11y_label(
         &install_btn,
         "Enable background update timer",
         Some(systemd_row.upcast_ref()),
     );
     let disable_btn = gtk::Button::with_label("Disable");
-    configure_button_wrap(&disable_btn, narrow);
+    configure_row_suffix_button(&disable_btn, narrow);
     set_button_a11y_label(
         &disable_btn,
         "Disable background update timer",
         Some(systemd_row.upcast_ref()),
     );
     let remove_btn = gtk::Button::with_label("Remove");
-    configure_button_wrap(&remove_btn, narrow);
+    configure_row_suffix_button(&remove_btn, narrow);
     set_button_a11y_label(
         &remove_btn,
         "Remove background update timer",
@@ -2133,7 +2152,7 @@ fn build_advanced_page(cfg: &RpmxConfig, narrow: bool) -> AdvPageParts {
     let clear_btn = gtk::Button::with_label("Clear Cache");
     clear_btn.add_css_class("rpmx-btn");
     clear_btn.set_valign(gtk::Align::Center);
-    configure_button_wrap(&clear_btn, narrow);
+    configure_row_suffix_button(&clear_btn, narrow);
     sync_cache_row(&cache_row, &clear_btn);
     {
         let cr = cache_row.clone();
@@ -2195,7 +2214,7 @@ fn sync_cache_row(row: &adw::ActionRow, clear_btn: &gtk::Button) {
     row.set_subtitle(&format_cache_subtitle());
     clear_btn.set_label("Clear Cache");
     let narrow = clear_btn.has_css_class("rpmx-narrow-wrap");
-    configure_button_wrap(clear_btn, narrow);
+    configure_row_suffix_button(clear_btn, narrow);
     set_button_a11y_label(
         clear_btn,
         "Clear local metadata and icon cache",
@@ -2222,7 +2241,7 @@ fn build_profile_group(
     let export_btn = gtk::Button::with_label("Export Config…");
     export_btn.add_css_class("rpmx-btn");
     export_btn.set_valign(gtk::Align::Center);
-    configure_button_wrap(&export_btn, narrow);
+    configure_row_suffix_button(&export_btn, narrow);
     bind_row_action_button(&export_row, &export_btn, "Export configuration profile");
     profile_group.add(&export_row);
 
@@ -2237,14 +2256,14 @@ fn build_profile_group(
     let import_btn = gtk::Button::with_label("Import Config…");
     import_btn.add_css_class("rpmx-btn");
     import_btn.set_valign(gtk::Align::Center);
-    configure_button_wrap(&import_btn, narrow);
+    configure_row_suffix_button(&import_btn, narrow);
     bind_row_action_button(&import_row, &import_btn, "Import configuration profile");
     profile_group.add(&import_row);
 
     let reset = gtk::Button::with_label("Reset Advanced to Defaults");
     reset.add_css_class("rpmx-btn");
     reset.set_valign(gtk::Align::Center);
-    configure_button_wrap(&reset, narrow);
+    configure_row_suffix_button(&reset, narrow);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Advanced Defaults")
         .title_lines(2)
