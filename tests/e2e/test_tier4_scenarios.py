@@ -1,4 +1,4 @@
-"""Tier 4 Real-World Application Scenarios (S1–S12 from TEST_INFRA.md)."""
+"""Tier 4 Real-World Application Scenarios (S1–S15 from TEST_INFRA.md)."""
 
 from __future__ import annotations
 
@@ -8,12 +8,14 @@ import stat
 import subprocess
 import time
 import unittest
+import urllib.parse
 
 from tests.e2e.harness import (
     PROJECT_ROOT,
     GtkMcpSession,
     IsolatedEnv,
     MockIconServer,
+    _parse_issue_template_yaml,
     assert_gui_verified_symbol_contract,
     assert_text_verified_badge,
     assert_verified_field,
@@ -22,12 +24,20 @@ from tests.e2e.harness import (
     inspect_button_layouts_via_mcp,
     inspect_package_row_via_mcp,
     is_pending_impl_skipped,
+    isolate_no_browser_xdg,
     make_valid_png_bytes,
+    open_feedback_dialog_via_mcp,
     skip_if_pending_impl,
+    validate_contribution_docs,
     validate_readme_and_svgs,
+    validate_release_and_license_metadata,
     write_cached_icon,
     write_custom_gtk4_theme,
     write_desktop_entry,
+)
+from tests.e2e.test_tier1_docs_feedback_release import (
+    _find_dialog_buttons,
+    _write_gui_feedback_mock_cli,
 )
 from tests.e2e.test_tier1_gui_polish import _write_gui_mock_cli
 
@@ -841,6 +851,201 @@ esac
             exported = diag_path.read_text(encoding="utf-8")
             self.assertNotIn("real_secret_user", exported)
             self.assertNotIn("ghp_RealSecretToken12345", exported)
+
+    @skip_if_pending_impl("M1", "Zero-auth GUI bug report journey pending M1")
+    def test_s13_zero_auth_gui_bug_report_journey(self) -> None:
+        """Scenario 13: Trigger GUI error -> Activity -> Diagnostics & Feedback -> preview redaction check -> Copy Redacted Bundle -> Open on GitHub fallback Copy Issue URL."""
+        if not GtkMcpSession.is_available():
+            self.skipTest("gtk-mcp / display unavailable")
+        with IsolatedEnv("fedora-41-workstation") as env:
+            secret_tok = "ghp_S13JourneySecret9876"
+            (env.log_dir / "rpmx.log").write_text(
+                f"2026-12-06T12:00:00Z ERROR user=s13_user uri=file:///home/s13_user/pkg.rpm token={secret_tok}\n",
+                encoding="utf-8",
+            )
+            cli = _write_gui_feedback_mock_cli(
+                env,
+                fail_detect=True,
+                error_message=f"Sync failed for file:///home/s13_user/Downloads/app.rpm token={secret_tok}",
+                log_tail_lines=[
+                    f"2026-12-06T12:00:00Z ERROR user=s13_user uri=file:///home/s13_user/pkg.rpm token={secret_tok}"
+                ],
+            )
+            no_browser_env = isolate_no_browser_xdg(env)
+            with GtkMcpSession(
+                env,
+                ["--offline", "--tab", "dashboard"],
+                extra_env={"RPMX_CLI_BIN": str(cli), "USER": "s13_user", **no_browser_env},
+                isolate_gsettings=True,
+            ) as mcp:
+                # Navigate to Activity tab and wait briefly so the detect error lands in activity_logs.
+                mcp.interact(
+                    {
+                        "target": {
+                            "type_name": "GtkListBoxRow",
+                            "ancestor": {"css_class": "rpmx-sidebar-list"},
+                            "nth": 5,
+                        },
+                        "operation": "activate",
+                    }
+                )
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    act_tv = mcp.query(
+                        {"type_name": "GtkTextView", "automation_id": "rpmx-activity-log-tv", "state": {"visible": True}}
+                    ).get("matches", [])
+                    if act_tv:
+                        act_txt = str(
+                            mcp.call("inspect_text", {"target": act_tv[0]["ref"], "limit": 8192}).get("text") or ""
+                        )
+                        if "Sync failed" in act_txt:
+                            break
+                    mcp.settle(0.15)
+
+                open_feedback_dialog_via_mcp(mcp)
+
+                # Expand preview & verify redaction
+                exp = mcp.query(
+                    {
+                        "type_name": "GtkExpander",
+                        "ancestor": {"type_name": "AdwDialog"},
+                        "state": {"visible": True, "mapped": True},
+                    }
+                ).get("matches", [])
+                self.assertTrue(exp)
+                mcp.set_property(exp[0]["ref"], "expanded", True)
+                wf_tv = mcp.wait_for(
+                    {
+                        "target": {
+                            "type_name": "GtkTextView",
+                            "ancestor": {"type_name": "AdwDialog"},
+                            "state": {"visible": True},
+                        },
+                        "condition": "exists",
+                        "timeout_ms": 5000,
+                    }
+                )
+                self.assertTrue(wf_tv.get("satisfied", True))
+                tv = mcp.query(
+                    {
+                        "type_name": "GtkTextView",
+                        "ancestor": {"type_name": "AdwDialog"},
+                        "state": {"visible": True, "mapped": True},
+                    }
+                ).get("matches", [])
+                self.assertTrue(tv)
+                preview = str(
+                    mcp.call("inspect_text", {"target": tv[0]["ref"], "limit": 16384}).get("text") or ""
+                )
+                self.assertIn("YAPA Diagnostics Report", preview)
+                self.assertIn("Redacted Config", preview)
+                self.assertIn("Sync failed", preview)
+                self.assertNotIn("s13_user", preview)
+                self.assertNotIn(secret_tok, preview)
+                self.assertNotIn(str(env.home_dir), preview)
+
+                # Copy Redacted Bundle -> inline status
+                btns = _find_dialog_buttons(mcp)
+                self.assertTrue(mcp.get_property(btns["Save Redacted Bundle…"]["ref"], "sensitive"))
+                mcp.interact({"target": btns["Copy Redacted Bundle"]["ref"], "operation": "activate"})
+                mcp.settle(0.25)
+
+                # Open on GitHub under ADW_DISABLE_PORTAL=1 -> visible fallback + Copy Issue URL
+                mcp.interact({"target": btns["Open on GitHub"]["ref"], "operation": "activate"})
+                wf_copy = mcp.wait_for(
+                    {
+                        "target": {
+                            "type_name": "GtkButton",
+                            "text": "Copy Issue URL",
+                            "state": {"visible": True},
+                        },
+                        "condition": "exists",
+                        "timeout_ms": 6000,
+                    }
+                )
+                self.assertTrue(wf_copy.get("satisfied", True))
+                mcp.interact(
+                    {
+                        "target": {
+                            "type_name": "GtkButton",
+                            "text": "Copy Issue URL",
+                            "state": {"visible": True},
+                        },
+                        "operation": "activate",
+                    }
+                )
+
+    @skip_if_pending_impl("M1", "CLI diagnostics --export - & newest-line URL truncation pending M1")
+    def test_s14_cli_diagnostics_to_issue_template_alignment(self) -> None:
+        """Scenario 14: Realistic CLI workflow -> `diagnostics --export -` & `--output json --tail 50 --export report.md` -> verify v1 NDJSON, <=4096B URL with newest lines & YAML parity."""
+        with IsolatedEnv("fedora-41-workstation") as env:
+            env.install_standard_mocks(
+                ["dnf5"],
+                {
+                    "dnf5": {
+                        "install_exit": 1,
+                        "install_stderr": "error: S14_NEWEST_FAILURE_TRACE_LINE https://u:pass_s14@mirror.local/x\n",
+                    }
+                },
+            )
+            cfg = env.run_rpmx(["--output", "json", "config", "set", "ui.theme", "system"])
+            self.assertEqual(cfg.returncode, 0)
+
+            fail_tx = env.run_rpmx(
+                ["--output", "json", "--yes", "install", "broken-s14-pkg"],
+                extra_env={"RPMX_OSTREE_BOOTED": "0"},
+            )
+            self.assertEqual(fail_tx.returncode, 13)
+
+            dash_res = env.run_rpmx(
+                ["--output", "text", "diagnostics", "--tail", "50", "--export", "-"],
+                extra_env={"RPMX_OSTREE_BOOTED": "0"},
+            )
+            self.assertEqual(dash_res.returncode, 0, dash_res.stderr)
+            self.assertNotIn("pass_s14", dash_res.stdout)
+
+            report_path = env.root / "rpmx-diagnostics.md"
+            json_res = env.run_rpmx(
+                ["--output", "json", "diagnostics", "--template", "bug", "--tail", "50", "--export", str(report_path)],
+                extra_env={"RPMX_OSTREE_BOOTED": "0"},
+            )
+            self.assertEqual(json_res.returncode, 0, json_res.stderr)
+            self.assertTrue(report_path.is_file())
+            exported = report_path.read_text(encoding="utf-8")
+            self.assertNotIn("pass_s14", exported)
+            self.assertIn("S14_NEWEST_FAILURE_TRACE_LINE", exported)
+
+            issue_url = str(json_res.item_data("diagnostics")[0]["issue_url"])
+            self.assertLessEqual(len(issue_url.encode("utf-8")), 4096)
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(issue_url).query)
+
+            bug_tpl = _parse_issue_template_yaml(
+                (PROJECT_ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml").read_text(encoding="utf-8")
+            )
+            tpl_ids = {
+                str(item["id"])
+                for item in bug_tpl["body"]
+                if isinstance(item, dict) and item.get("id")
+            }
+            self.assertEqual(qs.get("template"), ["bug_report.yml"])
+            self.assertEqual(qs.get("labels"), bug_tpl["labels"])
+            for field in ("rpmx_version", "distro", "diagnostics"):
+                self.assertIn(field, tpl_ids)
+                self.assertIn(field, qs)
+            self.assertIn("S14_NEWEST_FAILURE_TRACE_LINE", "\n".join(qs["diagnostics"]))
+
+    @skip_if_pending_impl("M2", "Full contributor & release readiness audit pending M1+M2")
+    def test_s15_contributor_and_release_readiness_audit(self) -> None:
+        """Scenario 15: Full opaque-box repo audit (README/SVGs, contribution docs, release/license metadata, live CLI/GUI --help)."""
+        readme_res = validate_readme_and_svgs(PROJECT_ROOT, check_live_binaries=True)
+        self.assertGreaterEqual(readme_res["svg_count"], 4)
+        self.assertEqual(readme_res["live_config"].get("ui.theme"), "system")
+
+        doc_violations = validate_contribution_docs(PROJECT_ROOT, check_live_binaries=True)
+        self.assertEqual(doc_violations, [], f"Contribution doc violations: {doc_violations!r}")
+
+        meta_violations = validate_release_and_license_metadata(PROJECT_ROOT, run_external_validators=True)
+        self.assertEqual(meta_violations, [], f"Release/license metadata violations: {meta_violations!r}")
 
 
 if __name__ == "__main__":

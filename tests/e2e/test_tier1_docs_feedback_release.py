@@ -1,0 +1,655 @@
+"""Tier 1 Feature Coverage for R1 (Contribution Docs), R2 (Diagnostics & Feedback), and R3 (Licensing & Packaging)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tomllib
+import unittest
+import urllib.parse
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+from tests.e2e.harness import (
+    PROJECT_ROOT,
+    GtkMcpSession,
+    IsolatedEnv,
+    _parse_issue_template_yaml,
+    filter_real_layout_findings,
+    open_feedback_dialog_via_mcp,
+    skip_if_pending_impl,
+    validate_contribution_docs,
+    validate_release_and_license_metadata,
+)
+
+
+def _write_gui_feedback_mock_cli(
+    env: IsolatedEnv,
+    *,
+    fail_detect: bool = False,
+    error_message: str = "Mock backend sync failed",
+    log_tail_lines: list[str] | None = None,
+) -> Path:
+    """Create a mock `rpmx` CLI wrapper for GUI Feedback & About tests."""
+    payload = {
+        "fail_detect": fail_detect,
+        "error_message": error_message,
+        "log_tail": log_tail_lines or [],
+    }
+    payload_file = env.root / "gui_feedback_payload.json"
+    payload_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    script = f"""#!{sys.executable}
+import json, os, sys
+
+with open({str(payload_file)!r}, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+argv = sys.argv[1:]
+cmd = ""
+for a in argv:
+    if a in ("detect", "list", "search", "sources", "history", "info", "diagnostics"):
+        cmd = a
+        break
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+
+is_json = "--output" in argv and (
+    argv[argv.index("--output") + 1] == "json" if argv.index("--output") + 1 < len(argv) else False
+)
+
+if cmd == "diagnostics":
+    export_target = None
+    if "--export" in argv:
+        idx = argv.index("--export")
+        if idx + 1 < len(argv):
+            export_target = argv[idx + 1]
+    bundle = "# rpmX Redacted Diagnostics\\n\\n- Version: 0.1.0\\n- Distro: Fedora Linux 41\\n"
+    if data["log_tail"]:
+        bundle += "\\n## Recent Logs\\n```text\\n" + "\\n".join(data["log_tail"]) + "\\n```\\n"
+    if export_target and export_target != "-":
+        with open(export_target, "w", encoding="utf-8") as out_f:
+            out_f.write(bundle)
+    if is_json:
+        emit({{"event": "v1", "ts": "2026-12-06T12:00:00Z", "type": "start", "command": "diagnostics", "dry_run": False, "elevated": False}})
+        emit({{"event": "v1", "ts": "2026-12-06T12:00:00Z", "type": "item", "kind": "diagnostics", "data": {{"issue_url": "https://github.com/aka-0x4C3DD/rpmx/issues/new?template=bug_report.yml&labels=bug&rpmx_version=0.1.0&distro=Fedora+Linux+41", "report_markdown": bundle, "tail_lines": data["log_tail"]}}}})
+        emit({{"event": "v1", "ts": "2026-12-06T12:00:00Z", "type": "done", "ok": True, "exit_code": 0, "staged": False, "reboot_required": False}})
+    else:
+        if export_target == "-":
+            sys.stdout.write(bundle)
+        else:
+            sys.stdout.write("https://github.com/aka-0x4C3DD/rpmx/issues/new?template=bug_report.yml\\n")
+    sys.exit(0)
+
+emit({{"event": "v1", "ts": "2026-12-06T12:00:00Z", "type": "start", "command": cmd or "unknown", "dry_run": False, "elevated": False}})
+if cmd == "detect":
+    if data["fail_detect"]:
+        emit({{"event": "v1", "ts": "2026-12-06T12:00:00Z", "type": "error", "code": "backend_error", "message": data["error_message"]}})
+        emit({{"event": "v1", "ts": "2026-12-06T12:00:00Z", "type": "done", "ok": False, "exit_code": 13, "staged": False, "reboot_required": False}})
+        sys.exit(13)
+    emit({{"event": "v1", "ts": "2026-12-06T12:00:00Z", "type": "item", "kind": "distro", "data": {{"id": "fedora", "name": "Fedora Linux", "pretty_name": "Fedora Linux 41", "family": "fedora", "package_manager": "dnf5", "upgrade_mode": "upgrade", "is_immutable": False, "supports_rollback": True, "logo": "fedora-logo-icon"}}}})
+elif cmd == "list":
+    if data["fail_detect"]:
+        emit({{"event": "v1", "ts": "2026-12-06T12:00:00Z", "type": "error", "code": "backend_error", "message": data["error_message"]}})
+        emit({{"event": "v1", "ts": "2026-12-06T12:00:00Z", "type": "done", "ok": False, "exit_code": 13, "staged": False, "reboot_required": False}})
+        sys.exit(13)
+emit({{"event": "v1", "ts": "2026-12-06T12:00:00Z", "type": "done", "ok": True, "exit_code": 0, "staged": False, "reboot_required": False}})
+"""
+    return env.make_mock_rpmx(script, name="mock-rpmx-gui-feedback")
+
+
+def _find_dialog_buttons(mcp: GtkMcpSession) -> dict[str, dict[str, Any]]:
+    matches = mcp.query(
+        {
+            "type_name": "GtkButton",
+            "ancestor": {"type_name": "AdwDialog"},
+            "state": {"visible": True, "mapped": True},
+        }
+    ).get("matches", [])
+    by_text: dict[str, dict[str, Any]] = {}
+    for m in matches:
+        txt = (m.get("text") or "").strip()
+        if not txt:
+            lbl = mcp.get_property(m["ref"], "label")
+            if isinstance(lbl, str):
+                txt = lbl.strip()
+        if txt:
+            by_text[txt] = m
+    return by_text
+
+
+class TestTier1R1ContributionDocs(unittest.TestCase):
+    """R1: Contribution documentation, templates, links, config keys, and CI command parity."""
+
+    @skip_if_pending_impl("M2", "R1 contribution doc fixes pending M2")
+    def test_r1_contribution_docs_all_relative_links_and_ci_parity(self) -> None:
+        violations = validate_contribution_docs(PROJECT_ROOT, check_live_binaries=True)
+        self.assertEqual(violations, [], f"Contribution doc violations: {violations!r}")
+
+    @skip_if_pending_impl("M2", "PR template --all-features & rpmx-gui --no-default-features pending M2")
+    def test_r1_pr_template_contains_all_ci_verification_commands(self) -> None:
+        pr_text = (PROJECT_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+        for cmd in (
+            "cargo fmt --all -- --check",
+            "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+            "cargo clippy -p rpmx --no-default-features -- -D warnings",
+            "cargo clippy -p rpmx-gui --no-default-features -- -D warnings",
+            "cargo test --workspace --all-features",
+            "cargo test -p rpmx-core --no-default-features",
+            "cargo-deny --offline --all-features check",
+            "1.93.0",
+        ):
+            self.assertIn(cmd, pr_text)
+
+    @skip_if_pending_impl("M2", "CONTRIBUTING.md & AGENTS.md alignment pending M2")
+    def test_r1_contributing_and_agents_match_cliff_and_branch_policy(self) -> None:
+        cliff = tomllib.loads((PROJECT_ROOT / "cliff.toml").read_text(encoding="utf-8"))
+        parsers = cliff.get("git", {}).get("commit_parsers", [])
+        self.assertTrue(any("refactor" in str(p.get("message", "")) for p in parsers))
+
+        contrib = (PROJECT_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.assertIn("refactor(", contrib)
+        self.assertIsNone(re.search(r"(?<![A-Za-z0-9_-])ref\(", contrib))
+        self.assertIn("cargo clippy -p rpmx-gui --no-default-features -- -D warnings", contrib)
+        self.assertTrue("gtk4-devel" in contrib or "libgtk-4-dev" in contrib)
+        self.assertTrue("libadwaita-devel" in contrib or "libadwaita-1-dev" in contrib)
+        self.assertTrue("pkgconf" in contrib or "pkg-config" in contrib)
+        for token in ("MOCK_BACKEND", "tests/e2e/", "AGENTS.md", "GEMINI.md", "DESIGN.md", "docs/journal.md"):
+            self.assertIn(token, contrib)
+
+        agents = (PROJECT_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("cargo clippy -p rpmx-gui --no-default-features -- -D warnings", agents)
+        self.assertRegex(agents, r"\bmain\b")
+
+    @skip_if_pending_impl("M2", "bug_report.yml rpmx-diagnostics.md alignment pending M2")
+    def test_r1_issue_templates_structure_and_diagnostics_filename(self) -> None:
+        tpl_dir = PROJECT_ROOT / ".github" / "ISSUE_TEMPLATE"
+        cfg = _parse_issue_template_yaml((tpl_dir / "config.yml").read_text(encoding="utf-8"))
+        self.assertIs(cfg.get("blank_issues_enabled"), False)
+
+        bug_raw = (tpl_dir / "bug_report.yml").read_text(encoding="utf-8")
+        bug = _parse_issue_template_yaml(bug_raw)
+        bug_ids = [item.get("id") for item in bug["body"] if isinstance(item, dict) and item.get("id")]
+        self.assertIn("diagnostics", bug_ids)
+        self.assertIn("rpmx-diagnostics.md", bug_raw)
+
+        feat = _parse_issue_template_yaml((tpl_dir / "feature_request.yml").read_text(encoding="utf-8"))
+        feat_ids = [item.get("id") for item in feat["body"] if isinstance(item, dict) and item.get("id")]
+        self.assertNotIn("diagnostics", feat_ids)
+
+        fb = _parse_issue_template_yaml((tpl_dir / "feedback.yml").read_text(encoding="utf-8"))
+        fb_ids = [item.get("id") for item in fb["body"] if isinstance(item, dict) and item.get("id")]
+        self.assertNotIn("diagnostics", fb_ids)
+
+    @skip_if_pending_impl("M2", "architecture.md rollback & release-checklist.md fixes pending M2")
+    def test_r1_architecture_and_release_checklist_consistency(self) -> None:
+        arch = (PROJECT_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+        arch_norm = re.sub(r"\s+", " ", arch)
+        self.assertIsNone(re.search(r"install\s*\|\s*remove(?!\s*\|\s*rollback)", arch_norm))
+        self.assertTrue(
+            any(
+                "--from tarball" in p and "install" in p and "remove" in p and "rollback" in p
+                for p in (re.sub(r"\s+", " ", para) for para in arch.split("\n\n"))
+            )
+        )
+
+        rc = (PROJECT_ROOT / "docs" / "release-checklist.md").read_text(encoding="utf-8")
+        self.assertNotIn("15.6", rc)
+        self.assertIn("system.zypp.max_concurrent_connections", rc)
+        self.assertNotIn("downloads.zypp_max_concurrent_connections", rc)
+        rc_low = rc.lower()
+        self.assertIn("obs", rc_low)
+        self.assertIn("copr", rc_low)
+        self.assertIn("skip", rc_low)
+
+
+class TestTier1R2CliDiagnostics(unittest.TestCase):
+    """R2: CLI `diagnostics` (`--template`, `--export`, `--export -`, `--tail`, `v1` NDJSON)."""
+
+    def test_r2_cli_diagnostics_json_v1_template_bug_issue_url(self) -> None:
+        with IsolatedEnv("fedora-41-workstation") as env:
+            env.install_standard_mocks(["dnf5"])
+            res = env.run_rpmx(
+                ["--output", "json", "diagnostics", "--template", "bug"],
+                extra_env={"RPMX_OSTREE_BOOTED": "0"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            items = res.item_data("diagnostics")
+            self.assertEqual(len(items), 1, res.events)
+            issue_url = str(items[0].get("issue_url", ""))
+            self.assertLessEqual(len(issue_url.encode("utf-8")), 4096)
+            parsed = urllib.parse.urlparse(issue_url)
+            self.assertEqual(parsed.scheme, "https")
+            self.assertEqual(parsed.netloc, "github.com")
+            self.assertEqual(parsed.path, "/aka-0x4C3DD/rpmx/issues/new")
+            qs = urllib.parse.parse_qs(parsed.query)
+            self.assertEqual(qs.get("template"), ["bug_report.yml"])
+            self.assertEqual(qs.get("labels"), ["bug"])
+            self.assertTrue(qs.get("rpmx_version"))
+            self.assertTrue(qs.get("distro"))
+            self.assertIn("diagnostics", qs)
+
+    def test_r2_cli_diagnostics_json_v1_templates_feature_and_feedback(self) -> None:
+        with IsolatedEnv("fedora-41-workstation") as env:
+            env.install_standard_mocks(["dnf5"])
+            for tpl_arg, expected_file, expected_label in (
+                ("feature", "feature_request.yml", "enhancement"),
+                ("feedback", "feedback.yml", "feedback"),
+            ):
+                res = env.run_rpmx(
+                    ["--output", "json", "diagnostics", "--template", tpl_arg],
+                    extra_env={"RPMX_OSTREE_BOOTED": "0"},
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                items = res.item_data("diagnostics")
+                self.assertEqual(len(items), 1)
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(items[0]["issue_url"]).query)
+                self.assertEqual(qs.get("template"), [expected_file])
+                self.assertEqual(qs.get("labels"), [expected_label])
+                self.assertTrue(qs.get("rpmx_version"))
+                self.assertTrue(qs.get("distro"))
+                self.assertNotIn("diagnostics", qs)
+
+    def test_r2_cli_diagnostics_export_file_and_tail_count(self) -> None:
+        with IsolatedEnv("fedora-41-workstation") as env:
+            env.install_standard_mocks(["dnf5"])
+            log_lines = [f"2026-12-06T12:00:{i:02d}Z INFO marker-line-{i:03d}" for i in range(1, 101)]
+            (env.log_dir / "rpmx.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+            out_path = env.root / "rpmx-diagnostics.md"
+            res = env.run_rpmx(
+                ["--output", "json", "diagnostics", "--tail", "10", "--export", str(out_path)],
+                extra_env={"RPMX_OSTREE_BOOTED": "0"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(out_path.is_file())
+            mode = stat.S_IMODE(out_path.stat().st_mode)
+            self.assertEqual(mode & 0o077, 0, f"Exported diagnostics file should be private, got {oct(mode)}")
+
+            body = out_path.read_text(encoding="utf-8")
+            for idx in range(91, 101):
+                self.assertIn(f"marker-line-{idx:03d}", body)
+            for idx in range(1, 91):
+                self.assertNotIn(f"marker-line-{idx:03d}", body)
+
+    @skip_if_pending_impl("M1", "`rpmx diagnostics --export -` stdout export pending M1")
+    def test_r2_cli_diagnostics_export_dash_text_stdout(self) -> None:
+        with IsolatedEnv("fedora-41-workstation") as env:
+            env.install_standard_mocks(["dnf5"])
+            (env.log_dir / "rpmx.log").write_text(
+                "2026-12-06T12:00:00Z INFO stdout-tail-check-line\n", encoding="utf-8"
+            )
+            res = env.run_rpmx(
+                ["--output", "text", "diagnostics", "--tail", "5", "--export", "-"],
+                extra_env={"RPMX_OSTREE_BOOTED": "0"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("stdout-tail-check-line", res.stdout)
+            self.assertIn("#", res.stdout)
+
+    @skip_if_pending_impl("M1", "`rpmx --output json diagnostics --export -` v1 NDJSON preservation pending M1")
+    def test_r2_cli_diagnostics_export_dash_json_preserves_v1_ndjson(self) -> None:
+        with IsolatedEnv("fedora-41-workstation") as env:
+            env.install_standard_mocks(["dnf5"])
+            (env.log_dir / "rpmx.log").write_text(
+                "2026-12-06T12:00:00Z INFO json-dash-export-line\n", encoding="utf-8"
+            )
+            res = env.run_rpmx(
+                ["--output", "json", "diagnostics", "--tail", "5", "--export", "-"],
+                extra_env={"RPMX_OSTREE_BOOTED": "0"},
+            )
+            self.assertIn(res.returncode, (0, 2), res.stderr)
+            self.assertFalse(
+                any(ln.lstrip().startswith("#") for ln in res.stdout.splitlines()),
+                f"Raw Markdown leaked onto JSON stdout: {res.stdout!r}",
+            )
+            if res.returncode == 2:
+                errs = res.error_events()
+                self.assertTrue(
+                    any(ev.get("code") == "invalid_export_target" for ev in errs),
+                    f"Expected invalid_export_target error event, got {res.events!r}",
+                )
+                done = res.done_event()
+                self.assertIsNotNone(done)
+                assert done is not None
+                self.assertFalse(done["ok"])
+                self.assertEqual(done["exit_code"], 2)
+            else:
+                items = res.item_data("diagnostics")
+                self.assertEqual(len(items), 1)
+
+
+class TestTier1R2GuiFeedbackDialog(unittest.TestCase):
+    """R2: Live GTK4 `present_feedback_dialog` UX via `GtkMcpSession`."""
+
+    @skip_if_pending_impl("M1", "Feedback dialog Copy/Save/Preview UX pending M1")
+    def test_r2_gui_feedback_dialog_opens_from_activity_with_action_buttons(self) -> None:
+        if not GtkMcpSession.is_available():
+            self.skipTest("gtk-mcp / display unavailable")
+        with IsolatedEnv() as env:
+            cli = _write_gui_feedback_mock_cli(env)
+            with GtkMcpSession(
+                env,
+                ["--offline", "--tab", "dashboard"],
+                extra_env={"RPMX_CLI_BIN": str(cli)},
+                isolate_gsettings=True,
+            ) as mcp:
+                open_feedback_dialog_via_mcp(mcp)
+                btns = _find_dialog_buttons(mcp)
+                for req in ("Copy Redacted Bundle", "Save Redacted Bundle…", "Open on GitHub"):
+                    self.assertIn(req, btns, f"Missing button {req!r} in {list(btns)!r}")
+                    self.assertTrue(mcp.get_property(btns[req]["ref"], "sensitive"), req)
+                expanders = mcp.query(
+                    {"type_name": "GtkExpander", "state": {"visible": True, "mapped": True}}
+                ).get("matches", [])
+                self.assertTrue(expanders, "Expected collapsible GtkExpander preview in Feedback dialog")
+
+    @skip_if_pending_impl("M1", "Feedback dialog collapsible redacted preview pending M1")
+    def test_r2_gui_feedback_dialog_expander_shows_readonly_monospace_redacted_preview(self) -> None:
+        if not GtkMcpSession.is_available():
+            self.skipTest("gtk-mcp / display unavailable")
+        with IsolatedEnv() as env:
+            secret_tok = "ghp_Tier1FeedbackSecretToken999"
+            (env.log_dir / "rpmx.log").write_text(
+                f"2026-12-06T12:00:00Z ERROR user=tier1_secret_user home={env.home_dir}/work token={secret_tok}\n",
+                encoding="utf-8",
+            )
+            cli = _write_gui_feedback_mock_cli(
+                env,
+                log_tail_lines=[
+                    f"2026-12-06T12:00:00Z ERROR user=tier1_secret_user home={env.home_dir}/work token={secret_tok}"
+                ],
+            )
+            with GtkMcpSession(
+                env,
+                ["--offline", "--tab", "activity"],
+                extra_env={"RPMX_CLI_BIN": str(cli), "USER": "tier1_secret_user"},
+                isolate_gsettings=True,
+            ) as mcp:
+                open_feedback_dialog_via_mcp(mcp)
+                exp = mcp.query(
+                    {
+                        "type_name": "GtkExpander",
+                        "ancestor": {"type_name": "AdwDialog"},
+                        "state": {"visible": True, "mapped": True},
+                    }
+                ).get("matches", [])
+                self.assertTrue(exp)
+                mcp.set_property(exp[0]["ref"], "expanded", True)
+                wf = mcp.wait_for(
+                    {
+                        "target": {
+                            "type_name": "GtkTextView",
+                            "ancestor": {"type_name": "AdwDialog"},
+                            "state": {"visible": True},
+                        },
+                        "condition": "exists",
+                        "timeout_ms": 5000,
+                    }
+                )
+                self.assertTrue(wf.get("satisfied", True))
+                tv = mcp.query(
+                    {
+                        "type_name": "GtkTextView",
+                        "ancestor": {"type_name": "AdwDialog"},
+                        "state": {"visible": True, "mapped": True},
+                    }
+                ).get("matches", [])
+                self.assertTrue(tv)
+                self.assertFalse(mcp.get_property(tv[0]["ref"], "editable"))
+                self.assertTrue(mcp.get_property(tv[0]["ref"], "monospace"))
+                txt_info = mcp.call("inspect_text", {"target": tv[0]["ref"], "limit": 16384})
+                preview_text = str(txt_info.get("text") or "")
+                self.assertIn("YAPA Diagnostics Report", preview_text)
+                self.assertIn("Redacted Config", preview_text)
+                self.assertNotIn(secret_tok, preview_text)
+                self.assertNotIn("tier1_secret_user", preview_text)
+                self.assertNotIn(str(env.home_dir), preview_text)
+
+    @skip_if_pending_impl("M1", "Feedback dialog Copy Redacted Bundle action pending M1")
+    def test_r2_gui_feedback_dialog_copy_redacted_bundle_updates_inline_status(self) -> None:
+        if not GtkMcpSession.is_available():
+            self.skipTest("gtk-mcp / display unavailable")
+        with IsolatedEnv() as env:
+            cli = _write_gui_feedback_mock_cli(env)
+            with GtkMcpSession(
+                env,
+                ["--offline", "--tab", "activity"],
+                extra_env={"RPMX_CLI_BIN": str(cli)},
+                isolate_gsettings=True,
+            ) as mcp:
+                open_feedback_dialog_via_mcp(mcp)
+                mcp.interact(
+                    {
+                        "target": {
+                            "type_name": "GtkButton",
+                            "text": "Copy Redacted Bundle",
+                            "state": {"visible": True},
+                        },
+                        "operation": "activate",
+                    }
+                )
+                mcp.settle(0.25)
+                labels = mcp.query(
+                    {"type_name": "GtkLabel", "state": {"visible": True, "mapped": True}}
+                ).get("matches", [])
+                joined = "\n".join(str(m.get("text") or "") for m in labels).lower()
+                self.assertTrue(
+                    "copied" in joined or "clipboard" in joined,
+                    f"Expected inline copy confirmation status label, got labels: {joined!r}",
+                )
+
+    @skip_if_pending_impl("M1", "Feedback dialog Save Redacted Bundle… button layout pending M1")
+    def test_r2_gui_feedback_dialog_save_button_present_sensitive_and_aligned(self) -> None:
+        if not GtkMcpSession.is_available():
+            self.skipTest("gtk-mcp / display unavailable")
+        with IsolatedEnv() as env:
+            cli = _write_gui_feedback_mock_cli(env)
+            with GtkMcpSession(
+                env,
+                ["--offline", "--tab", "activity"],
+                extra_env={"RPMX_CLI_BIN": str(cli)},
+                isolate_gsettings=True,
+            ) as mcp:
+                open_feedback_dialog_via_mcp(mcp)
+                btns = _find_dialog_buttons(mcp)
+                self.assertIn("Save Redacted Bundle…", btns)
+                save_ref = btns["Save Redacted Bundle…"]["ref"]
+                self.assertTrue(mcp.get_property(save_ref, "sensitive"))
+                layout = mcp.inspect_layout(save_ref)
+                self.assertGreater(layout.get("allocation", {}).get("width", 0), 40)
+                audit = mcp.audit_layout(checks=["outside_parent", "overlapping_siblings"])
+                self.assertEqual(filter_real_layout_findings(audit), [], audit)
+
+    @skip_if_pending_impl("M1", "Feedback dialog Attach Redacted System Info and Logs switch pending M1")
+    def test_r2_gui_feedback_dialog_attach_switch_active_for_bug_report(self) -> None:
+        if not GtkMcpSession.is_available():
+            self.skipTest("gtk-mcp / display unavailable")
+        with IsolatedEnv() as env:
+            cli = _write_gui_feedback_mock_cli(env)
+            with GtkMcpSession(
+                env,
+                ["--offline", "--tab", "activity"],
+                extra_env={"RPMX_CLI_BIN": str(cli)},
+                isolate_gsettings=True,
+            ) as mcp:
+                open_feedback_dialog_via_mcp(mcp)
+                rows = mcp.query(
+                    {
+                        "type_name": "AdwSwitchRow",
+                        "text_contains": "Attach Redacted System Info",
+                        "state": {"visible": True},
+                    }
+                ).get("matches", [])
+                if rows:
+                    self.assertTrue(mcp.get_property(rows[0]["ref"], "sensitive"))
+                    self.assertTrue(mcp.get_property(rows[0]["ref"], "active"))
+                else:
+                    switches = mcp.query(
+                        {"type_name": "GtkSwitch", "state": {"visible": True}}
+                    ).get("matches", [])
+                    self.assertTrue(switches, "Expected Attach Redacted System Info and Logs switch")
+                    self.assertTrue(mcp.get_property(switches[-1]["ref"], "sensitive"))
+                    self.assertTrue(mcp.get_property(switches[-1]["ref"], "active"))
+
+
+class TestTier1R3LicensesAndPackaging(unittest.TestCase):
+    """R3: License compliance, packaging manifests, validators, and `AdwAboutDialog`."""
+
+    def test_r3_license_files_and_workspace_metadata_valid(self) -> None:
+        for fname in ("LICENSE-MIT", "LICENSE-APACHE"):
+            p = PROJECT_ROOT / fname
+            self.assertTrue(p.is_file(), f"Missing {fname}")
+            self.assertGreater(p.stat().st_size, 100)
+        cargo = tomllib.loads((PROJECT_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(cargo["workspace"]["package"]["license"], "MIT OR Apache-2.0")
+
+        deny = tomllib.loads((PROJECT_ROOT / "deny.toml").read_text(encoding="utf-8"))
+        self.assertEqual(deny["advisories"]["ignore"], [])
+        self.assertTrue(
+            {"MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Unicode-3.0"}.issubset(
+                set(deny["licenses"]["allow"])
+            )
+        )
+        self.assertEqual(deny["bans"]["wildcards"], "deny")
+        self.assertEqual(deny["sources"]["unknown-registry"], "deny")
+        self.assertEqual(deny["sources"]["unknown-git"], "deny")
+
+    def test_r3_polkit_and_desktop_entry_valid(self) -> None:
+        polkit_root = ET.parse(
+            PROJECT_ROOT / "dist" / "polkit" / "io.github.aka_0x4C3DD.rpmx.policy"
+        ).getroot()
+        act = polkit_root.find("./action[@id='io.github.aka_0x4C3DD.rpmx.pkexec']")
+        self.assertIsNotNone(act)
+        assert act is not None
+        self.assertEqual((act.findtext("./defaults/allow_any") or "").strip(), "no")
+        self.assertEqual((act.findtext("./defaults/allow_inactive") or "").strip(), "no")
+        self.assertEqual((act.findtext("./defaults/allow_active") or "").strip(), "auth_admin_keep")
+        self.assertEqual(
+            (act.findtext("./annotate[@key='org.freedesktop.policykit.exec.path']") or "").strip(),
+            "/usr/bin/rpmx",
+        )
+        self.assertEqual(
+            (act.findtext("./annotate[@key='org.freedesktop.policykit.exec.argv1']") or "").strip(),
+            "--elevated-worker",
+        )
+
+        desktop_path = PROJECT_ROOT / "dist" / "applications" / "io.github.aka_0x4C3DD.rpmx.desktop"
+        self.assertTrue(desktop_path.is_file())
+        dfv = shutil.which("desktop-file-validate")
+        if dfv:
+            import subprocess
+
+            proc = subprocess.run([dfv, str(desktop_path)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    @skip_if_pending_impl("M2", "metainfo.xml 2026-12-06 release date pending M2")
+    def test_r3_metainfo_appstream_and_release_date_valid(self) -> None:
+        meta_path = PROJECT_ROOT / "dist" / "metainfo" / "io.github.aka_0x4C3DD.rpmx.metainfo.xml"
+        root = ET.parse(meta_path).getroot()
+        self.assertEqual((root.findtext("./id") or "").strip(), "io.github.aka_0x4C3DD.rpmx")
+        self.assertEqual((root.findtext("./metadata_license") or "").strip(), "MIT")
+        self.assertEqual((root.findtext("./project_license") or "").strip(), "MIT OR Apache-2.0")
+        self.assertEqual(
+            (root.findtext("./launchable[@type='desktop-id']") or "").strip(),
+            "io.github.aka_0x4C3DD.rpmx.desktop",
+        )
+        self.assertTrue(
+            any(
+                r.attrib.get("version") == "0.1.0" and r.attrib.get("date") == "2026-12-06"
+                for r in root.findall("./releases/release")
+            )
+        )
+        appstreamcli = shutil.which("appstreamcli")
+        if appstreamcli:
+            import subprocess
+
+            proc = subprocess.run(
+                [appstreamcli, "validate", "--no-net", str(meta_path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    @skip_if_pending_impl("M2", "rpmx.spec Source0/date & Flatpak LICENSE install pending M2")
+    def test_r3_rpm_spec_flatpak_and_release_workflow_valid(self) -> None:
+        violations = validate_release_and_license_metadata(PROJECT_ROOT, run_external_validators=True)
+        self.assertEqual(violations, [], f"Release/license metadata violations: {violations!r}")
+
+    @skip_if_pending_impl("M1", "AdwAboutDialog dual license MIT OR Apache-2.0 pending M1")
+    def test_r3_gui_about_dialog_displays_dual_license_mit_or_apache(self) -> None:
+        if not GtkMcpSession.is_available():
+            self.skipTest("gtk-mcp / display unavailable")
+        with IsolatedEnv() as env:
+            cli = _write_gui_feedback_mock_cli(env)
+            with GtkMcpSession(
+                env,
+                ["--offline", "--tab", "dashboard"],
+                extra_env={"RPMX_CLI_BIN": str(cli)},
+                isolate_gsettings=True,
+            ) as mcp:
+                # Try win./app. about action first; fall back to menu button popup.
+                opened = False
+                for scope in ("window", "app"):
+                    try:
+                        actions = mcp.call("list_actions", {"scope": scope})
+                    except Exception:
+                        continue
+                    act_list = actions.get("actions", []) if isinstance(actions, dict) else []
+                    for act in act_list:
+                        aname = str(act.get("name") or "")
+                        if aname == "about" or aname.endswith(".about"):
+                            try:
+                                mcp.call("activate_action", {"name": aname, "scope": scope})
+                                opened = True
+                                break
+                            except Exception:
+                                opened = False
+                    if opened:
+                        break
+                if not opened:
+                    menus = mcp.query(
+                        {"type_name": "GtkMenuButton", "state": {"visible": True}}
+                    ).get("matches", [])
+                    if menus:
+                        mcp.interact({"target": menus[-1]["ref"], "operation": "popup"})
+                        mcp.settle(0.2)
+                        about_btn = mcp.query(
+                            {"text_contains": "About", "state": {"visible": True}}
+                        ).get("matches", [])
+                        if about_btn:
+                            mcp.interact({"target": about_btn[0]["ref"], "operation": "activate"})
+
+                wf = mcp.wait_for(
+                    {
+                        "target": {"type_name": "AdwAboutDialog"},
+                        "condition": "exists",
+                        "timeout_ms": 6000,
+                    }
+                )
+                self.assertTrue(wf.get("satisfied", True), f"AdwAboutDialog did not open: {wf!r}")
+                props = mcp.get_property(
+                    {"type_name": "AdwAboutDialog"},
+                    ["application-name", "license", "license-type"],
+                )
+                lic_str = str(props.get("license") or "")
+                labels = mcp.query(
+                    {
+                        "type_name": "GtkLabel",
+                        "ancestor": {"type_name": "AdwAboutDialog"},
+                        "state": {"visible": True},
+                    }
+                ).get("matches", [])
+                all_text = lic_str + "\n" + "\n".join(str(m.get("text") or "") for m in labels)
+                self.assertIn("MIT OR Apache-2.0", all_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

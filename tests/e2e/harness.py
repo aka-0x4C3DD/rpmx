@@ -524,10 +524,10 @@ def handle_dnf(prog, argv, sc):
         if "--assumeno" in argv:
             sys.stdout.write(dnf.get("plan_stdout", "Operation aborted.\n"))
             return int(dnf.get("plan_exit", 1))
-        if sub == "remove" and dnf.get("remove_stdout"):
-            sys.stdout.write(dnf["remove_stdout"])
-        if sub == "remove" and dnf.get("remove_stderr"):
-            sys.stderr.write(dnf["remove_stderr"])
+        if dnf.get(f"{sub}_stdout"):
+            sys.stdout.write(dnf[f"{sub}_stdout"])
+        if dnf.get(f"{sub}_stderr"):
+            sys.stderr.write(dnf[f"{sub}_stderr"])
         return int(dnf.get(f"{sub}_exit", 0))
     return int(dnf.get("default_exit", 0))
 
@@ -2682,12 +2682,15 @@ def find_hero_image_via_mcp(session: GtkMcpSession) -> dict[str, Any]:
 
 
 def filter_real_layout_findings(audit_result: dict[str, Any]) -> list[dict[str, Any]]:
-    """Filter out benign Libadwaita/GTK layout artifacts (`GtkOverlay` overlaps & 1px `AdwHeaderBar` border overhang)."""
+    """Filter out benign Libadwaita/GTK layout artifacts (`GtkOverlay` / `AdwDialogHost` modal overlaps & 1px `AdwHeaderBar` border overhang)."""
     real: list[dict[str, Any]] = []
     for f in audit_result.get("findings", []):
         check = f.get("check")
         ev = f.get("evidence") or {}
-        if check == "overlapping_siblings" and ev.get("parent_type") == "GtkOverlay":
+        if check == "overlapping_siblings" and (
+            ev.get("parent_type") == "GtkOverlay"
+            or (ev.get("parent_type") == "AdwDialogHost" and f.get("type") == "AdwDialog")
+        ):
             continue
         if (
             check == "outside_parent"
@@ -2735,3 +2738,813 @@ def inspect_button_layouts_via_mcp(
             "label": lbl_props,
         }
     return results
+
+
+def _strip_inline_code_spans(text: str) -> str:
+    """Strip CommonMark N-backtick inline code spans within each paragraph."""
+    paragraphs = re.split(r"(\n\s*\n)", text)
+    cleaned: list[str] = []
+    for part in paragraphs:
+        if not part or (part.isspace() and "\n" in part):
+            cleaned.append(part)
+            continue
+        out_chars: list[str] = []
+        i = 0
+        n = len(part)
+        while i < n:
+            if part[i] == "`":
+                j = i
+                while j < n and part[j] == "`":
+                    j += 1
+                tick_len = j - i
+                k = j
+                matched_end = -1
+                while k < n:
+                    if part[k] == "`":
+                        m = k
+                        while m < n and part[m] == "`":
+                            m += 1
+                        if m - k == tick_len:
+                            matched_end = m
+                            break
+                        k = m
+                    else:
+                        k += 1
+                if matched_end != -1:
+                    i = matched_end
+                    continue
+                out_chars.append(part[i:j])
+                i = j
+            else:
+                out_chars.append(part[i])
+                i += 1
+        cleaned.append("".join(out_chars))
+    return "".join(cleaned)
+
+
+def _strip_markdown_code(text: str) -> str:
+    """Return markdown text outside fenced code blocks and inline code spans."""
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    outside_lines: list[str] = []
+    for line in text.splitlines():
+        m_fence = re.match(r"^\s*(```+|~~~+)(.*)$", line)
+        if m_fence:
+            marker = m_fence.group(1)
+            trailing = m_fence.group(2)
+            if not in_fence:
+                if marker[0] == "`" and "`" in trailing:
+                    outside_lines.append(line)
+                    continue
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len and not trailing.strip():
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                continue
+        if not in_fence:
+            outside_lines.append(line)
+    return _strip_inline_code_spans("\n".join(outside_lines))
+
+
+def _strip_yaml_inline_comment(raw: str) -> str:
+    """Strip unquoted YAML `# ...` comments while preserving `#` inside quotes."""
+    in_single = False
+    in_double = False
+    escape = False
+    for idx, ch in enumerate(raw):
+        if escape:
+            escape = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "#" and (idx == 0 or raw[idx - 1].isspace()):
+            return raw[:idx].strip()
+    return raw.strip()
+
+
+def _unquote_yaml_scalar(raw: str) -> Any:
+    val = _strip_yaml_inline_comment(raw)
+    if not val:
+        return ""
+    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+        return val[1:-1]
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_unquote_yaml_scalar(p) for p in inner.split(",")]
+    return val
+
+
+def _parse_issue_template_yaml(text: str) -> dict[str, Any]:
+    """Parse GitHub `.github/ISSUE_TEMPLATE/*.yml` subsets using Python stdlib only (no PyYAML)."""
+    doc: dict[str, Any] = {"labels": [], "body": []}
+    lines = text.splitlines()
+    i = 0
+    in_body = False
+    in_labels_list = False
+    current_item: dict[str, Any] | None = None
+    item_indent: int | None = None
+    child_indent: int | None = None
+    in_validations = False
+
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        i += 1
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+
+        # Consume literal/folded block scalars cleanly so embedded `:` lines are skipped.
+        if re.match(r"^[^#:\n]+:\s*[|>][-+]?\s*(?:#.*)?$", stripped):
+            block_indent = indent
+            while i < len(lines):
+                nxt = lines[i]
+                if not nxt.strip():
+                    i += 1
+                    continue
+                nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                if nxt_indent > block_indent:
+                    i += 1
+                else:
+                    break
+            continue
+
+        if indent == 0 and not (
+            (in_labels_list and stripped.startswith("- "))
+            or (in_body and stripped.startswith("- "))
+        ):
+            in_body = False
+            in_labels_list = False
+            in_validations = False
+            current_item = None
+            item_indent = None
+            child_indent = None
+            m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+            if not m:
+                continue
+            key, rest = m.group(1), _strip_yaml_inline_comment(m.group(2))
+            if key == "body":
+                in_body = True
+            elif key == "labels":
+                if rest:
+                    parsed = _unquote_yaml_scalar(rest)
+                    doc["labels"] = parsed if isinstance(parsed, list) else [parsed]
+                else:
+                    in_labels_list = True
+            elif rest:
+                doc[key] = _unquote_yaml_scalar(rest)
+            else:
+                doc[key] = None
+            continue
+
+        if in_labels_list and stripped.startswith("- "):
+            doc["labels"].append(_unquote_yaml_scalar(stripped[2:]))
+            continue
+
+        if in_body:
+            if stripped.startswith("- ") and (
+                (item_indent is None and indent <= 2) or (item_indent is not None and indent == item_indent)
+            ):
+                item_indent = indent
+                child_indent = None
+                in_validations = False
+                current_item = {}
+                doc["body"].append(current_item)
+                after = _strip_yaml_inline_comment(stripped[2:])
+                m_kv = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", after)
+                if m_kv:
+                    v = _strip_yaml_inline_comment(m_kv.group(2))
+                    if m_kv.group(1) == "validations" and not v:
+                        in_validations = True
+                    else:
+                        current_item[m_kv.group(1)] = _unquote_yaml_scalar(v)
+                continue
+            if current_item is not None and item_indent is not None and indent > item_indent:
+                if child_indent is None or indent == child_indent:
+                    child_indent = indent
+                    in_validations = False
+                    m_kv = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+                    if m_kv:
+                        k, v = m_kv.group(1), _strip_yaml_inline_comment(m_kv.group(2))
+                        if k == "validations":
+                            in_validations = True
+                        elif v:
+                            current_item[k] = _unquote_yaml_scalar(v)
+                elif in_validations and indent > child_indent:
+                    m_kv = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+                    if m_kv:
+                        current_item[f"validations.{m_kv.group(1)}"] = _unquote_yaml_scalar(m_kv.group(2))
+
+    return doc
+
+
+def validate_contribution_docs(
+    repo_root: Path,
+    rpmx_bin: Path | None = None,
+    check_live_binaries: bool = True,
+) -> list[str]:
+    """Validate R1 contribution docs, templates, links, config keys, and CI command parity."""
+    violations: list[str] = []
+    repo_root = Path(repo_root)
+
+    # 1. Relative markdown links across contribution docs & PR template
+    md_files: list[Path] = []
+    for rel in (
+        "README.md",
+        "CONTRIBUTING.md",
+        "AGENTS.md",
+        "GEMINI.md",
+        "PLAN.md",
+        "DESIGN.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+    ):
+        p = repo_root / rel
+        if not p.is_file():
+            violations.append(f"Missing required documentation file: {rel}")
+        else:
+            md_files.append(p)
+
+    docs_dir = repo_root / "docs"
+    if not docs_dir.is_dir():
+        violations.append("Missing required docs/ directory")
+    else:
+        doc_mds = sorted(docs_dir.glob("*.md"))
+        if not doc_mds:
+            violations.append("No markdown files found in docs/")
+        md_files.extend(doc_mds)
+
+    for md_path in md_files:
+        outside = _strip_markdown_code(md_path.read_text(encoding="utf-8"))
+        targets: list[str] = []
+        for m in re.finditer(
+            r"!?\[[^\]]*\]\((?:<([^>\n]+)>|([^)\s]+))(?:\s+[\"'][^\"']*[\"'])?\)",
+            outside,
+        ):
+            targets.append((m.group(1) or m.group(2) or "").strip())
+        for m in re.finditer(r"""<(?:img|a)\b[^>]*?\b(?:src|href)=["']([^"']+)["']""", outside):
+            targets.append(m.group(1).strip())
+
+        rel_md = md_path.relative_to(repo_root)
+        for target in targets:
+            if target.startswith(("http://", "https://", "mailto:", "data:", "#")):
+                continue
+            rel_part = target.split("#", 1)[0].split("?", 1)[0]
+            if not rel_part:
+                continue
+            resolved = (md_path.parent / rel_part).resolve()
+            if not resolved.exists():
+                violations.append(f"Broken relative link {target!r} in {rel_md} (missing {resolved})")
+
+    # 2. Documented `rpmx config get <KEY>` commands in active docs/*.md (excluding historical docs/journal.md) & README.md
+    config_doc_files: list[Path] = []
+    if (repo_root / "README.md").is_file():
+        config_doc_files.append(repo_root / "README.md")
+    if docs_dir.is_dir():
+        config_doc_files.extend(p for p in sorted(docs_dir.glob("*.md")) if p.name != "journal.md")
+
+    documented_get_keys: list[tuple[Path, str]] = []
+    for cf in config_doc_files:
+        txt = cf.read_text(encoding="utf-8")
+        if "downloads.zypp_max_concurrent_connections" in txt:
+            violations.append(
+                f"Stale config key 'downloads.zypp_max_concurrent_connections' in {cf.relative_to(repo_root)} "
+                f"(expected 'system.zypp.max_concurrent_connections')"
+            )
+        for m in re.finditer(r"\brpmx(?:\s+--output\s+\S+)?\s+config\s+get\s+([A-Za-z][A-Za-z0-9_.-]*)", txt):
+            key = m.group(1).rstrip(".")
+            if not key or key.startswith("-"):
+                continue
+            documented_get_keys.append((cf, key))
+            if "zypp" in key and key != "system.zypp.max_concurrent_connections":
+                violations.append(
+                    f"Unexpected zypp config key {key!r} in {cf.relative_to(repo_root)} "
+                    f"(expected 'system.zypp.max_concurrent_connections')"
+                )
+
+    if check_live_binaries:
+        rbin = rpmx_bin if rpmx_bin is not None else resolve_rpmx_bin()
+        if not (rbin.is_file() and os.access(rbin, os.X_OK)):
+            if rpmx_bin is not None:
+                violations.append(f"Configured rpmx_bin is missing or not executable: {rbin}")
+        elif documented_get_keys:
+            seen_keys: set[str] = set()
+            with IsolatedEnv() as env:
+                env.config_path.write_text("", encoding="utf-8")
+                for _, key in documented_get_keys:
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    try:
+                        res = env.run_rpmx(
+                            ["--output", "json", "config", "get", key],
+                            bin_path=rbin,
+                        )
+                        if res.returncode == 0:
+                            continue
+                        if key == "system.zypp.max_concurrent_connections" and res.returncode == 15:
+                            if not any(ev.get("code") == "config_key_not_found" for ev in res.error_events()):
+                                violations.append(
+                                    "Documented `rpmx config get system.zypp.max_concurrent_connections` "
+                                    f"exited 15 without `config_key_not_found` error event: {res.events!r}"
+                                )
+                            continue
+                        violations.append(
+                            f"Documented `rpmx config get {key}` exited {res.returncode}: {res.stderr.strip()}"
+                        )
+                    except AssertionError as exc:
+                        violations.append(f"Documented `rpmx config get {key}` failed v1 validation: {exc}")
+
+    # 3. `.github/PULL_REQUEST_TEMPLATE.md` CI gate parity
+    pr_tpl = repo_root / ".github" / "PULL_REQUEST_TEMPLATE.md"
+    if pr_tpl.is_file():
+        pr_text = pr_tpl.read_text(encoding="utf-8")
+        for req in (
+            "cargo fmt --all -- --check",
+            "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+            "cargo clippy -p rpmx --no-default-features -- -D warnings",
+            "cargo clippy -p rpmx-gui --no-default-features -- -D warnings",
+            "cargo test --workspace --all-features",
+            "cargo test -p rpmx-core --no-default-features",
+            "cargo-deny --offline --all-features check",
+            "1.93.0",
+        ):
+            if req not in pr_text:
+                violations.append(f".github/PULL_REQUEST_TEMPLATE.md missing required verification item: {req!r}")
+
+    # 4. `CONTRIBUTING.md` completeness & cliff.toml parity
+    cliff_path = repo_root / "cliff.toml"
+    if cliff_path.is_file():
+        try:
+            cliff_doc = tomllib.loads(cliff_path.read_text(encoding="utf-8"))
+            parsers = cliff_doc.get("git", {}).get("commit_parsers", [])
+            has_refactor_parser = any(
+                isinstance(p, dict) and "refactor" in str(p.get("message", "")) for p in parsers
+            )
+            if not has_refactor_parser:
+                violations.append("cliff.toml missing ^refactor commit_parser")
+        except tomllib.TOMLDecodeError as exc:
+            violations.append(f"Invalid cliff.toml: {exc}")
+
+    contrib_path = repo_root / "CONTRIBUTING.md"
+    if contrib_path.is_file():
+        contrib = contrib_path.read_text(encoding="utf-8")
+        if re.search(r"(?<![A-Za-z0-9_-])ref\(", contrib):
+            violations.append("CONTRIBUTING.md contains stale Conventional Commit prefix 'ref(' instead of 'refactor('")
+        if "refactor(" not in contrib:
+            violations.append("CONTRIBUTING.md missing Conventional Commit prefix 'refactor(' matching cliff.toml")
+        if "cargo clippy -p rpmx-gui --no-default-features -- -D warnings" not in contrib:
+            violations.append("CONTRIBUTING.md missing `cargo clippy -p rpmx-gui --no-default-features -- -D warnings`")
+        has_gtk4_dev = ("gtk4-devel" in contrib or "libgtk-4-dev" in contrib)
+        has_adw_dev = ("libadwaita-devel" in contrib or "libadwaita-1-dev" in contrib)
+        has_pkgconf = ("pkgconf" in contrib or "pkg-config" in contrib)
+        if not (has_gtk4_dev and has_adw_dev and has_pkgconf):
+            violations.append(
+                "CONTRIBUTING.md missing GTK4/Libadwaita dev packages and pkgconf/pkg-config setup instructions"
+            )
+        for token in ("MOCK_BACKEND", "tests/e2e/", "AGENTS.md", "GEMINI.md", "DESIGN.md", "docs/journal.md"):
+            if token not in contrib:
+                violations.append(f"CONTRIBUTING.md missing required reference/topic: {token!r}")
+
+    # 5. `AGENTS.md` checks
+    agents_path = repo_root / "AGENTS.md"
+    if agents_path.is_file():
+        agents = agents_path.read_text(encoding="utf-8")
+        if "cargo clippy -p rpmx-gui --no-default-features -- -D warnings" not in agents:
+            violations.append("AGENTS.md missing `cargo clippy -p rpmx-gui --no-default-features -- -D warnings`")
+        if not (re.search(r"\bmain\b", agents) and ("branch" in agents.lower() or "commit" in agents.lower())):
+            violations.append("AGENTS.md missing branch policy pointer referencing `main`")
+
+    # 6. `docs/architecture.md` --elevated-worker rollback parity
+    arch_path = repo_root / "docs" / "architecture.md"
+    if arch_path.is_file():
+        arch = arch_path.read_text(encoding="utf-8")
+        arch_norm = re.sub(r"\s+", " ", arch)
+        if re.search(r"install\s*\|\s*remove(?!\s*\|\s*rollback)", arch_norm):
+            violations.append("docs/architecture.md omits `rollback` alongside `install|remove` for `--elevated-worker`")
+        has_worker_rollback = any(
+            "--from tarball" in p and "install" in p and "remove" in p and "rollback" in p
+            for p in (re.sub(r"\s+", " ", para) for para in arch.split("\n\n"))
+        )
+        if not has_worker_rollback:
+            violations.append(
+                "docs/architecture.md must document `rollback` alongside `install` and `remove` for `--elevated-worker` `--from tarball`"
+            )
+
+    # 7. `docs/release-checklist.md` distro & OBS/COPR skip accuracy
+    rc_path = repo_root / "docs" / "release-checklist.md"
+    if rc_path.is_file():
+        rc_text = rc_path.read_text(encoding="utf-8")
+        if re.search(r"\bLeap\s+15\.6\b", rc_text, re.IGNORECASE):
+            violations.append("docs/release-checklist.md cites EOL openSUSE Leap 15.6")
+        rc_low = rc_text.lower()
+        if not ("obs" in rc_low and "copr" in rc_low and "skip" in rc_low and "secret" in rc_low):
+            violations.append(
+                "docs/release-checklist.md must document OBS/COPR skip behavior when secrets are unset"
+            )
+
+    # 8. `.github/ISSUE_TEMPLATE/*.yml` stdlib validation
+    tpl_dir = repo_root / ".github" / "ISSUE_TEMPLATE"
+    if not tpl_dir.is_dir():
+        violations.append("Missing .github/ISSUE_TEMPLATE directory")
+    else:
+        cfg_yml = tpl_dir / "config.yml"
+        if not cfg_yml.is_file():
+            violations.append("Missing .github/ISSUE_TEMPLATE/config.yml")
+        else:
+            cfg_parsed = _parse_issue_template_yaml(cfg_yml.read_text(encoding="utf-8"))
+            if cfg_parsed.get("blank_issues_enabled") is not False:
+                violations.append(".github/ISSUE_TEMPLATE/config.yml must set `blank_issues_enabled: false`")
+
+        for name, expect_diag in (
+            ("bug_report.yml", True),
+            ("feature_request.yml", False),
+            ("feedback.yml", False),
+        ):
+            tpath = tpl_dir / name
+            if not tpath.is_file():
+                violations.append(f"Missing .github/ISSUE_TEMPLATE/{name}")
+                continue
+            raw_yml = tpath.read_text(encoding="utf-8")
+            parsed = _parse_issue_template_yaml(raw_yml)
+            field_ids = [
+                str(item.get("id"))
+                for item in parsed.get("body", [])
+                if isinstance(item, dict) and item.get("id")
+            ]
+            has_diag = "diagnostics" in field_ids
+            if expect_diag and not has_diag:
+                violations.append(f".github/ISSUE_TEMPLATE/{name} missing `diagnostics` field")
+            if not expect_diag and has_diag:
+                violations.append(f".github/ISSUE_TEMPLATE/{name} must NOT contain `diagnostics` field")
+            if name == "bug_report.yml" and "rpmx-diagnostics.md" not in raw_yml:
+                violations.append(".github/ISSUE_TEMPLATE/bug_report.yml must mention `rpmx-diagnostics.md`")
+
+    return violations
+
+
+def validate_release_and_license_metadata(
+    repo_root: Path,
+    run_external_validators: bool = True,
+) -> list[str]:
+    """Validate R3 license files, deny.toml, Polkit, AppStream, .desktop, RPM spec, Flatpak, and release.yml."""
+    violations: list[str] = []
+    repo_root = Path(repo_root)
+
+    # 1. LICENSE-MIT & LICENSE-APACHE
+    for lic_name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        lp = repo_root / lic_name
+        if not lp.is_file() or lp.stat().st_size == 0:
+            violations.append(f"Missing or empty license file: {lic_name}")
+
+    # 2. Cargo.toml license
+    cargo_toml = repo_root / "Cargo.toml"
+    if not cargo_toml.is_file():
+        violations.append("Missing Cargo.toml")
+    else:
+        try:
+            ct = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+            lic = ct.get("workspace", {}).get("package", {}).get("license")
+            if lic != "MIT OR Apache-2.0":
+                violations.append(f"Cargo.toml workspace.package.license is {lic!r}, expected 'MIT OR Apache-2.0'")
+        except tomllib.TOMLDecodeError as exc:
+            violations.append(f"Malformed Cargo.toml: {exc}")
+
+    # 3. deny.toml
+    deny_toml = repo_root / "deny.toml"
+    if not deny_toml.is_file():
+        violations.append("Missing deny.toml")
+    else:
+        try:
+            dt = tomllib.loads(deny_toml.read_text(encoding="utf-8"))
+            if dt.get("advisories", {}).get("ignore") != []:
+                violations.append(f"deny.toml advisories.ignore must be [], got {dt.get('advisories', {}).get('ignore')!r}")
+            allowed_lics = set(dt.get("licenses", {}).get("allow", []))
+            required_lics = {"MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Unicode-3.0"}
+            missing_lics = sorted(required_lics - allowed_lics)
+            if missing_lics:
+                violations.append(f"deny.toml licenses.allow missing {missing_lics!r}")
+            if dt.get("bans", {}).get("wildcards") != "deny":
+                violations.append("deny.toml bans.wildcards must be 'deny'")
+            if dt.get("sources", {}).get("unknown-registry") != "deny":
+                violations.append("deny.toml sources.unknown-registry must be 'deny'")
+            if dt.get("sources", {}).get("unknown-git") != "deny":
+                violations.append("deny.toml sources.unknown-git must be 'deny'")
+        except tomllib.TOMLDecodeError as exc:
+            violations.append(f"Malformed deny.toml: {exc}")
+
+    # 4. Polkit policy
+    polkit_path = repo_root / "dist" / "polkit" / "io.github.aka_0x4C3DD.rpmx.policy"
+    if not polkit_path.is_file():
+        violations.append("Missing dist/polkit/io.github.aka_0x4C3DD.rpmx.policy")
+    else:
+        try:
+            proot = ET.parse(polkit_path).getroot()
+            action = proot.find("./action[@id='io.github.aka_0x4C3DD.rpmx.pkexec']")
+            if action is None:
+                violations.append("Polkit policy missing action id='io.github.aka_0x4C3DD.rpmx.pkexec'")
+            else:
+                for tag, expected in (
+                    ("./defaults/allow_any", "no"),
+                    ("./defaults/allow_inactive", "no"),
+                    ("./defaults/allow_active", "auth_admin_keep"),
+                    ("./annotate[@key='org.freedesktop.policykit.exec.path']", "/usr/bin/rpmx"),
+                    ("./annotate[@key='org.freedesktop.policykit.exec.argv1']", "--elevated-worker"),
+                ):
+                    got = (action.findtext(tag) or "").strip()
+                    if got != expected:
+                        violations.append(f"Polkit policy {tag} is {got!r}, expected {expected!r}")
+        except ET.ParseError as exc:
+            violations.append(f"Malformed Polkit policy XML: {exc}")
+
+    # 5. AppStream metainfo
+    metainfo_path = repo_root / "dist" / "metainfo" / "io.github.aka_0x4C3DD.rpmx.metainfo.xml"
+    if not metainfo_path.is_file():
+        violations.append("Missing dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml")
+    else:
+        try:
+            mroot = ET.parse(metainfo_path).getroot()
+            if (mroot.findtext("./id") or "").strip() != "io.github.aka_0x4C3DD.rpmx":
+                violations.append("metainfo.xml <id> must be 'io.github.aka_0x4C3DD.rpmx'")
+            if (mroot.findtext("./metadata_license") or "").strip() != "MIT":
+                violations.append("metainfo.xml <metadata_license> must be 'MIT'")
+            if (mroot.findtext("./project_license") or "").strip() != "MIT OR Apache-2.0":
+                violations.append("metainfo.xml <project_license> must be 'MIT OR Apache-2.0'")
+            launchable = (mroot.findtext("./launchable[@type='desktop-id']") or "").strip()
+            if launchable != "io.github.aka_0x4C3DD.rpmx.desktop":
+                violations.append(f"metainfo.xml launchable desktop-id is {launchable!r}")
+            releases = mroot.findall("./releases/release")
+            if not any(
+                r.attrib.get("version") == "0.1.0" and r.attrib.get("date") == "2026-12-06"
+                for r in releases
+            ):
+                violations.append("metainfo.xml missing <release version='0.1.0' date='2026-12-06'>")
+        except ET.ParseError as exc:
+            violations.append(f"Malformed metainfo.xml: {exc}")
+
+        if run_external_validators:
+            appstreamcli = shutil.which("appstreamcli")
+            if appstreamcli:
+                proc = subprocess.run(
+                    [appstreamcli, "validate", "--no-net", str(metainfo_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if proc.returncode != 0:
+                    violations.append(
+                        f"appstreamcli validate --no-net failed (rc={proc.returncode}): "
+                        f"{(proc.stdout + proc.stderr).strip()}"
+                    )
+
+    # 6. Desktop file
+    desktop_path = repo_root / "dist" / "applications" / "io.github.aka_0x4C3DD.rpmx.desktop"
+    if not desktop_path.is_file():
+        violations.append("Missing dist/applications/io.github.aka_0x4C3DD.rpmx.desktop")
+    else:
+        if run_external_validators:
+            dfv = shutil.which("desktop-file-validate")
+            if dfv:
+                proc = subprocess.run(
+                    [dfv, str(desktop_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if proc.returncode != 0:
+                    violations.append(
+                        f"desktop-file-validate failed (rc={proc.returncode}): "
+                        f"{(proc.stdout + proc.stderr).strip()}"
+                    )
+
+    # 7. RPM spec
+    spec_path = repo_root / "dist" / "rpm" / "rpmx.spec"
+    if not spec_path.is_file():
+        violations.append("Missing dist/rpm/rpmx.spec")
+    else:
+        spec_text = spec_path.read_text(encoding="utf-8")
+        if not re.search(r"^License:\s*MIT OR Apache-2\.0\s*$", spec_text, re.MULTILINE):
+            violations.append("rpmx.spec missing `License: MIT OR Apache-2.0`")
+        src0_match = re.search(r"^Source0:\s*(.+)$", spec_text, re.MULTILINE)
+        src0_val = src0_match.group(1).strip() if src0_match else ""
+        if not src0_val or "cli-v%{version}" in src0_val or (
+            "gui-v%{version}" not in src0_val and "tag_prefix" not in src0_val
+        ):
+            violations.append(
+                "rpmx.spec Source0 must use `gui-v%{version}` or a parameterized `tag_prefix` macro"
+            )
+
+        sec_end = r"(?=^%(?:files|changelog|package|prep|build|install|check|clean|description|post|pre|postun|preun)\b|\Z)"
+        files_sec = re.search(rf"^%files\s*$(.*?){sec_end}", spec_text, re.MULTILINE | re.DOTALL)
+        files_gui_sec = re.search(
+            rf"^%files\s+gui\s*$(.*?){sec_end}", spec_text, re.MULTILINE | re.DOTALL
+        )
+        for sec_name, sec_match in (("%files", files_sec), ("%files gui", files_gui_sec)):
+            if not sec_match:
+                violations.append(f"rpmx.spec missing {sec_name} section")
+            else:
+                sec_body = sec_match.group(1)
+                has_mit = bool(re.search(r"^%license\b.*\bLICENSE-MIT\b", sec_body, re.MULTILINE))
+                has_apache = bool(re.search(r"^%license\b.*\bLICENSE-APACHE\b", sec_body, re.MULTILINE))
+                if not (has_mit and has_apache):
+                    violations.append(
+                        f"rpmx.spec {sec_name} missing `%license` entries for LICENSE-MIT and LICENSE-APACHE"
+                    )
+
+        changelog_sec = re.search(r"^%changelog\s*$(.*)$", spec_text, re.MULTILINE | re.DOTALL)
+        if not changelog_sec or not re.search(r"\bDec\s+(?:0?6)\s+2026\b", changelog_sec.group(1)):
+            violations.append("rpmx.spec %changelog missing `Dec 06 2026` / `Dec  6 2026` release entry")
+
+    # 8. Flatpak manifest
+    flatpak_path = repo_root / "dist" / "flatpak" / "io.github.aka_0x4C3DD.rpmx.yml"
+    if not flatpak_path.is_file():
+        violations.append("Missing dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml")
+    else:
+        fp_text = flatpak_path.read_text(encoding="utf-8")
+        fp_no_comments_lines: list[str] = []
+        for raw_ln in fp_text.splitlines():
+            stripped_ln = raw_ln.lstrip()
+            if stripped_ln.startswith("#") and not stripped_ln.startswith("#!"):
+                continue
+            # Strip inline `# ...` comments outside quotes while keeping `#!/bin/sh`.
+            cleaned_ln = _strip_yaml_inline_comment(raw_ln) if not stripped_ln.startswith("#!") else raw_ln
+            fp_no_comments_lines.append(cleaned_ln)
+        fp_no_comments = "\n".join(fp_no_comments_lines)
+
+        joined_fp_lines: list[str] = []
+        cont_buf = ""
+        for fp_ln in fp_no_comments_lines:
+            s_ln = fp_ln.rstrip()
+            if s_ln.endswith("\\"):
+                cont_buf += s_ln[:-1] + " "
+            else:
+                cont_buf += s_ln
+                joined_fp_lines.append(cont_buf)
+                cont_buf = ""
+        if cont_buf:
+            joined_fp_lines.append(cont_buf)
+        fp_joined = "\n".join(joined_fp_lines)
+
+        if not re.search(r"^\s*tag:\s*['\"]?gui-v0\.1\.0['\"]?\s*$", fp_no_comments, re.MULTILINE):
+            violations.append("Flatpak manifest missing `tag: gui-v0.1.0`")
+        if re.search(r"--filesystem=(?:home|xdg-state|xdg-cache)\b", fp_no_comments):
+            violations.append("Flatpak manifest must not expose --filesystem=home/xdg-state/xdg-cache")
+        for lic_name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            if not re.search(
+                rf"{re.escape(lic_name)}.*/app/share/licenses/io\.github\.aka_0x4C3DD\.rpmx/",
+                fp_joined,
+            ):
+                violations.append(
+                    f"Flatpak manifest must install {lic_name} into /app/share/licenses/io.github.aka_0x4C3DD.rpmx/"
+                )
+
+    # 9. `.github/workflows/release.yml`
+    rel_yml = repo_root / ".github" / "workflows" / "release.yml"
+    if not rel_yml.is_file():
+        violations.append("Missing .github/workflows/release.yml")
+    else:
+        rel_text = rel_yml.read_text(encoding="utf-8")
+        if "SHA256SUMS.txt" not in rel_text:
+            violations.append("release.yml missing SHA256SUMS.txt generation")
+        if "COPR_CONFIG" not in rel_text or "skipping COPR" not in rel_text:
+            violations.append("release.yml missing COPR secret-empty skip guard")
+        if "OBS_USER" not in rel_text or "skipping openSUSE OBS" not in rel_text:
+            violations.append("release.yml missing OBS secret-empty skip guard")
+        if "git-cliff" not in rel_text or "cliff.toml" not in rel_text:
+            violations.append("release.yml missing git-cliff invocation with cliff.toml")
+        if "LICENSE-MIT" not in rel_text or "LICENSE-APACHE" not in rel_text:
+            violations.append("release.yml missing LICENSE-MIT and LICENSE-APACHE packaging/install references")
+        if "jobs:" in rel_text and not re.search(
+            r"(?i)(?:install\b[^\n]*\bgit-cliff|git-cliff[^\n]*install|tool:\s*[^\n]*git-cliff|git-cliff-action)",
+            rel_text,
+        ):
+            violations.append("release.yml missing git-cliff installation/setup step")
+        fp_job = re.search(r"(?ms)^  build-flatpak:\s*(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", rel_text)
+        if fp_job and ("LICENSE-MIT" not in fp_job.group(1) or "LICENSE-APACHE" not in fp_job.group(1)):
+            violations.append("release.yml build-flatpak job missing LICENSE-MIT / LICENSE-APACHE installation")
+
+    return violations
+
+
+def open_feedback_dialog_via_mcp(session: GtkMcpSession) -> None:
+    """Navigate to Activity tab if needed and open the `Diagnostics & Feedback` dialog."""
+    existing = session.query(
+        {"type_name": "GtkButton", "text": "Diagnostics & Feedback", "state": {"visible": True}}
+    ).get("matches", [])
+    if not existing:
+        session.interact(
+            {
+                "target": {
+                    "type_name": "GtkListBoxRow",
+                    "ancestor": {"css_class": "rpmx-sidebar-list"},
+                    "nth": 5,
+                },
+                "operation": "activate",
+            }
+        )
+        wf_btn = session.wait_for(
+            {
+                "target": {
+                    "type_name": "GtkButton",
+                    "text": "Diagnostics & Feedback",
+                    "state": {"visible": True},
+                },
+                "condition": "exists",
+                "timeout_ms": 8000,
+            }
+        )
+        if not wf_btn.get("satisfied", True):
+            raise AssertionError(f"`Diagnostics & Feedback` button did not appear: {wf_btn!r}")
+
+    session.interact(
+        {
+            "target": {
+                "type_name": "GtkButton",
+                "text": "Diagnostics & Feedback",
+                "state": {"visible": True},
+            },
+            "operation": "activate",
+        }
+    )
+    wf_dlg = session.wait_for(
+        {
+            "target": {
+                "type_name": "GtkButton",
+                "text": "Open on GitHub",
+                "state": {"visible": True},
+            },
+            "condition": "exists",
+            "timeout_ms": 8000,
+        }
+    )
+    if not wf_dlg.get("satisfied", True):
+        raise AssertionError(f"Feedback dialog (`Open on GitHub` button) did not open: {wf_dlg!r}")
+    session.settle(0.2)
+
+
+def isolate_no_browser_xdg(env: IsolatedEnv) -> dict[str, str]:
+    """Return env overrides that disable portals & host URI handlers without breaking `PATH` or GTK schemas."""
+    xdg_dirs = env.root / "isolated_xdg_data_dirs"
+    (xdg_dirs / "applications").mkdir(parents=True, exist_ok=True)
+    host_data_dirs = [
+        Path(p)
+        for p in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")
+        if p.strip()
+    ]
+    for fallback in (Path("/usr/local/share"), Path("/usr/share")):
+        if fallback not in host_data_dirs:
+            host_data_dirs.append(fallback)
+    for sub in ("glib-2.0", "icons", "themes", "mime"):
+        dest = xdg_dirs / sub
+        if dest.exists():
+            continue
+        for base in host_data_dirs:
+            src = base / sub
+            if src.exists():
+                dest.symlink_to(src)
+                break
+
+    apps_dir = env.xdg_data / "applications"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    (apps_dir / "no-browser.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=NoBrowser\n"
+        "Exec=/nonexistent/rpmx-no-browser %u\n"
+        "MimeType=x-scheme-handler/https;x-scheme-handler/http;\n",
+        encoding="utf-8",
+    )
+    mimeapps = (
+        "[Default Applications]\n"
+        "x-scheme-handler/https=no-browser.desktop\n"
+        "x-scheme-handler/http=no-browser.desktop\n"
+    )
+    (env.xdg_config / "mimeapps.list").write_text(mimeapps, encoding="utf-8")
+    (apps_dir / "mimeapps.list").write_text(mimeapps, encoding="utf-8")
+    return {
+        "XDG_DATA_DIRS": str(xdg_dirs),
+        "ADW_DISABLE_PORTAL": "1",
+    }

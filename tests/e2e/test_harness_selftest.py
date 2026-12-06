@@ -21,14 +21,19 @@ from pathlib import Path
 from tests.e2e.harness import (
     IsolatedEnv,
     MockIconServer,
+    _parse_issue_template_yaml,
+    _strip_markdown_code,
     assert_gui_verified_symbol_contract,
     assert_text_verified_badge,
     assert_verified_field,
     filter_real_layout_findings,
     is_pending_impl_skipped,
     is_verified_badge_candidate,
+    isolate_no_browser_xdg,
     make_valid_png_bytes,
+    validate_contribution_docs,
     validate_readme_and_svgs,
+    validate_release_and_license_metadata,
     validate_v1_ndjson,
     write_cached_icon,
     write_custom_gtk4_theme,
@@ -700,6 +705,16 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
                     "evidence": {"parent_type": "GtkOverlay"},
                 },
                 {
+                    "check": "overlapping_siblings",
+                    "type": "AdwDialog",
+                    "evidence": {"parent_type": "AdwDialogHost", "other": {"type": "AdwBin"}},
+                },
+                {
+                    "check": "overlapping_siblings",
+                    "type": "GtkBox",
+                    "evidence": {"parent_type": "AdwDialogHost", "other": {"type": "AdwBin"}},
+                },
+                {
                     "check": "outside_parent",
                     "type": "AdwHeaderBar",
                     "evidence": {
@@ -726,10 +741,12 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
             ]
         }
         real = filter_real_layout_findings(audit)
-        self.assertEqual(len(real), 2)
-        self.assertEqual(real[0]["type"], "AdwHeaderBar")
-        self.assertEqual(real[0]["evidence"]["overflow_px"]["left"], 2.0)
-        self.assertEqual(real[1]["type"], "GtkButton")
+        self.assertEqual(len(real), 3)
+        self.assertEqual(real[0]["check"], "overlapping_siblings")
+        self.assertEqual(real[0]["type"], "GtkBox")
+        self.assertEqual(real[1]["type"], "AdwHeaderBar")
+        self.assertEqual(real[1]["evidence"]["overflow_px"]["left"], 2.0)
+        self.assertEqual(real[2]["type"], "GtkButton")
 
     def test_skip_if_pending_impl_gate_flag(self) -> None:
         old = os.environ.get("RPMX_E2E_SKIP_PENDING")
@@ -745,6 +762,526 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
                 os.environ.pop("RPMX_E2E_SKIP_PENDING", None)
             else:
                 os.environ["RPMX_E2E_SKIP_PENDING"] = old
+
+    def _build_valid_r1_r3_repo_fixture(self, root: Path, env: IsolatedEnv) -> tuple[Path, Path]:
+        root.mkdir(parents=True, exist_ok=True)
+        for rel in (
+            "crates/rpmx-core/src/adapter/mod.rs",
+            "crates/rpmx-core/src/diagnostics.rs",
+            "crates/rpmx/src/main.rs",
+            "crates/rpmx-gui/src/ui/themes.rs",
+            "assets/icon.svg",
+            "dist/rpm/build-vendor-tarball.sh",
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("placeholder\n", encoding="utf-8")
+
+        (root / "LICENSE-MIT").write_text("MIT License text\n", encoding="utf-8")
+        (root / "LICENSE-APACHE").write_text("Apache-2.0 License text\n", encoding="utf-8")
+        (root / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ["crates/rpmx-core", "crates/rpmx", "crates/rpmx-gui"]\n\n'
+            '[workspace.package]\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.93"\n'
+            'license = "MIT OR Apache-2.0"\n',
+            encoding="utf-8",
+        )
+        (root / "deny.toml").write_text(
+            "[advisories]\nignore = []\n\n"
+            "[licenses]\n"
+            'allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Unicode-3.0"]\n\n'
+            "[bans]\nwildcards = \"deny\"\n\n"
+            "[sources]\nunknown-registry = \"deny\"\nunknown-git = \"deny\"\n",
+            encoding="utf-8",
+        )
+        (root / "cliff.toml").write_text(
+            '[git]\nconventional_commits = true\ncommit_parsers = [\n'
+            '  { message = "^feat", group = "Features" },\n'
+            '  { message = "^fix", group = "Bug Fixes" },\n'
+            '  { message = "^refactor", group = "Refactoring" },\n'
+            ']\n',
+            encoding="utf-8",
+        )
+        (root / "README.md").write_text(
+            "# YAPA\n\nRun `rpmx config get system.zypp.max_concurrent_connections`.\n"
+            "See [Contributing](CONTRIBUTING.md) and [Events](docs/events.md).\n",
+            encoding="utf-8",
+        )
+        (root / "CONTRIBUTING.md").write_text(
+            "# Contributing\n\n"
+            "Deps: `gtk4-devel` `libadwaita-devel` `pkgconf`.\n"
+            "Run `MOCK_BACKEND` tests and `tests/e2e/` suite.\n"
+            "Run `cargo clippy -p rpmx-gui --no-default-features -- -D warnings`.\n"
+            "Commits: `feat(scope): ...`, `fix(scope): ...`, `refactor(scope): ...`.\n"
+            "See [AGENTS.md](AGENTS.md), [GEMINI.md](GEMINI.md), [DESIGN.md](DESIGN.md), [Journal](docs/journal.md).\n",
+            encoding="utf-8",
+        )
+        (root / "AGENTS.md").write_text(
+            "# AGENTS\n\n"
+            "Never commit directly to `main`; use a topic branch.\n"
+            "`cargo clippy -p rpmx-gui --no-default-features -- -D warnings`\n"
+            "Update [docs/journal.md](docs/journal.md).\n",
+            encoding="utf-8",
+        )
+        (root / "GEMINI.md").write_text("# GEMINI\n\nSee [docs/journal.md](docs/journal.md).\n", encoding="utf-8")
+        (root / "PLAN.md").write_text("# PLAN\n\nSee [DESIGN.md](DESIGN.md).\n", encoding="utf-8")
+        (root / "DESIGN.md").write_text("# DESIGN\n\nSee [assets/icon.svg](assets/icon.svg).\n", encoding="utf-8")
+
+        docs_dir = root / "docs"
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        (docs_dir / "events.md").write_text("# Events\n", encoding="utf-8")
+        (docs_dir / "journal.md").write_text("# Journal\n", encoding="utf-8")
+        (docs_dir / "adapters.md").write_text("# Adapters\n", encoding="utf-8")
+        (docs_dir / "uninstall-and-elevation-spec.md").write_text("# Spec\n", encoding="utf-8")
+        (docs_dir / "architecture.md").write_text(
+            "# Architecture\n\n"
+            "pkexec /usr/bin/rpmx --elevated-worker --system --yes install|remove|rollback --from tarball\n"
+            "See [Polkit](../dist/polkit/io.github.aka_0x4C3DD.rpmx.policy).\n",
+            encoding="utf-8",
+        )
+        (docs_dir / "release-checklist.md").write_text(
+            "# Release Checklist\n\n"
+            "- [ ] Run `rpmx config get system.zypp.max_concurrent_connections`\n"
+            "- [ ] Verified on Fedora and openSUSE Leap 16.0\n"
+            "- [ ] COPR and OBS steps skip cleanly when secrets are unset.\n",
+            encoding="utf-8",
+        )
+
+        gh_dir = root / ".github"
+        tpl_dir = gh_dir / "ISSUE_TEMPLATE"
+        wf_dir = gh_dir / "workflows"
+        tpl_dir.mkdir(parents=True, exist_ok=True)
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        (gh_dir / "PULL_REQUEST_TEMPLATE.md").write_text(
+            "## Verification Checklist\n"
+            "- [ ] `cargo fmt --all -- --check`\n"
+            "- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`\n"
+            "- [ ] `cargo clippy -p rpmx --no-default-features -- -D warnings`\n"
+            "- [ ] `cargo clippy -p rpmx-gui --no-default-features -- -D warnings`\n"
+            "- [ ] `cargo test --workspace --all-features`\n"
+            "- [ ] `cargo test -p rpmx-core --no-default-features`\n"
+            "- [ ] `cargo-deny --offline --all-features check`\n"
+            "- [ ] MSRV `1.93.0`\n",
+            encoding="utf-8",
+        )
+        (tpl_dir / "config.yml").write_text("blank_issues_enabled: false\n", encoding="utf-8")
+        (tpl_dir / "bug_report.yml").write_text(
+            'name: Bug Report\nlabels: ["bug"]\nbody:\n'
+            '  - type: markdown\n    attributes:\n      value: |\n        Attach `rpmx-diagnostics.md`.\n'
+            '  - type: input\n    id: rpmx_version\n    validations:\n      required: true\n'
+            '  - type: input\n    id: distro\n    validations:\n      required: true\n'
+            '  - type: textarea\n    id: diagnostics\n',
+            encoding="utf-8",
+        )
+        (tpl_dir / "feature_request.yml").write_text(
+            'name: Feature Request\nlabels: ["enhancement"]\nbody:\n'
+            '  - type: input\n    id: rpmx_version\n'
+            '  - type: textarea\n    id: proposal\n',
+            encoding="utf-8",
+        )
+        (tpl_dir / "feedback.yml").write_text(
+            'name: Feedback\nlabels: ["feedback"]\nbody:\n'
+            '  - type: input\n    id: rpmx_version\n'
+            '  - type: textarea\n    id: feedback\n',
+            encoding="utf-8",
+        )
+        (wf_dir / "release.yml").write_text(
+            "name: Release\n"
+            "steps:\n"
+            "  - run: git-cliff --config cliff.toml\n"
+            "  - run: cp LICENSE-MIT LICENSE-APACHE /tmp/pkg/\n"
+            "  - run: sha256sum * > SHA256SUMS.txt\n"
+            '  - env:\n      COPR_CONFIG: ${{ secrets.COPR_CONFIG }}\n    run: echo "skipping COPR"\n'
+            '  - env:\n      OBS_USER: ${{ secrets.OBS_USER }}\n    run: echo "skipping openSUSE OBS"\n',
+            encoding="utf-8",
+        )
+
+        polkit_dir = root / "dist" / "polkit"
+        meta_dir = root / "dist" / "metainfo"
+        app_dir = root / "dist" / "applications"
+        rpm_dir = root / "dist" / "rpm"
+        fp_dir = root / "dist" / "flatpak"
+        for d in (polkit_dir, meta_dir, app_dir, rpm_dir, fp_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        (polkit_dir / "io.github.aka_0x4C3DD.rpmx.policy").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<policyconfig>\n'
+            '  <action id="io.github.aka_0x4C3DD.rpmx.pkexec">\n'
+            '    <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive>'
+            '<allow_active>auth_admin_keep</allow_active></defaults>\n'
+            '    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/rpmx</annotate>\n'
+            '    <annotate key="org.freedesktop.policykit.exec.argv1">--elevated-worker</annotate>\n'
+            '  </action>\n'
+            '</policyconfig>\n',
+            encoding="utf-8",
+        )
+        (meta_dir / "io.github.aka_0x4C3DD.rpmx.metainfo.xml").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<component type="desktop-application">\n'
+            '  <id>io.github.aka_0x4C3DD.rpmx</id>\n'
+            '  <metadata_license>MIT</metadata_license>\n'
+            '  <project_license>MIT OR Apache-2.0</project_license>\n'
+            '  <name>YAPA</name>\n'
+            '  <summary>Yet Another Package management Application</summary>\n'
+            '  <description><p>Unified package manager for Fedora and openSUSE.</p></description>\n'
+            '  <launchable type="desktop-id">io.github.aka_0x4C3DD.rpmx.desktop</launchable>\n'
+            '  <url type="homepage">https://github.com/aka-0x4C3DD/rpmx</url>\n'
+            '  <content_rating type="oars-1.1" />\n'
+            '  <releases>\n'
+            '    <release version="0.1.0" date="2026-12-06">\n'
+            '      <description><p>Initial YAPA GUI release.</p></description>\n'
+            '    </release>\n'
+            '  </releases>\n'
+            '</component>\n',
+            encoding="utf-8",
+        )
+        (app_dir / "io.github.aka_0x4C3DD.rpmx.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=YAPA\nExec=rpmx-gui %U\n"
+            "Icon=io.github.aka_0x4C3DD.rpmx\nCategories=System;PackageManager;GTK;\n",
+            encoding="utf-8",
+        )
+        (rpm_dir / "rpmx.spec").write_text(
+            "Name: rpmx\nVersion: 0.1.0\nLicense: MIT OR Apache-2.0\n"
+            "Source0: https://example.org/gui-v%{version}/%{name}-%{version}.tar.gz\n"
+            "%files\n%license LICENSE-MIT LICENSE-APACHE\n%{_bindir}/rpmx\n"
+            "%files gui\n%license LICENSE-MIT LICENSE-APACHE\n%{_bindir}/rpmx-gui\n"
+            "%changelog\n* Sun Dec 06 2026 aka-0x4C3DD <noreply@github.com> - 0.1.0-1\n- Release\n",
+            encoding="utf-8",
+        )
+        (fp_dir / "io.github.aka_0x4C3DD.rpmx.yml").write_text(
+            "id: io.github.aka_0x4C3DD.rpmx\n"
+            "finish-args:\n  - --socket=wayland\n"
+            "modules:\n  - name: yapa-rpmx\n    build-commands:\n"
+            "      - install -Dm644 LICENSE-MIT /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-MIT\n"
+            "      - install -Dm644 LICENSE-APACHE /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-APACHE\n"
+            "    sources:\n      - type: git\n        tag: gui-v0.1.0\n",
+            encoding="utf-8",
+        )
+
+        mock_rpmx = env.make_mock_rpmx(
+            """#!/bin/sh
+key=""
+for a in "$@"; do key="$a"; done
+echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"start","command":"config","dry_run":false,"elevated":false}'
+if [ "$key" = "system.zypp.max_concurrent_connections" ]; then
+  echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"item","kind":"config-entry","data":{"key":"system.zypp.max_concurrent_connections","value":"5"}}'
+  echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"done","ok":true,"exit_code":0,"staged":false,"reboot_required":false}'
+  exit 0
+fi
+echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"error","code":"unknown_key","message":"unknown configuration key"}'
+echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"done","ok":false,"exit_code":2,"staged":false,"reboot_required":false}'
+exit 2
+""",
+            name="mock-rpmx-config",
+        )
+        return root, mock_rpmx
+
+    def test_validate_contribution_docs_accepts_valid_fixture_and_catches_faults(self) -> None:
+        with IsolatedEnv() as env:
+            repo, mock_rpmx = self._build_valid_r1_r3_repo_fixture(env.root / "r1_repo", env)
+            self.assertEqual(
+                validate_contribution_docs(repo, rpmx_bin=mock_rpmx, check_live_binaries=True),
+                [],
+            )
+
+            # 1) Broken relative link
+            bad1 = env.root / "r1_bad_link"
+            shutil.copytree(repo, bad1)
+            (bad1 / "CONTRIBUTING.md").write_text(
+                (bad1 / "CONTRIBUTING.md").read_text(encoding="utf-8") + "\n[Missing](docs/missing.md)\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                any("docs/missing.md" in v for v in validate_contribution_docs(bad1, check_live_binaries=False))
+            )
+
+            # 2) Stale ref( in CONTRIBUTING.md
+            bad2 = env.root / "r1_bad_ref"
+            shutil.copytree(repo, bad2)
+            (bad2 / "CONTRIBUTING.md").write_text(
+                (bad2 / "CONTRIBUTING.md").read_text(encoding="utf-8").replace("refactor(", "ref("),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                any("ref(" in v for v in validate_contribution_docs(bad2, check_live_binaries=False))
+            )
+
+            # 3) Stale downloads.zypp_max_concurrent_connections & live non-zero exit
+            bad3 = env.root / "r1_bad_zypp"
+            shutil.copytree(repo, bad3)
+            (bad3 / "docs" / "release-checklist.md").write_text(
+                (bad3 / "docs" / "release-checklist.md")
+                .read_text(encoding="utf-8")
+                .replace("system.zypp.max_concurrent_connections", "downloads.zypp_max_concurrent_connections"),
+                encoding="utf-8",
+            )
+            v3 = validate_contribution_docs(bad3, rpmx_bin=mock_rpmx, check_live_binaries=True)
+            self.assertTrue(any("downloads.zypp_max_concurrent_connections" in v for v in v3), v3)
+            self.assertTrue(any("exited 2" in v for v in v3), v3)
+
+            # 4) Missing rpmx-gui --no-default-features in PR template & AGENTS & CONTRIBUTING
+            bad4 = env.root / "r1_bad_gui_clippy"
+            shutil.copytree(repo, bad4)
+            for rel in (".github/PULL_REQUEST_TEMPLATE.md", "CONTRIBUTING.md", "AGENTS.md"):
+                p = bad4 / rel
+                p.write_text(
+                    p.read_text(encoding="utf-8").replace(
+                        "cargo clippy -p rpmx-gui --no-default-features -- -D warnings", ""
+                    ),
+                    encoding="utf-8",
+                )
+            v4 = validate_contribution_docs(bad4, check_live_binaries=False)
+            self.assertGreaterEqual(len([v for v in v4 if "rpmx-gui --no-default-features" in v]), 3, v4)
+
+            # 5) Missing rollback in docs/architecture.md
+            bad5 = env.root / "r1_bad_arch"
+            shutil.copytree(repo, bad5)
+            (bad5 / "docs" / "architecture.md").write_text(
+                (bad5 / "docs" / "architecture.md")
+                .read_text(encoding="utf-8")
+                .replace("install|remove|rollback", "install|remove"),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                any("rollback" in v for v in validate_contribution_docs(bad5, check_live_binaries=False))
+            )
+
+            # 6) Issue template fault: diagnostics leaked to feature_request + missing rpmx-diagnostics.md
+            bad6 = env.root / "r1_bad_issues"
+            shutil.copytree(repo, bad6)
+            (bad6 / ".github" / "ISSUE_TEMPLATE" / "feature_request.yml").write_text(
+                'name: Feature\nlabels: ["enhancement"]\nbody:\n  - type: textarea\n    id: diagnostics\n',
+                encoding="utf-8",
+            )
+            (bad6 / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml").write_text(
+                (bad6 / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml")
+                .read_text(encoding="utf-8")
+                .replace("rpmx-diagnostics.md", "report.md"),
+                encoding="utf-8",
+            )
+            v6 = validate_contribution_docs(bad6, check_live_binaries=False)
+            self.assertTrue(any("feature_request.yml" in v and "diagnostics" in v for v in v6), v6)
+            self.assertTrue(any("rpmx-diagnostics.md" in v for v in v6), v6)
+
+    def test_validate_release_and_license_metadata_accepts_valid_fixture_and_catches_faults(self) -> None:
+        with IsolatedEnv() as env:
+            repo, _ = self._build_valid_r1_r3_repo_fixture(env.root / "r3_repo", env)
+            self.assertEqual(
+                validate_release_and_license_metadata(repo, run_external_validators=True),
+                [],
+            )
+
+            # 1) Hardcoded cli-v%{version} Source0 in rpmx.spec
+            bad1 = env.root / "r3_bad_spec"
+            shutil.copytree(repo, bad1)
+            (bad1 / "dist" / "rpm" / "rpmx.spec").write_text(
+                (bad1 / "dist" / "rpm" / "rpmx.spec")
+                .read_text(encoding="utf-8")
+                .replace("gui-v%{version}", "cli-v%{version}"),
+                encoding="utf-8",
+            )
+            v1 = validate_release_and_license_metadata(bad1, run_external_validators=False)
+            self.assertTrue(any("Source0" in v for v in v1), v1)
+
+            # 2) Missing Flatpak license install
+            bad2 = env.root / "r3_bad_flatpak"
+            shutil.copytree(repo, bad2)
+            fp = bad2 / "dist" / "flatpak" / "io.github.aka_0x4C3DD.rpmx.yml"
+            fp.write_text(
+                "\n".join(
+                    ln for ln in fp.read_text(encoding="utf-8").splitlines() if "LICENSE-APACHE" not in ln
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            v2 = validate_release_and_license_metadata(bad2, run_external_validators=False)
+            self.assertTrue(any("LICENSE-APACHE" in v and "Flatpak" in v for v in v2), v2)
+
+            # 3) Wrong Cargo.toml license and missing %license in %files gui
+            bad3 = env.root / "r3_bad_lic"
+            shutil.copytree(repo, bad3)
+            (bad3 / "Cargo.toml").write_text(
+                (bad3 / "Cargo.toml").read_text(encoding="utf-8").replace("MIT OR Apache-2.0", "GPL-3.0"),
+                encoding="utf-8",
+            )
+            spec_p = bad3 / "dist" / "rpm" / "rpmx.spec"
+            spec_p.write_text(
+                spec_p.read_text(encoding="utf-8").replace(
+                    "%files gui\n%license LICENSE-MIT LICENSE-APACHE\n",
+                    "%files gui\n",
+                ),
+                encoding="utf-8",
+            )
+            v3 = validate_release_and_license_metadata(bad3, run_external_validators=False)
+            self.assertTrue(any("Cargo.toml" in v for v in v3), v3)
+            self.assertTrue(any("%files gui" in v and "%license" in v for v in v3), v3)
+
+    def test_validate_contribution_docs_regression_edge_cases(self) -> None:
+        with IsolatedEnv() as env:
+            repo, _ = self._build_valid_r1_r3_repo_fixture(env.root / "r1_edge", env)
+
+            # 1) Historical reference in docs/journal.md & `rpmx config get --help` + angle-bracket link + wrapped architecture.md
+            (repo / "README.md").write_text(
+                (repo / "README.md").read_text(encoding="utf-8") + "\nSee [Arch](<docs/architecture.md>).\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "journal.md").write_text(
+                "# Journal\n\nPreviously fixed `downloads.zypp_max_concurrent_connections` in release-checklist.\n"
+                "Check `rpmx config get --help` and [Arch](<architecture.md>).\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "architecture.md").write_text(
+                "# Architecture\n\n"
+                "pkexec /usr/bin/rpmx --elevated-worker --system --yes\n"
+                "install|remove|rollback --from tarball\n"
+                "See [Polkit](../dist/polkit/io.github.aka_0x4C3DD.rpmx.policy).\n",
+                encoding="utf-8",
+            )
+            # 2) Mock rpmx returning exit 15 (NotFound / config_key_not_found) on non-openSUSE host
+            mock_exit15 = env.make_mock_rpmx(
+                """#!/bin/sh
+key=""
+for a in "$@"; do key="$a"; done
+echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"start","command":"config","dry_run":false,"elevated":false}'
+if [ "$key" = "system.zypp.max_concurrent_connections" ]; then
+  echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"error","code":"config_key_not_found","message":"missing zypp.conf"}'
+  echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"done","ok":false,"exit_code":15,"staged":false,"reboot_required":false}'
+  exit 15
+fi
+echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"error","code":"unknown_key","message":"unknown configuration key"}'
+echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"done","ok":false,"exit_code":2,"staged":false,"reboot_required":false}'
+exit 2
+""",
+                name="mock-rpmx-zypp-15",
+            )
+            self.assertEqual(
+                validate_contribution_docs(repo, rpmx_bin=mock_exit15, check_live_binaries=True),
+                [],
+            )
+
+            # Exit 2 (`unknown_key`) for system.zypp.max_concurrent_connections MUST be rejected
+            mock_exit2 = env.make_mock_rpmx(
+                """#!/bin/sh
+echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"start","command":"config","dry_run":false,"elevated":false}'
+echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"error","code":"unknown_key","message":"unknown configuration key"}'
+echo '{"event":"v1","ts":"2026-12-06T12:00:00Z","type":"done","ok":false,"exit_code":2,"staged":false,"reboot_required":false}'
+exit 2
+""",
+                name="mock-rpmx-zypp-2",
+            )
+            v_exit2 = validate_contribution_docs(repo, rpmx_bin=mock_exit2, check_live_binaries=True)
+            self.assertTrue(any("exited 2" in v for v in v_exit2), v_exit2)
+
+            # 3) _strip_markdown_code handles double-backtick spans & non-closing fences
+            md_sample = (
+                "Inline: `` `foo` [bad_inline](missing4.md) ``.\n\n"
+                "````markdown\n"
+                "``` not-a-closing-fence\n"
+                "[inside_4tick](missing5.md)\n"
+                "```\n"
+                "[still_inside](missing6.md)\n"
+                "````\n"
+                "[Real](docs/events.md)\n"
+            )
+            stripped = _strip_markdown_code(md_sample)
+            self.assertNotIn("missing4.md", stripped)
+            self.assertNotIn("missing5.md", stripped)
+            self.assertNotIn("missing6.md", stripped)
+            self.assertIn("docs/events.md", stripped)
+
+            # 4) _parse_issue_template_yaml handles inline `#` comments & indent-0 body items
+            parsed_cfg = _parse_issue_template_yaml("blank_issues_enabled: false # disallow blank\n")
+            self.assertIs(parsed_cfg.get("blank_issues_enabled"), False)
+            parsed_tpl = _parse_issue_template_yaml(
+                'name: Bug # title\nlabels: ["bug"] # label\nbody:\n'
+                "- type: input\n  id: rpmx_version\n  validations:\n    required: true # must provide\n"
+                "- type: textarea\n  id: diagnostics\n"
+            )
+            self.assertEqual(parsed_tpl["labels"], ["bug"])
+            self.assertEqual(len(parsed_tpl["body"]), 2)
+            self.assertIs(parsed_tpl["body"][0].get("validations.required"), True)
+            self.assertEqual(parsed_tpl["body"][1].get("id"), "diagnostics")
+
+    def test_validate_release_metadata_regression_edge_cases(self) -> None:
+        with IsolatedEnv() as env:
+            repo, _ = self._build_valid_r1_r3_repo_fixture(env.root / "r3_edge", env)
+
+            # Separate %license lines + space-padded `Dec  6 2026` must pass
+            (repo / "dist" / "rpm" / "rpmx.spec").write_text(
+                "Name: rpmx\nVersion: 0.1.0\nLicense: MIT OR Apache-2.0\n"
+                "Source0: https://example.org/gui-v%{version}/%{name}-%{version}.tar.gz\n"
+                "%files\n%license LICENSE-MIT\n%license LICENSE-APACHE\n%{_bindir}/rpmx\n"
+                "%files gui\n%license LICENSE-MIT\n%license LICENSE-APACHE\n%{_bindir}/rpmx-gui\n"
+                "%changelog\n* Sun Dec  6 2026 aka-0x4C3DD <noreply@github.com> - 0.1.0-1\n- Release\n",
+                encoding="utf-8",
+            )
+            # Flatpak comments + backslash-continued install lines must pass
+            (repo / "dist" / "flatpak" / "io.github.aka_0x4C3DD.rpmx.yml").write_text(
+                "id: io.github.aka_0x4C3DD.rpmx\n"
+                "# Security: never expose --filesystem=home\n"
+                "finish-args:\n  - --socket=wayland\n"
+                "modules:\n  - name: yapa-rpmx\n    build-commands:\n"
+                "      - |\n"
+                "        install -Dm644 LICENSE-MIT \\\n"
+                "          /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-MIT\n"
+                "      - |\n"
+                "        install -Dm644 LICENSE-APACHE \\\n"
+                "          /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-APACHE\n"
+                "    sources:\n      - type: git\n        tag: gui-v0.1.0 # release tag\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                validate_release_and_license_metadata(repo, run_external_validators=False),
+                [],
+            )
+
+            # Bogus Source0 `v%{version}` (not gui-v%{version} or tag_prefix) must fail
+            bad_src0 = env.root / "r3_bad_src0"
+            shutil.copytree(repo, bad_src0)
+            (bad_src0 / "dist" / "rpm" / "rpmx.spec").write_text(
+                (bad_src0 / "dist" / "rpm" / "rpmx.spec")
+                .read_text(encoding="utf-8")
+                .replace("gui-v%{version}", "v%{version}"),
+                encoding="utf-8",
+            )
+            self.assertTrue(
+                any("Source0" in v for v in validate_release_and_license_metadata(bad_src0, run_external_validators=False))
+            )
+
+            # release.yml with cliff.toml but missing git-cliff invocation, plus build-flatpak missing LICENSE-*
+            bad_rel = env.root / "r3_bad_rel"
+            shutil.copytree(repo, bad_rel)
+            (bad_rel / ".github" / "workflows" / "release.yml").write_text(
+                "name: Release\n"
+                "jobs:\n"
+                "  verify-and-source:\n"
+                "    steps:\n"
+                "      - run: echo cliff.toml\n"
+                "      - run: cp LICENSE-MIT LICENSE-APACHE /tmp/pkg/\n"
+                "      - run: sha256sum * > SHA256SUMS.txt\n"
+                "  build-flatpak:\n"
+                "    steps:\n"
+                "      - run: echo build flatpak without licenses\n"
+                "  publish:\n"
+                "    steps:\n"
+                '      - env:\n          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}\n        run: echo "skipping COPR"\n'
+                '      - env:\n          OBS_USER: ${{ secrets.OBS_USER }}\n        run: echo "skipping openSUSE OBS"\n',
+                encoding="utf-8",
+            )
+            v_rel = validate_release_and_license_metadata(bad_rel, run_external_validators=False)
+            self.assertTrue(any("git-cliff" in v for v in v_rel), v_rel)
+            self.assertTrue(any("build-flatpak" in v for v in v_rel), v_rel)
+
+    def test_isolate_no_browser_xdg_sets_isolation_without_clobbering_path(self) -> None:
+        with IsolatedEnv() as env:
+            overrides = isolate_no_browser_xdg(env)
+            self.assertEqual(overrides["ADW_DISABLE_PORTAL"], "1")
+            self.assertNotIn("PATH", overrides)
+            self.assertTrue((env.xdg_config / "mimeapps.list").is_file())
+            self.assertTrue((env.xdg_data / "applications" / "no-browser.desktop").is_file())
+            xdg_dirs = Path(overrides["XDG_DATA_DIRS"])
+            self.assertTrue((xdg_dirs / "applications").is_dir())
+            self.assertEqual(list((xdg_dirs / "applications").iterdir()), [])
 
 
 if __name__ == "__main__":

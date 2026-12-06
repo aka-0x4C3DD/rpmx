@@ -162,16 +162,16 @@ fi
 
 case "$TIER" in
     1)
-        echo "[e2e] Running Tier 1 (Feature Coverage: Immutable + Verified Search)..."
-        run_unittest tests.e2e.test_tier1_immutable tests.e2e.test_tier1_verified_search
+        echo "[e2e] Running Tier 1 (Feature Coverage: Immutable + Verified Search + Docs/Feedback/Release)..."
+        run_unittest tests.e2e.test_tier1_immutable tests.e2e.test_tier1_verified_search tests.e2e.test_tier1_docs_feedback_release
         ;;
     2)
         echo "[e2e] Running Tier 2 (Boundary & Corner Cases)..."
-        run_unittest tests.e2e.test_tier2_boundaries
+        run_unittest tests.e2e.test_tier2_boundaries tests.e2e.test_tier2_docs_feedback_boundaries
         ;;
     3)
         echo "[e2e] Running Tier 3 (Pairwise Cross-Feature Combinations)..."
-        run_unittest tests.e2e.test_tier3_pairwise
+        run_unittest tests.e2e.test_tier3_pairwise tests.e2e.test_tier3_docs_feedback_pairwise
         ;;
     4)
         echo "[e2e] Running Tier 4 (Real-World Application Scenarios)..."
@@ -182,8 +182,11 @@ case "$TIER" in
         run_unittest \
             tests.e2e.test_tier1_immutable \
             tests.e2e.test_tier1_verified_search \
+            tests.e2e.test_tier1_docs_feedback_release \
             tests.e2e.test_tier2_boundaries \
+            tests.e2e.test_tier2_docs_feedback_boundaries \
             tests.e2e.test_tier3_pairwise \
+            tests.e2e.test_tier3_docs_feedback_pairwise \
             tests.e2e.test_tier4_scenarios
         ;;
 esac
