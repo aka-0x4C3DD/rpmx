@@ -1,4 +1,5 @@
 %{!?_userunitdir:%global _userunitdir %{_prefix}/lib/systemd/user}
+%{!?upstream_version:%global upstream_version %{version}}
 
 Name:           yapa
 Version:        0.1.0
@@ -7,8 +8,8 @@ Summary:        YAPA (Yet Another Package management Application) for Fedora and
 
 License:        MIT OR Apache-2.0
 URL:            https://github.com/aka-0x4C3DD/rpmx
-Source0:        https://github.com/aka-0x4C3DD/rpmx/archive/refs/tags/v%{version}/rpmx-%{version}.tar.gz
-Source1:        rpmx-%{version}-vendor.tar.xz
+Source0:        https://github.com/aka-0x4C3DD/rpmx/archive/refs/tags/v%{upstream_version}/rpmx-%{upstream_version}.tar.gz
+Source1:        rpmx-%{upstream_version}-vendor.tar.xz
 
 ExclusiveArch:  x86_64 aarch64
 
@@ -61,7 +62,7 @@ rpmx CLI and Polkit policy alongside desktop integration, AppStream metadata,
 and an optional systemd user update-check timer.
 
 %prep
-%setup -q -n rpmx-%{version} -a 1
+%setup -q -n rpmx-%{upstream_version} -a 1
 mkdir -p .cargo
 cat << 'EOF' > .cargo/config.toml
 [source.crates-io]

@@ -219,6 +219,7 @@ class TestTier3DocsFeedbackReleasePairwise(unittest.TestCase):
         self.assertIn("%package -n yapa-cli", spec)
         self.assertIn("%package -n yapa-gui", spec)
         self.assertIn("Provides:       rpmx = %{version}-%{release}", spec)
+        self.assertIn("upstream_version", spec)
         self.assertRegex(spec, r"\bDec\s+(?:0?6)\s+2026\b")
 
         fp = (PROJECT_ROOT / "dist" / "flatpak" / f"{app_id}.yml").read_text(encoding="utf-8")
@@ -236,6 +237,7 @@ class TestTier3DocsFeedbackReleasePairwise(unittest.TestCase):
         self.assertIn(f'default: "v{version}"', rel)
         self.assertIn("yapa-cli-", rel)
         self.assertIn("yapa-gui-", rel)
+        self.assertIn("RPM_VER=", rel)
         self.assertIn('--define "dist .fedora"', rel)
         self.assertIn('--define "dist .opensuse"', rel)
         self.assertNotIn("cli-v*", rel)

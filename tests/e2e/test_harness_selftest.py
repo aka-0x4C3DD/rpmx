@@ -1253,6 +1253,31 @@ exit 2
                 any("Source0" in v for v in validate_release_and_license_metadata(bad_src0, run_external_validators=False))
             )
 
+            # Removing `%{_bindir}/rpmx` from %files -n yapa-gui while keeping `%{_bindir}/rpmx-gui` must fail
+            bad_gui_cli = env.root / "r3_bad_gui_cli"
+            shutil.copytree(repo, bad_gui_cli)
+            spec_gui = bad_gui_cli / "dist" / "rpm" / "rpmx.spec"
+            spec_gui.write_text(
+                spec_gui.read_text(encoding="utf-8").replace("%{_bindir}/rpmx\n%{_bindir}/rpmx-gui\n", "%{_bindir}/rpmx-gui\n"),
+                encoding="utf-8",
+            )
+            v_gui_cli = validate_release_and_license_metadata(bad_gui_cli, run_external_validators=False)
+            self.assertTrue(any("%{_bindir}/rpmx`" in v for v in v_gui_cli), v_gui_cli)
+
+            # Adding `Requires: rpmx` to %package -n yapa-gui must fail
+            bad_gui_req = env.root / "r3_bad_gui_req"
+            shutil.copytree(repo, bad_gui_req)
+            spec_req = bad_gui_req / "dist" / "rpm" / "rpmx.spec"
+            spec_req.write_text(
+                spec_req.read_text(encoding="utf-8")
+                .replace("v%{version}", "v%{upstream_version}")
+                .replace("%files -n yapa-cli\n", "%package -n yapa-gui\nRequires: rpmx = %{version}-%{release}\n%files -n yapa-cli\n"),
+                encoding="utf-8",
+            )
+            v_gui_req = validate_release_and_license_metadata(bad_gui_req, run_external_validators=False)
+            self.assertEqual(len(v_gui_req), 1, v_gui_req)
+            self.assertTrue(any("yapa-gui" in v and "Requires" in v for v in v_gui_req), v_gui_req)
+
             # release.yml with cliff.toml but missing git-cliff invocation, plus build-flatpak missing LICENSE-*
             bad_rel = env.root / "r3_bad_rel"
             shutil.copytree(repo, bad_rel)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.server
 import os
 import pwd
+import re
 import shutil
 import threading
 import unittest
@@ -675,7 +676,7 @@ class TestTier2R3MetadataBoundaries(unittest.TestCase):
             repo = _copy_repo_metadata_subset(env.root / "r3_spec_deny_fault")
             spec = repo / "dist" / "rpm" / "rpmx.spec"
             spec.write_text(
-                spec.read_text(encoding="utf-8").replace("v%{version}", "cli-v%{version}"),
+                re.sub(r"v%\{(?:upstream_)?version\}", "cli-v%{version}", spec.read_text(encoding="utf-8")),
                 encoding="utf-8",
             )
             deny = repo / "deny.toml"
@@ -686,6 +687,24 @@ class TestTier2R3MetadataBoundaries(unittest.TestCase):
             v = validate_release_and_license_metadata(repo, run_external_validators=False)
             self.assertTrue(any("Source0" in x for x in v), v)
             self.assertTrue(any("wildcards" in x for x in v), v)
+
+    def test_b_r2_rejects_gui_rpm_missing_bundled_cli_or_external_cli_requires(self) -> None:
+        with IsolatedEnv() as env:
+            repo = _copy_repo_metadata_subset(env.root / "r2_spec_gui_fault")
+            spec = repo / "dist" / "rpm" / "rpmx.spec"
+            orig = spec.read_text(encoding="utf-8")
+            mutated = orig.replace(
+                "%files -n yapa-gui\n%license LICENSE-MIT LICENSE-APACHE\n%doc README.md docs/events.md\n%{_bindir}/rpmx\n",
+                "%files -n yapa-gui\n%license LICENSE-MIT LICENSE-APACHE\n%doc README.md docs/events.md\n",
+            ).replace(
+                "%package -n yapa-gui\n",
+                "%package -n yapa-gui\nRequires:       rpmx = %{version}-%{release}\n",
+            )
+            self.assertNotEqual(orig, mutated)
+            spec.write_text(mutated, encoding="utf-8")
+            v = validate_release_and_license_metadata(repo, run_external_validators=False)
+            self.assertTrue(any("%{_bindir}/rpmx`" in x for x in v), v)
+            self.assertTrue(any("yapa-gui" in x and "Requires" in x for x in v), v)
 
 
 if __name__ == "__main__":

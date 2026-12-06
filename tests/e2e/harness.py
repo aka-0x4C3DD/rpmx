@@ -3356,15 +3356,27 @@ def validate_release_and_license_metadata(
         src0_val = src0_match.group(1).strip() if src0_match else ""
         if (
             not src0_val
-            or "cli-v%{version}" in src0_val
-            or "gui-v%{version}" in src0_val
-            or "v%{version}" not in src0_val
+            or "cli-v" in src0_val
+            or "gui-v" in src0_val
+            or ("v%{version}" not in src0_val and "v%{upstream_version}" not in src0_val)
         ):
             violations.append(
-                "rpmx.spec Source0 must use unified `v%{version}` (not `cli-v%{version}` or `gui-v%{version}`)"
+                "rpmx.spec Source0 must use unified `v%{version}` or `v%{upstream_version}` "
+                "(not `cli-v*` or `gui-v*`)"
             )
 
         sec_end = r"(?=^%(?:files|changelog|package|prep|build|install|check|clean|description|post|pre|postun|preun)\b|\Z)"
+        pkg_gui_sec = re.search(
+            rf"^%package\s+-n\s+yapa-gui\s*$(.*?){sec_end}", spec_text, re.MULTILINE | re.DOTALL
+        )
+        if pkg_gui_sec:
+            for ln in pkg_gui_sec.group(1).splitlines():
+                if re.match(r"^\s*Requires(?:\([^)]+\))?:", ln) and re.search(
+                    r"(?<![A-Za-z0-9_-])(?:rpmx|yapa-cli|%\{name\})(?![A-Za-z0-9_-])", ln
+                ):
+                    violations.append(
+                        f"rpmx.spec %package -n yapa-gui must not have Requires on external CLI (`{ln.strip()}`)"
+                    )
         files_cli_sec = re.search(
             rf"^%files\s+-n\s+yapa-cli\s*$(.*?){sec_end}", spec_text, re.MULTILINE | re.DOTALL
         )
@@ -3384,8 +3396,12 @@ def validate_release_and_license_metadata(
                     )
         if files_gui_sec:
             gui_body = files_gui_sec.group(1)
-            for req_entry in ("%{_bindir}/rpmx", "%{_bindir}/rpmx-gui", "io.github.aka_0x4C3DD.rpmx.policy"):
-                if req_entry not in gui_body:
+            for req_entry in (
+                "%{_bindir}/rpmx",
+                "%{_bindir}/rpmx-gui",
+                "%{_datadir}/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy",
+            ):
+                if not re.search(rf"^\s*{re.escape(req_entry)}\s*$", gui_body, re.MULTILINE):
                     violations.append(
                         f"rpmx.spec %files -n yapa-gui missing standalone entry `{req_entry}`"
                     )

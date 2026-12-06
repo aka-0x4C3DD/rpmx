@@ -30,6 +30,7 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      rpm_version: ${{ steps.meta.outputs.rpm_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -44,9 +45,11 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           VER="${TAG#v}"
+          RPM_VER="${VER//-/\~}"
           {
             echo "tag=$TAG"
             echo "version=$VER"
+            echo "rpm_version=$RPM_VER"
           } >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -65,8 +68,13 @@ jobs:
       - name: Build offline source & vendor tarballs
         run: |
           mkdir -p /tmp/release-sources
-          sed -i "s/^Version:.*/Version:        ${{ steps.meta.outputs.version }}/" dist/rpm/rpmx.spec
-          sh dist/rpm/build-vendor-tarball.sh "${{ steps.meta.outputs.version }}" /tmp/release-sources
+          VER="${{ steps.meta.outputs.version }}"
+          RPM_VER="${{ steps.meta.outputs.rpm_version }}"
+          sed -i "s/^Version:.*/Version:        ${RPM_VER}/" dist/rpm/rpmx.spec
+          if [ "$RPM_VER" != "$VER" ]; then
+            sed -i "1i %global upstream_version ${VER}" dist/rpm/rpmx.spec
+          fi
+          sh dist/rpm/build-vendor-tarball.sh "${VER}" /tmp/release-sources
 
       - name: Install git-cliff
         continue-on-error: true
