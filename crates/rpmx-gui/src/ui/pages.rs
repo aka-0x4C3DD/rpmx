@@ -3,17 +3,18 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk;
 use rpmx_core::config::ScopeSetting;
+use rpmx_core::distro::{DistroFamily, DistroInfo};
 use rpmx_core::scheduler::{ResourceLock, SchedulerSnapshot};
 
 use crate::bridge::infer_locks_for_action;
-use crate::catalog::{AppStreamComponent, IconResolution, resolve_cached_or_effective};
+use crate::catalog::{AppStreamComponent, IconResolution, resolve_package_icon_with};
 use crate::model::{
     ActionAvailability, GuiModel, LayoutMode, PackageSortOrder, ViewTab,
     action_availability_for_locks, locks_for_updates, source_badge_label, source_css_class,
@@ -124,7 +125,7 @@ fn build_dashboard_hero<C: PageCallbacks>(
     let hero = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(14)
-        .css_classes(["rpmx-hero-card"])
+        .css_classes(["rpmx-hero-card", "card"])
         .build();
 
     let top = gtk::Box::builder()
@@ -136,11 +137,8 @@ fn build_dashboard_hero<C: PageCallbacks>(
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Start)
         .build();
-    let emblem_img = gtk::Image::builder()
-        .icon_name("emblem-system-symbolic")
-        .pixel_size(28)
-        .build();
-    emblem_img.set_accessible_role(gtk::AccessibleRole::Presentation);
+    let display_theme = gtk::gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
+    let emblem_img = distro_logo_image_with_theme(model.distro(), display_theme.as_ref());
     emblem.append(&emblem_img);
 
     let info_col = gtk::Box::builder()
@@ -256,8 +254,9 @@ fn build_hero_cta_bar<C: PageCallbacks>(
         .child_spacing(8)
         .line_spacing(8)
         .build();
+    let compact = model.layout() == LayoutMode::Compact;
 
-    let upg_btn = styled_button("System Upgrade");
+    let upg_btn = styled_button_compact("System Upgrade", compact);
     upg_btn.add_css_class("suggested-action");
     apply_lock_state(
         &upg_btn,
@@ -267,7 +266,7 @@ fn build_hero_cta_bar<C: PageCallbacks>(
         let c = cb.clone();
         upg_btn.connect_clicked(move |_| c.on_upgrade());
     }
-    let refresh_btn = styled_button("Check Updates");
+    let refresh_btn = styled_button_compact("Check Updates", compact);
     set_button_a11y_label(&refresh_btn, "Check for updates", None);
     apply_loading_state(
         &refresh_btn,
@@ -278,7 +277,7 @@ fn build_hero_cta_bar<C: PageCallbacks>(
         let c = cb.clone();
         refresh_btn.connect_clicked(move |_| c.on_check_updates());
     }
-    let browse_btn = styled_button("Browse Packages");
+    let browse_btn = styled_button_compact("Browse Packages", compact);
     {
         let c = cb.clone();
         browse_btn.connect_clicked(move |_| c.on_select_tab(ViewTab::Browse));
@@ -296,7 +295,7 @@ fn build_dashboard_stat_strip<C: PageCallbacks>(model: &GuiModel, cb: &C) -> gtk
         .row_homogeneous(true)
         .row_spacing(4)
         .column_spacing(4)
-        .css_classes(["rpmx-stat-strip"])
+        .css_classes(["rpmx-stat-strip", "card"])
         .build();
 
     let installed_n = model.installed_items().len();
@@ -402,7 +401,7 @@ fn build_stat_cell<C: PageCallbacks>(
             .build(),
     );
     let btn = gtk::Button::builder()
-        .css_classes(["rpmx-stat-cell"])
+        .css_classes(["rpmx-stat-cell", "flat"])
         .child(&vbox)
         .hexpand(true)
         .build();
@@ -428,11 +427,8 @@ fn build_dashboard_sources_and_actions<C: PageCallbacks>(
         .description("System mirror rankings remain untouched; priority order drives resolution")
         .build();
 
-    let manage_btn = styled_button(if model.layout() == LayoutMode::Compact {
-        "Manage"
-    } else {
-        "Manage Sources"
-    });
+    let compact = model.layout() == LayoutMode::Compact;
+    let manage_btn = styled_button(if compact { "Manage" } else { "Manage Sources" });
     manage_btn.set_valign(gtk::Align::Center);
     {
         let c = cb.clone();
@@ -480,17 +476,17 @@ fn build_dashboard_sources_and_actions<C: PageCallbacks>(
         .margin_top(10)
         .build();
 
-    let open_btn = styled_button("Install Local File…");
+    let open_btn = styled_button_compact("Install Local File…", compact);
     {
         let c = cb.clone();
         open_btn.connect_clicked(move |_| c.on_open_local_file());
     }
-    let tasks_btn = styled_button("Task Centre");
+    let tasks_btn = styled_button_compact("Task Centre", compact);
     {
         let c = cb.clone();
         tasks_btn.connect_clicked(move |_| c.on_open_task_centre());
     }
-    let prefs_btn = styled_button("Preferences");
+    let prefs_btn = styled_button_compact("Preferences", compact);
     {
         let c = cb.clone();
         prefs_btn.connect_clicked(move |_| c.on_open_preferences());
@@ -556,6 +552,7 @@ pub fn populate_browse<C: PageCallbacks>(
     }
     group.set_header_suffix(Some(&clear_btn));
 
+    let compact = model.layout() == LayoutMode::Compact;
     for pkg in visible {
         let comp = model.catalog().find_for_package(&pkg.name);
         let locks = infer_locks_for_action(
@@ -570,11 +567,14 @@ pub fn populate_browse<C: PageCallbacks>(
             pill_tag("Installed", "rpmx-status-ok").upcast()
         } else {
             let is_copr_repo = pkg.source.eq_ignore_ascii_case("copr") && pkg.name.contains('/');
-            let btn = styled_button(if is_copr_repo {
-                "Enable Repo"
-            } else {
-                "Install"
-            });
+            let btn = styled_button_compact(
+                if is_copr_repo {
+                    "Enable Repo"
+                } else {
+                    "Install"
+                },
+                compact && is_copr_repo,
+            );
             btn.add_css_class("suggested-action");
             btn.set_valign(gtk::Align::Center);
             let a11y_label = if is_copr_repo {
@@ -751,7 +751,7 @@ pub fn populate_updates<C: PageCallbacks>(
     }
 
     if hidden_ignored > 0 {
-        container.append(&build_ignored_notice_group(hidden_ignored, cb));
+        container.append(&build_ignored_notice_group(hidden_ignored, compact, cb));
     }
 
     let group = build_updates_group(
@@ -790,7 +790,8 @@ fn build_updates_top_actions<C: PageCallbacks>(
     snap: &SchedulerSnapshot,
     cb: &C,
 ) -> (gtk::Button, gtk::Button) {
-    let update_all_btn = styled_button("Update All");
+    let compact = model.layout() == LayoutMode::Compact;
+    let update_all_btn = styled_button_compact("Update All", compact);
     update_all_btn.add_css_class("suggested-action");
     set_button_a11y_label(
         &update_all_btn,
@@ -821,7 +822,7 @@ fn build_updates_top_actions<C: PageCallbacks>(
         let c = cb.clone();
         update_all_btn.connect_clicked(move |_| c.on_update_all());
     }
-    let check_btn = styled_button("Check Again");
+    let check_btn = styled_button_compact("Check Again", compact);
     set_button_a11y_label(&check_btn, "Check for updates again", None);
     apply_loading_state(
         &check_btn,
@@ -837,7 +838,8 @@ fn build_updates_top_actions<C: PageCallbacks>(
 
 fn build_installed_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::StatusPage {
     if model.installed_total_raw_items() > 0 && !model.installed_filter().trim().is_empty() {
-        let clear_btn = styled_button("Clear Filter");
+        let compact = model.layout() == LayoutMode::Compact;
+        let clear_btn = styled_button_compact("Clear Filter", compact);
         clear_btn.set_halign(gtk::Align::Center);
         set_button_a11y_label(&clear_btn, "Clear installed filter", None);
         let c = cb.clone();
@@ -858,19 +860,20 @@ fn build_installed_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw
             c.on_refresh_installed();
         });
     }
+    let compact = model.layout() == LayoutMode::Compact;
     let actions = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
         .halign(gtk::Align::Center)
         .build();
-    let refresh_btn = styled_button("Refresh List");
+    let refresh_btn = styled_button_compact("Refresh List", compact);
     set_button_a11y_label(&refresh_btn, "Refresh installed packages", None);
     apply_loading_state(
         &refresh_btn,
         model.is_installed_loading(),
         "Refreshing installed packages…",
     );
-    let browse_btn = styled_button("Browse Packages");
+    let browse_btn = styled_button_compact("Browse Packages", compact);
     browse_btn.add_css_class("suggested-action");
     {
         let c = cb.clone();
@@ -891,8 +894,9 @@ fn build_installed_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw
 }
 
 fn build_browse_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::StatusPage {
+    let compact = model.layout() == LayoutMode::Compact;
     if model.browse_has_searched() {
-        let clear_btn = styled_button("Clear Search");
+        let clear_btn = styled_button_compact("Clear Search", compact);
         clear_btn.set_halign(gtk::Align::Center);
         set_button_a11y_label(&clear_btn, "Clear search results", None);
         let c = cb.clone();
@@ -957,7 +961,7 @@ fn build_browse_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::S
             card_box.append(&sub);
 
             let chip = gtk::Button::builder()
-                .css_classes(["rpmx-btn", "rpmx-category-card"])
+                .css_classes(["rpmx-btn", "rpmx-category-card", "card"])
                 .child(&card_box)
                 .build();
             chip.update_property(&[gtk::accessible::Property::Label(&format!(
@@ -981,8 +985,9 @@ fn build_updates_empty_view<C: PageCallbacks>(
     hidden_ignored: usize,
     cb: &C,
 ) -> adw::StatusPage {
+    let compact = model.layout() == LayoutMode::Compact;
     if !model.updates_filter().trim().is_empty() {
-        let clear_btn = styled_button("Clear Filter");
+        let clear_btn = styled_button_compact("Clear Filter", compact);
         clear_btn.set_halign(gtk::Align::Center);
         set_button_a11y_label(&clear_btn, "Clear updates filter", None);
         let c = cb.clone();
@@ -999,7 +1004,7 @@ fn build_updates_empty_view<C: PageCallbacks>(
     }
 
     if !model.has_queried_updates() {
-        let check_btn = styled_button("Check Updates");
+        let check_btn = styled_button_compact("Check Updates", compact);
         check_btn.add_css_class("suggested-action");
         check_btn.set_halign(gtk::Align::Center);
         set_button_a11y_label(&check_btn, "Check for updates", None);
@@ -1023,7 +1028,7 @@ fn build_updates_empty_view<C: PageCallbacks>(
         .spacing(8)
         .halign(gtk::Align::Center)
         .build();
-    let check_btn = styled_button("Check Again");
+    let check_btn = styled_button_compact("Check Again", compact);
     set_button_a11y_label(&check_btn, "Check for updates again", None);
     apply_loading_state(
         &check_btn,
@@ -1036,7 +1041,7 @@ fn build_updates_empty_view<C: PageCallbacks>(
     }
     actions.append(&check_btn);
     let desc = if hidden_ignored > 0 {
-        let manage_btn = styled_button("Manage Ignored");
+        let manage_btn = styled_button_compact("Manage Ignored", compact);
         set_button_a11y_label(&manage_btn, "Manage ignored updates", None);
         let c = cb.clone();
         manage_btn.connect_clicked(move |_| c.on_manage_ignored());
@@ -1062,6 +1067,7 @@ fn build_updates_empty_view<C: PageCallbacks>(
 
 fn build_ignored_notice_group<C: PageCallbacks>(
     hidden_ignored: usize,
+    compact: bool,
     cb: &C,
 ) -> adw::PreferencesGroup {
     let ign_group = adw::PreferencesGroup::new();
@@ -1079,7 +1085,7 @@ fn build_ignored_notice_group<C: PageCallbacks>(
         .use_markup(false)
         .build();
     hint_row.set_focusable(false);
-    let manage_btn = styled_button("Manage Ignored");
+    let manage_btn = styled_button_compact("Manage Ignored", compact);
     manage_btn.set_valign(gtk::Align::Center);
     let c = cb.clone();
     manage_btn.connect_clicked(move |_| c.on_manage_ignored());
@@ -1190,6 +1196,7 @@ pub fn populate_sources<C: PageCallbacks>(
         model.config().tarball_scope_setting,
         snap,
     );
+    set_button_wrap(&sw.add_btn, model.layout() == LayoutMode::Compact);
 
     clear_children(&sw.priority_slot);
     sw.priority_slot.append(&build_priority_group(model, cb));
@@ -1545,7 +1552,7 @@ fn build_configured_source_row<C: PageCallbacks>(
     let row = plain_row(&src.name, Some(&sub));
     row.set_subtitle_lines(2);
     let icon = gtk::Image::builder()
-        .icon_name(source_icon_name(provider))
+        .icon_name(resolve_source_row_icon(source_icon_name(provider)))
         .pixel_size(20)
         .build();
     row.add_prefix(&icon_frame(&icon));
@@ -1637,21 +1644,14 @@ pub fn populate_activity<C: PageCallbacks>(
 ) {
     clear_children(container);
 
-    let export_btn = styled_button("Diagnostics & Feedback…");
-    if let Some(lbl) = export_btn
-        .child()
-        .and_then(|c| c.downcast::<gtk::Label>().ok())
-    {
-        lbl.set_wrap(true);
-        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        lbl.set_justify(gtk::Justification::Center);
-    }
+    let compact = model.layout() == LayoutMode::Compact;
+    let export_btn = styled_button_compact("Diagnostics & Feedback", compact);
     export_btn.set_tooltip_text(Some("Export redacted diagnostics or open a GitHub issue"));
     {
         let c = cb.clone();
         export_btn.connect_clicked(move |_| c.on_export_diagnostics());
     }
-    let refresh_btn = styled_button("Refresh History");
+    let refresh_btn = styled_button_compact("Refresh History", compact);
     set_button_a11y_label(&refresh_btn, "Refresh transaction history", None);
     apply_loading_state(
         &refresh_btn,
@@ -1663,7 +1663,6 @@ pub fn populate_activity<C: PageCallbacks>(
         refresh_btn.connect_clicked(move |_| c.on_refresh_history());
     }
 
-    let compact = model.layout() == LayoutMode::Compact;
     if compact {
         let bar = adw::WrapBox::builder()
             .child_spacing(8)
@@ -1703,7 +1702,7 @@ pub fn populate_activity<C: PageCallbacks>(
         .build();
     let term_card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .css_classes(["rpmx-terminal-card"])
+        .css_classes(["rpmx-terminal-card", "card"])
         .build();
     term_card.append(&sw);
     logs_group.add(&term_card);
@@ -1753,7 +1752,7 @@ fn build_activity_history_group<C: PageCallbacks>(
             Some("Installed transactions will appear here."),
         );
         empty_row.set_subtitle_lines(2);
-        let load_btn = styled_button("Load History");
+        let load_btn = styled_button_compact("Load History", compact);
         load_btn.set_valign(gtk::Align::Center);
         apply_loading_state(
             &load_btn,
@@ -1821,7 +1820,7 @@ fn build_history_row<C: PageCallbacks>(
         if !compact {
             row.add_suffix(&pill_tag("Rollback ready", "rpmx-status-ok"));
         }
-        let btn = styled_button("Roll Back");
+        let btn = styled_button_compact("Roll Back", compact);
         btn.set_valign(gtk::Align::Center);
         let source = h.source.as_deref().unwrap_or("native").to_owned();
         let provider_from = match source.as_str() {
@@ -1966,14 +1965,7 @@ fn build_package_expander_row(
     let compact = model.layout() == LayoutMode::Compact;
     let ver = pkg.version.as_deref().unwrap_or("latest");
     let subtitle = if compact {
-        if let Some(badge) = verification_badge_label(pkg.verified) {
-            format!(
-                "{badge} • {ver} • {} • {desc_text}",
-                source_badge_label(&pkg.source)
-            )
-        } else {
-            format!("{ver} • {} • {desc_text}", source_badge_label(&pkg.source))
-        }
+        format!("{ver} • {} • {desc_text}", source_badge_label(&pkg.source))
     } else {
         format!("{ver} • {desc_text}")
     };
@@ -1989,14 +1981,14 @@ fn build_package_expander_row(
     }
     row.set_title(display_name);
     row.set_subtitle(&subtitle);
-    let icon = package_icon_widget(comp, &pkg.source, icon_dirs, model, compact);
+    let icon = package_icon_widget(&pkg.name, &pkg.source, icon_dirs, model, compact);
     row.add_prefix(&icon_frame(&icon));
     row.add_suffix(suffix);
     if !compact {
         row.add_suffix(&source_pill(&pkg.source));
-        if verification_badge_label(pkg.verified).is_some() {
-            row.add_suffix(&verified_pill());
-        }
+    }
+    if verification_badge_label(pkg.verified).is_some() {
+        attach_expander_title_badge(&row, &verified_badge());
     }
 
     let id_row = plain_row(
@@ -2010,7 +2002,7 @@ fn build_package_expander_row(
     verif_row.set_title_selectable(true);
     verif_row.set_subtitle_selectable(true);
     if verification_badge_label(pkg.verified).is_some() {
-        verif_row.add_suffix(&verified_pill());
+        verif_row.add_suffix(&verified_badge());
     }
     row.add_row(&verif_row);
     let desc_row = plain_row("Description", Some(desc_text));
@@ -2050,27 +2042,234 @@ fn build_package_expander_row(
     row
 }
 
+/// Bundled fallback vector logos for supported host distribution families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundledDistroSvg {
+    Fedora,
+    OpenSuse,
+}
+
+/// Prioritized resolution result for the Dashboard hero host OS logo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DistroLogoResolution {
+    ThemeIcon(String),
+    BundledSvg(BundledDistroSvg),
+    GenericFallback(&'static str),
+}
+
+fn is_fedora_distro(info: &DistroInfo) -> bool {
+    if info.id.eq_ignore_ascii_case("generic-linux") {
+        return false;
+    }
+    matches!(info.family, DistroFamily::Fedora)
+}
+
+fn is_opensuse_distro(info: &DistroInfo) -> bool {
+    if info.id.eq_ignore_ascii_case("generic-linux") {
+        return false;
+    }
+    matches!(info.family, DistroFamily::OpenSuse)
+}
+
+/// Resolves the Dashboard OS logo in priority order: host theme full-color icon -> bundled SVG -> generic icon.
+pub fn resolve_distro_logo_with(
+    distro: Option<&DistroInfo>,
+    theme_has_full_color: impl Fn(&str) -> bool,
+    theme_has_any: impl Fn(&str) -> bool,
+) -> DistroLogoResolution {
+    if let Some(info) = distro {
+        let mut candidates: Vec<String> = Vec::new();
+        let mut push_unique = |cand: &str| {
+            let trimmed = cand.trim();
+            if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
+                candidates.push(trimmed.to_owned());
+            }
+        };
+        if let Some(ref logo) = info.logo {
+            push_unique(logo);
+        }
+        if !info.id.is_empty() && !info.id.eq_ignore_ascii_case("generic-linux") {
+            push_unique(&format!("distributor-logo-{}", info.id));
+        }
+        if is_fedora_distro(info) {
+            for name in [
+                "fedora-logo-icon",
+                "distributor-logo-fedora",
+                "org.fedoraproject.Fedora",
+            ] {
+                push_unique(name);
+            }
+        } else if is_opensuse_distro(info) {
+            for name in ["distributor-logo-opensuse", "opensuse-logo", "opensuse"] {
+                push_unique(name);
+            }
+        }
+        for candidate in candidates {
+            if theme_has_full_color(&candidate) {
+                return DistroLogoResolution::ThemeIcon(candidate);
+            }
+        }
+        if is_fedora_distro(info) {
+            return DistroLogoResolution::BundledSvg(BundledDistroSvg::Fedora);
+        }
+        if is_opensuse_distro(info) {
+            return DistroLogoResolution::BundledSvg(BundledDistroSvg::OpenSuse);
+        }
+    }
+
+    if theme_has_full_color("distributor-logo") {
+        return DistroLogoResolution::ThemeIcon("distributor-logo".to_owned());
+    }
+    if theme_has_any("computer-symbolic") {
+        return DistroLogoResolution::GenericFallback("computer-symbolic");
+    }
+    if theme_has_any("application-x-appliance-symbolic") {
+        return DistroLogoResolution::GenericFallback("application-x-appliance-symbolic");
+    }
+    DistroLogoResolution::GenericFallback("computer-symbolic")
+}
+
+/// Checks whether `theme` resolves `name` to a genuine non-symbolic icon at `pixel_size`.
+#[must_use]
+pub fn theme_has_full_color_icon(theme: &gtk::IconTheme, name: &str, pixel_size: i32) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.ends_with("-symbolic") || !theme.has_icon(trimmed) {
+        return false;
+    }
+    let paintable = theme.lookup_icon(
+        trimmed,
+        &[],
+        pixel_size,
+        1,
+        gtk::TextDirection::None,
+        gtk::IconLookupFlags::FORCE_REGULAR,
+    );
+    if paintable.is_symbolic() {
+        return false;
+    }
+    if let Some(path) = paintable.file().and_then(|f| f.path()) {
+        let lossy = path.to_string_lossy();
+        if lossy.contains("/symbolic/")
+            || lossy.ends_with("-symbolic.svg")
+            || lossy.ends_with(".symbolic.png")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn decode_bundled_distro_texture(svg: BundledDistroSvg) -> Option<gtk::gdk::Texture> {
+    const DISTRO_FEDORA_SVG: &[u8] = include_bytes!("../../../../assets/distro-fedora.svg");
+    const DISTRO_OPENSUSE_SVG: &[u8] = include_bytes!("../../../../assets/distro-opensuse.svg");
+
+    let bytes = match svg {
+        BundledDistroSvg::Fedora => DISTRO_FEDORA_SVG,
+        BundledDistroSvg::OpenSuse => DISTRO_OPENSUSE_SVG,
+    };
+    if let Ok(tex) = gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from_static(bytes)) {
+        return Some(tex);
+    }
+    let loader = gtk::gdk_pixbuf::PixbufLoader::with_type("svg").ok()?;
+    loader.set_size(64, 64);
+    loader.write(bytes).ok()?;
+    loader.close().ok()?;
+    let pixbuf = loader.pixbuf()?;
+    Some(gtk::gdk::Texture::for_pixbuf(&pixbuf))
+}
+
+/// Builds a `32px` decorative Dashboard hero OS logo `gtk::Image` using `theme` and bundled SVGs.
+#[must_use]
+pub fn distro_logo_image_with_theme(
+    distro: Option<&DistroInfo>,
+    theme: Option<&gtk::IconTheme>,
+) -> gtk::Image {
+    let resolved = resolve_distro_logo_with(
+        distro,
+        |name| theme.is_some_and(|t| theme_has_full_color_icon(t, name, 32)),
+        |name| theme.is_some_and(|t| t.has_icon(name)),
+    );
+    let img = match resolved {
+        DistroLogoResolution::ThemeIcon(name) => gtk::Image::from_icon_name(&name),
+        DistroLogoResolution::BundledSvg(svg) => decode_bundled_distro_texture(svg).map_or_else(
+            || gtk::Image::from_icon_name("computer-symbolic"),
+            |tex| gtk::Image::from_paintable(Some(&tex)),
+        ),
+        DistroLogoResolution::GenericFallback(name) => gtk::Image::from_icon_name(name),
+    };
+    img.set_pixel_size(32);
+    img.set_accessible_role(gtk::AccessibleRole::Presentation);
+    img
+}
+
+pub(super) fn resolve_full_color_theme_icon(
+    theme: Option<&gtk::IconTheme>,
+    name: &str,
+    pixel_size: i32,
+) -> Option<String> {
+    let theme = theme?;
+    let trimmed = name.trim();
+    let candidate = trimmed.strip_suffix("-symbolic").unwrap_or(trimmed);
+    if theme_has_full_color_icon(theme, candidate, pixel_size) {
+        return Some(candidate.to_owned());
+    }
+    if !theme.has_icon(candidate)
+        && let Some((stem, ext)) = candidate.rsplit_once('.')
+        && matches!(ext.to_ascii_lowercase().as_str(), "png" | "svg" | "xpm")
+        && !stem.is_empty()
+    {
+        let stem_cand = stem.strip_suffix("-symbolic").unwrap_or(stem);
+        if theme_has_full_color_icon(theme, stem_cand, pixel_size) {
+            return Some(stem_cand.to_owned());
+        }
+    }
+    None
+}
+
+pub(super) fn can_load_icon_file(path: &Path) -> bool {
+    gtk::gdk::Texture::from_file(&gtk::gio::File::for_path(path)).is_ok()
+}
+
 fn package_icon_widget(
-    comp: Option<&crate::catalog::AppStreamComponent>,
+    pkg_name: &str,
     source: &str,
     icon_dirs: &[PathBuf],
     model: &GuiModel,
     compact: bool,
 ) -> gtk::Image {
-    let fallback = source_icon_name(source);
-    let force_offline = model.is_effective_offline();
-    let resolved = comp.map_or_else(
-        || IconResolution::FallbackIcon(fallback.to_owned()),
-        |c| resolve_cached_or_effective(c, icon_dirs, model.config(), force_offline),
+    let pixel_size = if compact { 24 } else { 32 };
+    let display_theme = gtk::gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
+    let resolved = resolve_package_icon_with(
+        model.catalog(),
+        pkg_name,
+        source,
+        icon_dirs,
+        model.config(),
+        model.is_effective_offline(),
+        can_load_icon_file,
+        |name| resolve_full_color_theme_icon(display_theme.as_ref(), name, pixel_size),
     );
     let img = match resolved {
-        IconResolution::CachedFile(path) => gtk::Image::from_file(path),
+        IconResolution::CachedFile(path) => {
+            if let Ok(tex) = gtk::gdk::Texture::from_file(&gtk::gio::File::for_path(&path)) {
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+                {
+                    gtk::Image::from_file(&path)
+                } else {
+                    gtk::Image::from_paintable(Some(&tex))
+                }
+            } else {
+                gtk::Image::from_icon_name(resolve_source_row_icon(source_icon_name(source)))
+            }
+        }
         IconResolution::ThemeIcon(name) => gtk::Image::from_icon_name(&name),
         IconResolution::FallbackIcon(_) | IconResolution::RemoteDownload(_) => {
-            gtk::Image::from_icon_name(fallback)
+            gtk::Image::from_icon_name(resolve_source_row_icon(source_icon_name(source)))
         }
     };
-    img.set_pixel_size(if compact { 24 } else { 32 });
+    img.set_pixel_size(pixel_size);
     img.set_valign(gtk::Align::Center);
     img
 }
@@ -2111,14 +2310,46 @@ where
     container.append(&nav);
 }
 
+fn set_button_wrap(btn: &gtk::Button, wrap: bool) {
+    if let Some(lbl) = btn.child().and_downcast::<gtk::Label>() {
+        lbl.set_wrap(wrap);
+        if wrap {
+            lbl.set_wrap_mode(gtk::pango::WrapMode::Word);
+            lbl.set_justify(gtk::Justification::Center);
+        }
+    }
+}
+
 fn styled_button(label: &str) -> gtk::Button {
     let btn = gtk::Button::with_label(label);
-    if let Some(lbl) = btn.child().and_downcast::<gtk::Label>() {
-        lbl.set_wrap(true);
-        lbl.set_justify(gtk::Justification::Center);
-    }
+    set_button_wrap(&btn, false);
     btn.add_css_class("rpmx-btn");
     btn
+}
+
+fn styled_button_compact(label: &str, compact: bool) -> gtk::Button {
+    let btn = styled_button(label);
+    if compact {
+        set_button_wrap(&btn, true);
+    }
+    btn
+}
+
+fn resolve_source_row_icon(primary: &str) -> &str {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return primary;
+    };
+    let theme = gtk::IconTheme::for_display(&display);
+    if theme.has_icon(primary) {
+        return primary;
+    }
+    [
+        "package-x-generic-symbolic",
+        "system-software-install-symbolic",
+    ]
+    .into_iter()
+    .find(|name| theme.has_icon(name))
+    .unwrap_or("package-x-generic-symbolic")
 }
 
 pub(super) fn pill_tag(text: &str, css_class: &str) -> gtk::Label {
@@ -2134,13 +2365,69 @@ pub(super) fn source_pill(source: &str) -> gtk::Label {
     pill_tag(source_badge_label(source), source_css_class(source))
 }
 
-pub(super) fn verified_pill() -> gtk::Label {
-    let lbl = pill_tag("Verified", "rpmx-status-ok");
-    lbl.add_css_class("rpmx-verified-pill");
+fn find_expander_header_title_box_and_label(
+    widget: &gtk::Widget,
+) -> Option<(gtk::Box, gtk::Label)> {
+    if let Ok(title_box) = widget.clone().downcast::<gtk::Box>()
+        && title_box.has_css_class("title")
+    {
+        let mut ch = title_box.first_child();
+        while let Some(c) = ch {
+            if let Ok(lbl) = c.clone().downcast::<gtk::Label>()
+                && lbl.has_css_class("title")
+            {
+                return Some((title_box, lbl));
+            }
+            ch = c.next_sibling();
+        }
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if !c.is::<gtk::Revealer>()
+            && let Some(found) = find_expander_header_title_box_and_label(&c)
+        {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+fn attach_expander_title_badge(row: &adw::ExpanderRow, badge: &impl IsA<gtk::Widget>) {
+    if let Some((title_box, title_lbl)) = find_expander_header_title_box_and_label(row.upcast_ref())
+    {
+        title_lbl.set_hexpand(false);
+        title_lbl.set_halign(gtk::Align::Start);
+        title_box.remove(&title_lbl);
+        let hbox = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Center)
+            .build();
+        hbox.append(&title_lbl);
+        hbox.append(badge);
+        title_box.prepend(&hbox);
+    }
+}
+
+pub(super) fn verified_badge() -> gtk::Image {
     let detail = verification_detail_text(Some(true));
-    lbl.set_tooltip_text(Some(detail));
-    lbl.update_property(&[gtk::accessible::Property::Description(detail)]);
-    lbl
+    let badge = gtk::Image::builder()
+        .icon_name("object-select-symbolic")
+        .pixel_size(10)
+        .valign(gtk::Align::Center)
+        .css_classes(["rpmx-verified-badge"])
+        .tooltip_text(detail)
+        .build();
+    badge.set_accessible_role(gtk::AccessibleRole::Img);
+    badge.update_property(&[
+        gtk::accessible::Property::Label(
+            verification_badge_label(Some(true)).unwrap_or("Verified"),
+        ),
+        gtk::accessible::Property::Description(detail),
+    ]);
+    badge
 }
 
 fn icon_frame(img: &gtk::Image) -> gtk::Box {
@@ -2251,5 +2538,75 @@ fn apply_lock_state(btn: &gtk::Button, availability: ActionAvailability) {
 fn clear_children(container: &gtk::Box) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
+
+    use super::{BundledDistroSvg, DistroLogoResolution, resolve_distro_logo_with};
+
+    fn sample_info(id: &str, family: DistroFamily, logo: Option<&str>) -> DistroInfo {
+        DistroInfo {
+            id: id.to_owned(),
+            family,
+            variant: None,
+            version_id: None,
+            pretty_name: "Sample Linux".to_owned(),
+            logo: logo.map(str::to_owned),
+            is_immutable: false,
+            package_manager: PackageManager::Dnf5,
+            upgrade_mode: UpgradeMode::Upgrade,
+            supports_rollback: true,
+        }
+    }
+
+    #[test]
+    fn distro_logo_resolution_prefers_host_theme_then_bundled_svg_then_generic() {
+        let fedora_with_logo = sample_info("fedora", DistroFamily::Fedora, Some("custom-fedora"));
+        assert_eq!(
+            resolve_distro_logo_with(
+                Some(&fedora_with_logo),
+                |n| matches!(n, "custom-fedora" | "fedora-logo-icon"),
+                |_| true,
+            ),
+            DistroLogoResolution::ThemeIcon("custom-fedora".to_owned())
+        );
+
+        let fedora_no_logo = sample_info("fedora", DistroFamily::Fedora, None);
+        assert_eq!(
+            resolve_distro_logo_with(
+                Some(&fedora_no_logo),
+                |n| n == "distributor-logo-fedora",
+                |_| true,
+            ),
+            DistroLogoResolution::ThemeIcon("distributor-logo-fedora".to_owned())
+        );
+
+        assert_eq!(
+            resolve_distro_logo_with(Some(&fedora_no_logo), |n| n == "distributor-logo", |_| true,),
+            DistroLogoResolution::BundledSvg(BundledDistroSvg::Fedora)
+        );
+
+        let suse = sample_info("opensuse-tumbleweed", DistroFamily::OpenSuse, None);
+        assert_eq!(
+            resolve_distro_logo_with(Some(&suse), |_| false, |_| false),
+            DistroLogoResolution::BundledSvg(BundledDistroSvg::OpenSuse)
+        );
+
+        let generic = sample_info("generic-linux", DistroFamily::Fedora, None);
+        assert_eq!(
+            resolve_distro_logo_with(Some(&generic), |n| n == "distributor-logo", |_| true),
+            DistroLogoResolution::ThemeIcon("distributor-logo".to_owned())
+        );
+        assert_eq!(
+            resolve_distro_logo_with(Some(&generic), |_| false, |n| n == "computer-symbolic"),
+            DistroLogoResolution::GenericFallback("computer-symbolic")
+        );
+        assert_eq!(
+            resolve_distro_logo_with(None, |_| false, |_| false),
+            DistroLogoResolution::GenericFallback("computer-symbolic")
+        );
     }
 }

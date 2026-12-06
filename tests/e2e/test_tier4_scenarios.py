@@ -1,17 +1,35 @@
-"""Tier 4 Real-World Application Scenarios (S1–S9 from TEST_INFRA.md)."""
+"""Tier 4 Real-World Application Scenarios (S1–S12 from TEST_INFRA.md)."""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import stat
+import subprocess
+import time
 import unittest
 
 from tests.e2e.harness import (
+    PROJECT_ROOT,
+    GtkMcpSession,
     IsolatedEnv,
+    MockIconServer,
+    assert_gui_verified_symbol_contract,
     assert_text_verified_badge,
     assert_verified_field,
+    filter_real_layout_findings,
+    find_hero_image_via_mcp,
+    inspect_button_layouts_via_mcp,
+    inspect_package_row_via_mcp,
+    is_pending_impl_skipped,
+    make_valid_png_bytes,
+    skip_if_pending_impl,
+    validate_readme_and_svgs,
+    write_cached_icon,
+    write_custom_gtk4_theme,
+    write_desktop_entry,
 )
+from tests.e2e.test_tier1_gui_polish import _write_gui_mock_cli
 
 
 class TestTier4RealWorldScenarios(unittest.TestCase):
@@ -451,13 +469,44 @@ esac
                 hs = env.run_rpmx_gui(["--headless-smoke", "--offline", "--tab", "browse"], extra_env={"RPMX_CLI_BIN": str(cli)})
                 self.assertEqual(hs.returncode, 0)
 
-            if env.atspi_available():
+            if not is_pending_impl_skipped() and GtkMcpSession.is_available():
+                with GtkMcpSession(
+                    env,
+                    ["--offline", "--tab", "installed"],
+                    extra_env={"RPMX_CLI_BIN": str(cli)},
+                ) as mcp:
+                    ff = inspect_package_row_via_mcp(mcp, "flatpak", "org.mozilla.firefox")
+                    cp = inspect_package_row_via_mcp(mcp, "copr", "copr-tool")
+                    op = inspect_package_row_via_mcp(mcp, "native", "offline-pkg")
+                    assert_gui_verified_symbol_contract(
+                        ff["row_texts"], verified_widget=ff["verified_widget"], expect_verified=True
+                    )
+                    assert_gui_verified_symbol_contract(
+                        cp["row_texts"], verified_widget=cp["verified_widget"], expect_verified=False
+                    )
+                    assert_gui_verified_symbol_contract(
+                        op["row_texts"], verified_widget=op["verified_widget"], expect_verified=False
+                    )
+            elif env.atspi_available():
                 rows = env.inspect_gui_rows_via_atspi(
                     tab="installed",
                     target_names=("org.mozilla.firefox", "copr-tool", "offline-pkg"),
                     extra_env={"RPMX_CLI_BIN": str(cli)},
                 )
-                self.assertTrue(any(l.lower() in ("verified", "[verified]") for l in rows["org.mozilla.firefox"]), f"Expected Verified pill on verified row, got {rows['org.mozilla.firefox']!r}")
+                if is_pending_impl_skipped():
+                    self.assertTrue(
+                        any("verified" in l.lower() for l in rows["org.mozilla.firefox"]),
+                        f"Expected verified pill or symbol on verified row, got {rows['org.mozilla.firefox']!r}",
+                    )
+                else:
+                    self.assertFalse(
+                        any(l.lower() in ("verified", "[verified]") for l in rows["org.mozilla.firefox"]),
+                        f"Legacy Verified pill must be removed under F1, got {rows['org.mozilla.firefox']!r}",
+                    )
+                    self.assertTrue(
+                        any("verified" in l.lower() for l in rows["org.mozilla.firefox"]),
+                        f"Expected verified symbol a11y label on verified row, got {rows['org.mozilla.firefox']!r}",
+                    )
                 self.assertFalse(any(l.lower() in ("verified", "[verified]") for l in rows["copr-tool"]))
                 self.assertFalse(any(l.lower() in ("verified", "[verified]") for l in rows["offline-pkg"]))
 
@@ -583,6 +632,215 @@ esac
                 extra_env={"RPMX_OSTREE_BOOTED": "1"},
             )
             self.assertEqual(rm.returncode, 15)
+
+    @skip_if_pending_impl("M2", "End-to-end GUI polish, custom theme & full-color icon lifecycle pending M1+M2")
+    def test_s10_end_to_end_gui_polish_custom_theme_and_full_color_icon_lifecycle(self) -> None:
+        """Scenario 10: Desktop 1280x800 -> custom theme & OS logo -> verified symbol -> full-color icons -> 360px narrow reflow -> --reset-cache -> Preferences."""
+        if not GtkMcpSession.is_available():
+            self.skipTest("gtk-mcp / display unavailable")
+        with IsolatedEnv("fedora-41-workstation") as env:
+            env.write_config('[ui]\ntheme = "system"\n[downloads]\nicons = true\n[behavior]\noffline = false\n')
+            write_custom_gtk4_theme(
+                env,
+                accent_hex="#e01b24",
+                bg_hex="#141820",
+                icon_theme_name="s10-custom-theme",
+                include_addon_symbolic=False,
+                distro_logos=("distributor-logo-fedora", "fedora-logo-icon"),
+            )
+            icons_64 = env.xdg_data / "flatpak" / "appstream" / "flathub" / "x86_64" / "active" / "icons" / "64x64"
+            write_cached_icon(icons_64, "org.mozilla.firefox.png", fmt="png")
+            hicolor_apps = env.xdg_data / "icons" / "hicolor" / "scalable" / "apps"
+            write_cached_icon(hicolor_apps, "org.gnome.Calculator.svg", fmt="svg")
+            write_desktop_entry(env, "org.gnome.Calculator", "Calculator", "org.gnome.Calculator")
+
+            png_bytes = make_valid_png_bytes(64, 64)
+            with MockIconServer({"/remote-s10.png": (png_bytes, "image/png")}) as srv:
+                env.write_mock(
+                    "curl",
+                    f'out=""\nprev=""\nfor a in "$@"; do\n  if [ "$prev" = "-o" ] || [ "$prev" = "--output" ]; then out="$a"; fi\n  prev="$a"\ndone\nexec "{os.sys.executable}" -c "import urllib.request; data=urllib.request.urlopen(\'{srv.base_url}/remote-s10.png\').read(); open(\'$out\', \'wb\').write(data)"\n',
+                )
+                env.write_appstream_xml(
+                    "flathub",
+                    [
+                        {
+                            "id": "org.mozilla.firefox",
+                            "name": "Firefox",
+                            "verified": True,
+                            "icons": [{"type": "cached", "width": 64, "height": 64, "value": "org.mozilla.firefox.png"}],
+                        },
+                        {
+                            "id": "org.example.RemoteS10",
+                            "name": "Remote S10",
+                            "icons": [{"type": "remote", "value": "https://mock.local/remote-s10.png"}],
+                        },
+                    ],
+                )
+                cli = _write_gui_mock_cli(
+                    env,
+                    distro_id="fedora",
+                    distro_logo="fedora-logo-icon",
+                    packages=[
+                        {"name": "org.mozilla.firefox", "version": "132.0", "source": "flatpak", "installed": True, "summary": "Web", "verified": True},
+                        {"name": "org.gnome.Calculator", "version": "47.0", "source": "native", "installed": True, "summary": "Calc", "verified": True},
+                        {"name": "org.example.RemoteS10", "version": "1.0", "source": "flatpak", "installed": True, "summary": "Remote"},
+                        {"name": "copr-cli-tool", "version": "0.9", "source": "copr", "installed": True, "summary": "CLI", "verified": False},
+                    ],
+                )
+
+                # 1) Dashboard + 1280x800 single-line buttons + OS logo + System theme adherence
+                with GtkMcpSession(
+                    env,
+                    ["--tab", "dashboard"],
+                    extra_env={"RPMX_CLI_BIN": str(cli), "PATH": f"{env.mock_dir}:{os.environ.get('PATH', '')}"},
+                    isolate_gsettings=True,
+                ) as mcp:
+                    mcp.resize_window(1280, 800)
+                    self.assertNotEqual(mcp.inspect_settings().get("gtk", {}).get("gtk-icon-theme-name"), "Adwaita")
+                    self.assertNotIn(
+                        "rpmx-custom-accent",
+                        mcp.inspect_style({"type_name": "AdwApplicationWindow"}).get("css_classes", []),
+                    )
+                    hero = find_hero_image_via_mcp(mcp)
+                    self.assertNotEqual(hero.get("icon-name"), "emblem-system-symbolic")
+                    btns = inspect_button_layouts_via_mcp(mcp, ("System Upgrade", "Check Updates", "Browse Packages"))
+                    for lbl, info in btns.items():
+                        self.assertLessEqual(info["allocation"].get("height", 999), 44, lbl)
+                    # Narrow reflow <=360px
+                    win_narrow = mcp.resize_window(340)
+                    self.assertLessEqual(win_narrow["width"], 360)
+                    audit = mcp.audit_layout(checks=["outside_parent", "overlapping_siblings"])
+                    self.assertEqual(filter_real_layout_findings(audit), [], audit)
+
+                # 2) Installed: verified symbols, full-color icons, CLI symbolic fallback, remote cache
+                with GtkMcpSession(
+                    env,
+                    ["--tab", "installed"],
+                    extra_env={"RPMX_CLI_BIN": str(cli), "PATH": f"{env.mock_dir}:{os.environ.get('PATH', '')}"},
+                    isolate_gsettings=True,
+                ) as mcp:
+                    ff = inspect_package_row_via_mcp(mcp, "flatpak", "org.mozilla.firefox")
+                    assert_gui_verified_symbol_contract(
+                        ff["row_texts"], verified_widget=ff["verified_widget"], expect_verified=True
+                    )
+                    self.assertIn(ff["package_icon"].get("storage-type"), ("paintable", "file"))
+
+                    calc = inspect_package_row_via_mcp(mcp, "native", "org.gnome.Calculator")
+                    self.assertFalse(str(calc["package_icon"].get("icon-name") or "").endswith("-symbolic"))
+
+                    copr = inspect_package_row_via_mcp(mcp, "copr", "copr-cli-tool")
+                    assert_gui_verified_symbol_contract(
+                        copr["row_texts"], verified_widget=copr["verified_widget"], expect_verified=False
+                    )
+                    self.assertTrue(str(copr["package_icon"].get("icon-name") or "").endswith("-symbolic"))
+
+                    cache_dir = env.xdg_cache / "rpmx" / "icons"
+                    for _ in range(25):
+                        if cache_dir.is_dir() and any(cache_dir.iterdir()):
+                            break
+                        time.sleep(0.2)
+                    self.assertTrue(cache_dir.is_dir() and any(cache_dir.iterdir()))
+
+                # 3) --reset-cache clears downloaded icon cache
+                rc = env.run_rpmx_gui(["--reset-cache", "--check-updates", "--offline"], extra_env={"RPMX_CLI_BIN": str(cli)})
+                self.assertEqual(rc.returncode, 0)
+                self.assertFalse((env.xdg_cache / "rpmx" / "icons").exists() and any((env.xdg_cache / "rpmx" / "icons").iterdir()))
+
+                # 4) Activity copy without ellipsis
+                with GtkMcpSession(
+                    env, ["--offline", "--tab", "activity"], extra_env={"RPMX_CLI_BIN": str(cli)}
+                ) as mcp:
+                    self.assertEqual(len(mcp.query({"type_name": "GtkButton", "text": "Diagnostics & Feedback"}).get("matches", [])), 1)
+                    self.assertEqual(len(mcp.query({"type_name": "GtkButton", "text": "Diagnostics & Feedback…"}).get("matches", [])), 0)
+
+                # 5) Preferences preset -> System
+                with GtkMcpSession(
+                    env, ["--offline", "--settings"], extra_env={"RPMX_CLI_BIN": str(cli)}
+                ) as mcp:
+                    theme_target = {"type_name": "AdwComboRow", "text": "Theme"}
+                    wf = mcp.wait_for({"target": theme_target, "condition": "exists"})
+                    self.assertTrue(wf.get("satisfied", True))
+                    self.assertEqual(mcp.get_property(theme_target, "selected"), 0)
+
+    @skip_if_pending_impl("M1", "Documentation & live CLI/config parity pending M1")
+    def test_s11_documentation_animated_svgs_and_live_cli_config_parity(self) -> None:
+        """Scenario 11: Validate README.md, animated GitHub-safe SVGs, Mermaid diagrams & live binary parity."""
+        res = validate_readme_and_svgs(PROJECT_ROOT, check_live_binaries=True)
+        self.assertGreaterEqual(res["svg_count"], 4)
+        self.assertGreaterEqual(res["mermaid_count"], 3)
+        self.assertEqual(res["live_config"].get("ui.theme"), "system")
+
+    def test_s12_real_world_non_dry_run_user_tx_tarball_appimage_and_diagnostics(self) -> None:
+        """Scenario 12: Real non-dry-run user transactions (tarball v1->exec->v2->rollback->remove, appimage install/list/remove, redacted diagnostics) using real tools."""
+        with IsolatedEnv("fedora-41-workstation") as env:
+            env.write_config(
+                '[sources]\nenabled = ["tarball", "appimage"]\n'
+                '[tarball]\nscope = "user"\n'
+                '[appimage]\ndesktop_entry = true\n'
+            )
+            # 1) Real tarball v1 -> verify confirmation 10 -> --yes 0 -> exec installed binary
+            tb1, sha1 = env.make_fhs_tarball(
+                "v1/realtool.tar.gz",
+                bin_name="realtool",
+                bin_content="#!/bin/sh\necho realtool-v1\n",
+            )
+            plan1 = env.run_rpmx(["--output", "json", "--user", "install", "--from", "tarball", "--sha256", sha1, str(tb1)])
+            self.assertEqual(plan1.returncode, 10)
+            app1 = env.run_rpmx(["--output", "json", "--user", "--yes", "install", "--from", "tarball", "--sha256", sha1, str(tb1)])
+            self.assertEqual(app1.returncode, 0, app1.stdout + app1.stderr)
+            installed_bin = env.user_prefix / "bin" / "realtool"
+            self.assertTrue(installed_bin.is_file())
+            self.assertEqual(
+                subprocess.run([str(installed_bin)], capture_output=True, text=True, check=True).stdout.strip(),
+                "realtool-v1",
+            )
+
+            # 2) Real tarball v2 upgrade -> exec v2 -> rollback -> exec v1 -> remove
+            tb2, sha2 = env.make_fhs_tarball(
+                "v2/realtool.tar.gz",
+                bin_name="realtool",
+                bin_content="#!/bin/sh\necho realtool-v2\n",
+            )
+            app2 = env.run_rpmx(["--output", "json", "--user", "--yes", "install", "--from", "tarball", "--sha256", sha2, str(tb2)])
+            self.assertEqual(app2.returncode, 0, app2.stdout + app2.stderr)
+            self.assertEqual(
+                subprocess.run([str(installed_bin)], capture_output=True, text=True, check=True).stdout.strip(),
+                "realtool-v2",
+            )
+            rb = env.run_rpmx(["--output", "json", "--user", "--yes", "rollback", "--from", "tarball"])
+            self.assertEqual(rb.returncode, 0, rb.stderr)
+            self.assertEqual(
+                subprocess.run([str(installed_bin)], capture_output=True, text=True, check=True).stdout.strip(),
+                "realtool-v1",
+            )
+            rm_tb = env.run_rpmx(["--output", "json", "--user", "--yes", "remove", "--from", "tarball", "realtool"])
+            self.assertEqual(rm_tb.returncode, 0, rm_tb.stderr)
+            self.assertFalse(installed_bin.exists())
+
+            # 3) Real AppImage install -> list --installed -> remove
+            ai = env.make_appimage("RealApp-1.0.AppImage", content="#!/bin/sh\necho real-appimage\n")
+            ai_in = env.run_rpmx(["--output", "json", "--yes", "install", "--from", "appimage", str(ai)])
+            self.assertEqual(ai_in.returncode, 0, ai_in.stderr)
+            lst = env.run_rpmx(["--output", "json", "list", "--installed"])
+            self.assertEqual(lst.returncode, 0)
+            self.assertTrue(any("RealApp" in p["name"] for p in lst.item_data("package")))
+            ai_rm = env.run_rpmx(["--output", "json", "--yes", "remove", "--from", "appimage", "RealApp-1.0"])
+            self.assertEqual(ai_rm.returncode, 0, ai_rm.stderr)
+
+            # 4) Redacted diagnostics export
+            (env.log_dir / "rpmx.log").write_text(
+                f"2026-12-05T12:00:00Z INFO user=real_secret_user home={env.home_dir}/work token=ghp_RealSecretToken12345\n",
+                encoding="utf-8",
+            )
+            diag_path = env.root / "s12-diag.md"
+            diag = env.run_rpmx(
+                ["--output", "json", "diagnostics", "--export", str(diag_path)],
+                extra_env={"SUDO_USER": "real_secret_user"},
+            )
+            self.assertEqual(diag.returncode, 0, diag.stderr)
+            exported = diag_path.read_text(encoding="utf-8")
+            self.assertNotIn("real_secret_user", exported)
+            self.assertNotIn("ghp_RealSecretToken12345", exported)
 
 
 if __name__ == "__main__":

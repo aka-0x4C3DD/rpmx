@@ -19,29 +19,29 @@ Every screen and dialog exists for one mapped user job:
 | Inspect operation history, revert changes, & export scrubbed diagnostics | **Activity & History** | What happened recently and which transactions can roll back or export safely? | **Roll Back** (two-phase confirmation) / **Export Diagnostics** |
 | Confirm scope/checksum/drift before any mutation commits | **Review Transaction Sheet** | Exactly what will change on my system before proceeding? | **Apply** (or **Cancel**) |
 | Configure sources, scopes, updates, appearance, parallel downloads & security | **Preferences Dialog** (`3 pages`) | How should YAPA behave across `config.toml` settings? | Instant-apply HIG controls (validated text **Apply**, **Export/Import**, in-page **Reset**) |
-| Send redacted bug report / feedback without silent telemetry | **Report Issue / Send Feedback** | What info gets shared when I open GitHub? | **Export Redacted Logs** / **Open on GitHub** |
+| Send redacted bug report / feedback without silent telemetry | **Report Issue / Send Feedback** (via **Diagnostics & Feedback** on Activity) | What info gets shared when I open GitHub? | **Export Redacted Logs** / **Open on GitHub** |
 
 ---
 
 ## 2. Visual System & Tokens
 
-YAPA uses GNOME Libadwaita (`gnome_48`) semantic platform colors plus a two-layer token/kit stylesheet architecture ([crates/rpmx-gui/src/ui/themes.rs](crates/rpmx-gui/src/ui/themes.rs)). Raw color literals are forbidden inside screen builders (`pages.rs`, `dialogs.rs`, `mod.rs`); only `themes.rs` (`render_token_css`) computes `@define-color` tokens (`@rpmx_accent`, `@rpmx_hero_top`, `@rpmx_hero_bottom`, `@rpmx_hero_border`, `@rpmx_sidebar_bg`, `@rpmx_header_bg`, `@rpmx_card_tint`, `@rpmx_src_*`, `@rpmx_status_*`, `@rpmx_terminal_*`), adapting against `@card_bg_color`, `@window_bg_color`, `@view_bg_color`, and `@window_fg_color` so Light and Dark modes stay high-contrast even when host GTK themes customize base colors.
+YAPA uses GNOME Libadwaita (`gnome_48`) semantic platform colors plus a two-layer token/kit stylesheet architecture ([crates/rpmx-gui/src/ui/themes.rs](crates/rpmx-gui/src/ui/themes.rs)). Raw color literals are forbidden inside screen builders (`pages.rs`, `dialogs.rs`, `mod.rs`); only `themes.rs` (`render_token_css`) computes `@define-color` tokens (`@rpmx_accent`, `@rpmx_hero_top`, `@rpmx_hero_bottom`, `@rpmx_hero_border`, `@rpmx_sidebar_bg`, `@rpmx_header_bg`, `@rpmx_card_tint`, `@rpmx_src_*`, `@rpmx_status_*`, `@rpmx_terminal_*`), adapting against `@card_bg_color`, `@window_bg_color`, `@view_bg_color`, and `@window_fg_color` so Light and Dark modes stay high-contrast even when host GTK themes customize base colors. When `ui.theme` is `system` without a custom `ui.accent_color`, `ThemeCssController` defers strictly to host GTK4/Libadwaita accent, surface, and icon theme tokens without injecting overrides.
 
 - **Configurable Themes & Surfaces (`[ui]`):**
-  - `ui.theme`: `distro` (default: Fedora Cobalt / openSUSE Sage), `system`, `cobalt`, `sage`, `nord`, `catppuccin`, `sunset`, `graphite`.
+  - `ui.theme`: `system` (default: follows host GTK4/Libadwaita theme & icon theme), `distro` (Fedora Cobalt / openSUSE Sage), `cobalt`, `sage`, `nord`, `catppuccin`, `sunset`, `graphite`.
   - `ui.surface`: `subtle` (default soft tonal wash) or `vivid` (richer tinted hero gradient, sidebar wash, and hairline card borders via `.rpmx-vivid`).
   - `ui.accent_color`: optional `#RRGGBB` override with luminance-checked contrast foreground (`@rpmx_accent_fg`).
 - **Surfaces & Borders:**
-  - Dashboard Hero Card (`.rpmx-hero-card`): `14px` container with soft gradient wash, squircle distro emblem (`.rpmx-hero-emblem`), status badges, and wrapping CTA bar.
+  - Dashboard Hero Card (`.rpmx-hero-card`): `12px` container with soft gradient wash, host OS logo emblem (`.rpmx-hero-emblem`, preferring host icon theme -> bundled Fedora/openSUSE SVG -> generic fallback), status badges, and single-line desktop CTA bar.
   - Connected 4-Metric Stat Strip (`.rpmx-stat-strip`): single bordered panel of clickable `Installed` / `Updates` / `Sources` / `Rollbacks` cells with tabular `.numeric` counts.
   - Terminal Log Inset (`.rpmx-terminal-card`): border-framed `@rpmx_terminal_bg` container for redacted activity logs.
 - **Geometry & Pill Law:**
   - Interactive controls (`.rpmx-btn`, `.rpmx-pill` progress bar button, `.rpmx-category-card`, `.rpmx-stat-cell`): `8px` corners (`border-radius: 8px`).
-  - Non-interactive metadata badges (`.rpmx-pill-tag`, `.rpmx-nav-badge`, `.rpmx-src-*`, `.rpmx-status-*`, `.rpmx-rank-pill`): compact `999px` pills with consistent `font-weight: 500` across states and distinct semantic source hues (`Native`, `Flatpak`, `COPR`, `OBS`, `AppImage`, `Tarball`, `Cargo`, `GitHub`).
+  - Non-interactive metadata badges (`.rpmx-pill-tag`, `.rpmx-nav-badge`, `.rpmx-src-*`, `.rpmx-status-*`, `.rpmx-rank-pill`): compact `999px` pills with consistent `font-weight: 500` across states and distinct semantic source hues (`Native`, `Flatpak`, `COPR`, `OBS`, `AppImage`, `Tarball`, `Cargo`, `GitHub`). Verified packages display a compact verified symbol (`.rpmx-verified-badge`) directly beside the package name with hover tooltip and accessible description (replacing the former `"Verified"` pill and `"Verified • "` subtitle text).
 - **Typography & Plain-English Copy:**
   - Use plain words for users (`Waiting for approval`, `Restart required`, `Matches in package files`); never expose internal enum variants (`AwaitingAuthorization`), raw SQLite row IDs (`h.id`), or CLI flags (`--provides`) as primary button labels.
   - Set `use_markup(false)` on all `adw::ActionRow`/`adw::ExpanderRow` titles/subtitles backed by untrusted package names, summaries, or paths so `&` / `<` characters render verbatim.
-  - Same `font-weight` across healthy and warning/error tags; distinct per-source GNOME symbolic fallback icons wrap cleanly inside `.rpmx-icon-frame`.
+  - Same `font-weight` across healthy and warning/error tags; searched, installed, and update rows resolve full-color app icons from local AppStream caches, `.desktop` `Icon=` entries, non-symbolic system icon themes, and on-demand remote icon caching, falling back to distinct per-source GNOME symbolic icons inside `.rpmx-icon-frame` only for headless/CLI packages.
 
 ---
 
@@ -49,11 +49,11 @@ YAPA uses GNOME Libadwaita (`gnome_48`) semantic platform colors plus a two-laye
 
 - **Reflow Floor (`320px` -> `1920px+`):**
   - Sidebar auto-collapses into a mobile drawer sheet below `720sp` via `adw::Breakpoint`.
-  - Multi-button horizontal groups and tag clusters use `adw::WrapBox` / `gtk::FlowBox` so controls and pills never clip or force horizontal scrolling at `320px` width.
+  - Multi-button horizontal groups and tag clusters keep action button labels on a single line at standard desktop width and use `adw::WrapBox` / `gtk::FlowBox` so controls and pills wrap/shrink gracefully without clipping or forcing horizontal scrolling down to `320px` width.
   - Main page lists sit inside `adw::PreferencesGroup` containers so content stays constrained and scannable on `1920px+` displays instead of stretching edge-to-edge.
 - **Keyboard & Assistive Technology (`ui-a11y`):**
   - Icon-only HeaderBar controls and the bottom Task Centre pill define explicit `AccessibleProperty::Label` metadata alongside tooltips.
-  - Keyboard shortcuts: `Ctrl+F` focuses Search, `Ctrl+O` opens a local package, `Ctrl+,` opens Preferences, `Ctrl+?` opens the GNOME-48 `gtk::ShortcutsWindow`, `F5` refreshes the active view, `Ctrl+Q` quits, and `Escape` closes active dialogs cleanly.
+  - Keyboard shortcuts: `Ctrl+F` focuses Search, `Alt+1`–`Alt+6` switches section tabs, `Ctrl+O` opens a local package, `Ctrl+,` opens Preferences, `Ctrl+?` / `Ctrl+Shift+/` opens the Libadwaita `adw::Dialog` Keyboard Shortcuts sheet, `F5` / `Ctrl+R` refreshes the active view, `Ctrl+Q` quits, and `Escape` closes active dialogs cleanly.
   - Minimum control heights follow GNOME Libadwaita HIG (`>= 34px` buttons / `>= 48px` Preferences rows); user-configurable density (`comfortable` vs `.rpmx-compact`), theme override (`system`/`light`/`dark`), startup tab, and AppStream icons across Browse, Installed, and Updates match native GNOME apps cleanly.
 
 ---

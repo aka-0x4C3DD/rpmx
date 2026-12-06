@@ -731,6 +731,7 @@ fn obs_distro_target_maps_kalpa_even_with_non_dup_upgrade_mode() {
         variant: None,
         version_id: Some("20261205".to_owned()),
         pretty_name: "openSUSE Kalpa".to_owned(),
+        logo: None,
         family: DistroFamily::OpenSuse,
         package_manager: PackageManager::TransactionalUpdate,
         upgrade_mode: UpgradeMode::Up,

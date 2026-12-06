@@ -22,7 +22,7 @@ use rpmx_core::scheduler::{
 };
 use rpmx_gui::bridge::CliBridge;
 use rpmx_gui::catalog::{AppStreamCatalog, AppStreamComponent};
-use rpmx_gui::model::{ConfirmationDraft, GuiModel, UiBanner, ViewTab};
+use rpmx_gui::model::{ConfirmationDraft, GuiModel, LayoutMode, UiBanner, ViewTab};
 use rpmx_gui::ui::{AppInit, AppModel, AppMsg, dialogs};
 
 struct ScriptedDummyHandle;
@@ -261,6 +261,7 @@ fn seed_demo_model(icon_dir: &Path) -> GuiModel {
         categories: vec!["Development".to_owned(), "Utility".to_owned()],
         homepage: Some("https://example.org/demo".to_owned()),
         license: Some("MIT".to_owned()),
+        ..Default::default()
     }]);
     model.set_catalog(catalog);
 
@@ -274,6 +275,7 @@ fn seed_demo_model(icon_dir: &Path) -> GuiModel {
             family: DistroFamily::Fedora,
             variant: Some("workstation".to_owned()),
             pretty_name: "Fedora Linux 42 (Workstation)".to_owned(),
+            logo: None,
             version_id: Some("42".to_owned()),
             is_immutable: false,
             package_manager: PackageManager::Dnf5,
@@ -448,6 +450,8 @@ fn run_widget_checks() {
     let icon_dir = dir.join("icons");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&icon_dir).expect("mkdir icon_dir");
+
+    verify_f3_system_theme_and_icon_adherence(&dir);
 
     let scheduler = Arc::new(ExecutionScheduler::new(
         Arc::new(MockUiExecutor),
@@ -962,6 +966,10 @@ fn run_widget_checks() {
     verify_m3_a11y_stat_strip_contrast_and_layout(&dir);
     verify_r3_gui_uninstall_delete_data(&dir);
     verify_m3_f14_verified_search_badge(&dir);
+    verify_f2_desktop_single_line_buttons(&dir);
+    verify_f2_narrow_row_suffix_buttons_no_midword_wrap(&dir);
+    verify_f4_dashboard_os_logo(&dir);
+    verify_f5_full_color_search_icons(&dir);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2638,13 +2646,20 @@ fn verify_f3_f5_f7_f8_f9_f10_shell_flows(base_dir: &Path) {
     // F9: Activity empty placeholder + >40 truncation + Diagnostics & Feedback label
     controller.emit(AppMsg::SelectTab(ViewTab::Activity));
     flush_events(8);
+    let diag_btn = find_button_by_label(
+        controller.widgets().content_box.upcast_ref(),
+        "Diagnostics & Feedback",
+    )
+    .expect("F9: Activity diagnostics button label must be 'Diagnostics & Feedback' without trailing ellipsis");
+    let diag_lbl = diag_btn
+        .child()
+        .and_downcast::<gtk::Label>()
+        .expect("Diagnostics & Feedback button label");
     assert!(
-        find_button_by_label(
-            controller.widgets().content_box.upcast_ref(),
-            "Diagnostics & Feedback…"
-        )
-        .is_some(),
-        "F9: Activity diagnostics button label must match Feedback dialog"
+        !diag_lbl.wraps() && diag_lbl.layout().line_count() == 1,
+        "F2: Diagnostics & Feedback must stay single-line at desktop width (wraps={}, lines={})",
+        diag_lbl.wraps(),
+        diag_lbl.layout().line_count()
     );
     let mut act_trunc_labels = Vec::new();
     collect_all_labels(
@@ -3276,6 +3291,7 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
     win.set_default_size(1024, 720);
     flush_events(10);
     let mut cfg_snap = controller.model().state().config().clone();
+    cfg_snap.ui.theme = rpmx_core::config::UiTheme::Distro;
     cfg_snap.ui.accent_color = None;
     cfg_snap.appimage.dir = None;
     let opensuse = DistroInfo {
@@ -3283,6 +3299,7 @@ fn verify_m2_polish_regressions(base_dir: &Path) {
         family: DistroFamily::OpenSuse,
         variant: None,
         pretty_name: "openSUSE Tumbleweed".to_owned(),
+        logo: None,
         version_id: None,
         is_immutable: false,
         package_manager: PackageManager::Zypper,
@@ -3686,6 +3703,7 @@ fn verify_m2_r2_regressions(base_dir: &Path) {
         family: DistroFamily::OpenSuse,
         variant: None,
         pretty_name: "openSUSE Tumbleweed".to_owned(),
+        logo: None,
         version_id: None,
         is_immutable: false,
         package_manager: PackageManager::Zypper,
@@ -3914,7 +3932,7 @@ fn verify_m2_r2_regressions(base_dir: &Path) {
     );
 
     // Switch Theme back to Distro Auto (openSUSE Sage), pick opposite explicit scheme, then System
-    theme_combo.set_selected(0); // Distro Auto
+    theme_combo.set_selected(1); // Distro Auto
     flush_events(6);
     let opposite_idx = if system_is_dark { 1 } else { 2 };
     cs_combo.set_selected(opposite_idx);
@@ -7181,39 +7199,83 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
         let mut row_labels = Vec::new();
         collect_all_labels(&row_w, &mut row_labels);
         let verified_pills = find_all_matching(&row_w, |w| w.has_css_class("rpmx-verified-pill"));
+        assert!(
+            verified_pills.is_empty(),
+            "{name}: .rpmx-verified-pill must be replaced by .rpmx-verified-badge"
+        );
+        assert!(
+            !row_labels.iter().any(|l| {
+                let low = l.trim().to_ascii_lowercase();
+                low == "verified" || low == "[verified]"
+            }),
+            "{name}: row must NOT contain 'Verified'/'[verified]' text label pill, got {row_labels:?}"
+        );
+        let verified_badges = find_all_matching(&row_w, |w| w.has_css_class("rpmx-verified-badge"));
 
         let verif_detail = find_action_row_by_title(&row_w, "Verification")
             .unwrap_or_else(|| panic!("{name}: missing Verification expanded ActionRow"));
 
         if expected == Some(true) {
             assert!(
-                !verified_pills.is_empty(),
-                "{name}: expected .rpmx-verified-pill on verified row"
+                !verified_badges.is_empty(),
+                "{name}: expected .rpmx-verified-badge on verified row"
             );
-            assert!(
-                row_labels.iter().any(|l| l == "Verified"),
-                "{name}: expected exact 'Verified' label text for AT-SPI, got {row_labels:?}"
-            );
-            for pill in &verified_pills {
-                let lbl = pill
+            for badge in &verified_badges {
+                let img = badge
                     .clone()
-                    .downcast::<gtk::Label>()
-                    .expect("verified pill must be gtk::Label");
+                    .downcast::<gtk::Image>()
+                    .expect("verified badge must be gtk::Image");
                 assert_eq!(
-                    lbl.text().as_str(),
-                    "Verified",
-                    "{name}: verified pill label text must remain 'Verified'"
+                    img.icon_name().as_deref(),
+                    Some("object-select-symbolic"),
+                    "{name}: verified badge must use object-select-symbolic"
                 );
                 assert_eq!(
-                    pill.tooltip_text().as_deref(),
+                    badge.tooltip_text().as_deref(),
                     Some("Verified publisher or official distribution repository"),
-                    "{name}: verified pill must have descriptive tooltip"
+                    "{name}: verified badge must have descriptive tooltip"
+                );
+                assert_eq!(
+                    badge.accessible_role(),
+                    gtk::AccessibleRole::Img,
+                    "{name}: verified badge must have AccessibleRole::Img"
                 );
                 assert!(
-                    gtk::test_accessible_has_property(pill, gtk::AccessibleProperty::Description),
-                    "{name}: verified pill must set AccessibleProperty::Description"
+                    gtk::test_accessible_has_property(badge, gtk::AccessibleProperty::Label),
+                    "{name}: verified badge must set AccessibleProperty::Label"
+                );
+                assert!(
+                    gtk::test_accessible_has_property(badge, gtk::AccessibleProperty::Description),
+                    "{name}: verified badge must set AccessibleProperty::Description"
                 );
             }
+            let title_lbl = find_all_matching(&row_w, |w| {
+                w.has_css_class("title")
+                    && w.clone()
+                        .downcast::<gtk::Label>()
+                        .is_ok_and(|l| l.text() == name)
+            })
+            .into_iter()
+            .next()
+            .expect("header title GtkLabel matching package name");
+            let title_parent = title_lbl.parent().expect("title label parent");
+            let header_badge = verified_badges
+                .iter()
+                .find(|b| b.parent().as_ref() == Some(&title_parent))
+                .expect("header .rpmx-verified-badge placed directly beside title_lbl");
+            let title_bounds = title_lbl
+                .compute_bounds(&row_w)
+                .expect("title label bounds");
+            let badge_bounds = header_badge
+                .compute_bounds(&row_w)
+                .expect("header verified badge bounds");
+            #[allow(clippy::cast_precision_loss)]
+            let row_w_px = row_w.width() as f32;
+            assert!(
+                badge_bounds.x() >= title_bounds.x()
+                    && badge_bounds.x() + badge_bounds.width() <= row_w_px + 0.5,
+                "{name}: header badge bounds {badge_bounds:?} must sit right of title {title_bounds:?} within row width {row_w_px}"
+            );
             assert_eq!(
                 verif_detail.subtitle().as_deref(),
                 Some("Verified publisher or official distribution repository"),
@@ -7221,29 +7283,22 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
             );
             assert!(
                 !find_all_matching(verif_detail.upcast_ref(), |w| {
-                    w.has_css_class("rpmx-verified-pill")
+                    w.has_css_class("rpmx-verified-badge")
                 })
                 .is_empty(),
-                "{name}: expanded Verification ActionRow must retain .rpmx-verified-pill for compact/AT-SPI visibility"
+                "{name}: expanded Verification ActionRow must show .rpmx-verified-badge"
             );
             if compact {
                 let sub = row.subtitle().to_string();
                 assert!(
-                    sub.starts_with("Verified • "),
-                    "{name}: compact subtitle must start with 'Verified • ', got: {sub}"
+                    !sub.starts_with("Verified • ") && !sub.contains("Verified • "),
+                    "{name}: compact subtitle must NOT prefix 'Verified • ', got: {sub}"
                 );
             }
         } else {
             assert!(
-                verified_pills.is_empty(),
-                "{name}: unverified/unknown row must NOT render .rpmx-verified-pill"
-            );
-            assert!(
-                !row_labels.iter().any(|l| {
-                    let low = l.trim().to_ascii_lowercase();
-                    low == "verified" || low == "[verified]"
-                }),
-                "{name}: unverified/unknown row must have NO 'Verified'/'[verified]' label, got {row_labels:?}"
+                verified_badges.is_empty(),
+                "{name}: unverified/unknown row must NOT render .rpmx-verified-badge"
             );
             let expected_sub = if expected == Some(false) {
                 "Unverified or third-party source"
@@ -7258,12 +7313,12 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
             if compact {
                 let sub = row.subtitle().to_string();
                 assert!(
-                    !sub.starts_with("Verified • ") && !sub.contains("• Verified"),
+                    !sub.starts_with("Verified • ") && !sub.contains("Verified • "),
                     "{name}: compact subtitle must NOT include Verified badge, got: {sub}"
                 );
             }
         }
-        (row, verified_pills)
+        (row, verified_badges)
     };
 
     // 1. Desktop (1280x800): Browse, Installed, Updates
@@ -7297,30 +7352,30 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
                 );
             }
 
-            let (avail_row, pills) =
+            let (avail_row, badges) =
                 assert_row_verified_state(root, "native", "verified-avail-pkg", Some(true), false);
             if let Some(lbl) = action_label {
                 let btn = find_button_by_label(avail_row.upcast_ref(), lbl)
                     .unwrap_or_else(|| panic!("{tab:?}: missing {lbl} button"));
-                let header_pill = pills
+                let header_badge = badges
                     .iter()
                     .find(|p| {
                         p.compute_bounds(&avail_row)
                             .is_some_and(|b| b.width() > 0.0)
                     })
-                    .expect("visible header verified pill on desktop");
-                let (_, pill_bounds) = header_pill
+                    .expect("visible header verified badge on desktop");
+                let (_, badge_bounds) = header_badge
                     .compute_bounds(&avail_row)
                     .map(|b| (true, b))
-                    .expect("verified pill bounds");
+                    .expect("verified badge bounds");
                 let (_, btn_bounds) = btn
                     .compute_bounds(&avail_row)
                     .map(|b| (true, b))
                     .expect("action button bounds");
                 assert!(
-                    pill_bounds.x() < btn_bounds.x(),
-                    "{tab:?}: desktop verified pill (x={}) must sit left of '{lbl}' button (x={})",
-                    pill_bounds.x(),
+                    badge_bounds.x() < btn_bounds.x(),
+                    "{tab:?}: desktop verified badge (x={}) must sit left of '{lbl}' button (x={})",
+                    badge_bounds.x(),
                     btn_bounds.x()
                 );
             }
@@ -7378,26 +7433,28 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
         assert_row_verified_state(root, "native", "unknown-meta-pkg", None, true);
         let (long_row, _) =
             assert_row_verified_state(root, "native", "verified-longver-pkg", Some(true), true);
-        let long_sub = long_row.subtitle().to_string();
-        let sub_lbl = find_all_matching(long_row.upcast_ref(), |w| w.has_css_class("subtitle"))
-            .into_iter()
-            .filter_map(|w| w.downcast::<gtk::Label>().ok())
-            .find(|l| l.text().as_str() == long_sub)
-            .expect("compact 360 longver subtitle gtk::Label");
-        let ref_w = sub_lbl.create_pango_layout(Some("Verified")).pixel_size().0;
-        let layout = sub_lbl.layout();
-        let (start_pos, _) = layout.cursor_pos(0);
-        let (end_pos, _) = layout.cursor_pos(i32::try_from("Verified".len()).expect("len"));
+        let long_title_lbl = find_all_matching(long_row.upcast_ref(), |w| {
+            w.has_css_class("title")
+                && w.clone()
+                    .downcast::<gtk::Label>()
+                    .is_ok_and(|l| l.text() == "verified-longver-pkg")
+        })
+        .into_iter()
+        .next()
+        .expect("compact 360 longver title gtk::Label");
+        let long_badge = find_all_matching(long_row.upcast_ref(), |w| {
+            w.has_css_class("rpmx-verified-badge")
+        })
+        .into_iter()
+        .find(|b| b.parent() == long_title_lbl.parent())
+        .expect("compact 360 header verified badge");
+        #[allow(clippy::cast_precision_loss)]
+        let long_row_w = long_row.width() as f32;
         assert!(
-            end_pos.y() == start_pos.y()
-                && end_pos.x() - start_pos.x() >= (ref_w - 1) * gtk::pango::SCALE
-                && sub_lbl.width() >= ref_w,
-            "360x700 {tab:?}: 'Verified' must remain un-truncated at start of compact subtitle (ref_w={ref_w}, lbl_w={}, start=({},{}), end=({},{}))",
-            sub_lbl.width(),
-            start_pos.x(),
-            start_pos.y(),
-            end_pos.x(),
-            end_pos.y()
+            long_badge
+                .compute_bounds(&long_row)
+                .is_some_and(|b| b.width() > 0.0 && b.x() + b.width() <= long_row_w + 0.5),
+            "360x700 {tab:?}: header verified badge must fit cleanly within row bounds"
         );
 
         let (split_min_w, _, _, _) = compact_ctrl
@@ -7433,26 +7490,28 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
         let root = content_box.upcast_ref();
         let (long_row, _) =
             assert_row_verified_state(root, "native", "verified-longver-pkg", Some(true), true);
-        let long_sub = long_row.subtitle().to_string();
-        let sub_lbl = find_all_matching(long_row.upcast_ref(), |w| w.has_css_class("subtitle"))
-            .into_iter()
-            .filter_map(|w| w.downcast::<gtk::Label>().ok())
-            .find(|l| l.text().as_str() == long_sub)
-            .expect("compact 320 longver subtitle gtk::Label");
-        let ref_w = sub_lbl.create_pango_layout(Some("Verified")).pixel_size().0;
-        let layout = sub_lbl.layout();
-        let (start_pos, _) = layout.cursor_pos(0);
-        let (end_pos, _) = layout.cursor_pos(i32::try_from("Verified".len()).expect("len"));
+        let long_title_lbl = find_all_matching(long_row.upcast_ref(), |w| {
+            w.has_css_class("title")
+                && w.clone()
+                    .downcast::<gtk::Label>()
+                    .is_ok_and(|l| l.text() == "verified-longver-pkg")
+        })
+        .into_iter()
+        .next()
+        .expect("compact 320 longver title gtk::Label");
+        let long_badge = find_all_matching(long_row.upcast_ref(), |w| {
+            w.has_css_class("rpmx-verified-badge")
+        })
+        .into_iter()
+        .find(|b| b.parent() == long_title_lbl.parent())
+        .expect("compact 320 header verified badge");
+        #[allow(clippy::cast_precision_loss)]
+        let long_row_w = long_row.width() as f32;
         assert!(
-            end_pos.y() == start_pos.y()
-                && end_pos.x() - start_pos.x() >= (ref_w - 1) * gtk::pango::SCALE
-                && sub_lbl.width() >= ref_w,
-            "320x700 {tab:?}: 'Verified' must remain un-truncated at start of compact subtitle (ref_w={ref_w}, lbl_w={}, start=({},{}), end=({},{}))",
-            sub_lbl.width(),
-            start_pos.x(),
-            start_pos.y(),
-            end_pos.x(),
-            end_pos.y()
+            long_badge
+                .compute_bounds(&long_row)
+                .is_some_and(|b| b.width() > 0.0 && b.x() + b.width() <= long_row_w + 0.5),
+            "320x700 {tab:?}: header verified badge must fit cleanly within row bounds"
         );
         let (content_min_w, _, _, _) = phone_ctrl
             .widgets()
@@ -7472,6 +7531,969 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
         captured.is_empty(),
         "Zero Adwaita-WARNING overflows expected across M3 compact checks, captured: {captured:?}"
     );
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_f2_desktop_single_line_buttons(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-f2");
+    let _ = fs::create_dir_all(&icon_dir);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(seed_demo_model(&icon_dir)),
+            scheduler: Some(Arc::clone(&scheduler)),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("f2-config.toml")),
+            cache_dir: Some(base_dir.join("f2-cache")),
+            ..Default::default()
+        })
+        .detach();
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1280, 800);
+    present_and_settle(&win);
+    flush_events(12);
+
+    let assert_single_line = |root: &gtk::Widget, label: &str| {
+        let btn = find_button_by_label(root, label)
+            .unwrap_or_else(|| panic!("F2: missing button '{label}'"));
+        let lbl = btn
+            .child()
+            .and_downcast::<gtk::Label>()
+            .unwrap_or_else(|| panic!("F2: button '{label}' has no GtkLabel child"));
+        assert!(
+            !lbl.wraps(),
+            "F2: desktop button '{label}' must not wrap (wraps=true)"
+        );
+        assert_eq!(
+            lbl.layout().line_count(),
+            1,
+            "F2: desktop button '{label}' must render on 1 line (lines={})",
+            lbl.layout().line_count()
+        );
+    };
+
+    let content = ctrl.widgets().content_box.clone();
+    for label in [
+        "System Upgrade",
+        "Check Updates",
+        "Browse Packages",
+        "Manage Sources",
+        "Install Local File…",
+        "Task Centre",
+        "Preferences",
+    ] {
+        assert_single_line(content.upcast_ref(), label);
+    }
+
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Updates));
+    flush_events(8);
+    for label in ["Update All", "Check Again"] {
+        assert_single_line(content.upcast_ref(), label);
+    }
+
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Sources));
+    flush_events(8);
+    assert_single_line(content.upcast_ref(), "Add Source");
+
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Activity));
+    flush_events(8);
+    for label in ["Diagnostics & Feedback", "Refresh History"] {
+        assert_single_line(content.upcast_ref(), label);
+    }
+
+    let cfg_snap = ctrl.model().state().config().clone();
+    let prefs = dialogs::present_preferences_dialog_with_path(
+        &win,
+        &cfg_snap,
+        None,
+        Some(base_dir.join("f2-prefs.toml")),
+        |_| {},
+    );
+    flush_events(10);
+    for (page, labels) in [
+        ("sources", vec!["Reset Sources to Defaults"]),
+        ("appearance", vec!["Reset Appearance to Defaults"]),
+        (
+            "updates",
+            vec![
+                "Choose Folder…",
+                "Enable Timer",
+                "Reset Updates to Defaults",
+            ],
+        ),
+        (
+            "advanced",
+            vec![
+                "Clear Cache",
+                "Export Config…",
+                "Import Config…",
+                "Reset Advanced to Defaults",
+            ],
+        ),
+    ] {
+        prefs.set_visible_page_name(page);
+        flush_events(6);
+        for label in labels {
+            assert_single_line(prefs.upcast_ref(), label);
+        }
+    }
+    prefs.close();
+    flush_events(6);
+    win.close();
+    ctrl.detach_runtime();
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_f2_narrow_row_suffix_buttons_no_midword_wrap(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-f2-narrow");
+    let _ = fs::create_dir_all(&icon_dir);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(seed_demo_model(&icon_dir)),
+            scheduler: Some(Arc::clone(&scheduler)),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("f2-narrow-config.toml")),
+            cache_dir: Some(base_dir.join("f2-narrow-cache")),
+            ..Default::default()
+        })
+        .detach();
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(340, 700);
+    present_and_settle(&win);
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || {
+            ctrl.widgets().split_view.is_collapsed()
+                && win.width() > 0
+                && win.width() <= 360
+                && ctrl.model().state().layout() == LayoutMode::Compact
+        }),
+        "F2 narrow test window failed to settle into Compact mode <=360px (width={})",
+        win.width()
+    );
+    flush_events(10);
+
+    let assert_short_suffix_single_line = |root: &gtk::Widget, label: &str| {
+        let btn = find_button_by_label(root, label)
+            .unwrap_or_else(|| panic!("F2 narrow: missing button '{label}'"));
+        let lbl = btn
+            .child()
+            .and_downcast::<gtk::Label>()
+            .unwrap_or_else(|| panic!("F2 narrow: button '{label}' has no GtkLabel child"));
+        assert!(
+            !lbl.wraps(),
+            "F2 narrow: row-suffix button '{label}' must keep wrap=false"
+        );
+        assert_eq!(
+            lbl.layout().line_count(),
+            1,
+            "F2 narrow: row-suffix button '{label}' must stay single-line (lines={})",
+            lbl.layout().line_count()
+        );
+        assert!(
+            btn.height() <= 44,
+            "F2 narrow: row-suffix button '{label}' height {} > 44",
+            btn.height()
+        );
+    };
+
+    let content = ctrl.widgets().content_box.clone();
+    assert_short_suffix_single_line(content.upcast_ref(), "Manage");
+
+    for label in ["System Upgrade", "Check Updates", "Browse Packages"] {
+        let btn = find_button_by_label(content.upcast_ref(), label)
+            .unwrap_or_else(|| panic!("F2 narrow: missing CTA button '{label}'"));
+        let lbl = btn
+            .child()
+            .and_downcast::<gtk::Label>()
+            .unwrap_or_else(|| panic!("F2 narrow: CTA button '{label}' has no GtkLabel"));
+        assert_eq!(
+            lbl.wrap_mode(),
+            gtk::pango::WrapMode::Word,
+            "F2 narrow: compact CTA button '{label}' must use WrapMode::Word, never WordChar"
+        );
+    }
+
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Browse));
+    flush_events(10);
+    assert_short_suffix_single_line(content.upcast_ref(), "Install");
+
+    let cfg_snap = ctrl.model().state().config().clone();
+    let draft = ConfirmationDraft::from_plan(
+        TaskId(199),
+        ConfirmPlan {
+            action: "install".to_owned(),
+            source: "native".to_owned(),
+            requires_elevation: false,
+            reboot_required: false,
+            summary: "Install ripgrep".to_owned(),
+            changes: vec![PlannedChange {
+                action: "install".to_owned(),
+                name: "ripgrep".to_owned(),
+                version: Some("14.1.0".to_owned()),
+                source: "native".to_owned(),
+            }],
+        },
+        None,
+        &cfg_snap,
+    );
+    dialogs::present_confirmation_dialog(&win, &draft, &scheduler, |_| {});
+    flush_events(10);
+    if let Some(dlg) = win.visible_dialog() {
+        for label in ["Cancel", "Install"] {
+            let btn = find_button_by_label(dlg.upcast_ref(), label)
+                .unwrap_or_else(|| panic!("F2 narrow dialog: missing '{label}'"));
+            let lbl = btn
+                .child()
+                .and_downcast::<gtk::Label>()
+                .unwrap_or_else(|| panic!("F2 narrow dialog: '{label}' has no GtkLabel"));
+            assert_ne!(
+                lbl.wrap_mode(),
+                gtk::pango::WrapMode::WordChar,
+                "F2 narrow dialog: '{label}' must not use WrapMode::WordChar"
+            );
+            assert_eq!(
+                lbl.layout().line_count(),
+                1,
+                "F2 narrow dialog: '{label}' must render on 1 line"
+            );
+        }
+        dlg.close();
+        flush_events(6);
+    }
+
+    win.close();
+    ctrl.detach_runtime();
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_f3_system_theme_and_icon_adherence(base_dir: &Path) {
+    struct IconThemeResetGuard(gtk::Settings, Option<String>);
+    impl Drop for IconThemeResetGuard {
+        fn drop(&mut self) {
+            self.0.set_gtk_icon_theme_name(self.1.as_deref());
+        }
+    }
+
+    struct HostCssGuard(gtk::gdk::Display, gtk::CssProvider);
+    impl Drop for HostCssGuard {
+        fn drop(&mut self) {
+            gtk::style_context_remove_provider_for_display(&self.0, &self.1);
+        }
+    }
+
+    struct F3SearchPathGuard(gtk::IconTheme, Vec<PathBuf>);
+    impl Drop for F3SearchPathGuard {
+        fn drop(&mut self) {
+            let refs: Vec<&Path> = self.1.iter().map(PathBuf::as_path).collect();
+            self.0.set_search_path(&refs);
+        }
+    }
+
+    let icon_dir = base_dir.join("icons-f3");
+    let _ = fs::create_dir_all(&icon_dir);
+    let gtk_settings = gtk::Settings::default().expect("gtk::Settings");
+    let orig_icon_theme = gtk_settings.gtk_icon_theme_name().map(|s| s.to_string());
+    let _icon_guard = IconThemeResetGuard(gtk_settings.clone(), orig_icon_theme);
+    gtk_settings.set_gtk_icon_theme_name(Some("RpmxCustomTestIcons"));
+
+    let display = gtk::gdk::Display::default().expect("gdk display");
+    let f3_theme = gtk::IconTheme::for_display(&display);
+    let _f3_path_guard = F3SearchPathGuard(f3_theme.clone(), f3_theme.search_path());
+
+    let host_provider = gtk::CssProvider::new();
+    host_provider.load_from_string(
+        "@define-color accent_color #12ab34;\n\
+         @define-color accent_bg_color #12ab34;\n\
+         @define-color accent_fg_color #ffffff;\n\
+         .card { color: #22cc88; }\n\
+         button.rpmx-stat-cell { color: #3399ff; }\n\
+         .rpmx-stat-label { color: #ee7722; }\n",
+    );
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &host_provider,
+        gtk::STYLE_PROVIDER_PRIORITY_USER,
+    );
+    let _css_guard = HostCssGuard(display, host_provider);
+
+    let mut cfg = RpmxConfig::default();
+    assert_eq!(cfg.ui.theme, rpmx_core::config::UiTheme::System);
+    cfg.ui.surface = rpmx_core::config::UiSurfaceStyle::Vivid;
+
+    let mut model = seed_demo_model(&icon_dir);
+    model.apply_config(cfg);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let ctrl = AppModel::builder().launch(AppInit {
+        headless_smoke: false,
+        model: Some(model),
+        scheduler: Some(scheduler),
+        icon_cache_dirs: Some(vec![icon_dir]),
+        skip_startup_queries: true,
+        config_path: Some(base_dir.join("f3-config.toml")),
+        cache_dir: Some(base_dir.join("f3-cache")),
+        ..Default::default()
+    });
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1280, 800);
+    present_and_settle(&win);
+    flush_events(12);
+
+    assert_eq!(
+        gtk_settings.gtk_icon_theme_name().as_deref(),
+        Some("RpmxCustomTestIcons"),
+        "F3: System mode / ThemeCssController::install must not overwrite host gtk-icon-theme-name"
+    );
+    assert!(
+        !win.has_css_class("rpmx-custom-accent"),
+        "F3: default UiTheme::System (even with Vivid surface) must not attach .rpmx-custom-accent"
+    );
+
+    let content = ctrl.widgets().content_box.clone();
+    let hero = find_all_matching(content.upcast_ref(), |w| w.has_css_class("rpmx-hero-card"))
+        .into_iter()
+        .next()
+        .expect("hero card");
+    assert!(
+        hero.has_css_class("card"),
+        "F3: .rpmx-hero-card must carry Libadwaita .card class"
+    );
+    let hero_fg = hero.color();
+    assert!(
+        (hero_fg.green() - 0.8).abs() < 0.05 && hero_fg.red() < 0.25,
+        "F3: System mode .rpmx-hero-card must adhere to host .card color (#22cc88), got {:?}",
+        (hero_fg.red(), hero_fg.green(), hero_fg.blue())
+    );
+
+    let strip = find_all_matching(content.upcast_ref(), |w| w.has_css_class("rpmx-stat-strip"))
+        .into_iter()
+        .next()
+        .expect("stat strip");
+    assert!(
+        strip.has_css_class("card"),
+        "F3: .rpmx-stat-strip must carry Libadwaita .card class"
+    );
+    let stat_cell = find_all_matching(content.upcast_ref(), |w| w.has_css_class("rpmx-stat-cell"))
+        .into_iter()
+        .next()
+        .expect("stat cell");
+    assert!(
+        stat_cell.has_css_class("flat"),
+        "F3: button.rpmx-stat-cell must carry Libadwaita .flat class"
+    );
+    let cell_fg = stat_cell.color();
+    assert!(
+        cell_fg.blue() > 0.85 && cell_fg.red() < 0.3,
+        "F3: System mode stat cell must adhere to host button color (#3399ff), got {:?}",
+        (cell_fg.red(), cell_fg.green(), cell_fg.blue())
+    );
+
+    let accent_stat = find_all_matching(content.upcast_ref(), |w| {
+        w.has_css_class("rpmx-stat-value-accent")
+    })
+    .into_iter()
+    .next()
+    .expect("accent stat value");
+    let accent_fg = accent_stat.color();
+    assert!(
+        accent_fg.green() > 0.55 && accent_fg.red() < 0.2,
+        "F3: System mode @rpmx_accent must follow host @accent_color (#12ab34), got {:?}",
+        (accent_fg.red(), accent_fg.green(), accent_fg.blue())
+    );
+    let stat_lbl = find_all_matching(content.upcast_ref(), |w| w.has_css_class("rpmx-stat-label"))
+        .into_iter()
+        .next()
+        .expect("stat label");
+    let stat_lbl_fg = stat_lbl.color();
+    assert!(
+        stat_lbl_fg.red() > 0.85 && stat_lbl_fg.blue() < 0.25,
+        "F3: PRIORITY_USER gtk.css must outrank app KIT_CSS (PRIORITY_APPLICATION) in System mode (#ee7722), got {:?}",
+        (stat_lbl_fg.red(), stat_lbl_fg.green(), stat_lbl_fg.blue())
+    );
+    if Path::new("/usr/share/icons/Adwaita/symbolic/mimetypes").is_dir() {
+        assert!(
+            f3_theme.has_icon("application-x-addon-symbolic"),
+            "F3: Adwaita symbolic fallback search path must supply missing icons without clobbering gtk-icon-theme-name"
+        );
+    }
+
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Sources));
+    flush_events(8);
+    assert_eq!(
+        gtk_settings.gtk_icon_theme_name().as_deref(),
+        Some("RpmxCustomTestIcons"),
+        "F3: rendering Flatpak source row under custom icon theme must not mutate gtk-icon-theme-name"
+    );
+
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Activity));
+    flush_events(8);
+    let term_card = find_all_matching(content.upcast_ref(), |w| {
+        w.has_css_class("rpmx-terminal-card")
+    })
+    .into_iter()
+    .next()
+    .expect("terminal card");
+    assert!(
+        term_card.has_css_class("card"),
+        "F3: .rpmx-terminal-card must carry Libadwaita .card class"
+    );
+
+    // Switching to an explicit preset attaches .rpmx-custom-accent and overrides host accent
+    let mut preset_cfg = ctrl.model().state().config().clone();
+    preset_cfg.ui.theme = rpmx_core::config::UiTheme::Catppuccin;
+    ctrl.emit(AppMsg::ApplySavedConfig(Box::new(preset_cfg)));
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    flush_events(10);
+    assert!(win.has_css_class("rpmx-custom-accent"));
+    let cat_stat = find_all_matching(content.upcast_ref(), |w| {
+        w.has_css_class("rpmx-stat-value-accent")
+    })
+    .into_iter()
+    .next()
+    .expect("Catppuccin accent stat value");
+    let cat_fg = cat_stat.color();
+    assert!(
+        cat_fg.blue() > cat_fg.green()
+            && cat_fg.blue() > 0.45
+            && (cat_fg.blue() - accent_fg.blue()).abs() > 0.2,
+        "F3: explicit Catppuccin preset must override host accent (got {:?})",
+        (cat_fg.red(), cat_fg.green(), cat_fg.blue())
+    );
+
+    win.close();
+    drop(ctrl);
+    flush_events(6);
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_f4_dashboard_os_logo(base_dir: &Path) {
+    struct DistroMockExecutor(DistroInfo);
+    impl CommandExecutor for DistroMockExecutor {
+        fn spawn(
+            &self,
+            _invocation: &CommandInvocation,
+            mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+        ) -> Result<Box<dyn RunningCommand>, String> {
+            on_event(EventEnvelope::now(Event::Start {
+                command: "detect".to_owned(),
+                dry_run: false,
+                elevated: false,
+            }));
+            on_event(EventEnvelope::now(Event::Item {
+                kind: "distro".to_owned(),
+                data: serde_json::to_value(&self.0).expect("distro json"),
+            }));
+            on_event(EventEnvelope::now(Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Detected".to_owned()),
+            }));
+            Ok(Box::new(ScriptedDummyHandle))
+        }
+    }
+
+    let f4_dir = base_dir.join("f4-logo-theme");
+    let apps_dir = f4_dir.join("hicolor/scalable/apps");
+    fs::create_dir_all(&apps_dir).expect("mkdir hicolor scalable/apps");
+    fs::write(
+        f4_dir.join("hicolor/index.theme"),
+        "[Icon Theme]\nName=Hicolor\nDirectories=scalable/apps\n\n[scalable/apps]\nSize=64\nType=Scalable\nMinSize=16\nMaxSize=256\n",
+    )
+    .expect("write index.theme");
+    let simple_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><circle cx=\"16\" cy=\"16\" r=\"14\" fill=\"#3584e4\"/></svg>";
+    fs::write(apps_dir.join("custom-distro.svg"), simple_svg).expect("write custom-distro.svg");
+    fs::write(apps_dir.join("fedora-logo-icon-symbolic.svg"), simple_svg)
+        .expect("write fedora-logo-icon-symbolic.svg");
+
+    let custom_theme = gtk::IconTheme::new();
+    custom_theme.set_search_path(&[f4_dir.as_path()]);
+    custom_theme.set_theme_name(Some("hicolor"));
+
+    let fedora_with_custom_logo = DistroInfo {
+        id: "fedora".to_owned(),
+        family: DistroFamily::Fedora,
+        variant: Some("workstation".to_owned()),
+        version_id: Some("42".to_owned()),
+        pretty_name: "Fedora Linux 42".to_owned(),
+        logo: Some("custom-distro".to_owned()),
+        is_immutable: false,
+        package_manager: PackageManager::Dnf5,
+        upgrade_mode: UpgradeMode::Upgrade,
+        supports_rollback: true,
+    };
+    let img_theme = rpmx_gui::ui::pages::distro_logo_image_with_theme(
+        Some(&fedora_with_custom_logo),
+        Some(&custom_theme),
+    );
+    assert_eq!(img_theme.pixel_size(), 32);
+    assert_eq!(img_theme.icon_name().as_deref(), Some("custom-distro"));
+
+    let fedora_sym_only = DistroInfo {
+        logo: None,
+        ..fedora_with_custom_logo.clone()
+    };
+    let img_fedora_bundled = rpmx_gui::ui::pages::distro_logo_image_with_theme(
+        Some(&fedora_sym_only),
+        Some(&custom_theme),
+    );
+    assert_eq!(img_fedora_bundled.pixel_size(), 32);
+    assert_eq!(
+        img_fedora_bundled.storage_type(),
+        gtk::ImageType::Paintable,
+        "F4: symbolic-only theme icon must fall back to bundled Fedora SVG paintable"
+    );
+    assert!(img_fedora_bundled.paintable().is_some());
+
+    let empty_theme = gtk::IconTheme::new();
+    let empty_dir = base_dir.join("f4-empty-theme");
+    fs::create_dir_all(&empty_dir).expect("mkdir empty theme");
+    empty_theme.set_search_path(&[empty_dir.as_path()]);
+
+    let opensuse = DistroInfo {
+        id: "opensuse-tumbleweed".to_owned(),
+        family: DistroFamily::OpenSuse,
+        variant: None,
+        version_id: None,
+        pretty_name: "openSUSE Tumbleweed".to_owned(),
+        logo: None,
+        is_immutable: false,
+        package_manager: PackageManager::Zypper,
+        upgrade_mode: UpgradeMode::Dup,
+        supports_rollback: true,
+    };
+    let img_suse_bundled =
+        rpmx_gui::ui::pages::distro_logo_image_with_theme(Some(&opensuse), Some(&empty_theme));
+    assert_eq!(img_suse_bundled.pixel_size(), 32);
+    assert_eq!(
+        img_suse_bundled.storage_type(),
+        gtk::ImageType::Paintable,
+        "F4: openSUSE without theme logo must fall back to bundled SVG paintable"
+    );
+    assert!(img_suse_bundled.paintable().is_some());
+
+    let img_none = rpmx_gui::ui::pages::distro_logo_image_with_theme(None, Some(&empty_theme));
+    assert_eq!(img_none.pixel_size(), 32);
+    assert_ne!(
+        img_none.icon_name().as_deref(),
+        Some("emblem-system-symbolic"),
+        "F4: pending distro fallback must never use emblem-system-symbolic"
+    );
+
+    // Live AppModel Dashboard hero check across pending -> Fedora -> openSUSE
+    let fedora_live_distro = DistroInfo {
+        id: "fedora".to_owned(),
+        family: DistroFamily::Fedora,
+        variant: Some("silverblue".to_owned()),
+        version_id: Some("42".to_owned()),
+        pretty_name: "Fedora Linux 42 (Silverblue)".to_owned(),
+        logo: None,
+        is_immutable: true,
+        package_manager: PackageManager::RpmOstree,
+        upgrade_mode: UpgradeMode::Upgrade,
+        supports_rollback: true,
+    };
+    let icon_dir = base_dir.join("icons-f4-live");
+    fs::create_dir_all(&icon_dir).expect("mkdir icons-f4-live");
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(DistroMockExecutor(fedora_live_distro.clone())),
+        SchedulerConfig::default(),
+    ));
+    let model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let mut ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(sched.clone()),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("f4-live.toml")),
+            cache_dir: Some(base_dir.join("f4-cache")),
+            ..Default::default()
+        })
+        .detach();
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    present_and_settle(&win);
+    flush_events(8);
+
+    let find_hero_img = |root: &gtk::Widget| -> gtk::Image {
+        let emblem = find_all_matching(root, |w| w.has_css_class("rpmx-hero-emblem"))
+            .into_iter()
+            .next()
+            .expect("F4: .rpmx-hero-emblem");
+        emblem
+            .first_child()
+            .and_downcast::<gtk::Image>()
+            .expect("F4: gtk::Image inside .rpmx-hero-emblem")
+    };
+
+    let content = ctrl.widgets().content_box.clone();
+    let pending_img = find_hero_img(content.upcast_ref());
+    assert_eq!(pending_img.pixel_size(), 32);
+    assert_ne!(
+        pending_img.icon_name().as_deref(),
+        Some("emblem-system-symbolic")
+    );
+    assert_eq!(
+        pending_img.icon_name().as_deref(),
+        Some("computer-symbolic"),
+        "F4: pending distro hero must start on computer-symbolic"
+    );
+
+    // Emit live detect distro events via scheduler so Dashboard hero updates dynamically.
+    let _detect_tid = sched.submit(TaskRequest::direct(
+        "Detect host".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec!["--output".into(), "json".into(), "detect".into()],
+            env: Vec::new(),
+        },
+        Vec::new(),
+        false,
+    ));
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || {
+            !find_all_matching(content.upcast_ref(), |w| {
+                w.clone()
+                    .downcast::<gtk::Label>()
+                    .is_ok_and(|l| l.text() == "Fedora Linux 42 (Silverblue)")
+            })
+            .is_empty()
+        }),
+        "F4: live SchedulerEvent distro item must update Dashboard hero title dynamically"
+    );
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Browse));
+    flush_events(4);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    flush_events(6);
+    let live_img = find_hero_img(content.upcast_ref());
+    assert_eq!(live_img.pixel_size(), 32);
+    assert_ne!(
+        live_img.icon_name().as_deref(),
+        Some("emblem-system-symbolic")
+    );
+    assert_ne!(
+        live_img.icon_name().as_deref(),
+        Some("computer-symbolic"),
+        "F4: live Fedora distro event must replace generic pending hero icon"
+    );
+
+    let fedora_hero =
+        rpmx_gui::ui::pages::distro_logo_image_with_theme(Some(&fedora_live_distro), None);
+    assert_eq!(fedora_hero.pixel_size(), 32);
+    assert_eq!(fedora_hero.storage_type(), gtk::ImageType::Paintable);
+    assert!(fedora_hero.paintable().is_some());
+
+    win.close();
+    ctrl.detach_runtime();
+    flush_events(6);
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_f5_full_color_search_icons(base_dir: &Path) {
+    struct SearchPathGuard(gtk::IconTheme, Vec<PathBuf>);
+    impl Drop for SearchPathGuard {
+        fn drop(&mut self) {
+            let refs: Vec<&Path> = self.1.iter().map(PathBuf::as_path).collect();
+            self.0.set_search_path(&refs);
+        }
+    }
+
+    let icon_dir = base_dir.join("icons-f5-live");
+    let apps_dir = base_dir.join("f5-apps");
+    let theme_root = base_dir.join("f5-hicolor-root");
+    let theme_apps = theme_root.join("hicolor/scalable/apps");
+    fs::create_dir_all(&icon_dir).expect("mkdir icon_dir");
+    fs::create_dir_all(&apps_dir).expect("mkdir apps_dir");
+    fs::create_dir_all(&theme_apps).expect("mkdir theme_apps");
+    fs::write(
+        theme_root.join("hicolor/index.theme"),
+        "[Icon Theme]\nName=Hicolor\nDirectories=scalable/apps\n\n[scalable/apps]\nSize=64\nType=Scalable\nMinSize=16\nMaxSize=256\n",
+    )
+    .expect("write hicolor index.theme");
+
+    let valid_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\" rx=\"6\" fill=\"#2ec27e\"/></svg>";
+    // Valid 1x1 RGBA PNG
+    let valid_png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    fs::write(icon_dir.join("corrupt.png"), b"NOT_A_PNG").expect("write corrupt.png");
+    fs::write(icon_dir.join("valid-app.svg"), valid_svg).expect("write valid-app.svg");
+    fs::write(icon_dir.join("valid-raster.png"), valid_png).expect("write valid-raster.png");
+    fs::write(
+        icon_dir.join("flathub-org.example.flathubapp.png"),
+        valid_png,
+    )
+    .expect("write flathub cached png");
+    fs::write(theme_apps.join("corrupt-app.svg"), valid_svg).expect("write corrupt-app.svg");
+    fs::write(theme_apps.join("desktop-mapped-icon.svg"), valid_svg)
+        .expect("write desktop-mapped-icon.svg");
+    fs::write(theme_apps.join("ext-icon.svg"), valid_svg).expect("write ext-icon.svg");
+    fs::write(theme_apps.join("sym-only-app-symbolic.svg"), valid_svg)
+        .expect("write sym-only-app-symbolic.svg");
+    fs::write(
+        apps_dir.join("desktop-pkg.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Desktop App\nIcon=desktop-mapped-icon\n",
+    )
+    .expect("write desktop-pkg.desktop");
+    fs::write(
+        apps_dir.join("ext-icon-app.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Ext Icon App\nIcon=ext-icon.png\n",
+    )
+    .expect("write ext-icon-app.desktop");
+
+    let user_cache = rpmx_gui::catalog::user_icon_cache_dir();
+    fs::create_dir_all(&user_cache).expect("mkdir user icon cache");
+    let corrupt_flathub_cache = user_cache.join("flathub-org.example.corruptcached.png");
+    let corrupt_remote_url = "https://127.0.0.1:9/corrupt-remote.png";
+    let corrupt_https_cache =
+        user_cache.join(rpmx_gui::catalog::cached_icon_filename(corrupt_remote_url));
+    // Valid 8-byte PNG header with truncated body so looks_like_valid_cached_image alone passes,
+    // while gdk::Texture::from_file (can_load_icon_file) rejects it.
+    let truncated_png = b"\x89PNG\r\n\x1a\nTRUNCATED_BODY";
+    fs::write(&corrupt_flathub_cache, truncated_png).expect("write truncated flathub png");
+    fs::write(&corrupt_https_cache, truncated_png).expect("write truncated https png");
+
+    let display = gtk::gdk::Display::default().expect("gdk display");
+    let display_theme = gtk::IconTheme::for_display(&display);
+    let orig_paths = display_theme.search_path();
+    let _path_guard = SearchPathGuard(display_theme.clone(), orig_paths);
+    display_theme.add_search_path(&theme_root);
+
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let mut catalog = AppStreamCatalog::default();
+    catalog.load_desktop_icons_from_dirs(std::slice::from_ref(&apps_dir));
+    catalog.insert_components(vec![
+        AppStreamComponent {
+            id: "org.example.Corrupt".to_owned(),
+            pkgname: Some("corrupt-app".to_owned()),
+            name: "Corrupt Cached App".to_owned(),
+            cached_icon: Some("corrupt.png".to_owned()),
+            ..Default::default()
+        },
+        AppStreamComponent {
+            id: "org.example.ValidSvg".to_owned(),
+            pkgname: Some("valid-svg-app".to_owned()),
+            name: "Valid SVG App".to_owned(),
+            cached_icon: Some("valid-app.svg".to_owned()),
+            ..Default::default()
+        },
+        AppStreamComponent {
+            id: "org.example.ValidPng".to_owned(),
+            pkgname: Some("valid-png-app".to_owned()),
+            name: "Valid PNG App".to_owned(),
+            cached_icon: Some("valid-raster.png".to_owned()),
+            ..Default::default()
+        },
+        AppStreamComponent {
+            id: "org.example.SymOnly".to_owned(),
+            pkgname: Some("sym-only-app".to_owned()),
+            name: "Sym Only App".to_owned(),
+            stock_icon: Some("sym-only-app-symbolic".to_owned()),
+            ..Default::default()
+        },
+        AppStreamComponent {
+            id: "org.example.CorruptRemote".to_owned(),
+            pkgname: Some("corrupt-remote-app".to_owned()),
+            name: "Corrupt Remote App".to_owned(),
+            remote_icon: Some(corrupt_remote_url.to_owned()),
+            ..Default::default()
+        },
+    ]);
+    model.set_catalog(catalog);
+
+    let browse_id = TaskId(77);
+    model.begin_browse_search("app", Some(browse_id));
+    let mut items: Vec<SchedulerEvent> = [
+        ("corrupt-app", "native"),
+        ("valid-svg-app", "native"),
+        ("valid-png-app", "native"),
+        ("desktop-pkg", "native"),
+        ("ext-icon-app", "native"),
+        ("org.example.FlathubApp", "flatpak"),
+        ("org.example.CorruptCached", "flatpak"),
+        ("corrupt-remote-app", "native"),
+        ("sym-only-app", "native"),
+        ("ripgrep-cli-only", "native"),
+    ]
+    .into_iter()
+    .map(|(name, source)| SchedulerEvent::Item {
+        task_id: browse_id,
+        kind: "package".to_owned(),
+        data: serde_json::to_value(PackageSummary {
+            name: name.to_owned(),
+            version: Some("1.0".to_owned()),
+            source: source.to_owned(),
+            installed: false,
+            summary: Some("F5 test".to_owned()),
+            verified: None,
+        })
+        .expect("pkg"),
+    })
+    .collect();
+    items.push(SchedulerEvent::Finished {
+        task_id: browse_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Listed 5 result(s)".to_owned()),
+    });
+    model.ingest_events(&items);
+    model.set_tab(ViewTab::Browse);
+
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(sched),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("f5-live.toml")),
+            cache_dir: Some(base_dir.join("f5-cache")),
+            ..Default::default()
+        })
+        .detach();
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    present_and_settle(&win);
+    flush_events(8);
+
+    assert!(
+        ctrl.widgets().pill_btn.has_css_class("card")
+            && ctrl.widgets().pill_btn.has_css_class("rpmx-pill"),
+        "pill_btn must carry both .rpmx-pill and .card CSS classes"
+    );
+
+    let find_row_icon_with_source = |source: &str, pkg_name: &str| -> gtk::Image {
+        let row_name = format!("pkg-row::{source}::{pkg_name}");
+        let row = find_widget_by_name(ctrl.widgets().content_box.upcast_ref(), &row_name)
+            .unwrap_or_else(|| panic!("missing row {row_name}"));
+        let frame = find_all_matching(&row, |w| w.has_css_class("rpmx-icon-frame"))
+            .into_iter()
+            .next()
+            .expect("rpmx-icon-frame");
+        frame
+            .first_child()
+            .and_downcast::<gtk::Image>()
+            .expect("gtk::Image inside rpmx-icon-frame")
+    };
+
+    let corrupt_img = find_row_icon_with_source("native", "corrupt-app");
+    assert_eq!(
+        corrupt_img.icon_name().as_deref(),
+        Some("corrupt-app"),
+        "F5: corrupt cached_icon must fall through to full-color IconTheme probe"
+    );
+
+    let desktop_img = find_row_icon_with_source("native", "desktop-pkg");
+    assert_eq!(
+        desktop_img.icon_name().as_deref(),
+        Some("desktop-mapped-icon"),
+        "F5: .desktop Icon= must resolve full-color theme icon without AppStream XML"
+    );
+
+    let ext_icon_img = find_row_icon_with_source("native", "ext-icon-app");
+    assert_eq!(
+        ext_icon_img.icon_name().as_deref(),
+        Some("ext-icon"),
+        "F5: .desktop Icon=ext-icon.png must strip legacy extension for IconTheme lookup"
+    );
+
+    // Trigger maybe_fetch_remote_icons so unreadable cached PNGs in user_icon_cache_dir are unlinked.
+    ctrl.emit(AppMsg::BrowsePage(0));
+    flush_events(4);
+    assert!(
+        !corrupt_flathub_cache.exists(),
+        "F5: corrupt cached flathub PNG failing can_load_icon_file must be removed before download"
+    );
+    assert!(
+        !corrupt_https_cache.exists(),
+        "F5: corrupt cached HTTPS PNG failing can_load_icon_file must be removed before download"
+    );
+
+    let flathub_img = find_row_icon_with_source("flatpak", "org.example.FlathubApp");
+    assert_eq!(
+        flathub_img.storage_type(),
+        gtk::ImageType::Paintable,
+        "F5: pre-cached Flathub API v2 icon must render as full-color Paintable"
+    );
+    assert!(flathub_img.paintable().is_some());
+
+    let svg_raw = find_row_icon_with_source("native", "valid-svg-app");
+    let svg_img = find_row_img_checked(&svg_raw);
+    assert_eq!(svg_img.pixel_size(), 32);
+
+    let png_img = find_row_icon_with_source("native", "valid-png-app");
+    assert_eq!(
+        png_img.storage_type(),
+        gtk::ImageType::Paintable,
+        "F5: valid raster cached icon must load via gdk::Texture paintable"
+    );
+    assert!(png_img.paintable().is_some());
+
+    let sym_img = find_row_icon_with_source("native", "sym-only-app");
+    assert_ne!(
+        sym_img.icon_name().as_deref(),
+        Some("sym-only-app-symbolic"),
+        "F5: symbolic-only theme icon must not be used as searched app icon"
+    );
+
+    let cli_img = find_row_icon_with_source("native", "ripgrep-cli-only");
+    assert!(
+        cli_img.icon_name().is_some_and(
+            |n| n == "package-x-generic-symbolic" || n == "system-software-install-symbolic"
+        ),
+        "F5: headless CLI package must fall back to generic source symbolic icon, got {:?}",
+        cli_img.icon_name()
+    );
+
+    win.close();
+    ctrl.detach_runtime();
+    flush_events(6);
+}
+
+fn find_row_img_checked(img: &gtk::Image) -> &gtk::Image {
+    assert!(
+        img.storage_type() != gtk::ImageType::Empty
+            && (img.file().is_some() || img.paintable().is_some()),
+        "F5: valid SVG cached icon must load cleanly"
+    );
+    img
 }
 
 fn acquire_display_test_lock() -> Option<fs::File> {

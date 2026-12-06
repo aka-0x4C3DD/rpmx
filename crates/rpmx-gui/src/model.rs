@@ -606,7 +606,7 @@ pub const PREFERENCE_DESCRIPTORS: &[PreferenceDescriptor] = &[
     PreferenceDescriptor {
         key: "ui.theme",
         title: "Theme",
-        subtitle: "Built-in palette preset (Distro Auto, System, Cobalt, Sage, Nord, Catppuccin, Sunset, Graphite)",
+        subtitle: "Follow host GTK4/Libadwaita theme (System default) or choose a preset (Distro Auto, Cobalt, Sage, Nord, Catppuccin, Sunset, Graphite)",
         page: PreferencesPageId::Appearance,
     },
     PreferenceDescriptor {

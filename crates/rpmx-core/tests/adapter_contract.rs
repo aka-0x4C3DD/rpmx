@@ -76,6 +76,7 @@ fn distro(pm: PackageManager, upgrade_mode: UpgradeMode, is_immutable: bool) -> 
         variant: None,
         version_id: None,
         pretty_name: "Test Distro".to_owned(),
+        logo: None,
         is_immutable,
         package_manager: pm,
         upgrade_mode,

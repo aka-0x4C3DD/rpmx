@@ -6,9 +6,13 @@ import os
 import unittest
 
 from tests.e2e.harness import (
+    GtkMcpSession,
     IsolatedEnv,
+    assert_gui_verified_symbol_contract,
     assert_text_verified_badge,
     assert_verified_field,
+    inspect_package_row_via_mcp,
+    is_pending_impl_skipped,
 )
 
 
@@ -958,9 +962,37 @@ esac
 
     def test_f14_gui_live_verified_badge_distinguishes_verified_vs_unverified(self) -> None:
         with IsolatedEnv() as env:
+            if not env.atspi_available() and not GtkMcpSession.is_available():
+                self.skipTest("AT-SPI / gtk-mcp display unavailable for live widget inspection")
+            cli = env.make_mock_rpmx(self._mock_cli_script(env))
+            if not is_pending_impl_skipped() and GtkMcpSession.is_available():
+                with GtkMcpSession(
+                    env,
+                    ["--offline", "--tab", "installed"],
+                    extra_env={"RPMX_CLI_BIN": str(cli)},
+                ) as mcp:
+                    ver_row = inspect_package_row_via_mcp(mcp, "flatpak", "org.mozilla.firefox")
+                    unv_row = inspect_package_row_via_mcp(mcp, "copr", "unverified-copr")
+                    unk_row = inspect_package_row_via_mcp(mcp, "native", "unknown-meta-pkg")
+                    assert_gui_verified_symbol_contract(
+                        ver_row["row_texts"],
+                        verified_widget=ver_row["verified_widget"],
+                        expect_verified=True,
+                    )
+                    assert_gui_verified_symbol_contract(
+                        unv_row["row_texts"],
+                        verified_widget=unv_row["verified_widget"],
+                        expect_verified=False,
+                    )
+                    assert_gui_verified_symbol_contract(
+                        unk_row["row_texts"],
+                        verified_widget=unk_row["verified_widget"],
+                        expect_verified=False,
+                    )
+                return
+
             if not env.atspi_available():
                 self.skipTest("AT-SPI / graphical display unavailable for live widget inspection")
-            cli = env.make_mock_rpmx(self._mock_cli_script(env))
             rows = env.inspect_gui_rows_via_atspi(
                 tab="installed",
                 target_names=("org.mozilla.firefox", "unverified-copr", "unknown-meta-pkg"),
@@ -972,10 +1004,20 @@ esac
             verified_labels = [lbl.lower() for lbl in rows["org.mozilla.firefox"]]
             unverified_labels = [lbl.lower() for lbl in rows["unverified-copr"]]
             unknown_labels = [lbl.lower() for lbl in rows["unknown-meta-pkg"]]
-            self.assertTrue(
-                any(lbl in ("verified", "[verified]") for lbl in verified_labels),
-                f"Expected Verified pill/label on verified package row, got {rows['org.mozilla.firefox']!r}",
-            )
+            if is_pending_impl_skipped():
+                self.assertTrue(
+                    any("verified" in lbl for lbl in verified_labels),
+                    f"Expected verified pill or symbol on verified row, got {rows['org.mozilla.firefox']!r}",
+                )
+            else:
+                self.assertFalse(
+                    any(lbl in ("verified", "[verified]") for lbl in verified_labels),
+                    f"Legacy 'Verified' pill must be removed under F1, got {rows['org.mozilla.firefox']!r}",
+                )
+                self.assertTrue(
+                    any("verified" in lbl for lbl in verified_labels),
+                    f"Expected compact verified symbol accessible label on verified row, got {rows['org.mozilla.firefox']!r}",
+                )
             self.assertFalse(
                 any(lbl in ("verified", "[verified]") for lbl in unverified_labels),
                 f"Unexpected Verified badge on verified=false row: {rows['unverified-copr']!r}",
@@ -984,6 +1026,18 @@ esac
                 any(lbl in ("verified", "[verified]") for lbl in unknown_labels),
                 f"Unexpected Verified badge on unknown row: {rows['unknown-meta-pkg']!r}",
             )
+
+
+def load_tests(
+    loader: unittest.TestLoader,
+    standard_tests: unittest.TestSuite,
+    pattern: str | None,
+) -> unittest.TestSuite:
+    if pattern is None:
+        from tests.e2e import test_tier1_gui_polish
+
+        standard_tests.addTests(loader.loadTestsFromModule(test_tier1_gui_polish))
+    return standard_tests
 
 
 if __name__ == "__main__":

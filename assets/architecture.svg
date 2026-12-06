@@ -1,23 +1,81 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 460" width="1200" height="460" role="img" aria-label="YAPA and rpmx System Architecture and Privilege Boundary">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-label="YAPA and rpmx System Architecture and Privilege Boundary">
   <defs>
+    <style>
+      @keyframes flow-dash {
+        to { stroke-dashoffset: -36; }
+      }
+      @keyframes badge-pulse {
+        0%, 100% { stroke-opacity: 0.45; }
+        50% { stroke-opacity: 0.92; }
+      }
+      .flow-overlay {
+        stroke-dasharray: 5 7;
+        animation: flow-dash 2.2s linear infinite;
+      }
+      .pulse-stroke {
+        animation: badge-pulse 3.4s ease-in-out infinite;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .flow-overlay, .pulse-stroke {
+          animation: none !important;
+        }
+        .motion-packet {
+          display: none;
+        }
+      }
+      @media (prefers-color-scheme: light) {
+        .arch-outer { fill: #e2e8f0; stroke: #cbd5e1; }
+        .arch-stop-1 { stop-color: #ffffff; }
+        .arch-stop-2 { stop-color: #f8fafc; }
+        .arch-grid-line { stroke: #0f172a; stroke-opacity: 0.04; }
+        .col-header { fill: #475569; }
+        .card-stop-1 { stop-color: #ffffff; }
+        .card-stop-2 { stop-color: #f1f5f9; }
+        .user-stop-1 { stop-color: #ecfdf5; }
+        .user-stop-2 { stop-color: #f0fdf4; }
+        .priv-stop-1 { stop-color: #fffbeb; }
+        .priv-stop-2 { stop-color: #fef3c7; }
+        .sub-box { fill: #ffffff; stroke: #cbd5e1; }
+        .chip-blue { fill: #dbeafe; }
+        .chip-blue-text { fill: #1d4ed8; }
+        .chip-slate { fill: #e2e8f0; }
+        .chip-slate-text { fill: #334155; }
+        .chip-green { fill: #d1fae5; }
+        .chip-green-text { fill: #047857; }
+        .chip-amber { fill: #fde68a; }
+        .chip-amber-text { fill: #92400e; }
+        .ndjson-pill { fill: #eff6ff; stroke: #3b82f6; }
+        .title-main { fill: #0f172a; }
+        .body-muted { fill: #475569; }
+        .accent-blue { fill: #1d4ed8; }
+        .user-title { fill: #064e3b; }
+        .user-body { fill: #065f46; }
+        .user-sub { fill: #047857; }
+        .priv-title { fill: #78350f; }
+        .priv-body { fill: #92400e; }
+        .priv-sub { fill: #b45309; }
+        .footer-bar { fill: #f1f5f9; stroke: #cbd5e1; }
+        .footer-chip { fill: #ffffff; stroke: #cbd5e1; }
+      }
+    </style>
     <linearGradient id="arch-bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b1220"/>
-      <stop offset="100%" stop-color="#09101b"/>
+      <stop class="arch-stop-1" offset="0%" stop-color="#0b1220"/>
+      <stop class="arch-stop-2" offset="100%" stop-color="#09101b"/>
     </linearGradient>
     <linearGradient id="card-grad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#131e32"/>
-      <stop offset="100%" stop-color="#0e1726"/>
+      <stop class="card-stop-1" offset="0%" stop-color="#131e32"/>
+      <stop class="card-stop-2" offset="100%" stop-color="#0e1726"/>
     </linearGradient>
     <linearGradient id="user-grad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0d231e"/>
-      <stop offset="100%" stop-color="#0a1917"/>
+      <stop class="user-stop-1" offset="0%" stop-color="#0d231e"/>
+      <stop class="user-stop-2" offset="100%" stop-color="#0a1917"/>
     </linearGradient>
     <linearGradient id="priv-grad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#161d31"/>
-      <stop offset="100%" stop-color="#1a1523"/>
+      <stop class="priv-stop-1" offset="0%" stop-color="#161d31"/>
+      <stop class="priv-stop-2" offset="100%" stop-color="#1a1523"/>
     </linearGradient>
     <pattern id="arch-grid" width="32" height="32" patternUnits="userSpaceOnUse">
-      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#ffffff" stroke-opacity="0.028" stroke-width="1"/>
+      <path class="arch-grid-line" d="M 32 0 L 0 0 0 32" fill="none" stroke="#ffffff" stroke-opacity="0.028" stroke-width="1"/>
     </pattern>
     <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#60a5fa"/>
@@ -31,84 +89,132 @@
   </defs>
 
   <!-- Outer Double-Bezel Frame -->
-  <rect x="4" y="4" width="1192" height="452" rx="22" fill="#162033" stroke="#334155" stroke-width="1.5"/>
-  <rect x="12" y="12" width="1176" height="436" rx="16" fill="url(#arch-bg)"/>
-  <rect x="12" y="12" width="1176" height="436" rx="16" fill="url(#arch-grid)"/>
+  <rect class="arch-outer" x="4" y="4" width="1192" height="472" rx="22" fill="#162033" stroke="#334155" stroke-width="1.5"/>
+  <rect x="12" y="12" width="1176" height="456" rx="16" fill="url(#arch-bg)"/>
+  <rect x="12" y="12" width="1176" height="456" rx="16" fill="url(#arch-grid)"/>
 
   <g font-family="Cantarell, 'DejaVu Sans', system-ui, -apple-system, sans-serif">
     <!-- Top Section Headers -->
-    <text x="36" y="44" fill="#64748b" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11.5" font-weight="700" letter-spacing="1.4">01 // CLIENTS &amp; UI SHELL</text>
-    <text x="398" y="44" fill="#64748b" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11.5" font-weight="700" letter-spacing="1.4">02 // HEADLESS ENGINE</text>
-    <text x="762" y="44" fill="#64748b" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11.5" font-weight="700" letter-spacing="1.4">03 // EXECUTION &amp; PRIVILEGE BOUNDARY</text>
+    <text class="col-header" x="36" y="44" fill="#64748b" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11.5" font-weight="700" letter-spacing="1.4">01 // CLIENTS &amp; UI SHELL</text>
+    <text class="col-header" x="394" y="44" fill="#64748b" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11.5" font-weight="700" letter-spacing="1.4">02 // HEADLESS ENGINE</text>
+    <text class="col-header" x="770" y="44" fill="#64748b" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11.5" font-weight="700" letter-spacing="1.4">03 // EXECUTION &amp; PRIVILEGE BOUNDARY</text>
 
     <!-- COLUMN 1: YAPA Desktop GUI -->
     <rect x="36" y="62" width="286" height="148" rx="14" fill="url(#card-grad)" stroke="#3584e4" stroke-opacity="0.55" stroke-width="1.4"/>
-    <rect x="52" y="78" width="76" height="22" rx="6" fill="#172b4d"/>
-    <text x="90" y="93" text-anchor="middle" fill="#93c5fd" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700">rpmx-gui</text>
-    <text x="52" y="124" fill="#f8fafc" font-size="17" font-weight="700">YAPA Desktop Shell</text>
-    <text x="52" y="147" fill="#94a3b8" font-size="12.5">Relm4 0.11 · GTK4 · Libadwaita</text>
-    <text x="52" y="168" fill="#94a3b8" font-size="12.5">8 Themes · 320px Responsive · A11y</text>
-    <text x="52" y="189" fill="#60a5fa" font-size="12" font-weight="600">Never links backend adapters directly</text>
+    <rect class="chip-blue" x="52" y="78" width="76" height="22" rx="6" fill="#172b4d"/>
+    <text class="chip-blue-text" x="90" y="93" text-anchor="middle" fill="#93c5fd" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700">rpmx-gui</text>
+    <text class="title-main" x="52" y="124" fill="#f8fafc" font-size="17" font-weight="700">YAPA Desktop Shell</text>
+    <text class="body-muted" x="52" y="147" fill="#94a3b8" font-size="12.5">Relm4 0.11 · GTK4 · Libadwaita</text>
+    <text class="body-muted" x="52" y="168" fill="#94a3b8" font-size="12">System Theme (8 Modes) · AppStream Icons · A11y</text>
+    <text class="accent-blue" x="52" y="189" fill="#60a5fa" font-size="12" font-weight="600">Never links backend adapters directly</text>
 
     <!-- COLUMN 1: Automation / CLI Users -->
-    <rect x="36" y="228" width="286" height="122" rx="14" fill="url(#card-grad)" stroke="#475569" stroke-opacity="0.65" stroke-width="1.2"/>
-    <rect x="52" y="244" width="114" height="22" rx="6" fill="#1e293b"/>
-    <text x="109" y="259" text-anchor="middle" fill="#cbd5e1" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700">CLI / CI / Timer</text>
-    <text x="52" y="290" fill="#f8fafc" font-size="16.5" font-weight="700">Terminal &amp; systemd --user</text>
-    <text x="52" y="313" fill="#94a3b8" font-size="12.5">Human text or --output json stream</text>
-    <text x="52" y="333" fill="#94a3b8" font-size="12.5">Display-free --check-updates notify</text>
+    <rect x="36" y="228" width="286" height="128" rx="14" fill="url(#card-grad)" stroke="#475569" stroke-opacity="0.65" stroke-width="1.2"/>
+    <rect class="chip-slate" x="52" y="244" width="114" height="22" rx="6" fill="#1e293b"/>
+    <text class="chip-slate-text" x="109" y="259" text-anchor="middle" fill="#cbd5e1" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700">CLI / CI / Timer</text>
+    <text class="title-main" x="52" y="290" fill="#f8fafc" font-size="16.5" font-weight="700">Terminal &amp; systemd --user</text>
+    <text class="body-muted" x="52" y="313" fill="#94a3b8" font-size="12.5">Human text or --output json stream</text>
+    <text class="body-muted" x="52" y="334" fill="#94a3b8" font-size="12.5">Display-free --check-updates notify</text>
 
-    <!-- Smooth Circuit Connectors Col 1 -> Col 2 -->
-    <path d="M 322 136 C 358 136, 356 184, 391 184" fill="none" stroke="#60a5fa" stroke-width="2" marker-end="url(#arrow-blue)"/>
-    <path d="M 322 288 C 358 288, 356 228, 391 228" fill="none" stroke="#60a5fa" stroke-width="2" marker-end="url(#arrow-blue)"/>
-    <rect x="329" y="195" width="60" height="22" rx="6" fill="#0f172a" stroke="#3b82f6" stroke-opacity="0.5" stroke-width="1"/>
-    <text x="359" y="210" text-anchor="middle" fill="#93c5fd" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="10.5" font-weight="700">NDJSON</text>
+    <!-- Smooth Circuit Connectors Col 1 -> Col 2 (terminate 2px shy of Col 2 border x=394) -->
+    <path id="path-gui-core" d="M 322 136 C 358 136, 356 184, 392 184" fill="none" stroke="#3584e4" stroke-opacity="0.45" stroke-width="2" marker-end="url(#arrow-blue)"/>
+    <path d="M 322 136 C 358 136, 356 184, 392 184" fill="none" class="flow-overlay" stroke="#93c5fd" stroke-width="1.8"/>
 
-    <!-- COLUMN 2: Headless Core & Scheduler -->
-    <rect x="398" y="62" width="296" height="288" rx="14" fill="url(#card-grad)" stroke="#60a5fa" stroke-opacity="0.5" stroke-width="1.4"/>
-    <rect x="416" y="78" width="136" height="22" rx="6" fill="#172b4d"/>
-    <text x="484" y="93" text-anchor="middle" fill="#93c5fd" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700">rpmx + rpmx-core</text>
-    <text x="416" y="125" fill="#f8fafc" font-size="18" font-weight="700">Execution &amp; Routing Core</text>
+    <path id="path-cli-core" d="M 322 292 C 358 292, 356 232, 392 232" fill="none" stroke="#3584e4" stroke-opacity="0.45" stroke-width="2" marker-end="url(#arrow-blue)"/>
+    <path d="M 322 292 C 358 292, 356 232, 392 232" fill="none" class="flow-overlay" stroke="#93c5fd" stroke-width="1.8"/>
 
-    <!-- Sub-boxes inside Col 2 -->
-    <rect x="416" y="142" width="260" height="54" rx="9" fill="#0b1322" stroke="#334155" stroke-width="1"/>
-    <text x="428" y="163" fill="#e2e8f0" font-size="12.5" font-weight="700">Two-Phase Mutation Contract</text>
-    <text x="428" y="182" fill="#94a3b8" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11">plan() -&gt; exit 10 -&gt; --yes apply()</text>
+    <circle r="3.2" fill="#60a5fa" class="motion-packet">
+      <animateMotion dur="2.6s" repeatCount="indefinite">
+        <mpath href="#path-gui-core"/>
+      </animateMotion>
+    </circle>
+    <circle r="3.2" fill="#60a5fa" class="motion-packet">
+      <animateMotion dur="2.9s" repeatCount="indefinite" begin="0.9s">
+        <mpath href="#path-cli-core"/>
+      </animateMotion>
+    </circle>
 
-    <rect x="416" y="206" width="260" height="54" rx="9" fill="#0b1322" stroke="#334155" stroke-width="1"/>
-    <text x="428" y="227" fill="#e2e8f0" font-size="12.5" font-weight="700">Resource ExecutionScheduler</text>
-    <text x="428" y="246" fill="#94a3b8" font-size="11.5">Scoped locks · Single auth slot · Drift check</text>
+    <rect class="pulse-stroke ndjson-pill" x="328" y="197" width="60" height="22" rx="6" fill="#0f172a" stroke="#3b82f6" stroke-opacity="0.5" stroke-width="1"/>
+    <text class="chip-blue-text" x="358" y="212" text-anchor="middle" fill="#93c5fd" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="10.5" font-weight="700">NDJSON</text>
 
-    <rect x="416" y="270" width="260" height="62" rx="9" fill="#0b1322" stroke="#334155" stroke-width="1"/>
-    <text x="428" y="291" fill="#e2e8f0" font-size="12.5" font-weight="700">Input &amp; Signal Hardening</text>
-    <text x="428" y="310" fill="#94a3b8" font-size="11.5">Blocks `-` flag injection &amp; tar symlink escapes</text>
-    <text x="428" y="325" fill="#94a3b8" font-size="11.5">Defers SIGINT/SIGTERM during commit phase</text>
+    <!-- COLUMN 2: Headless Core & Scheduler (Widened for generous text padding) -->
+    <rect x="394" y="62" width="308" height="294" rx="14" fill="url(#card-grad)" stroke="#60a5fa" stroke-opacity="0.5" stroke-width="1.4"/>
+    <rect class="chip-blue" x="412" y="78" width="136" height="22" rx="6" fill="#172b4d"/>
+    <text class="chip-blue-text" x="480" y="93" text-anchor="middle" fill="#93c5fd" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700">rpmx + rpmx-core</text>
+    <text class="title-main" x="412" y="125" fill="#f8fafc" font-size="18" font-weight="700">Execution &amp; Routing Core</text>
 
-    <!-- Smooth Circuit Connectors Col 2 -> Col 3 -->
-    <path d="M 694 156 C 726 156, 726 128, 755 128" fill="none" stroke="#34d399" stroke-width="2.2" marker-end="url(#arrow-green)"/>
-    <path d="M 694 256 C 726 256, 726 279, 755 279" fill="none" stroke="#fbbf24" stroke-width="2.2" marker-end="url(#arrow-amber)"/>
+    <!-- Sub-boxes inside Col 2 (width 272 -> >=16px horizontal margin) -->
+    <rect class="sub-box" x="412" y="140" width="272" height="54" rx="9" fill="#0b1322" stroke="#334155" stroke-width="1"/>
+    <text class="title-main" x="424" y="161" fill="#e2e8f0" font-size="12.5" font-weight="700">Two-Phase Mutation Contract</text>
+    <text class="body-muted" x="424" y="180" fill="#94a3b8" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11">plan() -&gt; exit 10 -&gt; --yes apply()</text>
+
+    <rect class="sub-box" x="412" y="204" width="272" height="54" rx="9" fill="#0b1322" stroke="#334155" stroke-width="1"/>
+    <text class="title-main" x="424" y="225" fill="#e2e8f0" font-size="12.5" font-weight="700">Resource ExecutionScheduler</text>
+    <text class="body-muted" x="424" y="244" fill="#94a3b8" font-size="11.5">Scoped locks · Single auth slot · Drift check</text>
+
+    <rect class="sub-box" x="412" y="268" width="272" height="68" rx="9" fill="#0b1322" stroke="#334155" stroke-width="1"/>
+    <text class="title-main" x="424" y="289" fill="#e2e8f0" font-size="12.5" font-weight="700">Input &amp; Signal Hardening</text>
+    <text class="body-muted" x="424" y="308" fill="#94a3b8" font-size="11.5">Blocks '-' flag injection &amp; tar escapes</text>
+    <text class="body-muted" x="424" y="324" fill="#94a3b8" font-size="11.5">Defers SIGINT/SIGTERM during commit</text>
+
+    <!-- Smooth Circuit Connectors Col 2 -> Col 3 (terminate 2px shy of Col 3 border x=770) -->
+    <path id="path-core-user" d="M 702 156 C 736 156, 736 130, 768 130" fill="none" stroke="#2ec27e" stroke-opacity="0.45" stroke-width="2.2" marker-end="url(#arrow-green)"/>
+    <path d="M 702 156 C 736 156, 736 130, 768 130" fill="none" class="flow-overlay" stroke="#6ee7b7" stroke-width="1.8"/>
+
+    <path id="path-core-polkit" d="M 702 260 C 736 260, 736 285, 768 285" fill="none" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="2.2" marker-end="url(#arrow-amber)"/>
+    <path d="M 702 260 C 736 260, 736 285, 768 285" fill="none" class="flow-overlay" stroke="#fcd34d" stroke-width="1.8"/>
+
+    <circle r="3.2" fill="#34d399" class="motion-packet">
+      <animateMotion dur="2.7s" repeatCount="indefinite" begin="0.4s">
+        <mpath href="#path-core-user"/>
+      </animateMotion>
+    </circle>
+    <circle r="3.2" fill="#fbbf24" class="motion-packet">
+      <animateMotion dur="3.1s" repeatCount="indefinite" begin="1.2s">
+        <mpath href="#path-core-polkit"/>
+      </animateMotion>
+    </circle>
 
     <!-- COLUMN 3 TOP: Unprivileged User Scope -->
-    <rect x="762" y="62" width="402" height="132" rx="14" fill="url(#user-grad)" stroke="#2ec27e" stroke-opacity="0.6" stroke-width="1.4"/>
-    <rect x="780" y="76" width="166" height="22" rx="6" fill="#0f3328"/>
-    <text x="863" y="91" text-anchor="middle" fill="#6ee7b7" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700">USER SCOPE · NO PKEXEC</text>
-    <text x="780" y="121" fill="#ecfdf5" font-size="15.5" font-weight="700">Direct Unprivileged Providers</text>
-    <text x="780" y="144" fill="#a7f3d0" font-size="12.5">• Flatpak (--user)   • AppImage (~/.local/share/rpmx)</text>
-    <text x="780" y="164" fill="#a7f3d0" font-size="12.5">• Tarball (~/.local) • cargo-binstall · GitHub Releases</text>
-    <text x="780" y="182" fill="#6ee7b7" font-size="11.5">SHA-256 verification &amp; overwrite/remove rollback blobs</text>
+    <rect x="770" y="62" width="394" height="138" rx="14" fill="url(#user-grad)" stroke="#2ec27e" stroke-opacity="0.6" stroke-width="1.4"/>
+    <rect class="chip-green" x="788" y="76" width="166" height="22" rx="6" fill="#0f3328"/>
+    <text class="chip-green-text" x="871" y="91" text-anchor="middle" fill="#6ee7b7" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700">USER SCOPE · NO PKEXEC</text>
+    <text class="user-title" x="788" y="121" fill="#ecfdf5" font-size="15.5" font-weight="700">Direct Unprivileged Providers</text>
+    <text class="user-body" x="788" y="144" fill="#a7f3d0" font-size="12.5">• Flatpak (--user)   • AppImage (~/.local/share/rpmx)</text>
+    <text class="user-body" x="788" y="164" fill="#a7f3d0" font-size="12.5">• Tarball (~/.local) • cargo-binstall · GitHub Releases</text>
+    <text class="user-sub" x="788" y="185" fill="#6ee7b7" font-size="11.5">SHA-256 verification &amp; overwrite/remove rollback blobs</text>
 
     <!-- COLUMN 3 BOTTOM: Polkit Privileged Scope -->
-    <rect x="762" y="208" width="402" height="142" rx="14" fill="url(#priv-grad)" stroke="#f59e0b" stroke-opacity="0.6" stroke-width="1.4"/>
-    <rect x="780" y="222" width="234" height="22" rx="6" fill="#31220f"/>
-    <text x="897" y="237" text-anchor="middle" fill="#fcd34d" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700">SINGLE PKEXEC · POLKIT ALLOWLIST</text>
-    <text x="780" y="267" fill="#fef3c7" font-size="15.5" font-weight="700">System Backends &amp; Elevated Worker</text>
-    <text x="780" y="290" fill="#fde68a" font-size="12.5">• Mutable: dnf5 · dnf · zypper · flatpak --system</text>
-    <text x="780" y="310" fill="#fde68a" font-size="12.5">• Atomic: rpm-ostree · transactional-update (Snapper)</text>
-    <text x="780" y="330" fill="#fbbf24" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11.5">• /usr/local Tarball: rpmx --elevated-worker</text>
+    <rect x="770" y="214" width="394" height="142" rx="14" fill="url(#priv-grad)" stroke="#f59e0b" stroke-opacity="0.6" stroke-width="1.4"/>
+    <rect class="pulse-stroke chip-amber" x="788" y="228" width="234" height="22" rx="6" fill="#31220f" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1"/>
+    <text class="chip-amber-text" x="905" y="243" text-anchor="middle" fill="#fcd34d" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700">SINGLE PKEXEC · POLKIT ALLOWLIST</text>
+    <text class="priv-title" x="788" y="273" fill="#fef3c7" font-size="15.5" font-weight="700">System Backends &amp; Elevated Worker</text>
+    <text class="priv-body" x="788" y="296" fill="#fde68a" font-size="12.5">• Mutable: dnf5 · dnf · zypper · flatpak --system</text>
+    <text class="priv-body" x="788" y="316" fill="#fde68a" font-size="12.5">• Atomic: rpm-ostree · transactional-update (Snapper)</text>
+    <text class="priv-sub" x="788" y="337" fill="#fbbf24" font-size="12">• /usr/local Tarball: <tspan font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11.5">rpmx --elevated-worker</tspan></text>
 
-    <!-- BOTTOM BAR: Split State, Mirrors & Redacted Diagnostics -->
-    <rect x="36" y="370" width="1128" height="60" rx="12" fill="#0d1627" stroke="#334155" stroke-width="1.2"/>
-    <text x="56" y="394" fill="#93c5fd" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11.5" font-weight="700">04 // STATE &amp; PRIVACY INVARIANTS</text>
-    <text x="56" y="415" fill="#cbd5e1" font-size="12.5">Split rusqlite (DELETE journal):  ~/.local/share/rpmx/state.db  +  /var/lib/rpmx/state.db (0o555 RO-safe)   ·   Zero root $HOME writes   ·   100% System Mirrors   ·   Redacted Logs</text>
+    <!-- SECTION 04: 4 Structured Invariant Chips -->
+    <rect class="footer-bar" x="36" y="372" width="1128" height="82" rx="12" fill="#0d1627" stroke="#334155" stroke-width="1.2"/>
+    <text class="accent-blue" x="54" y="394" fill="#93c5fd" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700" letter-spacing="1">04 // STATE &amp; PRIVACY INVARIANTS</text>
+
+    <!-- Chip 1 -->
+    <rect class="footer-chip" x="54" y="404" width="268" height="38" rx="8" fill="#0a1220" stroke="#334155" stroke-width="1"/>
+    <text class="title-main" x="66" y="420" fill="#e2e8f0" font-size="11.5" font-weight="700">Split rusqlite (DELETE)</text>
+    <text class="body-muted" x="66" y="435" fill="#94a3b8" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="10.2">~/.local/share + /var/lib (0o555 RO)</text>
+
+    <!-- Chip 2 -->
+    <rect class="footer-chip" x="330" y="404" width="268" height="38" rx="8" fill="#0a1220" stroke="#334155" stroke-width="1"/>
+    <text class="title-main" x="342" y="420" fill="#e2e8f0" font-size="11.5" font-weight="700">Zero Root $HOME Writes</text>
+    <text class="body-muted" x="342" y="435" fill="#94a3b8" font-size="10.8">Elevated workers never touch user $HOME</text>
+
+    <!-- Chip 3 -->
+    <rect class="footer-chip" x="606" y="404" width="268" height="38" rx="8" fill="#0a1220" stroke="#334155" stroke-width="1"/>
+    <text class="title-main" x="618" y="420" fill="#e2e8f0" font-size="11.5" font-weight="700">100% System Mirrors</text>
+    <text class="body-muted" x="618" y="435" fill="#94a3b8" font-size="10.8">Distro-governed mirrors &amp; rankings intact</text>
+
+    <!-- Chip 4 -->
+    <rect class="footer-chip" x="882" y="404" width="266" height="38" rx="8" fill="#0a1220" stroke="#334155" stroke-width="1"/>
+    <text class="title-main" x="894" y="420" fill="#e2e8f0" font-size="11.5" font-weight="700">Redacted Diagnostics</text>
+    <text class="body-muted" x="894" y="435" fill="#94a3b8" font-size="10.8">Scrubs $USER, $HOME, tokens &amp; headers</text>
   </g>
 </svg>

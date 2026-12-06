@@ -502,7 +502,9 @@ browse_suggestions = false
 #[test]
 fn config_supports_ui_theme_surface_and_accent_color() {
     let defaults = RpmxConfig::default();
-    assert_eq!(defaults.ui.theme, UiTheme::Distro);
+    assert_eq!(UiTheme::default(), UiTheme::System);
+    assert_eq!(UiTheme::ALL[0], UiTheme::System);
+    assert_eq!(defaults.ui.theme, UiTheme::System);
     assert_eq!(defaults.ui.surface, UiSurfaceStyle::Subtle);
     assert_eq!(defaults.ui.accent_color, None);
 
@@ -545,7 +547,7 @@ accent_color = "#3584E4"
     cfg.reset(Some("ui.theme")).expect("reset theme");
     cfg.reset(Some("ui.surface")).expect("reset surface");
     cfg.reset(Some("ui.accent_color")).expect("reset accent");
-    assert_eq!(cfg.ui.theme, UiTheme::Distro);
+    assert_eq!(cfg.ui.theme, UiTheme::System);
     assert_eq!(cfg.ui.surface, UiSurfaceStyle::Subtle);
     assert_eq!(cfg.ui.accent_color, None);
 }

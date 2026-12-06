@@ -9,21 +9,29 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import http.server
 import io
 import json
 import os
+import pwd
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
+import tomllib
+import unittest
+import xml.etree.ElementTree as ET
+import xml.sax.saxutils as saxutils
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-import xml.sax.saxutils as saxutils
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_OS_RELEASE = PROJECT_ROOT / "tests" / "fixtures" / "os-release"
@@ -849,9 +857,10 @@ class IsolatedEnv:
         corrupt: bool = False,
         truncated: bool = False,
         filename: str | None = None,
+        dest_dir: Path | None = None,
     ) -> Path:
-        """Generate AppStream catalog XML / `.xml.gz` under `$XDG_DATA_HOME/flatpak/appstream/`."""
-        active_dir = self.xdg_data / "flatpak" / "appstream" / remote / arch / "active"
+        """Generate AppStream catalog XML / `.xml.gz` under `$XDG_DATA_HOME/flatpak/appstream/` or `dest_dir`."""
+        active_dir = dest_dir or (self.xdg_data / "flatpak" / "appstream" / remote / arch / "active")
         active_dir.mkdir(parents=True, exist_ok=True)
         fname = filename or ("appstream.xml.gz" if gzipped else "appstream.xml")
         dest = active_dir / fname
@@ -865,12 +874,34 @@ class IsolatedEnv:
             cid = saxutils.escape(comp["id"])
             cname = saxutils.escape(comp.get("name", comp["id"]))
             csum = saxutils.escape(comp.get("summary", ""))
+            ctype = saxutils.quoteattr(str(comp.get("type", "desktop-application")))
             chunks.append(
-                f'  <component type="desktop-application">\n'
+                f"  <component type={ctype}>\n"
                 f"    <id>{cid}</id>\n"
                 f"    <name>{cname}</name>\n"
                 f"    <summary>{csum}</summary>\n"
             )
+            if comp.get("pkgname"):
+                chunks.append(f"    <pkgname>{saxutils.escape(str(comp['pkgname']))}</pkgname>\n")
+            if comp.get("launchable"):
+                chunks.append(
+                    f'    <launchable type="desktop-id">{saxutils.escape(str(comp["launchable"]))}</launchable>\n'
+                )
+            for icon in comp.get("icons", []):
+                itype = saxutils.quoteattr(str(icon.get("type", "stock")))
+                attrs = [f"type={itype}"]
+                if icon.get("width") is not None:
+                    attrs.append(f'width={saxutils.quoteattr(str(icon["width"]))}')
+                if icon.get("height") is not None:
+                    attrs.append(f'height={saxutils.quoteattr(str(icon["height"]))}')
+                chunks.append(
+                    f"    <icon {' '.join(attrs)}>{saxutils.escape(str(icon['value']))}</icon>\n"
+                )
+            if comp.get("categories"):
+                chunks.append("    <categories>\n")
+                for cat in comp["categories"]:
+                    chunks.append(f"      <category>{saxutils.escape(str(cat))}</category>\n")
+                chunks.append("    </categories>\n")
             custom = comp.get("custom", {})
             if "verified" in comp:
                 val = comp["verified"]
@@ -1063,23 +1094,39 @@ class IsolatedEnv:
         extra_env: dict[str, str | None] | None = None,
         timeout: int = 30,
         bin_path: Path | None = None,
+        isolate_gsettings: bool = False,
     ) -> CommandResult:
         exe = str(bin_path or resolve_rpmx_gui_bin())
         env = self.build_env(extra_env)
+        dbus_proc: subprocess.Popen[str] | None = None
+        dbus_tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        if isolate_gsettings:
+            env["GSETTINGS_BACKEND"] = "memory"
+            env["ADW_DISABLE_PORTAL"] = "1"
+            if not (extra_env and "DBUS_SESSION_BUS_ADDRESS" in extra_env):
+                dbus_tmpdir = tempfile.TemporaryDirectory(prefix="rpmx-dbus-")
+                dbus_proc, bus_addr = _start_isolated_dbus(Path(dbus_tmpdir.name))
+                if bus_addr:
+                    env["DBUS_SESSION_BUS_ADDRESS"] = bus_addr
         env.setdefault("GSK_RENDERER", "cairo")
-        proc = subprocess.run(
-            [exe, *args],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        return CommandResult(
-            returncode=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-            events=[],
-        )
+        try:
+            proc = subprocess.run(
+                [exe, *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            return CommandResult(
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+                events=[],
+            )
+        finally:
+            _stop_proc_cleanly(dbus_proc)
+            if dbus_tmpdir is not None:
+                dbus_tmpdir.cleanup()
 
     def spawn_rpmx(
         self,
@@ -1211,3 +1258,1480 @@ class IsolatedEnv:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+def is_pending_impl_skipped() -> bool:
+    """Return True ONLY when RPMX_E2E_SKIP_PENDING=1 is explicitly set."""
+    return os.environ.get("RPMX_E2E_SKIP_PENDING", "").strip() == "1"
+
+
+def skip_if_pending_impl(milestone: str, reason: str) -> Any:
+    """Decorator gating tests for unimplemented milestone features ONLY when RPMX_E2E_SKIP_PENDING=1."""
+    return unittest.skipIf(
+        is_pending_impl_skipped(),
+        f"[{milestone}] pending implementation: {reason}",
+    )
+
+
+GTK_MCP_PRELOAD_C = PROJECT_ROOT / "scripts" / "gtk_mcp_preload.c"
+
+VALID_JXL_64X64_BYTES = (
+    b"\xff\nO\xc0J\x08\x00\x10\x00\x88\x00K\x18\x8b\x15\x00\xd4\x88q7\xc6\x8d{\x00"
+    b"\x07pD\x01 aA\x05\x0c:&\x1e\x1d\xb5\xea\xdd{\xe5\xbd\xf9\x03"
+)
+
+
+def make_valid_png_bytes(
+    width: int = 64,
+    height: int = 64,
+    rgba: tuple[int, int, int, int] = (53, 132, 228, 255),
+) -> bytes:
+    """Generate a valid RGBA PNG image purely with stdlib zlib/struct."""
+    row = b"\x00" + bytes(rgba) * width
+    raw = row * height
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def resolve_gtk_mcp_capi_lib() -> Path | None:
+    """Locate libgtk_mcp_agent_capi.so without mutating or trusting isolated HOME alone."""
+    candidates: list[Path] = []
+    explicit = os.environ.get("GTK_MCP_CAPI_LIB", "").strip()
+    if explicit:
+        candidates.append(Path(explicit))
+    candidates.append(Path.home() / ".local" / "lib" / "libgtk_mcp_agent_capi.so")
+    try:
+        pw_dir = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        candidates.append(pw_dir / ".local" / "lib" / "libgtk_mcp_agent_capi.so")
+    except KeyError:
+        pass
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def compile_gtk_mcp_preload(build_dir: Path) -> Path:
+    """Compile scripts/gtk_mcp_preload.c into `build_dir/libgtk_mcp_preload.so`."""
+    gcc = shutil.which("gcc")
+    if not gcc:
+        raise RuntimeError("gcc is required to compile scripts/gtk_mcp_preload.c")
+    if not GTK_MCP_PRELOAD_C.is_file():
+        raise FileNotFoundError(f"Missing preload source: {GTK_MCP_PRELOAD_C}")
+    build_dir.mkdir(parents=True, exist_ok=True)
+    out_so = build_dir / "libgtk_mcp_preload.so"
+    subprocess.run(
+        [
+            gcc,
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-shared",
+            "-fPIC",
+            "-O2",
+            str(GTK_MCP_PRELOAD_C),
+            "-ldl",
+            "-o",
+            str(out_so),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return out_so
+
+
+def _stop_proc_cleanly(proc: subprocess.Popen[str] | None) -> None:
+    """Terminate a subprocess if running and close its stdio pipes to avoid ResourceWarning."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
+def _resolve_atspi_bus_address() -> str | None:
+    """Resolve the active AT-SPI bus address so private-DBus sessions don't stall on org.a11y.Bus."""
+    existing = os.environ.get("AT_SPI_BUS_ADDRESS", "").strip()
+    if existing:
+        return existing
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime:
+        sock = Path(xdg_runtime) / "at-spi" / "bus"
+        if sock.exists():
+            return f"unix:path={sock}"
+    gdbus = shutil.which("gdbus")
+    if gdbus:
+        try:
+            proc = subprocess.run(
+                [
+                    gdbus,
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.a11y.Bus",
+                    "--object-path",
+                    "/org/a11y/bus",
+                    "--method",
+                    "org.a11y.Bus.GetAddress",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if proc.returncode == 0:
+                m = re.search(r"'([^']+)'", proc.stdout.strip())
+                if m:
+                    return m.group(1)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _start_isolated_dbus(bus_dir: Path) -> tuple[subprocess.Popen[str] | None, str | None]:
+    """Start a minimal private D-Bus session daemon without portal service dirs."""
+    dbus_daemon = shutil.which("dbus-daemon")
+    if not dbus_daemon:
+        return None, None
+    bus_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = bus_dir / "dbus-session.conf"
+    cfg_path.write_text(
+        '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"\n'
+        ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
+        "<busconfig>\n"
+        "  <type>session</type>\n"
+        f"  <listen>unix:dir={saxutils.escape(str(bus_dir))}</listen>\n"
+        '  <policy context="default">\n'
+        '    <allow send_destination="*" eavesdrop="true"/>\n'
+        '    <allow eavesdrop="true"/>\n'
+        '    <allow own="*"/>\n'
+        '    <allow user="*"/>\n'
+        "  </policy>\n"
+        "</busconfig>\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        [dbus_daemon, f"--config-file={cfg_path}", "--print-address=1", "--nofork"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    addr = proc.stdout.readline().strip() if proc.stdout is not None else ""
+    if not addr or proc.poll() is not None:
+        _stop_proc_cleanly(proc)
+        return None, None
+    return proc, addr
+
+
+class GtkMcpSession:
+    """Live `gtk-mcp` inspector driving an unmodified `rpmx-gui` via `LD_PRELOAD`."""
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return (
+            has_display()
+            and shutil.which("gcc") is not None
+            and shutil.which("gtk-mcp") is not None
+            and resolve_gtk_mcp_capi_lib() is not None
+            and GTK_MCP_PRELOAD_C.is_file()
+        )
+
+    def __init__(
+        self,
+        env: IsolatedEnv | None = None,
+        args: list[str] | None = None,
+        *,
+        extra_env: dict[str, str | None] | None = None,
+        raw_env: dict[str, str] | None = None,
+        bin_path: Path | None = None,
+        startup_timeout: float = 12.0,
+        isolate_gsettings: bool = False,
+        build_dir: Path | None = None,
+        attach_pid: int | None = None,
+    ) -> None:
+        self._own_tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self._dbus_tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self._dbus_proc: subprocess.Popen[str] | None = None
+        self._owns_proc = attach_pid is None
+        self.proc: subprocess.Popen[str] | None = None
+        if attach_pid is not None:
+            self.pid = attach_pid
+            self.preload_so = None
+            self._wait_for_app(startup_timeout)
+            return
+
+        if build_dir is not None:
+            bdir = build_dir
+        elif env is not None:
+            bdir = env.root / "gtk-mcp-build"
+        else:
+            self._own_tmpdir = tempfile.TemporaryDirectory(prefix="rpmx-gtkmcp-")
+            bdir = Path(self._own_tmpdir.name)
+
+        capi_lib = resolve_gtk_mcp_capi_lib()
+        if capi_lib is None:
+            raise RuntimeError("libgtk_mcp_agent_capi.so not found")
+
+        self.preload_so = compile_gtk_mcp_preload(bdir)
+        if raw_env is not None:
+            launch_env = dict(raw_env)
+        elif env is not None:
+            launch_env = env.build_env(extra_env)
+        else:
+            launch_env = os.environ.copy()
+            if extra_env:
+                for k, v in extra_env.items():
+                    if v is None:
+                        launch_env.pop(k, None)
+                    else:
+                        launch_env[k] = v
+
+        # Never set GTK_MCP_DIR: long temp paths exceed the 108-byte sun_path limit.
+        launch_env.pop("GTK_MCP_DIR", None)
+        if isolate_gsettings:
+            launch_env["GSETTINGS_BACKEND"] = "memory"
+            launch_env["ADW_DISABLE_PORTAL"] = "1"
+            explicit_dbus = (
+                (raw_env is not None and "DBUS_SESSION_BUS_ADDRESS" in raw_env)
+                or (extra_env is not None and "DBUS_SESSION_BUS_ADDRESS" in extra_env)
+            )
+            if not explicit_dbus:
+                bus_dir = bdir / "dbus"
+                if len(str(bus_dir)) > 75:
+                    self._dbus_tmpdir = tempfile.TemporaryDirectory(prefix="rpmx-dbus-")
+                    bus_dir = Path(self._dbus_tmpdir.name)
+                self._dbus_proc, bus_addr = _start_isolated_dbus(bus_dir)
+                if bus_addr:
+                    launch_env["DBUS_SESSION_BUS_ADDRESS"] = bus_addr
+                    if "AT_SPI_BUS_ADDRESS" not in launch_env:
+                        atspi_addr = _resolve_atspi_bus_address()
+                        if atspi_addr:
+                            launch_env["AT_SPI_BUS_ADDRESS"] = atspi_addr
+                        elif not (
+                            (raw_env is not None and "GTK_A11Y" in raw_env)
+                            or (extra_env is not None and "GTK_A11Y" in extra_env)
+                        ):
+                            launch_env["GTK_A11Y"] = "none"
+        launch_env.setdefault("GSK_RENDERER", "cairo")
+        launch_env.setdefault("GTK_A11Y", "atspi")
+        launch_env["GTK_MCP_CAPI_LIB"] = str(capi_lib)
+        prev_preload = launch_env.get("LD_PRELOAD", "").strip()
+        launch_env["LD_PRELOAD"] = (
+            f"{self.preload_so}:{prev_preload}" if prev_preload else str(self.preload_so)
+        )
+
+        exe = str(bin_path or resolve_rpmx_gui_bin())
+        self.proc = subprocess.Popen(
+            [exe, *(args or [])],
+            env=launch_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        self.pid = self.proc.pid
+        try:
+            self._wait_for_app(startup_timeout)
+        except Exception:
+            self.close()
+            raise
+
+    def __enter__(self) -> GtkMcpSession:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _cli_env(self) -> dict[str, str]:
+        cli_env = os.environ.copy()
+        cli_env.pop("GTK_MCP_DIR", None)
+        return cli_env
+
+    def _wait_for_app(self, timeout_secs: float) -> None:
+        deadline = time.monotonic() + timeout_secs
+        last_err = ""
+        attached = False
+        while time.monotonic() < deadline:
+            if self.proc is not None and self.proc.poll() is not None:
+                out, err = self.proc.communicate(timeout=2)
+                raise AssertionError(
+                    f"rpmx-gui exited early (rc={self.proc.returncode}): stdout={out!r} stderr={err!r}"
+                )
+            res = subprocess.run(
+                ["gtk-mcp", "apps", "--json"],
+                env=self._cli_env(),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                try:
+                    apps = json.loads(res.stdout)
+                except json.JSONDecodeError as exc:
+                    last_err = str(exc)
+                else:
+                    for app in apps:
+                        if app.get("pid") == self.pid and app.get("state") == "running":
+                            attached = True
+                            break
+                    if attached:
+                        break
+            else:
+                last_err = res.stderr.strip()
+            time.sleep(0.15)
+        if not attached:
+            raise AssertionError(
+                f"rpmx-gui pid={self.pid} did not attach to gtk-mcp within {timeout_secs}s ({last_err})"
+            )
+
+        # Wait for the primary window to map and complete initial frame allocation.
+        while time.monotonic() < deadline:
+            try:
+                wins = self.list_windows().get("windows", [])
+            except AssertionError:
+                wins = []
+            if any(
+                w.get("visible") and w.get("mapped") and (w.get("width") or 0) > 0 and (w.get("height") or 0) > 0
+                for w in wins
+            ):
+                self.settle(0.25)
+                return
+            time.sleep(0.05)
+        self.settle(0.25)
+
+    def settle(self, seconds: float = 0.25) -> None:
+        """Allow GTK4/Wayland frame layout and widget allocation to settle."""
+        if seconds > 0:
+            time.sleep(seconds)
+
+    def resize_window(
+        self,
+        width: int,
+        height: int | None = None,
+        *,
+        target: str | dict[str, Any] | None = None,
+        timeout: float = 5.0,
+        settle_seconds: float = 0.3,
+    ) -> dict[str, Any]:
+        """Resize the target window and wait until its allocated dimensions stabilize."""
+        tgt: str | dict[str, Any] = target if target is not None else {"type_name": "AdwApplicationWindow"}
+        before_wins = self.list_windows().get("windows", [])
+        init_size = (
+            (int(before_wins[0].get("width") or 0), int(before_wins[0].get("height") or 0))
+            if before_wins
+            else (0, 0)
+        )
+
+        self.set_property(tgt, "default-width", width)
+        if height is not None:
+            self.set_property(tgt, "default-height", height)
+
+        deadline = time.monotonic() + timeout
+        last_size: tuple[int, int] | None = None
+        stable_count = 0
+        latest_win: dict[str, Any] = before_wins[0] if before_wins else {}
+        while time.monotonic() < deadline:
+            wins = self.list_windows().get("windows", [])
+            if wins:
+                latest_win = wins[0]
+                cur = (int(latest_win.get("width") or 0), int(latest_win.get("height") or 0))
+                if cur == last_size:
+                    stable_count += 1
+                else:
+                    last_size = cur
+                    stable_count = 1
+                exact_match = cur[0] == width and (height is None or cur[1] == height)
+                if exact_match and stable_count >= 2:
+                    break
+                if cur != init_size and stable_count >= 4:
+                    break
+                if cur == init_size and stable_count >= 6:
+                    break
+            time.sleep(0.05)
+        self.settle(settle_seconds)
+        final_wins = self.list_windows().get("windows", [])
+        return final_wins[0] if final_wins else latest_win
+
+    def call(
+        self,
+        tool: str,
+        args: dict[str, Any] | None = None,
+        *,
+        output_path: Path | str | None = None,
+        allow_atspi: bool = False,
+        timeout: float = 20.0,
+    ) -> Any:
+        cmd = ["gtk-mcp", "call", "--app", str(self.pid)]
+        if allow_atspi:
+            cmd.append("--allow-atspi")
+        if output_path is not None:
+            cmd.extend(["-o", str(output_path)])
+        cmd.extend([tool, "-"])
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps(args or {}),
+            env=self._cli_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"gtk-mcp call {tool} failed (rc={proc.returncode}): "
+                f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+            )
+        txt = proc.stdout.strip()
+        if not txt:
+            return {}
+        try:
+            return json.loads(txt)
+        except json.JSONDecodeError:
+            return txt
+
+    def batch(
+        self,
+        steps: list[dict[str, Any]],
+        *,
+        output_path: Path | str | None = None,
+        stop_on_error: bool = True,
+        timeout: float = 25.0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"steps": steps, "stop_on_error": stop_on_error}
+        return self.call("batch", payload, output_path=output_path, timeout=timeout)
+
+    def inspect_settings(self) -> dict[str, Any]:
+        return self.call("inspect_settings", {})
+
+    def inspect_style(self, target: str | dict[str, Any]) -> dict[str, Any]:
+        return self.call("inspect_style", {"target": target})
+
+    def inspect_layout(
+        self, target: str | dict[str, Any], *, for_size: int | None = None
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"target": target}
+        if for_size is not None:
+            args["for_size"] = for_size
+        return self.call("inspect_layout", args)
+
+    def audit_layout(
+        self,
+        target: str | dict[str, Any] | None = None,
+        checks: list[str] | None = None,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {}
+        if target is not None:
+            args["target"] = target
+        if checks is not None:
+            args["checks"] = checks
+        return self.call("audit_layout", args)
+
+    def get_property(self, target: str | dict[str, Any], name: str | list[str]) -> Any:
+        names = [name] if isinstance(name, str) else list(name)
+        res = self.call("get_property", {"target": target, "names": names})
+        values = res.get("values", {}) if isinstance(res, dict) else {}
+        if isinstance(name, str):
+            return values.get(name)
+        return values
+
+    def set_property(
+        self, target: str | dict[str, Any], name: str, value: Any
+    ) -> dict[str, Any]:
+        return self.call("set_property", {"target": target, "name": name, "value": value})
+
+    def inspect_accessible(
+        self, target: str | dict[str, Any], *, allow_atspi: bool = True
+    ) -> dict[str, Any]:
+        return self.call("inspect_accessible", {"target": target}, allow_atspi=allow_atspi)
+
+    def query(self, args: dict[str, Any]) -> dict[str, Any]:
+        payload = args if "selector" in args else {"selector": args}
+        return self.call("query", payload)
+
+    def interact(self, args: dict[str, Any]) -> dict[str, Any]:
+        return self.call("interact", args)
+
+    def list_windows(self) -> dict[str, Any]:
+        return self.call("list_windows", {})
+
+    def capture(self, target: str | dict[str, Any], out_path: Path | str) -> dict[str, Any]:
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        return self.call("capture", {"target": target}, output_path=out)
+
+    def wait_for(self, args: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+        return self.call("wait_for", args, timeout=timeout)
+
+    def close(self) -> None:
+        try:
+            if self._owns_proc and self.proc is not None:
+                _stop_proc_cleanly(self.proc)
+            elif self.proc is not None:
+                for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+            self.proc = None
+        finally:
+            _stop_proc_cleanly(self._dbus_proc)
+            self._dbus_proc = None
+            if self._dbus_tmpdir is not None:
+                self._dbus_tmpdir.cleanup()
+                self._dbus_tmpdir = None
+            if self._own_tmpdir is not None:
+                self._own_tmpdir.cleanup()
+                self._own_tmpdir = None
+
+
+def write_custom_gtk4_theme(
+    env: IsolatedEnv,
+    accent_hex: str,
+    bg_hex: str,
+    icon_theme_name: str,
+    include_addon_symbolic: bool = False,
+    distro_logos: tuple[str, ...] | list[str] = (),
+) -> dict[str, Path]:
+    """Populate isolated `$XDG_CONFIG_HOME/gtk-4.0/` CSS/settings and `$XDG_DATA_HOME/icons/` theme."""
+    gtk4_dir = env.xdg_config / "gtk-4.0"
+    gtk4_dir.mkdir(parents=True, exist_ok=True)
+
+    gtk_css = gtk4_dir / "gtk.css"
+    gtk_css.write_text(
+        f"@define-color accent_bg_color {accent_hex};\n"
+        f"@define-color accent_color {accent_hex};\n"
+        "@define-color accent_fg_color #ffffff;\n"
+        f"@define-color window_bg_color {bg_hex};\n"
+        f"@define-color view_bg_color {bg_hex};\n"
+        f"@define-color card_bg_color {bg_hex};\n"
+        "@define-color window_fg_color #f3f4f6;\n"
+        "@define-color view_fg_color #f3f4f6;\n"
+        ":root {\n"
+        f"  --accent-bg-color: {accent_hex};\n"
+        f"  --accent-color: {accent_hex};\n"
+        "  --accent-fg-color: #ffffff;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    settings_ini = gtk4_dir / "settings.ini"
+    settings_ini.write_text(
+        "[Settings]\n"
+        f"gtk-icon-theme-name={icon_theme_name}\n"
+        "gtk-application-prefer-dark-theme=1\n",
+        encoding="utf-8",
+    )
+
+    theme_dir = env.xdg_data / "icons" / icon_theme_name
+    apps_dir = theme_dir / "scalable" / "apps"
+    actions_dir = theme_dir / "scalable" / "actions"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    actions_dir.mkdir(parents=True, exist_ok=True)
+
+    index_theme = theme_dir / "index.theme"
+    index_theme.write_text(
+        "[Icon Theme]\n"
+        f"Name={icon_theme_name}\n"
+        "Comment=Isolated E2E custom icon theme\n"
+        "Inherits=hicolor\n"
+        "Directories=scalable/apps,scalable/actions\n\n"
+        "[scalable/apps]\n"
+        "Size=64\n"
+        "MinSize=16\n"
+        "MaxSize=512\n"
+        "Type=Scalable\n\n"
+        "[scalable/actions]\n"
+        "Size=16\n"
+        "MinSize=16\n"
+        "MaxSize=64\n"
+        "Type=Scalable\n",
+        encoding="utf-8",
+    )
+
+    sample_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
+        f'<rect width="64" height="64" rx="14" fill="{accent_hex}"/>'
+        '<circle cx="32" cy="32" r="16" fill="#ffffff"/>'
+        "</svg>\n"
+    )
+    for logo in distro_logos:
+        (apps_dir / f"{logo}.svg").write_text(sample_svg, encoding="utf-8")
+
+    if include_addon_symbolic:
+        (actions_dir / "application-x-addon-symbolic.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">'
+            '<rect x="2" y="2" width="12" height="12" rx="2" fill="currentColor"/>'
+            "</svg>\n",
+            encoding="utf-8",
+        )
+
+    return {
+        "gtk_css": gtk_css,
+        "settings_ini": settings_ini,
+        "icon_theme_dir": theme_dir,
+        "index_theme": index_theme,
+    }
+
+
+def write_desktop_entry(
+    env: IsolatedEnv,
+    app_id: str,
+    name: str,
+    icon_value: str,
+) -> Path:
+    """Write `$XDG_DATA_HOME/applications/<app_id>.desktop`."""
+    apps_dir = env.xdg_data / "applications"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    fname = app_id if app_id.endswith(".desktop") else f"{app_id}.desktop"
+    dest = apps_dir / fname
+    dest.write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={name}\n"
+        "Exec=/usr/bin/true\n"
+        f"Icon={icon_value}\n"
+        "Categories=Utility;\n",
+        encoding="utf-8",
+    )
+    return dest
+
+
+def write_cached_icon(base_dir: Path, filename: str, fmt: str = "png") -> Path:
+    """Write a valid PNG, SVG, JXL, or intentionally corrupt icon file."""
+    base_dir.mkdir(parents=True, exist_ok=True)
+    dest = base_dir / filename
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    kind = fmt.strip().lower()
+    if kind == "png":
+        dest.write_bytes(make_valid_png_bytes(64, 64))
+    elif kind == "svg":
+        dest.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
+            '<rect width="64" height="64" rx="12" fill="#2ec27e"/>'
+            '<path d="M18 34 L28 44 L46 22" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round"/>'
+            "</svg>\n",
+            encoding="utf-8",
+        )
+    elif kind == "jxl":
+        dest.write_bytes(VALID_JXL_64X64_BYTES)
+    elif kind == "corrupt":
+        dest.write_bytes(b"\x89PNG\r\n\x1a\nCORRUPT-IMAGE-PAYLOAD\x00\xff")
+    else:
+        raise ValueError(f"Unsupported icon format {fmt!r}")
+    return dest
+
+
+class MockIconServer:
+    """Local offline-safe HTTP server on 127.0.0.1:0 serving icon bytes and logging requests."""
+
+    def __init__(self, routes: dict[str, tuple[bytes, str]] | None = None) -> None:
+        self.routes: dict[str, tuple[bytes, str]] = {}
+        self.requests: list[str] = []
+        self._lock = threading.Lock()
+        parent = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                req_path = self.path.split("?", 1)[0]
+                with parent._lock:
+                    parent.requests.append(self.path)
+                    entry = parent.routes.get(req_path)
+                if entry is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body, ctype = entry
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = self._server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        if routes:
+            for path, (body, ctype) in routes.items():
+                self.register(path, body, ctype)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def register(
+        self, path: str, body: bytes, content_type: str = "image/png"
+    ) -> str:
+        norm = path if path.startswith("/") else f"/{path}"
+        with self._lock:
+            self.routes[norm] = (body, content_type)
+        return f"{self.base_url}{norm}"
+
+    def __enter__(self) -> MockIconServer:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def _github_heading_slug(raw_heading: str) -> str:
+    txt = re.sub(r"<[^>]+>", "", raw_heading)
+    txt = re.sub(r"`([^`]*)`", r"\1", txt)
+    txt = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", txt)
+    txt = txt.replace("*", "").replace("_", "").strip().lower()
+    out_chars: list[str] = []
+    for ch in txt:
+        if ch.isalnum() or ch == "_":
+            out_chars.append(ch)
+        elif ch in (" ", "-"):
+            out_chars.append("-")
+    return "".join(out_chars)
+
+
+def _strip_mermaid_quoted(line: str) -> str:
+    return re.sub(r'"[^"]*"', '""', line)
+
+
+def _validate_mermaid_block(block: str, index: int) -> None:
+    lines = [ln.rstrip() for ln in block.splitlines()]
+    non_empty = [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("%%")]
+    if not non_empty:
+        raise AssertionError(f"Mermaid block #{index} is empty")
+    header = non_empty[0]
+    recognized = (
+        "sequenceDiagram",
+        "flowchart ",
+        "flowchart",
+        "graph ",
+        "graph",
+        "stateDiagram-v2",
+        "stateDiagram",
+        "classDiagram",
+        "erDiagram",
+        "gantt",
+        "pie",
+        "journey",
+    )
+    if not any(header == kw or header.startswith(kw) for kw in recognized):
+        raise AssertionError(
+            f"Mermaid block #{index} has unrecognized diagram header: {header!r}"
+        )
+
+    is_seq = header.startswith("sequenceDiagram")
+    is_flow = header.startswith("flowchart") or header.startswith("graph")
+    block_stack: list[str] = []
+    paren_depth = 0
+    bracket_depth = 0
+    brace_depth = 0
+
+    for lineno, raw_line in enumerate(non_empty[1:], start=2):
+        stripped = raw_line.strip()
+        if stripped.startswith("%%"):
+            continue
+        first_tok = stripped.split(None, 1)[0]
+        if is_seq:
+            if first_tok in ("alt", "loop", "opt", "par", "critical", "break", "rect"):
+                block_stack.append(first_tok)
+            elif first_tok == "else":
+                if not block_stack or block_stack[-1] != "alt":
+                    raise AssertionError(
+                        f"Mermaid block #{index} line {lineno}: 'else' outside 'alt'"
+                    )
+            elif first_tok == "end":
+                if not block_stack:
+                    raise AssertionError(
+                        f"Mermaid block #{index} line {lineno}: unexpected 'end'"
+                    )
+                block_stack.pop()
+        elif is_flow:
+            if first_tok == "subgraph":
+                block_stack.append("subgraph")
+            elif first_tok == "end":
+                if not block_stack:
+                    raise AssertionError(
+                        f"Mermaid block #{index} line {lineno}: unexpected 'end'"
+                    )
+                block_stack.pop()
+
+        cleaned = _strip_mermaid_quoted(stripped)
+        cleaned = re.sub(r"[-=.]+>+|<-+[-=.]+", " ", cleaned)
+        for ch in cleaned:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                bracket_depth -= 1
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+            if paren_depth < 0 or bracket_depth < 0 or brace_depth < 0:
+                raise AssertionError(
+                    f"Mermaid block #{index} line {lineno}: unmatched closing delimiter in {raw_line!r}"
+                )
+
+    if block_stack:
+        raise AssertionError(
+            f"Mermaid block #{index} has unclosed block(s): {block_stack!r}"
+        )
+    if paren_depth != 0 or bracket_depth != 0 or brace_depth != 0:
+        raise AssertionError(
+            f"Mermaid block #{index} has unbalanced delimiters "
+            f"(paren={paren_depth}, bracket={bracket_depth}, brace={brace_depth})"
+        )
+
+
+def validate_readme_and_svgs(
+    repo_root: Path,
+    *,
+    rpmx_bin: Path | None = None,
+    rpmx_gui_bin: Path | None = None,
+    check_live_binaries: bool = True,
+) -> dict[str, Any]:
+    """Validate `assets/*.svg`, `README.md` links/anchors/Mermaid/branding, and live CLI/config parity."""
+    readme_path = repo_root / "README.md"
+    if not readme_path.is_file():
+        raise AssertionError(f"Missing README.md at {readme_path}")
+    readme_text = readme_path.read_text(encoding="utf-8")
+
+    # 1. Validate all assets/*.svg
+    assets_dir = repo_root / "assets"
+    if not assets_dir.is_dir():
+        raise AssertionError(f"Missing assets directory at {assets_dir}")
+    svg_files = sorted(assets_dir.glob("*.svg"))
+    if not svg_files:
+        raise AssertionError(f"No SVG files found in {assets_dir}")
+
+    xmllint = shutil.which("xmllint")
+    dynamic_svgs: dict[str, bool] = {}
+    for svg_path in svg_files:
+        raw = svg_path.read_text(encoding="utf-8")
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError as exc:
+            raise AssertionError(f"Malformed SVG XML in {svg_path.name}: {exc}") from exc
+
+        if xmllint:
+            lint = subprocess.run(
+                [xmllint, "--noout", str(svg_path)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if lint.returncode != 0:
+                raise AssertionError(
+                    f"xmllint failed for {svg_path.name}: {lint.stderr.strip()}"
+                )
+
+        if not root.tag.lower().endswith("svg"):
+            raise AssertionError(f"{svg_path.name} root tag is not <svg>: {root.tag!r}")
+        vb = (root.attrib.get("viewBox") or "").strip()
+        vb_parts = [p for p in re.split(r"[\s,]+", vb) if p]
+        if len(vb_parts) != 4:
+            raise AssertionError(f"{svg_path.name} missing/invalid viewBox: {vb!r}")
+        try:
+            _, _, vb_w, vb_h = (float(x) for x in vb_parts)
+        except ValueError as exc:
+            raise AssertionError(f"{svg_path.name} non-numeric viewBox: {vb!r}") from exc
+        if vb_w <= 0 or vb_h <= 0:
+            raise AssertionError(f"{svg_path.name} non-positive viewBox dimensions: {vb!r}")
+
+        has_anim = False
+        for elem in root.iter():
+            local = elem.tag.rsplit("}", 1)[-1].lower()
+            if local == "script":
+                raise AssertionError(f"Forbidden <script> element found in {svg_path.name}")
+            for attr_name, attr_val in elem.attrib.items():
+                attr_local = attr_name.rsplit("}", 1)[-1].lower()
+                if attr_local.startswith("on"):
+                    raise AssertionError(
+                        f"Forbidden inline event handler {attr_name!r} in {svg_path.name}"
+                    )
+                if attr_local in ("href", "src"):
+                    val_norm = re.sub(r"[\s\x00-\x1f]+", "", str(attr_val)).lower()
+                    if val_norm.startswith(("javascript:", "vbscript:", "data:text/html")):
+                        raise AssertionError(
+                            f"Forbidden unsafe URI in {attr_name!r} of {svg_path.name}: {attr_val!r}"
+                        )
+            if local in ("animate", "animatemotion", "animatetransform"):
+                has_anim = True
+            if local == "style" and elem.text and "@keyframes" in elem.text:
+                has_anim = True
+        dynamic_svgs[svg_path.name] = has_anim
+
+    for required_dynamic in ("banner.svg", "architecture.svg"):
+        if required_dynamic not in dynamic_svgs:
+            raise AssertionError(f"Missing required asset assets/{required_dynamic}")
+        if not dynamic_svgs[required_dynamic]:
+            raise AssertionError(
+                f"assets/{required_dynamic} must contain CSS @keyframes or SMIL animation"
+            )
+
+    # 2. README branding & fenced code blocks (Mermaid + TOML)
+    if "YAPA" not in readme_text or "rpmx" not in readme_text:
+        raise AssertionError("README.md must preserve YAPA and rpmx branding")
+
+    in_fence = False
+    fence_char = ""
+    fence_lang = ""
+    fence_buf: list[str] = []
+    mermaid_blocks: list[str] = []
+    toml_blocks: list[str] = []
+    outside_lines: list[str] = []
+    headings: dict[str, int] = {}
+    slug_counts: dict[str, int] = {}
+
+    for line in readme_text.splitlines():
+        m_fence = re.match(r"^\s*(```+|~~~+)\s*(.*)$", line)
+        if m_fence:
+            marker = m_fence.group(1)
+            info = m_fence.group(2).strip().lower()
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_lang = info.split()[0] if info else ""
+                fence_buf = []
+                continue
+            elif marker[0] == fence_char:
+                content = "\n".join(fence_buf)
+                if fence_lang == "mermaid":
+                    mermaid_blocks.append(content)
+                elif fence_lang == "toml":
+                    toml_blocks.append(content)
+                in_fence = False
+                fence_char = ""
+                fence_lang = ""
+                fence_buf = []
+                continue
+        if in_fence:
+            fence_buf.append(line)
+        else:
+            outside_lines.append(line)
+            m_h = re.match(r"^#{1,6}\s+(.+?)\s*#*\s*$", line)
+            if m_h:
+                base = _github_heading_slug(m_h.group(1))
+                cnt = slug_counts.get(base, 0)
+                slug = base if cnt == 0 else f"{base}-{cnt}"
+                slug_counts[base] = cnt + 1
+                headings[slug] = 1
+            for hm in re.finditer(r"<h[1-6][^>]*>(.*?)</h[1-6]>", line, flags=re.IGNORECASE):
+                base = _github_heading_slug(hm.group(1))
+                cnt = slug_counts.get(base, 0)
+                slug = base if cnt == 0 else f"{base}-{cnt}"
+                slug_counts[base] = cnt + 1
+                headings[slug] = 1
+
+    if in_fence:
+        raise AssertionError("README.md contains an unclosed fenced code block")
+    if not mermaid_blocks:
+        raise AssertionError("README.md must contain at least one Mermaid diagram")
+    for idx, mb in enumerate(mermaid_blocks, start=1):
+        _validate_mermaid_block(mb, idx)
+
+    # 3. Relative links & #heading-anchors outside code blocks
+    outside_text = "\n".join(outside_lines)
+    raw_targets: list[str] = []
+    for m in re.finditer(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)", outside_text):
+        raw_targets.append(m.group(1).strip())
+    for m in re.finditer(r"""<(?:img|a)\b[^>]*?\b(?:src|href)=["']([^"']+)["']""", outside_text):
+        raw_targets.append(m.group(1).strip())
+
+    checked_links = 0
+    for target in raw_targets:
+        if target.startswith(("http://", "https://", "mailto:", "data:")):
+            continue
+        checked_links += 1
+        if target.startswith("#"):
+            anchor = target[1:]
+            if anchor not in headings:
+                raise AssertionError(
+                    f"Broken heading anchor {target!r} in README.md (known: {sorted(headings)})"
+                )
+        else:
+            rel_part = target.split("#", 1)[0].split("?", 1)[0]
+            if not rel_part:
+                continue
+            resolved = (repo_root / rel_part).resolve()
+            if not resolved.exists():
+                raise AssertionError(
+                    f"Broken relative link {target!r} in README.md (missing {resolved})"
+                )
+
+    # 4. Exit code contract check
+    for code in ("0", "1", "2", "10", "11", "12", "13", "14", "15"):
+        if not re.search(rf"(?<!\d){re.escape(code)}(?!\d)", readme_text):
+            raise AssertionError(f"README.md missing documented exit code {code}")
+
+    # 5. Live CLI/config parity (validate every TOML config block & detect conflicts)
+    parsed_toml: dict[str, Any] = {}
+    seen_toml_keys: dict[tuple[str, str], Any] = {}
+    config_sections = ("ui", "sources", "behavior", "downloads", "rollback")
+    for tb in toml_blocks:
+        try:
+            doc = tomllib.loads(tb)
+        except tomllib.TOMLDecodeError as exc:
+            raise AssertionError(f"Invalid TOML example in README.md: {exc}") from exc
+        if "ui" in doc and isinstance(doc["ui"], dict):
+            if doc["ui"].get("theme") != "system":
+                raise AssertionError(
+                    f"README.md TOML [ui].theme must default to 'system', got {doc['ui'].get('theme')!r}"
+                )
+        for sec in config_sections:
+            sec_val = doc.get(sec)
+            if not isinstance(sec_val, dict):
+                continue
+            merged_sec = parsed_toml.setdefault(sec, {})
+            for k, v in sec_val.items():
+                key_pair = (sec, str(k))
+                if key_pair in seen_toml_keys and seen_toml_keys[key_pair] != v:
+                    raise AssertionError(
+                        f"Conflicting TOML values in README.md for {sec}.{k}: "
+                        f"{seen_toml_keys[key_pair]!r} vs {v!r}"
+                    )
+                seen_toml_keys[key_pair] = v
+                merged_sec[k] = v
+
+    if parsed_toml and ("ui" in parsed_toml or "sources" in parsed_toml):
+        ui_sec = parsed_toml.get("ui", {})
+        if ui_sec.get("theme") != "system":
+            raise AssertionError(
+                f"README.md TOML [ui].theme must default to 'system', got {ui_sec.get('theme')!r}"
+            )
+
+    live_config: dict[str, str] = {}
+    if check_live_binaries:
+        rbin = rpmx_bin or resolve_rpmx_bin()
+        gbin = rpmx_gui_bin or resolve_rpmx_gui_bin()
+        if rbin.is_file() and os.access(rbin, os.X_OK):
+            with tempfile.TemporaryDirectory(prefix="rpmx-doc-check-") as td:
+                td_path = Path(td)
+                empty_cfg = td_path / "config.toml"
+                empty_cfg.write_text("", encoding="utf-8")
+                clean_env = os.environ.copy()
+                for k in SENSITIVE_HOST_ENV_KEYS:
+                    clean_env.pop(k, None)
+                clean_env.update(
+                    {
+                        "HOME": str(td_path),
+                        "XDG_CONFIG_HOME": str(td_path / "cfg"),
+                        "XDG_DATA_HOME": str(td_path / "data"),
+                        "XDG_CACHE_HOME": str(td_path / "cache"),
+                        "XDG_STATE_HOME": str(td_path / "state"),
+                        "RPMX_CONFIG": str(empty_cfg),
+                    }
+                )
+                cfg_proc = subprocess.run(
+                    [str(rbin), "--output", "json", "config", "list"],
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if cfg_proc.returncode != 0:
+                    raise AssertionError(
+                        f"rpmx config list failed (rc={cfg_proc.returncode}): {cfg_proc.stderr}"
+                    )
+                for line in cfg_proc.stdout.splitlines():
+                    if not line.strip():
+                        continue
+                    ev = json.loads(line)
+                    if ev.get("type") == "item" and ev.get("kind") == "config-entry":
+                        d = ev.get("data", {})
+                        if "key" in d and "value" in d:
+                            live_config[str(d["key"])] = str(d["value"])
+
+                help_proc = subprocess.run(
+                    [str(rbin), "--help"],
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if help_proc.returncode != 0:
+                    raise AssertionError(f"rpmx --help failed: {help_proc.stderr}")
+                for subcmd in (
+                    "detect",
+                    "list",
+                    "info",
+                    "search",
+                    "install",
+                    "remove",
+                    "update",
+                    "upgrade",
+                    "sources",
+                    "config",
+                    "diagnostics",
+                    "history",
+                    "rollback",
+                ):
+                    if subcmd not in help_proc.stdout:
+                        raise AssertionError(f"rpmx --help missing subcommand {subcmd!r}")
+                    if subcmd not in readme_text:
+                        raise AssertionError(f"README.md missing CLI subcommand {subcmd!r}")
+
+                if parsed_toml and live_config:
+                    if "ui.theme" in live_config:
+                        doc_theme = parsed_toml.get("ui", {}).get("theme")
+                        if doc_theme != live_config["ui.theme"]:
+                            raise AssertionError(
+                                f"README.md ui.theme={doc_theme!r} != live rpmx config ui.theme={live_config['ui.theme']!r}"
+                            )
+                    if "sources.priority" in live_config:
+                        doc_prio = ",".join(parsed_toml.get("sources", {}).get("priority", []))
+                        if doc_prio != live_config["sources.priority"]:
+                            raise AssertionError(
+                                f"README.md sources.priority={doc_prio!r} != live {live_config['sources.priority']!r}"
+                            )
+                    if "sources.enabled" in live_config:
+                        doc_en = ",".join(parsed_toml.get("sources", {}).get("enabled", []))
+                        if doc_en != live_config["sources.enabled"]:
+                            raise AssertionError(
+                                f"README.md sources.enabled={doc_en!r} != live {live_config['sources.enabled']!r}"
+                            )
+                    if "rollback.max_backups" in live_config:
+                        doc_mb = str(parsed_toml.get("rollback", {}).get("max_backups", ""))
+                        if doc_mb != live_config["rollback.max_backups"]:
+                            raise AssertionError(
+                                f"README.md rollback.max_backups={doc_mb!r} != live {live_config['rollback.max_backups']!r}"
+                            )
+                    if "offline" in live_config:
+                        doc_off = str(parsed_toml.get("behavior", {}).get("offline", "")).lower()
+                        if doc_off != live_config["offline"]:
+                            raise AssertionError(
+                                f"README.md behavior.offline={doc_off!r} != live {live_config['offline']!r}"
+                            )
+                    if "downloads.icons" in live_config:
+                        doc_ic = str(parsed_toml.get("downloads", {}).get("icons", "")).lower()
+                        if doc_ic != live_config["downloads.icons"]:
+                            raise AssertionError(
+                                f"README.md downloads.icons={doc_ic!r} != live {live_config['downloads.icons']!r}"
+                            )
+
+        if gbin.is_file() and os.access(gbin, os.X_OK):
+            gui_help = subprocess.run(
+                [str(gbin), "--help"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if gui_help.returncode != 0:
+                raise AssertionError(f"rpmx-gui --help failed: {gui_help.stderr}")
+            for flag in (
+                "--check-updates",
+                "--headless-smoke",
+                "--settings",
+                "--offline",
+                "--tab",
+                "--reset-cache",
+            ):
+                if flag not in gui_help.stdout:
+                    raise AssertionError(f"rpmx-gui --help missing flag {flag!r}")
+                if flag not in readme_text:
+                    raise AssertionError(f"README.md missing rpmx-gui flag {flag!r}")
+
+    return {
+        "svg_count": len(svg_files),
+        "dynamic_svgs": dynamic_svgs,
+        "mermaid_count": len(mermaid_blocks),
+        "checked_links": checked_links,
+        "live_config": live_config,
+    }
+
+
+def assert_gui_verified_symbol_contract(
+    row_texts: list[str],
+    *,
+    subtitle: str | None = None,
+    verified_widget: dict[str, Any] | None = None,
+    expect_verified: bool = True,
+) -> None:
+    """Enforce F1 verified symbol contract and reject legacy `"Verified"` pill / `"Verified • "` subtitle."""
+    for txt in row_texts:
+        norm = txt.strip().lower()
+        if norm in ("verified", "[verified]"):
+            raise AssertionError(
+                f"Legacy 'Verified' pill label must be removed under F1, found {txt!r} in {row_texts!r}"
+            )
+        if norm.startswith("verified •") or norm.startswith("verified \u2022"):
+            raise AssertionError(
+                f"Legacy 'Verified • ' subtitle prefix must be removed under F1, found {txt!r}"
+            )
+
+    if subtitle is not None:
+        sub_norm = subtitle.strip().lower()
+        if sub_norm.startswith("verified •") or sub_norm.startswith("verified \u2022"):
+            raise AssertionError(
+                f"Legacy 'Verified • ' subtitle prefix must be removed under F1, got {subtitle!r}"
+            )
+
+    if expect_verified:
+        if not verified_widget:
+            raise AssertionError(
+                "Expected compact verified symbol widget beside package name, got None"
+            )
+        tooltip = str(
+            verified_widget.get("tooltip_text") or verified_widget.get("tooltip") or ""
+        ).strip()
+        a11y_label = str(
+            verified_widget.get("accessible_label") or verified_widget.get("label") or ""
+        ).strip()
+        a11y_desc = str(
+            verified_widget.get("accessible_description")
+            or verified_widget.get("description")
+            or ""
+        ).strip()
+        if not tooltip:
+            raise AssertionError(
+                f"Verified symbol widget must expose a non-empty hover tooltip: {verified_widget!r}"
+            )
+        if not (a11y_label or a11y_desc):
+            raise AssertionError(
+                f"Verified symbol widget must expose an accessible label or description: {verified_widget!r}"
+            )
+        widget_text = str(verified_widget.get("text") or "").strip().lower()
+        if widget_text in ("verified", "[verified]"):
+            raise AssertionError(
+                f"Verified symbol widget must be a compact symbol, not a 'Verified' pill: {verified_widget!r}"
+            )
+    else:
+        if verified_widget:
+            raise AssertionError(
+                f"Unverified/unknown package row must NOT show a verified symbol: {verified_widget!r}"
+            )
+
+
+def is_verified_badge_candidate(
+    widget_type: str,
+    css_classes: list[str],
+    tooltip: str,
+    a11y_label: str,
+    a11y_desc: str,
+    text: str = "",
+) -> bool:
+    """Return True iff widget attributes represent a verified badge/pill, ignoring action buttons & 'unverified'."""
+    css_lower = [c.lower() for c in css_classes]
+    if "rpmx-verified-badge" in css_lower:
+        return True
+    text_norm = text.strip().lower()
+    if widget_type == "GtkButton" and (
+        "rpmx-btn" in css_lower
+        or text_norm in ("install", "remove", "update", "upgrade", "launch", "open", "details", "cancel")
+    ):
+        return False
+    combined = " ".join(
+        [*css_lower, tooltip.lower(), a11y_label.lower(), a11y_desc.lower(), text_norm]
+    )
+    return bool(re.search(r"\bverified\b", combined))
+
+
+def inspect_package_row_via_mcp(
+    session: GtkMcpSession,
+    source: str,
+    pkg_name: str,
+    *,
+    timeout_ms: int = 10000,
+) -> dict[str, Any]:
+    """Inspect a visible `adw::ExpanderRow` for `(source, pkg_name)` via `gtk-mcp`."""
+    row_id = f"pkg-row::{source}::{pkg_name}"
+    last_stale: AssertionError | None = None
+    for attempt in range(3):
+        try:
+            wf = session.wait_for(
+                {"target": {"automation_id": row_id}, "condition": "exists", "timeout_ms": timeout_ms},
+                timeout=max(10.0, timeout_ms / 1000.0 + 5.0),
+            )
+            if not wf.get("satisfied", True):
+                raise AssertionError(f"Package row {row_id!r} did not appear: {wf!r}")
+
+            label_res = session.query(
+                {
+                    "type_name": "GtkLabel",
+                    "ancestor": {"automation_id": row_id},
+                    "state": {"visible": True, "mapped": True},
+                }
+            )
+            row_texts: list[str] = []
+            for m in label_res.get("matches", []):
+                txt = m.get("text")
+                if not txt:
+                    txt = session.get_property(m["ref"], "label")
+                if isinstance(txt, str) and txt.strip():
+                    row_texts.append(txt.strip())
+
+            # Inspect package icon inside .rpmx-icon-frame
+            pkg_icon_props: dict[str, Any] = {}
+            frame_imgs = session.query(
+                {
+                    "type_name": "GtkImage",
+                    "ancestor": {"css_class": "rpmx-icon-frame", "ancestor": {"automation_id": row_id}},
+                    "state": {"visible": True, "mapped": True},
+                }
+            ).get("matches", [])
+            if frame_imgs:
+                pkg_icon_props = session.get_property(
+                    frame_imgs[0]["ref"],
+                    ["icon-name", "file", "paintable", "storage-type", "pixel-size"],
+                )
+
+            # Search visible descendants for a verified symbol widget (image/button/box/label)
+            verified_widget: dict[str, Any] | None = None
+            for type_cand in ("GtkImage", "GtkButton", "GtkBox", "GtkLabel"):
+                matches = session.query(
+                    {
+                        "type_name": type_cand,
+                        "ancestor": {"automation_id": row_id},
+                        "state": {"visible": True, "mapped": True},
+                    }
+                ).get("matches", [])
+                for m in matches:
+                    ref = m["ref"]
+                    # Skip the primary app icon inside .rpmx-icon-frame
+                    if frame_imgs and ref == frame_imgs[0]["ref"]:
+                        continue
+                    style = session.inspect_style(ref)
+                    css_classes = [c.lower() for c in style.get("css_classes", [])]
+                    props = session.get_property(ref, ["tooltip-text", "name"])
+                    tooltip = str(props.get("tooltip-text") or "").strip()
+                    a11y = session.inspect_accessible(ref, allow_atspi=True)
+                    fields = a11y.get("fields", {})
+                    a11y_label = str(
+                        (fields.get("label") or {}).get("value")
+                        or (fields.get("name") or {}).get("value")
+                        or ""
+                    ).strip()
+                    a11y_desc = str((fields.get("description") or {}).get("value") or "").strip()
+                    widget_text = str(m.get("text") or "").strip()
+                    if is_verified_badge_candidate(
+                        type_cand, css_classes, tooltip, a11y_label, a11y_desc, widget_text
+                    ):
+                        verified_widget = {
+                            "ref": ref,
+                            "type": type_cand,
+                            "css_classes": style.get("css_classes", []),
+                            "tooltip_text": tooltip,
+                            "accessible_label": a11y_label,
+                            "accessible_description": a11y_desc,
+                            "text": widget_text,
+                        }
+                        break
+                if verified_widget is not None:
+                    break
+
+            return {
+                "row_id": row_id,
+                "row_texts": row_texts,
+                "package_icon": pkg_icon_props,
+                "verified_widget": verified_widget,
+            }
+        except AssertionError as exc:
+            if "stale_reference" in str(exc) and attempt < 2:
+                last_stale = exc
+                session.settle(0.35)
+                continue
+            raise
+    if last_stale is not None:
+        raise last_stale
+    raise AssertionError(f"Failed to inspect package row {row_id!r}")
+
+
+def find_hero_image_via_mcp(session: GtkMcpSession) -> dict[str, Any]:
+    """Read Dashboard hero OS logo `GtkImage` properties via `gtk-mcp`."""
+    matches = session.query(
+        {
+            "type_name": "GtkImage",
+            "ancestor": {"css_class": "rpmx-hero-card"},
+            "state": {"visible": True, "mapped": True},
+        }
+    ).get("matches", [])
+    if not matches:
+        raise AssertionError("No visible GtkImage found inside .rpmx-hero-card")
+    return session.get_property(
+        matches[0]["ref"],
+        ["icon-name", "file", "paintable", "storage-type", "pixel-size"],
+    )
+
+
+def filter_real_layout_findings(audit_result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Filter out benign Libadwaita/GTK layout artifacts (`GtkOverlay` overlaps & 1px `AdwHeaderBar` border overhang)."""
+    real: list[dict[str, Any]] = []
+    for f in audit_result.get("findings", []):
+        check = f.get("check")
+        ev = f.get("evidence") or {}
+        if check == "overlapping_siblings" and ev.get("parent_type") == "GtkOverlay":
+            continue
+        if (
+            check == "outside_parent"
+            and f.get("type") == "AdwHeaderBar"
+            and ev.get("fully_outside") is False
+        ):
+            overflow = ev.get("overflow_px")
+            if isinstance(overflow, dict) and overflow and all(
+                isinstance(v, (int, float)) and v <= 1.0 for v in overflow.values()
+            ):
+                continue
+        real.append(f)
+    return real
+
+
+def inspect_button_layouts_via_mcp(
+    session: GtkMcpSession, button_texts: tuple[str, ...] | list[str]
+) -> dict[str, dict[str, Any]]:
+    """Measure button allocation & label wrap properties for named visible GtkButtons."""
+    results: dict[str, dict[str, Any]] = {}
+    for text in button_texts:
+        matches = session.query(
+            {
+                "type_name": "GtkButton",
+                "text": text,
+                "state": {"visible": True, "mapped": True},
+            }
+        ).get("matches", [])
+        if not matches:
+            continue
+        btn_ref = matches[0]["ref"]
+        layout = session.inspect_layout(btn_ref)
+        lbl_matches = session.query(
+            {"type_name": "GtkLabel", "ancestor": {"text": text, "type_name": "GtkButton"}}
+        ).get("matches", [])
+        lbl_props = (
+            session.get_property(lbl_matches[0]["ref"], ["wrap", "lines", "ellipsize", "label"])
+            if lbl_matches
+            else {}
+        )
+        results[text] = {
+            "allocation": layout.get("allocation", {}),
+            "measure": layout.get("measure", {}),
+            "bounds_in_root": layout.get("bounds_in_root", {}),
+            "label": lbl_props,
+        }
+    return results

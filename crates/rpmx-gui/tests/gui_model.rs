@@ -1436,13 +1436,21 @@ fn ui_theme_preferences_and_source_presentation_helpers_work() {
         );
     }
 
+    let theme_descs = filter_preferences_entries("ui.theme");
+    assert!(
+        theme_descs
+            .iter()
+            .any(|d| d.key == "ui.theme" && d.subtitle.contains("System")),
+        "ui.theme preference subtitle must document System default"
+    );
+
     let mut cfg = RpmxConfig::default();
     cfg.ui.theme = UiTheme::Nord;
     cfg.ui.surface = UiSurfaceStyle::Vivid;
     cfg.ui.accent_color = Some("#1f883d".to_owned());
     cfg.updates.check_interval = 720;
     rpmx_gui::model::reset_preferences_page(&mut cfg, PreferencesPageId::Appearance);
-    assert_eq!(cfg.ui.theme, UiTheme::Distro);
+    assert_eq!(cfg.ui.theme, UiTheme::System);
     assert_eq!(cfg.ui.surface, UiSurfaceStyle::Subtle);
     assert_eq!(cfg.ui.accent_color, None);
     assert_eq!(
@@ -3184,4 +3192,567 @@ fn immutable_confirmation_subtitle_reboot_banner_and_delete_data_matrix() {
     );
     assert!(!imm_draft.supports_delete_data());
     assert!(!imm_draft.can_delete_data());
+}
+
+#[test]
+fn catalog_parses_yaml_launchables_and_normalizes_desktop_ids() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.14">
+  <component type="desktop-application">
+    <id>org.mozilla.firefox.desktop</id>
+    <launchable type="desktop-id">firefox.desktop</launchable>
+    <name>Firefox</name>
+    <summary>Web Browser</summary>
+    <categories><category>Network</category></categories>
+    <icon type="cached" width="48" height="48">firefox_48.png</icon>
+    <icon type="cached" width="128" height="128">firefox_128.png</icon>
+    <icon type="remote" width="64" height="64">https://example.invalid/ff64.png</icon>
+    <icon type="remote" width="128" height="128">https://example.invalid/ff128.png</icon>
+  </component>
+</components>"#;
+
+    let xml_comps = parse_appstream_xml(xml);
+    assert_eq!(xml_comps.len(), 1);
+    assert_eq!(
+        xml_comps[0].cached_icon.as_deref(),
+        Some("firefox_128.png"),
+        "XML parser must prefer 128x128 cached icon over 48x48"
+    );
+    assert_eq!(
+        xml_comps[0].remote_icon.as_deref(),
+        Some("https://example.invalid/ff128.png"),
+        "XML parser must prefer 128x128 remote icon over 64x64"
+    );
+    assert_eq!(
+        xml_comps[0].launchables,
+        vec!["firefox.desktop".to_owned()],
+        "XML parser must extract desktop-id launchables"
+    );
+
+    let yaml = r"---
+File: DEP-11
+Version: '0.14'
+MediaBaseUrl: https://media.example.invalid/icons
+---
+Type: desktop-application
+ID: org.kde.krita.desktop
+Package: krita
+Name:
+  C: Krita
+  de: Krita DE
+Summary:
+  C: Digital Painting
+Categories:
+  - Graphics
+Launchable:
+  desktop-id:
+    - krita.desktop
+Icon:
+  cached:
+    - name: krita_48.png
+      width: 48
+      height: 48
+    - name: krita_128.png
+      width: 128
+      height: 128
+  remote:
+    - url: 64x64/org.kde.krita.png
+      width: 64
+      height: 64
+  stock: krita
+";
+    let yaml_comps = rpmx_gui::catalog::parse_appstream_yaml(yaml);
+    assert_eq!(yaml_comps.len(), 1);
+    let krita = &yaml_comps[0];
+    assert_eq!(krita.id, "org.kde.krita.desktop");
+    assert_eq!(krita.pkgname.as_deref(), Some("krita"));
+    assert_eq!(krita.name, "Krita");
+    assert_eq!(krita.summary.as_deref(), Some("Digital Painting"));
+    assert_eq!(krita.cached_icon.as_deref(), Some("krita_128.png"));
+    assert_eq!(
+        krita.remote_icon.as_deref(),
+        Some("https://media.example.invalid/icons/64x64/org.kde.krita.png")
+    );
+    assert_eq!(krita.stock_icon.as_deref(), Some("krita"));
+    assert_eq!(krita.categories, vec!["Graphics".to_owned()]);
+    assert_eq!(krita.launchables, vec!["krita.desktop".to_owned()]);
+
+    let mut catalog = AppStreamCatalog::default();
+    catalog.insert_components(xml_comps);
+    catalog.insert_components(yaml_comps);
+    assert_eq!(catalog.len(), 2, "indices must not double-count components");
+    assert!(catalog.find_for_package("firefox").is_some());
+    assert!(catalog.find_for_package("firefox.desktop").is_some());
+    assert!(catalog.find_for_package("org.mozilla.firefox").is_some());
+    assert!(
+        catalog
+            .find_for_package("ORG.MOZILLA.FIREFOX.DESKTOP")
+            .is_some()
+    );
+    assert!(catalog.find_for_package("org.kde.krita").is_some());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn catalog_scans_desktop_files_and_resolves_with_fallthrough() {
+    let dir = temp_dir("desktop-icons");
+    let apps_dir = dir.join("applications");
+    let icons_48 = dir.join("swcatalog/icons/48x48");
+    let icons_128 = dir.join("swcatalog/icons/128x128");
+    fs::create_dir_all(&apps_dir).expect("mkdir apps");
+    fs::create_dir_all(&icons_48).expect("mkdir 48");
+    fs::create_dir_all(&icons_128).expect("mkdir 128");
+
+    let custom_png = dir.join("custom-goose.png");
+    fs::write(&custom_png, b"PNG_GOOSE").expect("write custom png");
+    fs::write(
+        apps_dir.join("code-oss.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Code OSS\nIcon=com.visualstudio.code.oss\nExec=/usr/bin/code-oss %F\n\n[Desktop Action new-empty-window]\nName=New Window\nIcon=should-not-overwrite\n",
+    )
+    .expect("write code-oss.desktop");
+    fs::write(
+        apps_dir.join("goose-desktop.desktop"),
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Goose\nIcon={}\n",
+            custom_png.display()
+        ),
+    )
+    .expect("write goose.desktop");
+    fs::write(
+        apps_dir.join("hidden-app.desktop"),
+        "[Desktop Entry]\nType=Application\nHidden=true\nIcon=hidden-icon\n",
+    )
+    .expect("write hidden.desktop");
+
+    let icon_48_path = icons_48.join("demo.png");
+    let icon_128_path = icons_128.join("demo.png");
+    fs::write(&icon_48_path, b"48").expect("write 48");
+    fs::write(&icon_128_path, b"128").expect("write 128");
+
+    let mut catalog = AppStreamCatalog::default();
+    catalog.load_desktop_icons_from_dirs(std::slice::from_ref(&apps_dir));
+    assert_eq!(
+        catalog
+            .find_desktop_icon("code-oss")
+            .map(|d| d.icon.as_str()),
+        Some("com.visualstudio.code.oss")
+    );
+    assert!(catalog.find_desktop_icon("hidden-app").is_none());
+
+    catalog.insert_components(vec![
+        AppStreamComponent {
+            id: "org.example.Demo".to_owned(),
+            pkgname: Some("demo".to_owned()),
+            name: "Demo".to_owned(),
+            cached_icon: Some("demo.png".to_owned()),
+            stock_icon: Some("demo-symbolic".to_owned()),
+            remote_icon: Some("https://example.invalid/demo.png".to_owned()),
+            ..Default::default()
+        },
+        AppStreamComponent {
+            id: "org.example.ThemeOnly".to_owned(),
+            pkgname: Some("theme-only".to_owned()),
+            name: "ThemeOnly".to_owned(),
+            stock_icon: Some("theme-only-symbolic".to_owned()),
+            remote_icon: Some("https://example.invalid/theme.png".to_owned()),
+            ..Default::default()
+        },
+    ]);
+
+    let cfg = RpmxConfig::default();
+    // 1. High-res 128x128 beats 48x48 even when 48x48 appears first in icon_dirs.
+    let res_hi = rpmx_gui::catalog::resolve_package_icon_with(
+        &catalog,
+        "demo",
+        "native",
+        &[icons_48.clone(), icons_128.clone()],
+        &cfg,
+        false,
+        |_| true,
+        |_| None,
+    );
+    assert_eq!(res_hi, IconResolution::CachedFile(icon_128_path.clone()));
+
+    // 2. Corrupt cached files fall through cleanly to remote download when theme fails.
+    let res_corrupt = rpmx_gui::catalog::resolve_package_icon_with(
+        &catalog,
+        "demo",
+        "native",
+        &[icons_48, icons_128],
+        &cfg,
+        false,
+        |_| false,
+        |_| None,
+    );
+    assert_eq!(
+        res_corrupt,
+        IconResolution::RemoteDownload("https://example.invalid/demo.png".to_owned())
+    );
+
+    // 3. .desktop Icon= path & theme resolution works without AppStream XML.
+    let res_goose = rpmx_gui::catalog::resolve_package_icon_with(
+        &catalog,
+        "goose-desktop",
+        "native",
+        &[],
+        &cfg,
+        false,
+        |p| p == custom_png,
+        |_| None,
+    );
+    assert_eq!(res_goose, IconResolution::CachedFile(custom_png));
+
+    let res_code = rpmx_gui::catalog::resolve_package_icon_with(
+        &catalog,
+        "code-oss",
+        "native",
+        &[],
+        &cfg,
+        false,
+        |_| false,
+        |name| (name == "com.visualstudio.code.oss").then(|| name.to_owned()),
+    );
+    assert_eq!(
+        res_code,
+        IconResolution::ThemeIcon("com.visualstudio.code.oss".to_owned())
+    );
+
+    // 4. Rejecting symbolic-only stock icon allows fallback to remote/generic.
+    let res_sym_reject = rpmx_gui::catalog::resolve_package_icon_with(
+        &catalog,
+        "theme-only",
+        "native",
+        &[],
+        &cfg,
+        true,
+        |_| false,
+        |_| None,
+    );
+    assert_eq!(
+        res_sym_reject,
+        IconResolution::FallbackIcon("package-x-generic".to_owned())
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flathub_api_v2_icon_fetch_validates_id_parses_json_and_caches_atomically() {
+    assert!(rpmx_gui::catalog::is_valid_flatpak_app_id(
+        "org.mozilla.firefox"
+    ));
+    assert!(!rpmx_gui::catalog::is_valid_flatpak_app_id("../escape"));
+    assert!(!rpmx_gui::catalog::is_valid_flatpak_app_id("-bad-flag"));
+    assert!(!rpmx_gui::catalog::is_valid_flatpak_app_id("nodot"));
+
+    let dir = temp_dir("flathub-api");
+    let bin_dir = dir.join("bin");
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let curl_stub = bin_dir.join("curl");
+    fs::write(
+        &curl_stub,
+        r#"#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output|-o) out="$2"; shift 2 ;;
+    --max-time|--max-filesize|--connect-timeout|--proto) shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+case "$url" in
+  https://flathub.invalid/api/v2/appstream/org.mozilla.firefox)
+    printf '{"icon":"https://dl.flathub.invalid/media/icons/128x128/org.mozilla.firefox.png"}'
+    ;;
+  https://flathub.invalid/api/v2/appstream/org.bad.Insecure)
+    printf '{"icon":"http://dl.flathub.invalid/insecure.png"}'
+    ;;
+  https://dl.flathub.invalid/media/icons/128x128/org.mozilla.firefox.png)
+    printf 'PNG_ICON_DATA' > "$out"
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+"#,
+    )
+    .expect("write curl stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&curl_stub, fs::Permissions::from_mode(0o755)).expect("chmod curl");
+    }
+
+    let curl_path = curl_stub.to_str().expect("utf8 curl");
+    let fetched = rpmx_gui::catalog::fetch_flathub_appstream_icon_with_program(
+        curl_path,
+        "https://flathub.invalid/api/v2/appstream",
+        "org.mozilla.firefox",
+        &cache_dir,
+    )
+    .expect("valid flathub icon cached");
+    assert_eq!(
+        fetched.file_name().and_then(|s| s.to_str()),
+        Some("flathub-org.mozilla.firefox.png")
+    );
+    assert!(fetched.is_file());
+
+    assert!(
+        rpmx_gui::catalog::fetch_flathub_appstream_icon_with_program(
+            curl_path,
+            "https://flathub.invalid/api/v2/appstream",
+            "org.bad.Insecure",
+            &cache_dir,
+        )
+        .is_none(),
+        "non-HTTPS icon URLs in Flathub API JSON must be rejected"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_cached_flathub_and_https_icons_are_overwritten_by_curl() {
+    let dir = temp_dir("corrupt-cache-overwrite");
+    let bin_dir = dir.join("bin");
+    let cache_dir = dir.join("cache");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&cache_dir).expect("mkdir cache");
+
+    let valid_png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let valid_png_path = dir.join("valid.png");
+    fs::write(&valid_png_path, valid_png).expect("write valid.png");
+
+    let curl_log = dir.join("curl.log");
+    let curl_stub = bin_dir.join("curl");
+    fs::write(
+        &curl_stub,
+        format!(
+            r#"#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output|-o) out="$2"; shift 2 ;;
+    --max-time|--max-filesize|--connect-timeout|--proto) shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "{log}"
+case "$url" in
+  https://flathub.invalid/api/v2/appstream/org.example.FlathubBadCache)
+    printf '{{"icon":"https://dl.flathub.invalid/media/org.example.FlathubBadCache.png"}}'
+    ;;
+  https://dl.flathub.invalid/media/org.example.FlathubBadCache.png|https://example.invalid/bad-cached.png)
+    cat "{valid}" > "$out"
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+"#,
+            log = curl_log.display(),
+            valid = valid_png_path.display()
+        ),
+    )
+    .expect("write curl stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&curl_stub, fs::Permissions::from_mode(0o755)).expect("chmod curl");
+    }
+
+    let flathub_cached = cache_dir.join("flathub-org.example.flathubbadcache.png");
+    fs::write(&flathub_cached, b"CORRUPT_HTML_404_PAGE").expect("write corrupt flathub cache");
+
+    let remote_url = "https://example.invalid/bad-cached.png";
+    let https_cached = cache_dir.join(rpmx_gui::catalog::cached_icon_filename(remote_url));
+    fs::write(&https_cached, b"\x89PNG\r\n").expect("write <8 byte truncated png cache");
+
+    let curl_path = curl_stub.to_str().expect("utf8 curl");
+    let fetched_flathub = rpmx_gui::catalog::fetch_flathub_appstream_icon_with_program(
+        curl_path,
+        "https://flathub.invalid/api/v2/appstream",
+        "org.example.FlathubBadCache",
+        &cache_dir,
+    )
+    .expect("corrupt flathub cache must be overwritten");
+    assert_eq!(
+        fs::read(&fetched_flathub).expect("read overwritten flathub icon"),
+        valid_png
+    );
+
+    let fetched_https =
+        rpmx_gui::catalog::fetch_https_icon_with_program(curl_path, remote_url, &cache_dir)
+            .expect("corrupt https cache must be overwritten");
+    assert_eq!(
+        fs::read(&fetched_https).expect("read overwritten https icon"),
+        valid_png
+    );
+
+    let logged = fs::read_to_string(&curl_log).expect("read curl log");
+    assert!(
+        logged.contains("https://flathub.invalid/api/v2/appstream/org.example.FlathubBadCache"),
+        "curl must be called for corrupt flathub cache: {logged}"
+    );
+    assert!(
+        logged.contains(remote_url),
+        "curl must be called for corrupt https cache: {logged}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_package_icon_step2_skips_appstream_size_subdirs() {
+    let dir = temp_dir("step2-skip-size");
+    let size_128 = dir.join("swcatalog/icons/128x128");
+    let size_scalable = dir.join("swcatalog/icons/scalable");
+    let custom_dir = dir.join("custom-top");
+    fs::create_dir_all(&size_128).expect("mkdir 128");
+    fs::create_dir_all(&size_scalable).expect("mkdir scalable");
+    fs::create_dir_all(&custom_dir).expect("mkdir custom");
+
+    let probed_in_128 = size_128.join("flathub-org.example.unfoundapp.png");
+    let probed_in_scalable = size_scalable.join("flathub-org.example.unfoundapp.svg");
+    fs::write(&probed_in_128, b"DUMMY").expect("write dummy in 128");
+    fs::write(&probed_in_scalable, b"DUMMY").expect("write dummy in scalable");
+
+    let mut probed_paths = Vec::new();
+    let res = rpmx_gui::catalog::resolve_package_icon_with(
+        &AppStreamCatalog::default(),
+        "org.example.UnfoundApp",
+        "flatpak",
+        &[size_128.clone(), size_scalable.clone(), custom_dir],
+        &RpmxConfig::default(),
+        true,
+        |p| {
+            probed_paths.push(p.to_path_buf());
+            false
+        },
+        |_| None,
+    );
+    assert_eq!(
+        res,
+        IconResolution::FallbackIcon("package-x-generic".to_owned())
+    );
+    assert!(
+        !probed_paths
+            .iter()
+            .any(|p| p.starts_with(&size_128) || p.starts_with(&size_scalable)),
+        "Step 2 must not probe flathub-<id> inside AppStream size subdirs: {probed_paths:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn collect_icon_cache_dirs_discovers_depth_5_and_6_flatpak_appstream_offline() {
+    let dir = temp_dir("flatpak-depth-5-6");
+    let appstream_root = dir.join("flatpak/appstream");
+    let commit_dir = appstream_root.join("flathub/x86_64/abc123commit");
+    let depth5_128 = commit_dir.join("icons/128x128");
+    let depth5_64 = commit_dir.join("icons/64x64");
+    let depth6_128 = commit_dir.join("icons/flatpak/128x128");
+    fs::create_dir_all(&depth5_128).expect("mkdir depth5 128");
+    fs::create_dir_all(&depth5_64).expect("mkdir depth5 64");
+    fs::create_dir_all(&depth6_128).expect("mkdir depth6 128");
+
+    let local_png_64 = depth5_64.join("org.example.LocalFlatpak.png");
+    let local_png_128 = depth5_128.join("org.example.LocalFlatpak.png");
+    let nested_png = depth6_128.join("org.example.NestedFlatpak.png");
+    fs::write(&local_png_64, b"\x89PNG\r\n\x1a\n64").expect("write 64");
+    fs::write(&local_png_128, b"\x89PNG\r\n\x1a\n128").expect("write 128");
+    fs::write(&nested_png, b"\x89PNG\r\n\x1a\nnested").expect("write nested");
+
+    fs::write(
+        commit_dir.join("appstream.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.14">
+  <component type="desktop-application">
+    <id>org.example.LocalFlatpak</id>
+    <name>Local Flatpak</name>
+    <icon type="cached" width="128" height="128">org.example.LocalFlatpak.png</icon>
+  </component>
+  <component type="desktop-application">
+    <id>org.example.NestedFlatpak</id>
+    <name>Nested Flatpak</name>
+    <icon type="cached" width="128" height="128">org.example.NestedFlatpak.png</icon>
+  </component>
+</components>"#,
+    )
+    .expect("write appstream.xml");
+
+    let icon_dirs = rpmx_gui::catalog::collect_icon_cache_dirs_from_roots(std::slice::from_ref(
+        &appstream_root,
+    ));
+    assert!(icon_dirs.contains(&depth5_128));
+    assert!(icon_dirs.contains(&depth6_128));
+
+    let catalog = rpmx_gui::catalog::load_catalog_from_dirs(std::slice::from_ref(&appstream_root));
+    let cfg = RpmxConfig::default();
+
+    let res_depth5 = rpmx_gui::catalog::resolve_package_icon_with(
+        &catalog,
+        "org.example.LocalFlatpak",
+        "flatpak",
+        &icon_dirs,
+        &cfg,
+        true,
+        |_| true,
+        |_| None,
+    );
+    assert_eq!(res_depth5, IconResolution::CachedFile(local_png_128));
+
+    let res_depth6 = rpmx_gui::catalog::resolve_package_icon_with(
+        &catalog,
+        "org.example.NestedFlatpak",
+        "flatpak",
+        &icon_dirs,
+        &cfg,
+        true,
+        |_| true,
+        |_| None,
+    );
+    assert_eq!(res_depth6, IconResolution::CachedFile(nested_png));
+
+    // Also verify looks_like_valid_cached_image signature checks directly.
+    let html_file = dir.join("404.png");
+    let short_file = dir.join("short.png");
+    let jpeg_file = dir.join("ok.jpg");
+    let webp_file = dir.join("ok.webp");
+    let jxl_file = dir.join("ok.jxl");
+    let svg_file = dir.join("ok.svg");
+    fs::write(&html_file, b"<!DOCTYPE html><html>404</html>").expect("write html");
+    fs::write(&short_file, b"\x89PNG\r\n").expect("write short");
+    fs::write(&jpeg_file, b"\xFF\xD8\xFF\xE0\x00\x10JFIF").expect("write jpeg");
+    fs::write(&webp_file, b"RIFF\x24\x00\x00\x00WEBPVP8 ").expect("write webp");
+    fs::write(&jxl_file, b"\xFF\x0A\x00\x00\x00\x00\x00\x00").expect("write jxl");
+    fs::write(
+        &svg_file,
+        b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    )
+    .expect("write svg");
+
+    assert!(!rpmx_gui::catalog::looks_like_valid_cached_image(
+        &html_file
+    ));
+    assert!(!rpmx_gui::catalog::looks_like_valid_cached_image(
+        &short_file
+    ));
+    assert!(rpmx_gui::catalog::looks_like_valid_cached_image(&jpeg_file));
+    assert!(rpmx_gui::catalog::looks_like_valid_cached_image(&webp_file));
+    assert!(rpmx_gui::catalog::looks_like_valid_cached_image(&jxl_file));
+    assert!(rpmx_gui::catalog::looks_like_valid_cached_image(&svg_file));
+
+    let _ = fs::remove_dir_all(&dir);
 }

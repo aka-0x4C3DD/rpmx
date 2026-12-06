@@ -73,6 +73,8 @@ pub struct DistroInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version_id: Option<String>,
     pub pretty_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
     pub is_immutable: bool,
     pub package_manager: PackageManager,
     pub upgrade_mode: UpgradeMode,
@@ -187,6 +189,7 @@ pub fn detect_from_probe(probe: &SystemProbe) -> Result<DistroInfo, DetectError>
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     let version_id = fields.get("VERSION_ID").cloned().filter(|s| !s.is_empty());
+    let logo = parse_logo_field(&fields);
 
     if id == "fedora" {
         return Ok(detect_fedora(
@@ -194,12 +197,13 @@ pub fn detect_from_probe(probe: &SystemProbe) -> Result<DistroInfo, DetectError>
             pretty_name,
             variant,
             version_id,
+            logo,
             &fields,
             probe,
         ));
     }
 
-    if let Some(info) = detect_opensuse(&id, &pretty_name, variant, version_id, probe) {
+    if let Some(info) = detect_opensuse(&id, &pretty_name, variant, version_id, logo, probe) {
         return Ok(info);
     }
 
@@ -232,6 +236,7 @@ fn detect_fedora(
     pretty_name: String,
     variant: Option<String>,
     version_id: Option<String>,
+    logo: Option<String>,
     fields: &HashMap<String, String>,
     probe: &SystemProbe,
 ) -> DistroInfo {
@@ -255,6 +260,7 @@ fn detect_fedora(
         variant,
         version_id,
         pretty_name,
+        logo,
         is_immutable,
         package_manager,
         upgrade_mode: UpgradeMode::Upgrade,
@@ -267,6 +273,7 @@ fn detect_opensuse(
     pretty_name: &str,
     variant: Option<String>,
     version_id: Option<String>,
+    logo: Option<String>,
     probe: &SystemProbe,
 ) -> Option<DistroInfo> {
     let is_atomic_id = SUSE_ATOMIC_IDS.contains(&id);
@@ -306,11 +313,26 @@ fn detect_opensuse(
         variant,
         version_id,
         pretty_name: pretty_name.to_owned(),
+        logo,
         is_immutable,
         package_manager,
         upgrade_mode,
         supports_rollback: true,
     })
+}
+
+fn parse_logo_field(fields: &HashMap<String, String>) -> Option<String> {
+    fields
+        .get("LOGO")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| is_valid_logo_name(s))
+}
+
+fn is_valid_logo_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.contains(['/', '\\', '\0', '"', '\''])
+        && !s.chars().any(char::is_control)
 }
 
 fn parse_os_release(content: &str) -> HashMap<String, String> {

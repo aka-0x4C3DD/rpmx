@@ -3,6 +3,8 @@
 //! All hex/alpha color literals are isolated inside this module (`render_token_css`).
 //! Screen builders and [`KIT_CSS`] reference only semantic `@...` tokens and CSS classes.
 
+use std::cell::Cell;
+use std::path::Path;
 use std::rc::Rc;
 
 use relm4::adw;
@@ -11,10 +13,23 @@ use relm4::gtk::{self, gdk, glib};
 use rpmx_core::config::{RpmxConfig, UiColorScheme, UiSurfaceStyle, UiTheme};
 use rpmx_core::distro::{DistroFamily, DistroInfo};
 
+const ADWAITA_FALLBACK_ICON_DIRS: &[&str] = &[
+    "/usr/share/icons/Adwaita",
+    "/usr/share/icons/Adwaita/symbolic/actions",
+    "/usr/share/icons/Adwaita/symbolic/categories",
+    "/usr/share/icons/Adwaita/symbolic/devices",
+    "/usr/share/icons/Adwaita/symbolic/legacy",
+    "/usr/share/icons/Adwaita/symbolic/mimetypes",
+    "/usr/share/icons/Adwaita/symbolic/places",
+    "/usr/share/icons/Adwaita/symbolic/status",
+    "/usr/share/icons/Adwaita/symbolic/ui",
+];
+
 struct ThemeCssInner {
     display: gdk::Display,
     tokens: gtk::CssProvider,
     kit: gtk::CssProvider,
+    elevated_priority: Cell<bool>,
 }
 
 impl Drop for ThemeCssInner {
@@ -32,11 +47,21 @@ pub struct ThemeCssController {
 
 impl ThemeCssController {
     /// Registers static layout kit + dynamic token providers for `display`.
+    ///
+    /// Defaults to `STYLE_PROVIDER_PRIORITY_APPLICATION` so user GTK4 themes (`~/.config/gtk-4.0/gtk.css`
+    /// at `STYLE_PROVIDER_PRIORITY_USER`) strictly outrank app base rules in `UiTheme::System` mode,
+    /// and appends `/usr/share/icons/Adwaita` fallback directories without mutating `gtk-icon-theme-name`.
     #[must_use]
     pub fn install(display: &gdk::Display) -> Self {
         let icon_theme = gtk::IconTheme::for_display(display);
         if !icon_theme.has_icon("application-x-addon-symbolic") {
-            gtk::Settings::for_display(display).set_gtk_icon_theme_name(Some("Adwaita"));
+            let existing = icon_theme.search_path();
+            for raw_dir in ADWAITA_FALLBACK_ICON_DIRS {
+                let candidate = Path::new(raw_dir);
+                if candidate.is_dir() && !existing.iter().any(|p| p == candidate) {
+                    icon_theme.add_search_path(candidate);
+                }
+            }
         }
 
         let kit = gtk::CssProvider::new();
@@ -44,14 +69,14 @@ impl ThemeCssController {
         gtk::style_context_add_provider_for_display(
             display,
             &kit,
-            gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
 
         let tokens = gtk::CssProvider::new();
         gtk::style_context_add_provider_for_display(
             display,
             &tokens,
-            gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
         );
 
         Self {
@@ -59,8 +84,35 @@ impl ThemeCssController {
                 display: display.clone(),
                 tokens,
                 kit,
+                elevated_priority: Cell::new(false),
             }),
         }
+    }
+
+    fn sync_provider_priority(&self, custom_accent: bool) {
+        if self.inner.elevated_priority.get() == custom_accent {
+            return;
+        }
+        gtk::style_context_remove_provider_for_display(&self.inner.display, &self.inner.tokens);
+        gtk::style_context_remove_provider_for_display(&self.inner.display, &self.inner.kit);
+        let (kit_prio, tokens_prio) = if custom_accent {
+            (
+                gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+                gtk::STYLE_PROVIDER_PRIORITY_USER + 2,
+            )
+        } else {
+            (
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+            )
+        };
+        gtk::style_context_add_provider_for_display(&self.inner.display, &self.inner.kit, kit_prio);
+        gtk::style_context_add_provider_for_display(
+            &self.inner.display,
+            &self.inner.tokens,
+            tokens_prio,
+        );
+        self.inner.elevated_priority.set(custom_accent);
     }
 
     /// Applies color scheme (when `apply_scheme`), root density/surface classes, and token palette.
@@ -89,6 +141,7 @@ impl ThemeCssController {
         }
         let custom_accent = !matches!(resolve_theme_variant(cfg.ui.theme, distro), UiTheme::System)
             || cfg.ui.accent_color.is_some();
+        self.sync_provider_priority(custom_accent);
         if custom_accent {
             root.add_css_class("rpmx-custom-accent");
         } else {
@@ -252,22 +305,23 @@ fn append_accent_and_surface_tokens(
         let _ = writeln!(css, "@define-color rpmx_accent @accent_color;");
         let _ = writeln!(css, "@define-color rpmx_accent_bg @accent_bg_color;");
         let _ = writeln!(css, "@define-color rpmx_accent_fg @accent_fg_color;");
-    } else {
-        let _ = writeln!(css, "@define-color accent_bg_color {accent_hex};");
-        let _ = writeln!(css, "@define-color accent_fg_color {accent_fg};");
-        let _ = writeln!(
-            css,
-            "@define-color accent_color mix({accent_hex}, @window_fg_color, {accent_mix});"
-        );
-        let _ = writeln!(css, ":root {{");
-        let _ = writeln!(css, "  --accent-bg-color: {accent_hex};");
-        let _ = writeln!(css, "  --accent-fg-color: {accent_fg};");
-        let _ = writeln!(css, "  --accent-color: @accent_color;");
-        let _ = writeln!(css, "}}");
-        let _ = writeln!(css, "@define-color rpmx_accent @accent_color;");
-        let _ = writeln!(css, "@define-color rpmx_accent_bg @accent_bg_color;");
-        let _ = writeln!(css, "@define-color rpmx_accent_fg @accent_fg_color;");
+        return;
     }
+
+    let _ = writeln!(css, "@define-color accent_bg_color {accent_hex};");
+    let _ = writeln!(css, "@define-color accent_fg_color {accent_fg};");
+    let _ = writeln!(
+        css,
+        "@define-color accent_color mix({accent_hex}, @window_fg_color, {accent_mix});"
+    );
+    let _ = writeln!(css, ":root {{");
+    let _ = writeln!(css, "  --accent-bg-color: {accent_hex};");
+    let _ = writeln!(css, "  --accent-fg-color: {accent_fg};");
+    let _ = writeln!(css, "  --accent-color: @accent_color;");
+    let _ = writeln!(css, "}}");
+    let _ = writeln!(css, "@define-color rpmx_accent @accent_color;");
+    let _ = writeln!(css, "@define-color rpmx_accent_bg @accent_bg_color;");
+    let _ = writeln!(css, "@define-color rpmx_accent_fg @accent_fg_color;");
 
     let hero_top_mix = if vivid { "0.18" } else { "0.10" };
     let hero_bot_mix = if vivid { "0.08" } else { "0.03" };
@@ -300,6 +354,12 @@ fn append_accent_and_surface_tokens(
         css,
         "@define-color rpmx_card_tint mix(@card_bg_color, @rpmx_accent_bg, {card_mix});"
     );
+    let _ = writeln!(css, "@define-color rpmx_hero_shadow alpha(#000000, 0.06);");
+    let _ = writeln!(
+        css,
+        "@define-color rpmx_terminal_bg mix(@view_bg_color, @window_bg_color, 0.45);"
+    );
+    let _ = writeln!(css, "@define-color rpmx_terminal_fg @view_fg_color;");
 }
 
 fn append_semantic_tokens(css: &mut String, dark: bool) {
@@ -341,12 +401,6 @@ fn append_semantic_tokens(css: &mut String, dark: bool) {
             "@define-color {name} mix({hex}, @window_fg_color, {mix_pct});"
         );
     }
-    let _ = writeln!(css, "@define-color rpmx_hero_shadow alpha(#000000, 0.06);");
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_terminal_bg mix(@view_bg_color, @window_bg_color, 0.45);"
-    );
-    let _ = writeln!(css, "@define-color rpmx_terminal_fg @view_fg_color;");
 }
 
 fn srgb_to_linear(channel: u8) -> f64 {
@@ -387,15 +441,15 @@ switch > image {
   font-size: 1rem;
 }
 
-.rpmx-btn {
+.rpmx-custom-accent .rpmx-btn {
   border-radius: 8px;
   transition: all 140ms ease;
 }
-.rpmx-btn:disabled,
-button.rpmx-btn:disabled,
-button.rpmx-btn.suggested-action:disabled,
-button.rpmx-btn.destructive-action:disabled,
-button.rpmx-stat-cell:disabled {
+.rpmx-custom-accent .rpmx-btn:disabled,
+.rpmx-custom-accent button.rpmx-btn:disabled,
+.rpmx-custom-accent button.rpmx-btn.suggested-action:disabled,
+.rpmx-custom-accent button.rpmx-btn.destructive-action:disabled,
+.rpmx-custom-accent button.rpmx-stat-cell:disabled {
   color: alpha(@window_fg_color, 0.72);
   background-color: alpha(@window_fg_color, 0.06);
   background-image: none;
@@ -403,33 +457,33 @@ button.rpmx-stat-cell:disabled {
   opacity: 1;
   filter: none;
 }
-.rpmx-btn:disabled label,
-.rpmx-btn:disabled > label,
-button.rpmx-btn:disabled label,
-button.rpmx-btn:disabled > label,
-button.rpmx-btn.suggested-action:disabled label,
-button.rpmx-btn.destructive-action:disabled label,
-.rpmx-btn:disabled image,
-button.rpmx-btn:disabled image,
-button.rpmx-btn.suggested-action:disabled image,
-button.rpmx-btn.destructive-action:disabled image,
-button.rpmx-stat-cell:disabled label,
-button.rpmx-stat-cell:disabled image {
+.rpmx-custom-accent .rpmx-btn:disabled label,
+.rpmx-custom-accent .rpmx-btn:disabled > label,
+.rpmx-custom-accent button.rpmx-btn:disabled label,
+.rpmx-custom-accent button.rpmx-btn:disabled > label,
+.rpmx-custom-accent button.rpmx-btn.suggested-action:disabled label,
+.rpmx-custom-accent button.rpmx-btn.destructive-action:disabled label,
+.rpmx-custom-accent .rpmx-btn:disabled image,
+.rpmx-custom-accent button.rpmx-btn:disabled image,
+.rpmx-custom-accent button.rpmx-btn.suggested-action:disabled image,
+.rpmx-custom-accent button.rpmx-btn.destructive-action:disabled image,
+.rpmx-custom-accent button.rpmx-stat-cell:disabled label,
+.rpmx-custom-accent button.rpmx-stat-cell:disabled image {
   color: alpha(@window_fg_color, 0.72);
   opacity: 1;
   filter: none;
 }
-.rpmx-option-row:disabled,
-row.rpmx-option-row:disabled {
+.rpmx-custom-accent .rpmx-option-row:disabled,
+.rpmx-custom-accent row.rpmx-option-row:disabled {
   opacity: 1;
   filter: none;
 }
-.rpmx-option-row:disabled label,
-row.rpmx-option-row:disabled label,
-.rpmx-option-row:disabled .title,
-row.rpmx-option-row:disabled .title,
-.rpmx-option-row:disabled .subtitle,
-row.rpmx-option-row:disabled .subtitle {
+.rpmx-custom-accent .rpmx-option-row:disabled label,
+.rpmx-custom-accent row.rpmx-option-row:disabled label,
+.rpmx-custom-accent .rpmx-option-row:disabled .title,
+.rpmx-custom-accent row.rpmx-option-row:disabled .title,
+.rpmx-custom-accent .rpmx-option-row:disabled .subtitle,
+.rpmx-custom-accent row.rpmx-option-row:disabled .subtitle {
   color: alpha(@window_fg_color, 0.72);
   opacity: 1;
   filter: none;
@@ -456,9 +510,9 @@ list.boxed-list > row:focus-visible {
   outline-offset: -2px;
 }
 
-row.entry.error,
-row.spin.error,
-label.error {
+.rpmx-custom-accent row.entry.error,
+.rpmx-custom-accent row.spin.error,
+.rpmx-custom-accent label.error {
   color: @rpmx_status_err;
 }
 
@@ -479,11 +533,11 @@ label.error {
   padding: 2px;
 }
 
-.rpmx-vivid .rpmx-sidebar-bar,
-.rpmx-vivid .rpmx-sidebar-list {
+.rpmx-custom-accent.rpmx-vivid .rpmx-sidebar-bar,
+.rpmx-custom-accent.rpmx-vivid .rpmx-sidebar-list {
   background-color: @rpmx_sidebar_bg;
 }
-.rpmx-vivid .rpmx-content-header {
+.rpmx-custom-accent.rpmx-vivid .rpmx-content-header {
   background-color: @rpmx_header_bg;
 }
 
@@ -576,6 +630,8 @@ label.error {
 .rpmx-hero-card {
   border-radius: 12px;
   padding: 18px;
+}
+.rpmx-custom-accent .rpmx-hero-card {
   border: 1px solid @rpmx_hero_border;
   background-image: linear-gradient(135deg, @rpmx_hero_top, @rpmx_hero_bottom);
   box-shadow: 0 2px 10px @rpmx_hero_shadow;
@@ -593,12 +649,14 @@ label.error {
 .rpmx-collapsed list.boxed-list:not(.navigation-sidebar) box.header button.rpmx-btn {
   padding: 4px 8px;
 }
-.rpmx-vivid .rpmx-hero-card {
+.rpmx-custom-accent.rpmx-vivid .rpmx-hero-card {
   box-shadow: 0 6px 20px alpha(@rpmx_accent_bg, 0.14);
 }
 .rpmx-hero-emblem {
   border-radius: 12px;
   padding: 12px;
+}
+.rpmx-custom-accent .rpmx-hero-emblem {
   background-color: alpha(@rpmx_accent_bg, 0.15);
   border: 1px solid alpha(@rpmx_accent_bg, 0.28);
   color: @rpmx_accent;
@@ -611,10 +669,12 @@ label.error {
 .rpmx-stat-strip {
   border-radius: 12px;
   padding: 4px;
+}
+.rpmx-custom-accent .rpmx-stat-strip {
   border: 1px solid @borders;
   background-color: @rpmx_card_tint;
 }
-.rpmx-vivid .rpmx-stat-strip {
+.rpmx-custom-accent.rpmx-vivid .rpmx-stat-strip {
   border-color: @rpmx_hero_border;
 }
 button.rpmx-stat-cell {
@@ -622,6 +682,8 @@ button.rpmx-stat-cell {
   min-height: 0;
   border-radius: 8px;
   padding: 10px 6px;
+}
+.rpmx-custom-accent button.rpmx-stat-cell {
   color: @window_fg_color;
   background-color: transparent;
   background-image: none;
@@ -632,7 +694,7 @@ button.rpmx-stat-cell {
 .rpmx-compact button.rpmx-stat-cell {
   padding: 8px 6px;
 }
-button.rpmx-stat-cell:hover {
+.rpmx-custom-accent button.rpmx-stat-cell:hover {
   background-color: alpha(@rpmx_accent_bg, 0.10);
   border-color: alpha(@rpmx_accent_bg, 0.24);
 }
@@ -656,13 +718,22 @@ button.rpmx-stat-cell:focus-visible {
 }
 
 .rpmx-pill {
+  padding: 8px 12px;
+}
+.rpmx-custom-accent .rpmx-pill {
   border-radius: 8px;
   background-color: @rpmx_card_tint;
   border: 1px solid @borders;
-  padding: 8px 12px;
 }
 .rpmx-pill progressbar > trough {
   min-width: 0;
+}
+
+.rpmx-verified-badge {
+  border-radius: 999px;
+  padding: 3px;
+  background-color: @rpmx_accent_bg;
+  color: @rpmx_accent_fg;
 }
 
 .rpmx-pill-tag {
@@ -751,21 +822,23 @@ button.rpmx-stat-cell:focus-visible {
   background-color: alpha(@window_fg_color, 0.05);
   border: 1px solid alpha(@borders, 0.8);
 }
-.rpmx-vivid .rpmx-icon-frame {
+.rpmx-custom-accent.rpmx-vivid .rpmx-icon-frame {
   background-color: alpha(@rpmx_accent_bg, 0.08);
   border-color: alpha(@rpmx_accent_bg, 0.20);
 }
 
 button.rpmx-category-card {
-  border-radius: 8px;
   padding: 10px 14px;
+}
+.rpmx-custom-accent button.rpmx-category-card {
+  border-radius: 8px;
   border: 1px solid @borders;
   background-color: @rpmx_card_tint;
   background-image: none;
   box-shadow: none;
   transition: all 140ms ease;
 }
-button.rpmx-category-card:hover {
+.rpmx-custom-accent button.rpmx-category-card:hover {
   border-color: alpha(@rpmx_accent_bg, 0.42);
   background-color: alpha(@rpmx_accent_bg, 0.09);
 }
@@ -773,6 +846,8 @@ button.rpmx-category-card:hover {
 .rpmx-terminal-card {
   border-radius: 12px;
   padding: 10px 12px;
+}
+.rpmx-custom-accent .rpmx-terminal-card {
   background-color: @rpmx_terminal_bg;
   color: @rpmx_terminal_fg;
   border: 1px solid @borders;
@@ -780,6 +855,9 @@ button.rpmx-category-card:hover {
 .rpmx-terminal-text,
 .rpmx-terminal-text text {
   background-color: transparent;
+}
+.rpmx-custom-accent .rpmx-terminal-text,
+.rpmx-custom-accent .rpmx-terminal-text text {
   color: @rpmx_terminal_fg;
 }
 
@@ -792,8 +870,8 @@ button.rpmx-category-card:hover {
   background-color: alpha(@window_fg_color, 0.06);
 }
 
-.rpmx-vivid row.expander:hover,
-.rpmx-vivid row.action:hover {
+.rpmx-custom-accent.rpmx-vivid row.expander:hover,
+.rpmx-custom-accent.rpmx-vivid row.action:hover {
   background-color: alpha(@rpmx_accent_bg, 0.04);
 }
 ";
@@ -814,6 +892,7 @@ mod tests {
             family,
             variant: None,
             pretty_name: "Linux".to_owned(),
+            logo: None,
             version_id: None,
             is_immutable: false,
             package_manager: PackageManager::Dnf5,
@@ -1150,5 +1229,105 @@ mod tests {
             !KIT_CSS.contains('#') && !KIT_CSS.contains(".rpmx-compact row"),
             "KIT_CSS hygiene invariants must still hold"
         );
+    }
+
+    #[test]
+    fn system_theme_does_not_override_host_surfaces_buttons_or_error_colors() {
+        assert!(
+            KIT_CSS.contains(".rpmx-verified-badge")
+                && KIT_CSS.contains("@rpmx_accent_bg")
+                && KIT_CSS.contains("@rpmx_accent_fg"),
+            "KIT_CSS must style .rpmx-verified-badge using @rpmx_accent_bg/@rpmx_accent_fg"
+        );
+
+        let mut header = String::new();
+        let mut in_block = false;
+        let mut rule_headers = Vec::new();
+        for line in KIT_CSS.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !in_block {
+                if let Some(sel) = trimmed.strip_suffix('{') {
+                    header.push_str(sel.trim());
+                    rule_headers.push(header.trim().to_owned());
+                    header.clear();
+                    in_block = true;
+                } else {
+                    if !header.is_empty() {
+                        header.push(' ');
+                    }
+                    header.push_str(trimmed);
+                }
+            } else if trimmed == "}" {
+                in_block = false;
+            }
+        }
+
+        for hdr in &rule_headers {
+            for sel in hdr.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let is_visual_override = sel.starts_with(".rpmx-btn:")
+                    || sel == ".rpmx-btn"
+                    || sel.starts_with("button.rpmx-btn")
+                    || sel.starts_with("button.rpmx-stat-cell:disabled")
+                    || sel.starts_with("button.rpmx-stat-cell:hover")
+                    || sel.starts_with(".rpmx-option-row:disabled")
+                    || sel.starts_with("row.rpmx-option-row:disabled")
+                    || sel == "row.entry.error"
+                    || sel == "row.spin.error"
+                    || sel == "label.error"
+                    || sel.starts_with(".rpmx-vivid");
+                let is_unscoped_focus = sel.ends_with(":focus-visible");
+                if is_visual_override && !is_unscoped_focus {
+                    assert!(
+                        sel.starts_with(".rpmx-custom-accent"),
+                        "visual override selector '{sel}' must be scoped under .rpmx-custom-accent"
+                    );
+                }
+            }
+        }
+
+        for scoped in [
+            ".rpmx-custom-accent .rpmx-hero-card {",
+            ".rpmx-custom-accent .rpmx-hero-emblem {",
+            ".rpmx-custom-accent .rpmx-stat-strip {",
+            ".rpmx-custom-accent button.rpmx-stat-cell {",
+            ".rpmx-custom-accent .rpmx-pill {",
+            ".rpmx-custom-accent button.rpmx-category-card {",
+            ".rpmx-custom-accent .rpmx-terminal-card {",
+            ".rpmx-custom-accent.rpmx-vivid .rpmx-sidebar-bar",
+        ] {
+            assert!(
+                KIT_CSS.contains(scoped),
+                "KIT_CSS must scope '{scoped}' under .rpmx-custom-accent"
+            );
+        }
+
+        let mut vivid_sys = RpmxConfig::default();
+        vivid_sys.ui.theme = UiTheme::System;
+        vivid_sys.ui.surface = UiSurfaceStyle::Vivid;
+        vivid_sys.ui.accent_color = None;
+        let fedora = sample_distro(DistroFamily::Fedora);
+        let sys_css = render_token_css(&vivid_sys, Some(&fedora), true);
+        assert!(sys_css.contains("@define-color rpmx_accent @accent_color;"));
+        assert!(sys_css.contains("@define-color rpmx_accent_bg @accent_bg_color;"));
+        assert!(sys_css.contains("@define-color rpmx_accent_fg @accent_fg_color;"));
+        assert!(sys_css.contains("@define-color rpmx_src_native"));
+        assert!(sys_css.contains("@define-color rpmx_status_ok"));
+        for forbidden in [
+            "@define-color accent_bg_color",
+            "--accent-bg-color",
+            "rpmx_hero_top",
+            "rpmx_sidebar_bg",
+            "rpmx_header_bg",
+            "rpmx_card_tint",
+            "rpmx_terminal_bg",
+        ] {
+            assert!(
+                !sys_css.contains(forbidden),
+                "System mode render_token_css must not emit '{forbidden}'"
+            );
+        }
     }
 }

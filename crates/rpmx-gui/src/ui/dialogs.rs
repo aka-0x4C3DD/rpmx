@@ -33,11 +33,22 @@ use crate::model::{
 };
 use crate::systemd::{TimerOperation, TimerStatus, apply_timer_operation, query_timer_status};
 
-fn enable_button_wrap(btn: &gtk::Button) {
+fn is_narrow_parent(parent: &adw::ApplicationWindow) -> bool {
+    parent.width() > 0 && parent.width() < 520
+}
+
+fn configure_button_wrap(btn: &gtk::Button, narrow: bool) {
+    if narrow {
+        btn.add_css_class("rpmx-narrow-wrap");
+    } else {
+        btn.remove_css_class("rpmx-narrow-wrap");
+    }
     if let Some(lbl) = btn.child().and_then(|c| c.downcast::<gtk::Label>().ok()) {
-        lbl.set_wrap(true);
-        lbl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        lbl.set_justify(gtk::Justification::Center);
+        lbl.set_wrap(narrow);
+        if narrow {
+            lbl.set_wrap_mode(gtk::pango::WrapMode::Word);
+            lbl.set_justify(gtk::Justification::Center);
+        }
     }
 }
 
@@ -261,6 +272,7 @@ pub fn present_confirmation_dialog<F>(
         sha_err_row,
         sha_row.as_ref(),
         scheduler,
+        is_narrow_parent(parent),
         on_complete,
     );
 
@@ -557,6 +569,7 @@ fn build_confirmation_actions<F>(
     sha_err_row: adw::PreferencesRow,
     sha_row: Option<&adw::EntryRow>,
     scheduler: &Arc<ExecutionScheduler>,
+    narrow: bool,
     on_complete: F,
 ) -> adw::WrapBox
 where
@@ -572,6 +585,7 @@ where
         .build();
     let cancel_btn = gtk::Button::with_label("Cancel");
     cancel_btn.add_css_class("rpmx-btn");
+    configure_button_wrap(&cancel_btn, narrow);
     set_button_a11y_label(&cancel_btn, "Cancel transaction", None);
     let (confirm_label, is_destructive) = confirmation_action_style(&draft.plan.action);
     let confirm_btn = gtk::Button::with_label(confirm_label);
@@ -581,7 +595,7 @@ where
         "suggested-action"
     });
     confirm_btn.add_css_class("rpmx-btn");
-    enable_button_wrap(&confirm_btn);
+    configure_button_wrap(&confirm_btn, narrow);
     set_button_a11y_label(&confirm_btn, confirm_label, None);
     confirm_btn.update_property(&[gtk::accessible::Property::Description(&draft.plan.summary)]);
 
@@ -893,10 +907,11 @@ where
         dialog: dialog.clone(),
     }));
 
-    let src_parts = build_sources_page(initial_config);
-    let app_parts = build_appearance_page(initial_config, distro);
-    let upd_parts = build_updates_page(initial_config);
-    let adv_parts = build_advanced_page(initial_config);
+    let narrow = is_narrow_parent(parent);
+    let src_parts = build_sources_page(initial_config, narrow);
+    let app_parts = build_appearance_page(initial_config, distro, narrow);
+    let upd_parts = build_updates_page(initial_config, narrow);
+    let adv_parts = build_advanced_page(initial_config, narrow);
 
     let controls = PrefControls {
         provider_switches: src_parts.provider_switches,
@@ -1157,7 +1172,7 @@ struct SourcesPageParts {
     reset_btn: gtk::Button,
 }
 
-fn build_sources_page(cfg: &RpmxConfig) -> SourcesPageParts {
+fn build_sources_page(cfg: &RpmxConfig, narrow: bool) -> SourcesPageParts {
     let page = new_named_preferences_page(
         "pref-page-sources",
         "sources",
@@ -1192,7 +1207,7 @@ fn build_sources_page(cfg: &RpmxConfig) -> SourcesPageParts {
     let reset_btn = gtk::Button::with_label("Reset Sources to Defaults");
     reset_btn.add_css_class("rpmx-btn");
     reset_btn.set_valign(gtk::Align::Center);
-    enable_button_wrap(&reset_btn);
+    configure_button_wrap(&reset_btn, narrow);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Source Defaults")
         .build();
@@ -1303,7 +1318,11 @@ struct AppearancePageParts {
     reset_btn: gtk::Button,
 }
 
-fn build_appearance_page(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> AppearancePageParts {
+fn build_appearance_page(
+    cfg: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+    narrow: bool,
+) -> AppearancePageParts {
     let page = new_named_preferences_page(
         "pref-page-appearance",
         "appearance",
@@ -1311,11 +1330,11 @@ fn build_appearance_page(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> Appea
         "applications-graphics-symbolic",
     );
 
-    let appear = build_appearance_group(cfg, distro);
+    let appear = build_appearance_group(cfg, distro, narrow);
     let reset_btn = gtk::Button::with_label("Reset Appearance to Defaults");
     reset_btn.add_css_class("rpmx-btn");
     reset_btn.set_valign(gtk::Align::Center);
-    enable_button_wrap(&reset_btn);
+    configure_button_wrap(&reset_btn, narrow);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Appearance Defaults")
         .build();
@@ -1359,7 +1378,7 @@ struct UpdatesPageParts {
     reset_btn: gtk::Button,
 }
 
-fn build_updates_page(cfg: &RpmxConfig) -> UpdatesPageParts {
+fn build_updates_page(cfg: &RpmxConfig, narrow: bool) -> UpdatesPageParts {
     let page = new_named_preferences_page(
         "pref-page-updates",
         "updates",
@@ -1376,15 +1395,15 @@ fn build_updates_page(cfg: &RpmxConfig) -> UpdatesPageParts {
         ai_reset_btn,
         ai_desktop,
         ai_auto,
-    ) = build_scopes_appimage_group(cfg);
-    let (upd_group, check_on_startup, interval, notif, reboot) = build_schedule_group(cfg);
+    ) = build_scopes_appimage_group(cfg, narrow);
+    let (upd_group, check_on_startup, interval, notif, reboot) = build_schedule_group(cfg, narrow);
     let (ignored_group, ignored_add_entry, ignored_add_btn, ignored_err_lbl, ignored_err_row) =
         build_ignored_group();
 
     let reset_btn = gtk::Button::with_label("Reset Updates to Defaults");
     reset_btn.add_css_class("rpmx-btn");
     reset_btn.set_valign(gtk::Align::Center);
-    enable_button_wrap(&reset_btn);
+    configure_button_wrap(&reset_btn, narrow);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Updates Defaults")
         .build();
@@ -1437,7 +1456,11 @@ struct AppearanceGroupParts {
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> AppearanceGroupParts {
+fn build_appearance_group(
+    cfg: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+    narrow: bool,
+) -> AppearanceGroupParts {
     let group =
         new_named_preferences_group("pref-grp-appearance", Some("Appearance and Startup"), None);
     let startup_tab = new_named_combo_row(
@@ -1462,10 +1485,10 @@ fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> Appe
     let theme = new_named_combo_row(
         "pref-theme",
         "Theme",
-        Some("Built-in color palette preset (distro-adaptive by default)"),
+        Some("Follow host GTK4/Libadwaita theme by default, or pick a built-in palette"),
         &gtk::StringList::new(&[
+            "System (Host Theme)",
             "Distro Auto",
-            "System Adwaita",
             "Cobalt Blue",
             "openSUSE Sage",
             "Nord Frost",
@@ -1475,7 +1498,7 @@ fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> Appe
         ]),
         theme_to_index(cfg.ui.theme),
     );
-    set_row_a11y_description(&theme, "Select built-in color palette preset");
+    set_row_a11y_description(&theme, "Select host system theme or built-in color palette");
     let surface = new_named_combo_row(
         "pref-surface-style",
         "Surface Style",
@@ -1510,7 +1533,7 @@ fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> Appe
         .halign(gtk::Align::End)
         .valign(gtk::Align::Center)
         .build();
-    enable_button_wrap(&accent_reset_btn);
+    configure_button_wrap(&accent_reset_btn, narrow);
     accent_box.append(&accent_btn);
     accent_box.append(&accent_reset_btn);
     let accent_row = adw::ActionRow::builder()
@@ -1565,6 +1588,7 @@ fn build_appearance_group(cfg: &RpmxConfig, distro: Option<&DistroInfo>) -> Appe
 #[allow(clippy::type_complexity)]
 fn build_scopes_appimage_group(
     cfg: &RpmxConfig,
+    narrow: bool,
 ) -> (
     adw::PreferencesGroup,
     adw::ComboRow,
@@ -1620,7 +1644,7 @@ fn build_scopes_appimage_group(
         .build();
     let ai_choose_btn = gtk::Button::with_label("Choose Folder…");
     ai_choose_btn.add_css_class("rpmx-btn");
-    enable_button_wrap(&ai_choose_btn);
+    configure_button_wrap(&ai_choose_btn, narrow);
     set_button_a11y_label(
         &ai_choose_btn,
         "Choose AppImage storage folder",
@@ -1628,7 +1652,7 @@ fn build_scopes_appimage_group(
     );
     let ai_reset_btn = gtk::Button::with_label("Default");
     ai_reset_btn.add_css_class("rpmx-btn");
-    enable_button_wrap(&ai_reset_btn);
+    configure_button_wrap(&ai_reset_btn, narrow);
     ai_reset_btn.set_tooltip_text(Some("Reset AppImage folder to default"));
     set_button_a11y_label(
         &ai_reset_btn,
@@ -1667,6 +1691,7 @@ fn build_scopes_appimage_group(
 
 fn build_schedule_group(
     cfg: &RpmxConfig,
+    narrow: bool,
 ) -> (
     adw::PreferencesGroup,
     adw::SwitchRow,
@@ -1705,7 +1730,7 @@ fn build_schedule_group(
         .title("Highlight Reboot Prompts")
         .active(cfg.updates.ask_for_reboot)
         .build();
-    let systemd_row = build_timer_row(&interval);
+    let systemd_row = build_timer_row_with_wrap(&interval, narrow);
     upd_group.add(&check_on_startup);
     upd_group.add(&interval);
     upd_group.add(&notif);
@@ -1827,11 +1852,12 @@ pub fn apply_timer_ui_status(
     res: &Result<TimerStatus, String>,
     fallback_status: Option<&TimerStatus>,
 ) {
+    let narrow = install_btn.has_css_class("rpmx-narrow-wrap");
     match res {
         Ok(TimerStatus::Enabled) => {
             row.set_subtitle("Active — checks periodically in the background");
             install_btn.set_label("Update Interval");
-            enable_button_wrap(install_btn);
+            configure_button_wrap(install_btn, narrow);
             set_button_a11y_label(
                 install_btn,
                 "Update background timer interval",
@@ -1844,7 +1870,7 @@ pub fn apply_timer_ui_status(
         Ok(TimerStatus::Disabled) => {
             row.set_subtitle("Installed but disabled");
             install_btn.set_label("Enable Timer");
-            enable_button_wrap(install_btn);
+            configure_button_wrap(install_btn, narrow);
             set_button_a11y_label(
                 install_btn,
                 "Enable background update timer",
@@ -1857,7 +1883,7 @@ pub fn apply_timer_ui_status(
         Ok(TimerStatus::NotInstalled) => {
             row.set_subtitle("Not installed (opt-in background timer)");
             install_btn.set_label("Enable Timer");
-            enable_button_wrap(install_btn);
+            configure_button_wrap(install_btn, narrow);
             set_button_a11y_label(
                 install_btn,
                 "Enable background update timer",
@@ -1897,6 +1923,10 @@ pub fn apply_timer_ui_status(
 /// Builds the Preferences timer control row (exposed for GTK widget verification).
 #[must_use]
 pub fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
+    build_timer_row_with_wrap(interval, false)
+}
+
+fn build_timer_row_with_wrap(interval: &adw::SpinRow, narrow: bool) -> adw::ActionRow {
     let systemd_row = adw::ActionRow::builder()
         .title("Background Update Check Timer")
         .title_lines(2)
@@ -1917,21 +1947,21 @@ pub fn build_timer_row(interval: &adw::SpinRow) -> adw::ActionRow {
         .halign(gtk::Align::End)
         .build();
     let install_btn = gtk::Button::with_label("Enable Timer");
-    enable_button_wrap(&install_btn);
+    configure_button_wrap(&install_btn, narrow);
     set_button_a11y_label(
         &install_btn,
         "Enable background update timer",
         Some(systemd_row.upcast_ref()),
     );
     let disable_btn = gtk::Button::with_label("Disable");
-    enable_button_wrap(&disable_btn);
+    configure_button_wrap(&disable_btn, narrow);
     set_button_a11y_label(
         &disable_btn,
         "Disable background update timer",
         Some(systemd_row.upcast_ref()),
     );
     let remove_btn = gtk::Button::with_label("Remove");
-    enable_button_wrap(&remove_btn);
+    configure_button_wrap(&remove_btn, narrow);
     set_button_a11y_label(
         &remove_btn,
         "Remove background update timer",
@@ -2023,7 +2053,7 @@ struct AdvPageParts {
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_advanced_page(cfg: &RpmxConfig) -> AdvPageParts {
+fn build_advanced_page(cfg: &RpmxConfig, narrow: bool) -> AdvPageParts {
     let page = new_named_preferences_page(
         "pref-page-advanced",
         "advanced",
@@ -2103,7 +2133,7 @@ fn build_advanced_page(cfg: &RpmxConfig) -> AdvPageParts {
     let clear_btn = gtk::Button::with_label("Clear Cache");
     clear_btn.add_css_class("rpmx-btn");
     clear_btn.set_valign(gtk::Align::Center);
-    enable_button_wrap(&clear_btn);
+    configure_button_wrap(&clear_btn, narrow);
     sync_cache_row(&cache_row, &clear_btn);
     {
         let cr = cache_row.clone();
@@ -2133,7 +2163,7 @@ fn build_advanced_page(cfg: &RpmxConfig) -> AdvPageParts {
     group.add(&cache_row);
     page.add(&group);
 
-    let (profile_group, export_btn, import_btn, reset_btn) = build_profile_group();
+    let (profile_group, export_btn, import_btn, reset_btn) = build_profile_group(narrow);
     page.add(&profile_group);
 
     AdvPageParts {
@@ -2164,7 +2194,8 @@ fn build_advanced_page(cfg: &RpmxConfig) -> AdvPageParts {
 fn sync_cache_row(row: &adw::ActionRow, clear_btn: &gtk::Button) {
     row.set_subtitle(&format_cache_subtitle());
     clear_btn.set_label("Clear Cache");
-    enable_button_wrap(clear_btn);
+    let narrow = clear_btn.has_css_class("rpmx-narrow-wrap");
+    configure_button_wrap(clear_btn, narrow);
     set_button_a11y_label(
         clear_btn,
         "Clear local metadata and icon cache",
@@ -2174,7 +2205,9 @@ fn sync_cache_row(row: &adw::ActionRow, clear_btn: &gtk::Button) {
     clear_btn.set_sensitive(has_cache);
 }
 
-fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gtk::Button) {
+fn build_profile_group(
+    narrow: bool,
+) -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gtk::Button) {
     let profile_group =
         new_named_preferences_group("pref-grp-profile", Some("Configuration Profile"), None);
 
@@ -2189,7 +2222,7 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
     let export_btn = gtk::Button::with_label("Export Config…");
     export_btn.add_css_class("rpmx-btn");
     export_btn.set_valign(gtk::Align::Center);
-    enable_button_wrap(&export_btn);
+    configure_button_wrap(&export_btn, narrow);
     bind_row_action_button(&export_row, &export_btn, "Export configuration profile");
     profile_group.add(&export_row);
 
@@ -2204,14 +2237,14 @@ fn build_profile_group() -> (adw::PreferencesGroup, gtk::Button, gtk::Button, gt
     let import_btn = gtk::Button::with_label("Import Config…");
     import_btn.add_css_class("rpmx-btn");
     import_btn.set_valign(gtk::Align::Center);
-    enable_button_wrap(&import_btn);
+    configure_button_wrap(&import_btn, narrow);
     bind_row_action_button(&import_row, &import_btn, "Import configuration profile");
     profile_group.add(&import_row);
 
     let reset = gtk::Button::with_label("Reset Advanced to Defaults");
     reset.add_css_class("rpmx-btn");
     reset.set_valign(gtk::Align::Center);
-    enable_button_wrap(&reset);
+    configure_button_wrap(&reset, narrow);
     let reset_row = adw::ActionRow::builder()
         .title("Restore Advanced Defaults")
         .title_lines(2)
@@ -2863,7 +2896,13 @@ pub fn present_feedback_dialog(parent: &adw::ApplicationWindow, config: &RpmxCon
     box_ui.append(&export_status);
 
     wire_feedback_controls(&tmpl_combo, &attach_sw, &draft);
-    let btns = build_feedback_buttons(&dialog, config, &draft, export_status);
+    let btns = build_feedback_buttons(
+        &dialog,
+        config,
+        &draft,
+        export_status,
+        is_narrow_parent(parent),
+    );
 
     toolbar.set_content(Some(
         &gtk::ScrolledWindow::builder()
@@ -2904,6 +2943,7 @@ fn build_feedback_buttons(
     config: &RpmxConfig,
     draft: &Rc<RefCell<FeedbackDraft>>,
     export_status: gtk::Label,
+    narrow: bool,
 ) -> adw::WrapBox {
     let btns = adw::WrapBox::builder()
         .child_spacing(8)
@@ -2915,11 +2955,11 @@ fn build_feedback_buttons(
         .build();
     let export_btn = gtk::Button::with_label("Export Redacted Logs");
     export_btn.add_css_class("rpmx-btn");
-    enable_button_wrap(&export_btn);
+    configure_button_wrap(&export_btn, narrow);
     let open_btn = gtk::Button::with_label("Open on GitHub");
     open_btn.add_css_class("suggested-action");
     open_btn.add_css_class("rpmx-btn");
-    enable_button_wrap(&open_btn);
+    configure_button_wrap(&open_btn, narrow);
 
     let cfg1 = config.clone();
     let dr1 = Rc::clone(draft);
@@ -3169,7 +3209,7 @@ fn index_to_theme(idx: u32) -> UiTheme {
     usize::try_from(idx)
         .ok()
         .and_then(|i| UiTheme::ALL.get(i).copied())
-        .unwrap_or(UiTheme::Distro)
+        .unwrap_or(UiTheme::System)
 }
 
 const fn surface_to_index(s: UiSurfaceStyle) -> u32 {

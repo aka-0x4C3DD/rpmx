@@ -223,8 +223,8 @@ impl UiColorScheme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiTheme {
     #[default]
-    Distro,
     System,
+    Distro,
     Cobalt,
     Sage,
     Nord,
@@ -236,8 +236,8 @@ pub enum UiTheme {
 impl UiTheme {
     /// Selectable theme presets in display order.
     pub const ALL: [Self; 8] = [
-        Self::Distro,
         Self::System,
+        Self::Distro,
         Self::Cobalt,
         Self::Sage,
         Self::Nord,
@@ -356,7 +356,7 @@ impl Default for UiConfig {
             startup_tab: StartupTab::Dashboard,
             density: UiDensity::Comfortable,
             color_scheme: UiColorScheme::System,
-            theme: UiTheme::Distro,
+            theme: UiTheme::System,
             surface: UiSurfaceStyle::Subtle,
             accent_color: None,
             browse_suggestions: true,

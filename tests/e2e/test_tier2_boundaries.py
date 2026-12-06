@@ -1295,5 +1295,17 @@ echo '{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"done","ok":true,"exit_co
             self.assertIn("System is up to date.", res.stdout)
 
 
+def load_tests(
+    loader: unittest.TestLoader,
+    standard_tests: unittest.TestSuite,
+    pattern: str | None,
+) -> unittest.TestSuite:
+    if pattern is None:
+        from tests.e2e import test_tier2_gui_polish_boundaries
+
+        standard_tests.addTests(loader.loadTestsFromModule(test_tier2_gui_polish_boundaries))
+    return standard_tests
+
+
 if __name__ == "__main__":
     unittest.main()

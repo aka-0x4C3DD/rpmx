@@ -8,46 +8,55 @@
   [![CI](https://img.shields.io/github/actions/workflow/status/aka-0x4C3DD/rpmx/ci.yml?style=flat-square&label=CI)](https://github.com/aka-0x4C3DD/rpmx/actions/workflows/ci.yml)
   [![GUI CI](https://img.shields.io/github/actions/workflow/status/aka-0x4C3DD/rpmx/gui-ci.yml?style=flat-square&label=GUI%20CI)](https://github.com/aka-0x4C3DD/rpmx/actions/workflows/gui-ci.yml)
   [![Immutable VM CI](https://img.shields.io/github/actions/workflow/status/aka-0x4C3DD/rpmx/vm-immutable.yml?style=flat-square&label=Immutable%20VM)](https://github.com/aka-0x4C3DD/rpmx/actions/workflows/vm-immutable.yml)
+  [![Release](https://img.shields.io/github/actions/workflow/status/aka-0x4C3DD/rpmx/release.yml?style=flat-square&label=Release)](https://github.com/aka-0x4C3DD/rpmx/actions/workflows/release.yml)
   ![Rust](https://img.shields.io/badge/Rust-1.93%2B-dea584?style=flat-square&logo=rust)
   ![Safety](https://img.shields.io/badge/unsafe_code-forbid-2ec27e?style=flat-square)
   [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-3584e4?style=flat-square)](LICENSE-MIT)
 
-  [Overview](#overview) • [Features](#features) • [Getting started](#getting-started) • [Usage](#usage) • [Architecture](#architecture) • [Configuration](#configuration) • [Resources](#resources)
+  [Overview](#overview) • [Features](#features) • [Getting started](#getting-started) • [Usage](#usage) • [Architecture](#architecture) • [Configuration](#configuration) • [Verification](#verification) • [Resources](#resources)
 
   <br />
   <img src="assets/banner.svg" width="100%" alt="YAPA overview banner" />
 </div>
 
-**YAPA** (`io.github.aka_0x4C3DD.rpmx`) is a native GTK4 / Libadwaita desktop software manager and headless CLI (`rpmx`) for **Fedora** and **openSUSE**. It unifies mutable package managers (`dnf5`, `dnf`, `zypper`), atomic/immutable systems (`rpm-ostree`, `transactional-update`), and seven optional software sources (`flatpak`, `copr`, `obs`, `appimage`, `tarball`, `cargo-binstall`, `github-releases`) behind one consistent workflow.
+**YAPA** (`io.github.aka_0x4C3DD.rpmx`) is a native GTK4 / Libadwaita desktop software manager and headless CLI (`rpmx`) for **Fedora** and **openSUSE**. It unifies mutable package managers (`dnf5`, `dnf`, `zypper`), atomic/immutable systems (`rpm-ostree`, `transactional-update`), and seven optional software providers (`flatpak`, `copr`, `obs`, `cargo-binstall`, `github-releases`, `appimage`, `tarball`) behind one two-phase workflow.
 
 > [!TIP]
-> `rpmx-gui` never links package-manager libraries directly. Every query and transaction runs through the standalone `rpmx --output json` CLI (or `flatpak-spawn --host rpmx` inside Flatpak), so terminal scripts and the desktop UI share the exact same behavior.
+> `rpmx-gui` never links package-manager libraries directly. Every query and transaction runs through the standalone `rpmx --output json` CLI (or `flatpak-spawn --host rpmx` inside Flatpak), so terminal automation and the desktop UI share the exact same behavior.
 
 ## Overview
 
-Linux desktops split software across native repositories, OSTree/Btrfs deployments, Flatpaks, COPR/OBS community builds, AppImages, and release archives. YAPA provides one interface across all of them without weakening system boundaries:
+Linux desktops split software across native repositories, OSTree/Btrfs deployments, Flatpaks, COPR/OBS community builds, AppImages, and release archives. YAPA exposes a clean three-crate workspace across all of them without weakening system boundaries:
 
-- **`rpmx-core`** (`crates/rpmx-core`) — OS & read-only root detection, adapter/provider traits, split `rusqlite` state store, layered `config.toml` parser, resource-locked `ExecutionScheduler`, redacted diagnostics, and the frozen `v1` NDJSON event schema.
-- **`rpmx`** (`crates/rpmx`) — Single-binary headless CLI handling source priority routing, two-phase confirmation (`exit 10` -> `--yes`), commit-stage `SIGINT`/`SIGTERM` deferral, and allowlisted `pkexec` elevation.
-- **`rpmx-gui`** (`crates/rpmx-gui`) — Relm4 `0.11` + GTK4 / Libadwaita (`gnome_48`) desktop application enabled via `--features gtk`, plus a display-free `--check-updates` worker for `systemd --user` timers.
+| Crate | Path | Role & Feature Flags |
+|---|---|---|
+| **`rpmx-core`** | [`crates/rpmx-core`](crates/rpmx-core) | OS & read-only root detection (`DistroInfo` + `LOGO=`), adapter/provider traits, split `rusqlite` state store, layered `config.toml` parser, resource-locked `ExecutionScheduler`, redacted diagnostics, and frozen `v1` NDJSON event schema. Default features enable all 7 optional providers; `--no-default-features` compiles native-only. |
+| **`rpmx`** | [`crates/rpmx`](crates/rpmx) | Single-binary headless CLI handling source priority routing, `[verified]` provenance output, two-phase confirmation (`exit 10` -> `--yes`), commit-stage `SIGINT`/`SIGTERM` deferral, and allowlisted `pkexec` elevation. |
+| **`rpmx-gui`** | [`crates/rpmx-gui`](crates/rpmx-gui) | Relm4 `0.11` + GTK4 / Libadwaita (`gnome_48`) desktop application enabled via `--features gtk`, AppStream/`.desktop`/theme/remote icon resolver (`catalog.rs`), and a display-free `--check-updates` worker for `systemd --user` timers. |
 
 ## Features
 
 - **Mutable & Immutable Distro Support** — Automatic host detection for Fedora Workstation/Server (`dnf5`/`dnf`), Fedora Silverblue/Kinoite/CoreOS (`rpm-ostree`), openSUSE Tumbleweed/Leap (`zypper`), and openSUSE Aeon/MicroOS (`transactional-update` + Snapper).
-- **Multi-Source Routing** — Priority-ordered search, install, update, and removal across `native`, `flatpak`, `copr`, `obs`, `appimage`, `tarball`, `cargo-binstall`, and `github-releases` (`--no-default-features` compiles native-only).
-- **Two-Phase Transactions & Rollbacks** — Unprivileged dry-run/plan preview before every mutation; explicit rollback across native deployments/snapshots, Flatpak commits (`--commit`), and SHA-256-verified backup blobs on `AppImage`/`tarball` overwrite or removal.
-- **Adaptive Libadwaita UI** — Eight built-in theme presets (`distro`, `system`, `cobalt`, `sage`, `nord`, `catppuccin`, `sunset`, `graphite`), `subtle`/`vivid` surfaces, custom `#RRGGBB` accents, `320px` mobile drawer reflow, and smooth `25k`-package pagination.
-- **Privacy & Privilege Hardening** — `#![forbid(unsafe_code)]`, zero root writes inside `$HOME`, 100% distro-governed mirrors, `-`-prefix option-injection guards, tarball symlink/hardlink checks, and automatic `$USER`/`$HOME`/token redaction in exported logs.
+- **Priority-Ordered Multi-Source Routing** — Searches, installs, updates, and removes across `native`, `flatpak`, `copr`, `obs`, `cargo-binstall`, `github-releases`, `appimage`, and `tarball` (`--no-default-features` builds native-only).
+- **Two-Phase Transactions & Rollbacks** — Unprivileged dry-run/plan preview before every mutation (`exit 10`); explicit rollback across native deployments/snapshots, Flatpak commits (`--commit`), and SHA-256-verified backup blobs on `AppImage`/`tarball` overwrite or removal.
+- **Native-First Adaptive Libadwaita UI** — Defaults to `System` theme mode (strictly honoring host GTK4/Libadwaita theme & icon theme without overriding accents or surfaces), with 7 optional built-in presets (`distro`, `cobalt`, `sage`, `nord`, `catppuccin`, `sunset`, `graphite`), `subtle`/`vivid` surfaces, optional `#RRGGBB` accents, and `comfortable`/`compact` density.
+- **OS Branding, Full-Color App Icons & Provenance** — Displays the host OS logo on the Dashboard hero (host icon theme first -> bundled Fedora/openSUSE SVG -> generic fallback), full-color icons across Browse/Installed/Updates (AppStream XML/YAML, `.desktop` `Icon=`, non-symbolic theme icons, and on-demand remote icon caching), compact verified symbols beside package names (hover tooltip + accessible label), single-line desktop action buttons, `320px` drawer reflow, and `100`-row pagination tested up to `25k` packages.
+- **Privacy & Privilege Hardening** — `#![forbid(unsafe_code)]`, zero root writes inside `$HOME`, 100% distro-governed mirrors, `-`-prefix option-injection guards, tarball symlink/hardlink checks, and automatic `$USER`/`$HOME`/token redaction in exported logs (**Diagnostics & Feedback**).
 
-| Source / Adapter | Scope & Elevation | Highlights |
-|---|---|---|
-| `native` (`dnf5`, `dnf`, `zypper`, `rpm-ostree`, `transactional-update`) | System (`pkexec`) | Package & `--provides` file search, upgrades (`dup` on Tumbleweed, `up` on Leap), history, deployment/Snapper rollback. |
-| `flatpak` | `--user` (no root) / `--system` (`pkexec`) | AppStream metadata, remote management, previous-commit capture & rollback. |
-| `copr` / `obs` | System (`pkexec`) | Shorthand & browser-URL normalization (`owner/project`, `project:sub`), guided GUI repository trust flow. |
-| `appimage` | User (`~/.local/share/rpmx/appimages`) | ELF/AppImage header check, automatic `.desktop` launcher creation, `AppImageUpdate` delta support. |
-| `tarball` | `--user` (`~/.local`) / `--system` (`/usr/local`) | Rejects hardlinks, device nodes, and escaping symlinks; optional `--sha256`; SQLite file manifest. |
-| `cargo-binstall` | User (`$CARGO_HOME`, opt-in) | Queries `crates.io`, inspects `.crates2.json`, installs/updates via `cargo-binstall`, removes via `cargo uninstall`. |
-| `github-releases` | User (`~/.local`, opt-in) | Strict `github.com` / `objects.githubusercontent.com` HTTPS allowlist, host-arch asset selection, `--sha256` verification. |
+<div align="center">
+  <img src="assets/source-pipeline.svg" width="100%" alt="YAPA multi-source priority, icon enrichment, and privilege split pipeline" />
+</div>
+
+| Provider ID | Default Enabled? | Scope & Elevation | Capabilities / Rollback / `--delete-data` |
+|---|---|---|---|
+| `native` | Yes (`dnf5`, `dnf`, `zypper`, `rpm-ostree`, `transactional-update`) | System (`pkexec`) | Package & `--provides` file search, upgrades (`dup` on Tumbleweed, `up` on Leap), history, deployment/Snapper rollback. |
+| `flatpak` | Yes | `--user` (no root) / `--system` (`pkexec`) | AppStream metadata, remote management, previous-commit capture & rollback, `--delete-data` cleans `~/.var/app/<app-id>`. |
+| `appimage` | Yes | User (`~/.local/share/rpmx/appimages`) | ELF/AppImage header check, automatic `.desktop` launcher creation, `AppImageUpdate` delta support, backup rollback & `--delete-data` XDG cleanup. |
+| `tarball` | Yes | `--user` (`~/.local`) / `--system` (`/usr/local` via `--elevated-worker`) | Rejects hardlinks, device nodes, and escaping symlinks; optional `--sha256`; SQLite file manifest & backup rollback. |
+| `copr` | Opt-in (`sources` / `--from`) | System (`pkexec`) | Shorthand & browser-URL normalization (`owner/project`), guided GUI repository trust flow. |
+| `obs` | Opt-in (`sources` / `--from`) | System (`pkexec`) | Project/subproject normalization (`project:sub`), guided GUI repository trust flow. |
+| `cargo-binstall` | Opt-in (`--from` or `sources.enabled`) | User (`$CARGO_HOME`) | Queries `crates.io`, inspects `.crates2.json`, installs/updates via `cargo-binstall`, removes via `cargo uninstall`. |
+| `github-releases` | Opt-in (`--from` or `sources.enabled`) | User (`~/.local`) | Strict `github.com` / `objects.githubusercontent.com` HTTPS allowlist, host-arch asset selection, `--sha256` verification. |
 
 ## Getting started
 
@@ -60,9 +69,12 @@ Install **Rust `1.93+`**, **`gcc`** (for bundled `rusqlite`), and GTK4 / Libadwa
 git clone https://github.com/aka-0x4C3DD/rpmx.git
 cd rpmx
 
-# Build headless CLI and YAPA GTK4 desktop app
+# Build headless CLI (all 7 providers) and YAPA GTK4 desktop app
 cargo build --release -p rpmx
 cargo build --release -p rpmx-gui --features gtk
+
+# Optional: native-only CLI without optional providers
+cargo build --release -p rpmx --no-default-features
 ```
 
 </details>
@@ -70,7 +82,7 @@ cargo build --release -p rpmx-gui --features gtk
 <details>
 <summary><h3>Build split Fedora / openSUSE RPMs</h3></summary>
 
-[`dist/rpm/rpmx.spec`](dist/rpm/rpmx.spec) builds two subpackages from an offline vendored source archive: `rpmx` (CLI + Polkit policy) and `rpmx-gui` (YAPA desktop + `.desktop` + AppStream + hicolor icon + `systemd --user` timer):
+[`dist/rpm/rpmx.spec`](dist/rpm/rpmx.spec) builds two subpackages from an offline vendored source archive: `rpmx` (CLI + Polkit policy) and `rpmx-gui` (YAPA desktop + `.desktop` + AppStream + hicolor icon + `systemd --user` `rpmx-update-check.{service,timer}`):
 
 ```bash
 sh dist/rpm/build-vendor-tarball.sh 0.1.0 /tmp/rpmx-rpm-out
@@ -82,7 +94,7 @@ rpmbuild -ba dist/rpm/rpmx.spec --define "_sourcedir /tmp/rpmx-rpm-out"
 <details>
 <summary><h3>Flatpak sandbox</h3></summary>
 
-[`dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`](dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml) targets `org.gnome.Platform//49` and delegates host operations via `flatpak-spawn --host rpmx`. Run the local OSTree/Flatpak integration harness with:
+[`dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`](dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml) targets `org.gnome.Platform//49` and delegates host operations via `/app/bin/rpmx-via-host` (`flatpak-spawn --host rpmx`). Run the local OSTree/Flatpak integration harness with:
 
 ```bash
 sh scripts/flatpak-integration.sh /tmp/rpmx-fp-stage
@@ -95,10 +107,15 @@ sh scripts/flatpak-integration.sh /tmp/rpmx-fp-stage
 ### CLI (`rpmx`)
 
 ```bash
-# Detect host distribution, backend, upgrade mode, and read-only root state
+# Detect host distribution, backend, upgrade mode, read-only root state, and OS logo hint
 rpmx --output json detect
 
-# Search by package name or file/capability provider
+# List installed packages or pending updates
+rpmx list --installed
+rpmx list --updates
+
+# Inspect package metadata or search by name / file capability (prints [verified] when proven)
+rpmx info ripgrep
 rpmx search ripgrep
 rpmx search --provides /usr/bin/rg
 
@@ -106,18 +123,31 @@ rpmx search --provides /usr/bin/rg
 rpmx --output json install ripgrep
 rpmx --output json --yes install ripgrep
 
-# Install unprivileged user packages from opt-in stretch sources
+# Remove package (opt-in --delete-data / --purge-data removes per-app XDG data/cache & ~/.var/app)
+rpmx --yes remove ripgrep
+rpmx --yes remove --from flatpak --delete-data org.gnome.Calculator
+
+# Update packages or run a full system upgrade (dnf upgrade / zypper dup|up / rpm-ostree upgrade)
+rpmx --yes update
+rpmx --yes upgrade
+
+# Opt-in unprivileged stretch providers
 rpmx --yes install --from cargo-binstall bat
 rpmx --yes install --from github-releases --sha256 <SHA256> sharkdp/fd
 
-# View merged user + system history, roll back, or export scrubbed diagnostics
+# Manage repositories/sources and configuration
+rpmx sources list
+rpmx config list
+rpmx config set ui.theme system
+
+# View merged user + system history, roll back, or export redacted diagnostics
 rpmx history
 rpmx --dry-run rollback --from flatpak
 rpmx diagnostics --export yapa-diagnostics.md
 ```
 
 > [!NOTE]
-> With `--output json`, `rpmx` streams newline-delimited `v1` events (`start`, `item`, `progress`, `confirm-required`, `warning`, `error`, `done`) on `stdout` and exits with deterministic codes (`0` OK, `1` error, `2` CLI usage, `10` confirm-required, `11` unsupported distro, `12` elevation failed, `13` backend error, `14` cancelled, `15` not found). See [`docs/events.md`](docs/events.md) for the full schema.
+> With `--output json`, `rpmx` streams newline-delimited `v1` events (`start`, `item`, `progress`, `confirm-required`, `warning`, `error`, `done`) on `stdout`, sends verbose logs strictly to `stderr`, and exits with deterministic codes (`0` OK, `1` error, `2` CLI usage, `10` confirm-required, `11` unsupported distro, `12` elevation failed, `13` backend error, `14` cancelled, `15` not found). Importantly, `done.ok` is **`true` for both exit `0` (`OK`) and exit `10` (`CONFIRM_REQUIRED`)**, `false` on errors/cancellation, and mutating atomic transactions (`rpm-ostree`, `transactional-update`) set `staged: true` and `reboot_required: true`. See [`docs/events.md`](docs/events.md) for the frozen schema.
 
 ### Desktop GUI (`rpmx-gui`)
 
@@ -126,10 +156,13 @@ rpmx-gui                        # Launch YAPA desktop window
 rpmx-gui --tab updates          # Open directly to dashboard|browse|installed|updates|sources|activity
 rpmx-gui --settings             # Open Preferences dialog directly
 rpmx-gui --offline              # Start in transient Offline Mode without mutating config.toml
+rpmx-gui --reset-cache          # Clear cached update timestamps and downloaded AppStream icons on startup
 rpmx-gui --check-updates        # Display-free background update check (used by systemd --user)
+rpmx-gui --headless-smoke       # Realize GTK window inside Xvfb/Wayland smoke test and exit
+rpmx-gui ./example.rpm          # Open a local .rpm, .AppImage, .tar.*, or .flatpak file
 ```
 
-Keyboard shortcuts inside the app: `Ctrl+F` search, `Ctrl+O` open local package file, `F5` refresh, `Ctrl+,` preferences, `Ctrl+?` shortcuts window, `Ctrl+Q` quit.
+Keyboard shortcuts inside the app: `Ctrl+F` search/filter, `Alt+1`–`Alt+6` switch section tab, `Ctrl+O` open local package file, `F5` / `Ctrl+R` refresh active view, `Ctrl+,` preferences, `Ctrl+?` / `Ctrl+Shift+/` keyboard shortcuts dialog, `Esc` dismiss dialog, `Ctrl+Q` quit. Export redacted logs or open an issue template from Activity via **Diagnostics & Feedback**.
 
 ## Architecture
 
@@ -138,7 +171,9 @@ Keyboard shortcuts inside the app: `Ctrl+F` search, `Ctrl+O` open local package 
 </div>
 
 > [!IMPORTANT]
-> System state (`/var/lib/rpmx/state.db`) uses SQLite `DELETE` journal mode so unprivileged `rpmx` queries can open `0o555` root-owned directories read-only without creating `-wal` or `-shm` files, and privileged workers never touch a user's `$HOME`.
+> System state (`/var/lib/rpmx/state.db`) uses SQLite `DELETE` journal mode so unprivileged `rpmx` queries can open `0o555` root-owned directories read-only without creating `-wal` or `-shm` files, and privileged workers never write under a user's `$HOME`.
+
+**Privilege & Polkit Boundary:** System mutations use a single `pkexec` invocation scoped by [`dist/polkit/io.github.aka_0x4C3DD.rpmx.policy`](dist/polkit/io.github.aka_0x4C3DD.rpmx.policy) (`io.github.aka_0x4C3DD.rpmx.pkexec`, requiring `auth_admin_keep` for active local sessions and pinning `/usr/bin/rpmx --elevated-worker`). See [`docs/uninstall-and-elevation-spec.md`](docs/uninstall-and-elevation-spec.md) for full path-safety, XDG cleanup, and worker validation rules.
 
 ### Two-phase execution & Polkit sequence
 
@@ -154,7 +189,7 @@ sequenceDiagram
 
     User->>Sched: Request install / update / remove / rollback
     Sched->>CLI: Phase 1 — rpmx --output json install ripgrep
-    CLI-->>Sched: NDJSON start -> confirm-required -> done (exit 10)
+    CLI-->>Sched: NDJSON start -> confirm-required -> done (ok=true, exit 10)
     Sched-->>User: Present Review Sheet (package delta & scope)
 
     User->>Sched: Approve transaction (Apply)
@@ -218,38 +253,71 @@ stateDiagram-v2
 
 ## Configuration
 
-Settings merge `/etc/rpmx/config.toml` beneath `$XDG_CONFIG_HOME/rpmx/config.toml` and can be edited via `rpmx config list|get|set|reset|export|import` or **Preferences** (`Ctrl+,`):
+Settings merge `/etc/rpmx/config.toml` beneath `$XDG_CONFIG_HOME/rpmx/config.toml` (overridable via `$RPMX_CONFIG`) and can be managed with `rpmx config list|get|set|reset|export|import` or **Preferences** (`Ctrl+,`). Defaults generated by `RpmxConfig::to_toml()`:
 
 ```toml
 [sources]
-priority = ["native", "flatpak", "copr", "obs", "appimage", "tarball", "cargo-binstall", "github-releases"]
-enabled = ["native", "flatpak"]
+priority = ["native", "flatpak", "copr", "obs", "cargo-binstall", "github-releases", "appimage", "tarball"]
+enabled = ["native", "flatpak", "appimage", "tarball"]
 
 [flatpak]
-scope = "user"          # "user" | "system" | "ask"
+scope = "user"                  # "user" | "system" | "ask"
 
 [tarball]
-scope = "user"          # "user" | "system" | "ask"
+scope = "user"                  # "user" | "system" | "ask"
+
+[updates]
+check_interval = 360            # Minutes between background update checks
+notifications = true
+ask_for_reboot = true
+check_on_startup = true
+ignored = []
+
+[behavior]
+offline = false
+
+[appimage]
+dir = ""                        # Custom AppImage directory (empty = $XDG_DATA_HOME/rpmx/appimages)
+desktop_entry = true
+auto_update = true
 
 [downloads]
-parallel = 5
-accelerator = "auto"    # "auto" | "curl" | "aria2c"
+parallel = 5                    # 1..=20
+accelerator = "auto"            # "auto" | "curl" | "aria2c"
+icons = true                    # On-demand remote icon caching when online
+
+[security]
+require_sha256 = false
+confirm_third_party_repos = true
 
 [rollback]
 backup_on_overwrite = true
-max_backups = 5
+max_backups = 10
+auto_snapshot = true
 
 [network]
-offline = false
-timeout_secs = 120
+timeout_secs = 120              # 5..=3600
+
+[cache]
+ttl_minutes = 60
+
+[logs]
+retention = 5
+verbose = false
 
 [ui]
-startup_tab = "dashboard"
-theme = "distro"        # "distro" | "system" | "cobalt" | "sage" | "nord" | "catppuccin" | "sunset" | "graphite"
-surface = "subtle"      # "subtle" | "vivid"
+startup_tab = "dashboard"       # "dashboard" | "browse" | "installed" | "updates"
+density = "comfortable"         # "comfortable" | "compact"
+color_scheme = "system"         # "system" | "light" | "dark"
+theme = "system"                # "system" | "distro" | "cobalt" | "sage" | "nord" | "catppuccin" | "sunset" | "graphite"
+surface = "subtle"              # "subtle" | "vivid"
+# accent_color = "#3584e4"      # Optional #RRGGBB override (omitted by default)
+browse_suggestions = true
 ```
 
 ## Verification
+
+Workspace quality gates (verified against MSRV `1.93.0` and `stable`):
 
 ```bash
 cargo fmt --all -- --check
@@ -260,11 +328,24 @@ cargo test -p rpmx-core --no-default-features
 cargo-deny --offline --all-features check
 ```
 
+Real-world & containerized verification harnesses under `scripts/`:
+
+- [`scripts/offline-container-smoke.sh`](scripts/offline-container-smoke.sh) — Podman smoke across Fedora & openSUSE mutable images.
+- [`scripts/distro-container-integration.sh`](scripts/distro-container-integration.sh) — Live CLI + GTK4/Xvfb integration across Fedora & openSUSE containers.
+- [`scripts/verify-pkexec-container.sh`](scripts/verify-pkexec-container.sh) — Isolated `polkitd`/`pkexec` elevation verification.
+- [`scripts/flatpak-integration.sh`](scripts/flatpak-integration.sh) — Local OSTree/Flatpak sandbox verification.
+- [`scripts/vm-immutable-integration.sh`](scripts/vm-immutable-integration.sh) — 3-boot KVM tests for Fedora CoreOS & openSUSE MicroOS.
+- [`scripts/run-e2e-suite.sh`](scripts/run-e2e-suite.sh) — 4-tier opaque-box E2E test suite.
+- [`scripts/verify-realworld-e2e.sh`](scripts/verify-realworld-e2e.sh) — Live non-dry-run host CLI, isolated user transactions, Podman Fedora/openSUSE containers, and `gtk-mcp` GUI verification.
+
 ## Resources
 
 - [Architecture & Polkit Security Model](docs/architecture.md)
 - [Distro Adapters & Source Providers](docs/adapters.md)
 - [Frozen `v1` NDJSON Event Schema & Exit Codes](docs/events.md)
+- [Uninstall, Cleanup & Elevation Specification](docs/uninstall-and-elevation-spec.md)
 - [UI Design System & Accessibility (`DESIGN.md`)](DESIGN.md)
 - [Release & Host Verification Checklist](docs/release-checklist.md)
+- [Contributing Guide](CONTRIBUTING.md)
 - [Project Roadmap (`PLAN.md`)](PLAN.md)
+- Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

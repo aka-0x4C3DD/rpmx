@@ -5,7 +5,7 @@ pub mod pages;
 pub mod themes;
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -25,13 +25,14 @@ use rpmx_core::scheduler::{
 
 use crate::bridge::{detect_cli_bridge, infer_locks_for_action};
 use crate::catalog::{
-    AppStreamCatalog, IconResolution, default_icon_cache_dirs, load_default_catalog,
-    resolve_cached_or_effective, spawn_remote_icon_downloads, user_icon_cache_dir,
+    AppStreamCatalog, IconResolution, cached_flathub_icon_candidates, cached_icon_filename,
+    default_icon_cache_dirs, is_valid_flatpak_app_id, load_default_catalog,
+    resolve_package_icon_with, spawn_remote_and_flathub_icon_downloads, user_icon_cache_dir,
 };
 use crate::model::{
-    GuiLaunchOptions, GuiModel, MAX_CONCURRENT_ICON_DOWNLOADS, PackageSortOrder, TwoStepRepoTrust,
-    UiBanner, ViewTab, classify_local_artifact, format_task_state_label, ignore_update_package,
-    local_cache_root, move_source_priority, read_updates_cache_timestamp_at,
+    GuiLaunchOptions, GuiModel, LayoutMode, MAX_CONCURRENT_ICON_DOWNLOADS, PackageSortOrder,
+    TwoStepRepoTrust, UiBanner, ViewTab, classify_local_artifact, format_task_state_label,
+    ignore_update_package, local_cache_root, move_source_priority, read_updates_cache_timestamp_at,
     record_updates_cache_now_at, should_refresh_updates_cache, unignore_update_package,
 };
 
@@ -162,7 +163,7 @@ pub enum AppMsg {
 pub enum AppCmd {
     SchedulerBatch(Vec<SchedulerEvent>),
     IconsCached(usize),
-    CatalogLoaded(AppStreamCatalog),
+    CatalogLoaded(Box<AppStreamCatalog>),
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +193,8 @@ pub struct AppModel {
     model: GuiModel,
     scheduler: Arc<ExecutionScheduler>,
     icon_cache_dirs: Vec<PathBuf>,
+    in_flight_icon_urls: HashSet<String>,
+    attempted_flathub_ids: HashSet<String>,
     theme_css: themes::ThemeCssController,
     content_dirty: bool,
     pending_show_content: bool,
@@ -487,6 +490,8 @@ impl Component for AppModel {
             model,
             scheduler,
             icon_cache_dirs,
+            in_flight_icon_urls: HashSet::new(),
+            attempted_flathub_ids: HashSet::new(),
             theme_css,
             content_dirty: true,
             pending_show_content: true,
@@ -501,7 +506,7 @@ impl Component for AppModel {
         if !init.headless_smoke && !init.skip_startup_queries {
             sender.spawn_command(move |out| {
                 let cat = load_default_catalog();
-                let _ = out.send(AppCmd::CatalogLoaded(cat));
+                let _ = out.send(AppCmd::CatalogLoaded(Box::new(cat)));
             });
             app.dispatch_query("Detect host", &["detect"], QueryKind::Detect);
             app.dispatch_query(
@@ -569,12 +574,16 @@ impl Component for AppModel {
                 }
             }
             AppCmd::CatalogLoaded(catalog) => {
-                self.model.set_catalog(catalog);
+                self.model.set_catalog(*catalog);
                 if let Some(cat) = self.model.active_browse_category().map(str::to_owned) {
                     self.model.select_browse_category(&cat);
                 }
-                if self.model.tab() == ViewTab::Browse {
+                if matches!(
+                    self.model.tab(),
+                    ViewTab::Browse | ViewTab::Installed | ViewTab::Updates
+                ) {
                     self.content_dirty = true;
+                    self.maybe_fetch_remote_icons();
                 }
             }
         }
@@ -1009,31 +1018,72 @@ impl AppModel {
         );
     }
 
-    fn maybe_fetch_remote_icons(&self) {
+    fn maybe_fetch_remote_icons(&mut self) {
         if self.model.is_effective_offline() || !self.model.config().downloads.icons {
             return;
         }
-        let force_offline = self.model.is_effective_offline();
+        let visible = match self.model.tab() {
+            ViewTab::Browse => self.model.browse_visible_page(),
+            ViewTab::Installed => self.model.installed_visible_page(),
+            ViewTab::Updates => self.model.updates_visible_page(),
+            _ => return,
+        };
+        let display_theme = gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
+        let pixel_size = if self.model.layout() == LayoutMode::Compact {
+            24
+        } else {
+            32
+        };
         let mut urls = Vec::new();
-        for pkg in self.model.browse_visible_page() {
-            if let Some(comp) = self.model.catalog().find_for_package(&pkg.name)
-                && let IconResolution::RemoteDownload(url) = resolve_cached_or_effective(
-                    comp,
-                    &self.icon_cache_dirs,
-                    self.model.config(),
-                    force_offline,
-                )
-                && !urls.contains(&url)
-            {
-                urls.push(url);
+        let mut flathub_ids = Vec::new();
+        let user_cache = user_icon_cache_dir();
+        for pkg in visible {
+            if urls.len() + flathub_ids.len() >= 32 {
+                break;
+            }
+            match resolve_package_icon_with(
+                self.model.catalog(),
+                &pkg.name,
+                &pkg.source,
+                &self.icon_cache_dirs,
+                self.model.config(),
+                false,
+                pages::can_load_icon_file,
+                |name| {
+                    pages::resolve_full_color_theme_icon(display_theme.as_ref(), name, pixel_size)
+                },
+            ) {
+                IconResolution::RemoteDownload(url) => {
+                    if self.in_flight_icon_urls.insert(url.clone()) {
+                        let cached = user_cache.join(cached_icon_filename(&url));
+                        if cached.is_file() && !pages::can_load_icon_file(&cached) {
+                            let _ = std::fs::remove_file(&cached);
+                        }
+                        urls.push(url);
+                    }
+                }
+                IconResolution::FallbackIcon(_)
+                    if pkg.source.eq_ignore_ascii_case("flatpak")
+                        && is_valid_flatpak_app_id(&pkg.name)
+                        && self.attempted_flathub_ids.insert(pkg.name.clone()) =>
+                {
+                    for cached in cached_flathub_icon_candidates(&user_cache, &pkg.name) {
+                        if cached.is_file() && !pages::can_load_icon_file(&cached) {
+                            let _ = std::fs::remove_file(&cached);
+                        }
+                    }
+                    flathub_ids.push(pkg.name.clone());
+                }
+                _ => {}
             }
         }
-        if urls.is_empty() {
+        if urls.is_empty() && flathub_ids.is_empty() {
             return;
         }
         let cmd_sender = self.sender.command_sender().clone();
-        spawn_remote_icon_downloads(
+        spawn_remote_and_flathub_icon_downloads(
             urls,
+            flathub_ids,
             user_icon_cache_dir(),
             MAX_CONCURRENT_ICON_DOWNLOADS,
             move |count| {
@@ -1045,7 +1095,7 @@ impl AppModel {
     fn handle_scheduler_batch(&mut self, batch: &[SchedulerEvent], root: &adw::ApplicationWindow) {
         let mut completed_mutations: Vec<TaskId> = Vec::new();
         let mut mutation_toast: Option<String> = None;
-        let mut finished_browse = false;
+        let mut finished_list_tab = false;
         let mut saw_structural_change = false;
         let mut saw_distro = false;
 
@@ -1054,7 +1104,7 @@ impl AppModel {
                 ev,
                 &mut completed_mutations,
                 &mut mutation_toast,
-                &mut finished_browse,
+                &mut finished_list_tab,
                 &mut saw_structural_change,
                 &mut saw_distro,
             );
@@ -1082,7 +1132,7 @@ impl AppModel {
         self.maybe_present_next_confirmation(root);
         self.process_completed_mutations(completed_mutations);
 
-        if finished_browse && self.model.tab() == ViewTab::Browse {
+        if finished_list_tab {
             self.maybe_fetch_remote_icons();
         }
     }
@@ -1092,7 +1142,7 @@ impl AppModel {
         ev: &SchedulerEvent,
         completed_mutations: &mut Vec<TaskId>,
         mutation_toast: &mut Option<String>,
-        finished_browse: &mut bool,
+        finished_list_tab: &mut bool,
         saw_structural_change: &mut bool,
         saw_distro: &mut bool,
     ) {
@@ -1122,8 +1172,11 @@ impl AppModel {
                 summary,
                 ..
             } => {
-                if self.model.is_browse_task(*task_id) {
-                    *finished_browse = true;
+                if (self.model.is_browse_task(*task_id) && tab == ViewTab::Browse)
+                    || (self.model.is_installed_task(*task_id) && tab == ViewTab::Installed)
+                    || (self.model.is_updates_task(*task_id) && tab == ViewTab::Updates)
+                {
+                    *finished_list_tab = true;
                 }
                 if self.model.is_updates_task(*task_id) && *state == TaskState::Succeeded {
                     record_updates_cache_now_at(&self.effective_cache_root());
@@ -1306,6 +1359,7 @@ impl AppModel {
                 }
                 if changed {
                     self.content_dirty = true;
+                    self.maybe_fetch_remote_icons();
                 }
             }
             AppMsg::OpenPreferences => {
@@ -1325,10 +1379,13 @@ impl AppModel {
                 UiBanner::Offline => {
                     if self.model.is_transient_offline() {
                         self.model.clear_transient_offline();
+                        self.in_flight_icon_urls.clear();
+                        self.attempted_flathub_ids.clear();
                         self.toast_queue.push(ToastItem::plain(
                             "Returned online for this session.".to_owned(),
                         ));
                         self.content_dirty = true;
+                        self.maybe_fetch_remote_icons();
                     } else {
                         let cfg = self.model.config().clone();
                         let input_tx = self.sender.input_sender().clone();
@@ -1454,26 +1511,32 @@ impl AppModel {
             AppMsg::InstalledPage(p) => {
                 self.model.set_installed_page(p);
                 self.content_dirty = true;
+                self.maybe_fetch_remote_icons();
             }
             AppMsg::UpdatesPage(p) => {
                 self.model.set_updates_page(p);
                 self.content_dirty = true;
+                self.maybe_fetch_remote_icons();
             }
             AppMsg::InstalledFilter(q) => {
                 self.model.set_installed_filter(&q);
                 self.content_dirty = true;
+                self.maybe_fetch_remote_icons();
             }
             AppMsg::InstalledSort(s) => {
                 self.model.set_installed_sort(s);
                 self.content_dirty = true;
+                self.maybe_fetch_remote_icons();
             }
             AppMsg::UpdatesFilter(q) => {
                 self.model.set_updates_filter(&q);
                 self.content_dirty = true;
+                self.maybe_fetch_remote_icons();
             }
             AppMsg::UpdatesSort(s) => {
                 self.model.set_updates_sort(s);
                 self.content_dirty = true;
+                self.maybe_fetch_remote_icons();
             }
             AppMsg::ListFilterInput(q) => {
                 match self.model.tab() {
@@ -1482,6 +1545,7 @@ impl AppModel {
                     _ => return,
                 }
                 self.content_dirty = true;
+                self.maybe_fetch_remote_icons();
             }
             AppMsg::ListSortInput(s) => {
                 match self.model.tab() {
@@ -1490,6 +1554,7 @@ impl AppModel {
                     _ => return,
                 }
                 self.content_dirty = true;
+                self.maybe_fetch_remote_icons();
             }
             AppMsg::RefreshInstalled => {
                 if !self.model.is_installed_loading() {
@@ -2556,6 +2621,7 @@ fn build_progress_pill() -> (
         .tooltip_text("Open Task Centre")
         .build();
     pill_btn.add_css_class("rpmx-pill");
+    pill_btn.add_css_class("card");
     pill_btn.update_property(&[gtk::accessible::Property::Label("Open Task Centre")]);
     let pill_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)

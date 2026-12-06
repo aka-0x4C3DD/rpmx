@@ -176,3 +176,96 @@ fn errors_when_os_release_missing_id() {
     let probe = probe_with("NAME=Something\n".to_owned());
     assert_eq!(detect_from_probe(&probe), Err(DetectError::MissingId));
 }
+
+#[test]
+fn parses_quoted_unquoted_and_sanitizes_logo_from_os_release() {
+    let fedora_quoted =
+        probe_with("ID=fedora\nPRETTY_NAME=\"Fedora 42\"\nLOGO=\"fedora-logo-icon\"\n".to_owned());
+    assert_eq!(
+        detect_from_probe(&fedora_quoted)
+            .expect("fedora quoted logo")
+            .logo
+            .as_deref(),
+        Some("fedora-logo-icon")
+    );
+
+    let suse_single = probe_with(
+        "ID=opensuse-tumbleweed\nPRETTY_NAME=\"openSUSE Tumbleweed\"\nLOGO='opensuse-logo'\n"
+            .to_owned(),
+    );
+    assert_eq!(
+        detect_from_probe(&suse_single)
+            .expect("opensuse single quoted logo")
+            .logo
+            .as_deref(),
+        Some("opensuse-logo")
+    );
+
+    let reverse_dns =
+        probe_with("ID=fedora\nPRETTY_NAME=\"Fedora\"\nLOGO=org.fedoraproject.Fedora\n".to_owned());
+    assert_eq!(
+        detect_from_probe(&reverse_dns)
+            .expect("reverse dns logo")
+            .logo
+            .as_deref(),
+        Some("org.fedoraproject.Fedora")
+    );
+
+    for bad_val in [
+        "",
+        "   ",
+        "\"\"",
+        "--bad-flag",
+        "../escape",
+        "foo/bar",
+        "a\\b",
+        "\"bad\nctrl",
+        "'bad\nctrl",
+        "foo\"bar",
+        "foo'bar",
+    ] {
+        let probe = probe_with(format!(
+            "ID=fedora\nPRETTY_NAME=\"Fedora\"\nLOGO={bad_val}\n"
+        ));
+        assert_eq!(
+            detect_from_probe(&probe).expect("fedora").logo,
+            None,
+            "LOGO={bad_val} must sanitize to None"
+        );
+    }
+
+    let missing = probe_with(fixture("fedora-41-workstation"));
+    assert_eq!(detect_from_probe(&missing).expect("fedora").logo, None);
+}
+
+#[test]
+fn distro_info_json_omits_missing_logo_and_deserializes_legacy_v1_payload() {
+    let info = detect_from_probe(&probe_with(fixture("fedora-41-workstation"))).expect("fedora");
+    let json_str = serde_json::to_string(&info).expect("serialize distro");
+    assert!(
+        !json_str.contains("\"logo\""),
+        "missing logo must be omitted from DistroInfo JSON: {json_str}"
+    );
+
+    let legacy_v1 = r#"{
+        "id": "fedora",
+        "family": "fedora",
+        "variant": "workstation",
+        "version_id": "41",
+        "pretty_name": "Fedora Linux 41 (Workstation Edition)",
+        "is_immutable": false,
+        "package_manager": "dnf5",
+        "upgrade_mode": "upgrade",
+        "supports_rollback": true
+    }"#;
+    let parsed: rpmx_core::distro::DistroInfo =
+        serde_json::from_str(legacy_v1).expect("deserialize legacy v1 DistroInfo");
+    assert_eq!(parsed.logo, None);
+
+    let with_logo = detect_from_probe(&probe_with(
+        "ID=fedora\nPRETTY_NAME=\"Fedora 42\"\nLOGO=\"fedora-logo-icon\"\n".to_owned(),
+    ))
+    .expect("fedora with logo");
+    let json_with_logo = serde_json::to_value(&with_logo).expect("to_value");
+    assert_eq!(json_with_logo["logo"], "fedora-logo-icon");
+}

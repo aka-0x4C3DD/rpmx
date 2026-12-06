@@ -540,5 +540,17 @@ echo '{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"done","ok":true,"exit_co
             self.assertNotIn("ghp_1234567890abcdef", exported)
 
 
+def load_tests(
+    loader: unittest.TestLoader,
+    standard_tests: unittest.TestSuite,
+    pattern: str | None,
+) -> unittest.TestSuite:
+    if pattern is None:
+        from tests.e2e import test_tier3_gui_polish_pairwise
+
+        standard_tests.addTests(loader.loadTestsFromModule(test_tier3_gui_polish_pairwise))
+    return standard_tests
+
+
 if __name__ == "__main__":
     unittest.main()
