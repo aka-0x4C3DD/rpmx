@@ -602,3 +602,71 @@ fn redacts_secrets_containing_escaped_quotes_and_even_backslashes() {
         assert_eq!(cleaned, expected, "unexpected output for `{raw}`");
     }
 }
+
+#[test]
+fn redacts_comma_and_semicolon_delimited_home_paths_respecting_urls_and_utf8() {
+    let ctx = RedactionContext::default();
+    let raw = "\
+paths=/tmp/a,/home/commauser/secret.key \
+dirs=/var/tmp;/var/home/semiuser/id_rsa \
+utf8=café,/home/üser_名/token.txt;日本語,/var/home/bob_🚀/key \
+url=https://example.com/home/docs,https://example.org/var/home/guide";
+
+    let cleaned = redact_text(raw, &ctx);
+    assert!(!cleaned.contains("commauser"), "{cleaned}");
+    assert!(!cleaned.contains("semiuser"), "{cleaned}");
+    assert!(!cleaned.contains("üser_名"), "{cleaned}");
+    assert!(!cleaned.contains("bob_🚀"), "{cleaned}");
+    assert!(
+        cleaned.contains("paths=/tmp/a,/home/<USER>/secret.key"),
+        "{cleaned}"
+    );
+    assert!(
+        cleaned.contains("dirs=/var/tmp;/var/home/<USER>/id_rsa"),
+        "{cleaned}"
+    );
+    assert!(
+        cleaned.contains("utf8=café,/home/<USER>/token.txt;日本語,/var/home/<USER>/key"),
+        "{cleaned}"
+    );
+    assert!(
+        cleaned.contains("url=https://example.com/home/docs,https://example.org/var/home/guide"),
+        "{cleaned}"
+    );
+}
+
+#[test]
+fn redacts_json_and_single_quoted_auth_headers_preserving_delimiters() {
+    let ctx = RedactionContext::default();
+    let cases = [
+        (
+            r#"{"Authorization": "Bearer jwt_json_secret_999", "next": 1}"#,
+            r#"{"Authorization": "Bearer <REDACTED>", "next": 1}"#,
+            "jwt_json_secret_999",
+        ),
+        (
+            r#"{"x-api-key":"secret123","Cookie": "sid=abc; csrf=xyz"}"#,
+            r#"{"x-api-key":"<REDACTED>","Cookie": "<REDACTED>"}"#,
+            "secret123",
+        ),
+        (
+            "{'Authorization' : 'Bearer py_secret_456', 'not_cookie': 'harmless_val', 'my_x-api-key': 'ok'}",
+            "{'Authorization' : 'Bearer <REDACTED>', 'not_cookie': 'harmless_val', 'my_x-api-key': 'ok'}",
+            "py_secret_456",
+        ),
+        (
+            r#"日志 {"Set-Cookie": "sid=top_secret_json; HttpOnly", "note": "café"}"#,
+            r#"日志 {"Set-Cookie": "<REDACTED>", "note": "café"}"#,
+            "top_secret_json",
+        ),
+    ];
+
+    for (raw, expected, forbidden) in cases {
+        let cleaned = redact_text(raw, &ctx);
+        assert!(
+            !cleaned.contains(forbidden),
+            "leaked `{forbidden}` in `{cleaned}`"
+        );
+        assert_eq!(cleaned, expected, "unexpected output for `{raw}`");
+    }
+}

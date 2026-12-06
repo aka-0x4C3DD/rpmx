@@ -256,44 +256,69 @@ fn scan_cookie_value_end(token_tail: &str, outer_quote: Option<char>) -> usize {
     token_tail.len()
 }
 
+fn auth_header_colon_len(haystack: &str, abs: usize, name: &str) -> Option<(usize, bool)> {
+    let prev_ok = abs == 0
+        || haystack[..abs]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+    if !prev_ok {
+        return None;
+    }
+    let after = &haystack[abs + name.len()..];
+    if after.starts_with(':') {
+        return Some((name.len() + 1, false));
+    }
+    let quote = haystack[..abs]
+        .chars()
+        .next_back()
+        .filter(|c| *c == '"' || *c == '\'')?;
+    let after_quote = after.strip_prefix(quote)?;
+    let ws = after_quote
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    (after_quote.as_bytes().get(ws) == Some(&b':')).then_some((name.len() + 1 + ws + 1, true))
+}
+
 fn scrub_auth_headers(input: &str) -> String {
     const HEADERS: &[&str] = &[
-        "authorization:",
-        "proxy-authorization:",
-        "private-token:",
-        "x-auth-token:",
-        "x-api-key:",
-        "cookie:",
-        "set-cookie:",
+        "authorization",
+        "proxy-authorization",
+        "private-token",
+        "x-auth-token",
+        "x-api-key",
+        "cookie",
+        "set-cookie",
     ];
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
 
     while cursor < input.len() {
-        let mut next_match: Option<(usize, &str)> = None;
+        let mut next_match: Option<(usize, &str, usize, bool)> = None;
         for header in HEADERS {
             if let Some(abs) = find_next_bounded(&lower, cursor, header, |haystack, abs| {
-                abs == 0
-                    || haystack[..abs]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-            }) && next_match.is_none_or(|(best, _)| abs < best)
+                auth_header_colon_len(haystack, abs, header).is_some()
+            }) && let Some((hlen, key_quoted)) = auth_header_colon_len(&lower, abs, header)
+                && next_match.is_none_or(|(best, _, _, _)| abs < best)
             {
-                next_match = Some((abs, *header));
+                next_match = Some((abs, *header, hlen, key_quoted));
             }
         }
-        let Some((pos, header)) = next_match else {
+        let Some((pos, header, hlen, key_quoted)) = next_match else {
             out.push_str(&input[cursor..]);
             break;
         };
-        let hlen = header.len();
-        let is_cookie = matches!(header, "cookie:" | "set-cookie:");
-        let outer_quote = input[..pos]
-            .chars()
-            .next_back()
-            .filter(|c| *c == '"' || *c == '\'');
+        let is_cookie = matches!(header, "cookie" | "set-cookie");
+        let outer_quote = if key_quoted {
+            None
+        } else {
+            input[..pos]
+                .chars()
+                .next_back()
+                .filter(|c| *c == '"' || *c == '\'')
+        };
 
         out.push_str(&input[cursor..pos + hlen]);
         let after_colon = &input[pos + hlen..];
@@ -473,7 +498,7 @@ fn scrub_home_paths(input: &str, prefix: &str) -> String {
             || haystack[..abs].ends_with("://")
             || haystack[..abs].ends_with("://localhost")
             || haystack[..abs].chars().next_back().is_some_and(|c| {
-                c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | '(' | '[')
+                c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | '(' | '[' | ',' | ';')
             });
         prev_ok && home_username_seg_len(&haystack[abs + prefix.len()..]) > 0
     }) {
