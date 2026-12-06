@@ -10,10 +10,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use relm4::adw::prelude::*;
-use relm4::gtk::{glib, graphene, gsk};
+use relm4::gtk::{gio, glib, graphene, gsk};
 use relm4::{Component, ComponentController, adw, gtk};
 use rpmx_core::adapter::{HistoryRecord, PackageSummary, RepoSource};
 use rpmx_core::config::{RpmxConfig, ScopeSetting, UpdatesConfig};
+use rpmx_core::diagnostics::{DiagnosticReport, MAX_GITHUB_URL_LEN};
 use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
 use rpmx_core::events::{Event, EventEnvelope, PlannedChange};
 use rpmx_core::scheduler::{
@@ -22,7 +23,9 @@ use rpmx_core::scheduler::{
 };
 use rpmx_gui::bridge::CliBridge;
 use rpmx_gui::catalog::{AppStreamCatalog, AppStreamComponent};
-use rpmx_gui::model::{ConfirmationDraft, GuiModel, LayoutMode, UiBanner, ViewTab};
+use rpmx_gui::model::{
+    ConfirmationDraft, GuiModel, LayoutMode, UiBanner, ViewTab, parse_diagnostics_ndjson_output,
+};
 use rpmx_gui::ui::{AppInit, AppModel, AppMsg, dialogs};
 
 struct ScriptedDummyHandle;
@@ -970,6 +973,7 @@ fn run_widget_checks() {
     verify_f2_narrow_row_suffix_buttons_no_midword_wrap(&dir);
     verify_f4_dashboard_os_logo(&dir);
     verify_f5_full_color_search_icons(&dir);
+    verify_r2_r3_feedback_and_about_dialog(&dir);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -4457,6 +4461,18 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
         !about_icon.is_empty(),
         "Gap 6: AboutDialog must have non-empty application_icon"
     );
+    assert_eq!(
+        about_dlg.license_type(),
+        gtk::License::Custom,
+        "R3: AboutDialog must use gtk::License::Custom for dual MIT OR Apache-2.0"
+    );
+    let about_license = about_dlg.license();
+    assert!(
+        about_license.contains("MIT OR Apache-2.0")
+            && about_license.contains("LICENSE-MIT")
+            && about_license.contains("LICENSE-APACHE"),
+        "R3: AboutDialog license text must cite MIT OR Apache-2.0, LICENSE-MIT, and LICENSE-APACHE, got: {about_license}"
+    );
     about_dlg.close();
     flush_events(6);
 
@@ -6841,6 +6857,17 @@ fn verify_dialogs_fit_360px_at_1x_and_2x(
         dialogs::present_feedback_dialog(win, cfg);
         let fb_dlg = wait_for_dialog("Report Issue");
         assert_dialog_fits_360(&fb_dlg, "Report Issue", scale_tag);
+        let fb_exp = find_all_matching(
+            fb_dlg.upcast_ref(),
+            glib::object::ObjectExt::is::<gtk::Expander>,
+        )
+        .into_iter()
+        .next()
+        .and_then(|w| w.downcast::<gtk::Expander>().ok())
+        .expect("Report Issue dialog must include Preview Redacted Bundle gtk::Expander");
+        fb_exp.set_expanded(true);
+        flush_events(8);
+        assert_dialog_fits_360(&fb_dlg, "Report Issue (expanded preview)", scale_tag);
         close_dialog(&fb_dlg, "Report Issue");
 
         // 5. Keyboard Shortcuts
@@ -8481,6 +8508,282 @@ fn verify_f5_full_color_search_icons(base_dir: &Path) {
         "F5: headless CLI package must fall back to generic source symbolic icon, got {:?}",
         cli_img.icon_name()
     );
+
+    win.close();
+    ctrl.detach_runtime();
+    flush_events(6);
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_r2_r3_feedback_and_about_dialog(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-r2-r3");
+    let _ = fs::create_dir_all(&icon_dir);
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let mut ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(seed_demo_model(&icon_dir)),
+            scheduler: Some(sched),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("r2-r3.toml")),
+            cache_dir: Some(base_dir.join("r2-r3-cache")),
+            ..Default::default()
+        })
+        .detach();
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    present_and_settle(&win);
+    flush_events(8);
+
+    let cfg = ctrl.model().state().config().clone();
+    let user_home = env::var("HOME").unwrap_or_else(|_| "/home/tester".to_owned());
+    let user_name = env::var("USER").unwrap_or_else(|_| "tester".to_owned());
+    let activity_logs = vec![
+        format!(
+            "[task 1] fetch https://{user_name}:super_secret_pw@example.com/repo from {user_home}/Downloads/app.rpm"
+        ),
+        "[task 2] failed token=ghp_1234567890abcdef0123".to_owned(),
+    ];
+
+    let launched_urls: Rc<std::cell::RefCell<Vec<String>>> =
+        Rc::new(std::cell::RefCell::new(Vec::new()));
+    let launched_urls_cb = Rc::clone(&launched_urls);
+    dialogs::present_feedback_dialog_with_launcher(
+        &win,
+        &cfg,
+        &CliBridge::MissingHostCli,
+        ctrl.model().state().distro(),
+        &activity_logs,
+        move |_dlg, url, done| {
+            launched_urls_cb.borrow_mut().push(url.to_owned());
+            done(Err("No browser handler configured".to_owned()));
+        },
+    );
+    flush_events(8);
+
+    let fb_dlg = win.visible_dialog().expect("Feedback dialog visible");
+    assert!(
+        find_button_by_label(fb_dlg.upcast_ref(), "Export Redacted Logs").is_none(),
+        "R2: legacy 'Export Redacted Logs' button must be replaced"
+    );
+    let copy_btn = find_button_by_label(fb_dlg.upcast_ref(), "Copy Redacted Bundle")
+        .expect("Copy Redacted Bundle button");
+    let save_btn = find_button_by_label(fb_dlg.upcast_ref(), "Save Redacted Bundle…")
+        .expect("Save Redacted Bundle… button");
+    let open_btn =
+        find_button_by_label(fb_dlg.upcast_ref(), "Open on GitHub").expect("Open on GitHub button");
+    let copy_url_btn = find_button_by_label(fb_dlg.upcast_ref(), "Copy Issue URL")
+        .expect("Copy Issue URL fallback button");
+    assert!(
+        !copy_url_btn.is_visible(),
+        "Copy Issue URL fallback must stay hidden until UriLauncher fails"
+    );
+
+    let expander = find_all_matching(
+        fb_dlg.upcast_ref(),
+        glib::object::ObjectExt::is::<gtk::Expander>,
+    )
+    .into_iter()
+    .next()
+    .and_then(|w| w.downcast::<gtk::Expander>().ok())
+    .expect("Preview Redacted Bundle gtk::Expander");
+    assert!(
+        !expander.is_expanded(),
+        "Preview Redacted Bundle expander must start collapsed"
+    );
+    let exp_child = expander
+        .child()
+        .expect("Preview Redacted Bundle expander must have child");
+    let preview_sw = find_first_scrolled_window(&exp_child)
+        .expect("Preview TextView wrapped in gtk::ScrolledWindow");
+    let preview_tv =
+        find_text_view(preview_sw.upcast_ref()).expect("Preview read-only monospace gtk::TextView");
+    assert!(
+        !preview_tv.is_editable(),
+        "Preview TextView must be read-only"
+    );
+    assert!(
+        preview_tv.is_monospace(),
+        "Preview TextView must be monospace"
+    );
+    assert!(
+        !preview_tv.accepts_tab(),
+        "Preview TextView must set accepts_tab(false) so Tab does not trap"
+    );
+
+    let buf = preview_tv.buffer();
+    let preview_text = buf
+        .text(&buf.start_iter(), &buf.end_iter(), false)
+        .to_string();
+    assert!(
+        preview_text.starts_with("# YAPA Diagnostics Report"),
+        "Preview must contain redacted Markdown bundle"
+    );
+    assert!(
+        preview_text.contains("~/Downloads/app.rpm") && preview_text.contains("token=<REDACTED>"),
+        "Preview must include scrubbed activity_logs: {preview_text}"
+    );
+    assert!(
+        !preview_text.contains("super_secret_pw")
+            && !preview_text.contains("ghp_1234567890abcdef0123")
+            && !preview_text.contains(&user_home),
+        "Preview must not leak raw credentials or $HOME: {preview_text}"
+    );
+
+    let read_clipboard_text = |widget: &gtk::Widget| -> Option<String> {
+        let slot: Rc<std::cell::RefCell<Option<Option<String>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let slot_cb = Rc::clone(&slot);
+        gtk::prelude::WidgetExt::clipboard(widget).read_text_async(
+            gio::Cancellable::NONE,
+            move |res| {
+                *slot_cb.borrow_mut() = Some(res.ok().flatten().map(|s| s.to_string()));
+            },
+        );
+        assert!(
+            wait_for_condition(Duration::from_secs(2), || slot.borrow().is_some()),
+            "clipboard read_text_async timed out"
+        );
+        slot.borrow_mut().take().flatten()
+    };
+
+    // One-click clipboard copy + inline status confirmation
+    copy_btn.emit_clicked();
+    flush_events(6);
+    assert_eq!(
+        read_clipboard_text(fb_dlg.upcast_ref()).as_deref(),
+        Some(preview_text.as_str()),
+        "Copy Redacted Bundle must write preview Markdown to clipboard"
+    );
+    let mut labels = Vec::new();
+    collect_all_labels(fb_dlg.upcast_ref(), &mut labels);
+    assert!(
+        labels.iter().any(|l| l.contains("Copied")),
+        "Copy Redacted Bundle must display inline confirmation: {labels:?}"
+    );
+
+    // Feature Request / General Feedback disable attach_sw while keeping Copy & Save active
+    let tmpl_combo =
+        find_combo_row_by_title(fb_dlg.upcast_ref(), "Category").expect("Category ComboRow");
+    let attach_sw =
+        find_switch_row_by_title(fb_dlg.upcast_ref(), "Attach Redacted System Info and Logs")
+            .expect("Attach Redacted System Info and Logs SwitchRow");
+    assert!(attach_sw.is_sensitive() && attach_sw.is_active());
+
+    for idx in [1_u32, 2_u32] {
+        tmpl_combo.set_selected(idx);
+        flush_events(4);
+        assert!(
+            !attach_sw.is_sensitive() && !attach_sw.is_active(),
+            "template idx {idx} must disable and uncheck attach_sw"
+        );
+        assert!(
+            copy_btn.is_sensitive() && save_btn.is_sensitive(),
+            "Copy/Save must stay enabled on template idx {idx}"
+        );
+    }
+    tmpl_combo.set_selected(0);
+    flush_events(4);
+    assert!(attach_sw.is_sensitive() && attach_sw.is_active());
+
+    // UriLauncher failure keeps dialog open, shows error, reveals Copy Issue URL, and copies <=4KB URL
+    open_btn.emit_clicked();
+    flush_events(6);
+    assert_eq!(
+        win.visible_dialog().as_ref(),
+        Some(&fb_dlg),
+        "Dialog must stay open when UriLauncher fails"
+    );
+    assert!(
+        copy_url_btn.is_visible(),
+        "Copy Issue URL fallback must appear when UriLauncher fails"
+    );
+    let mut err_labels = Vec::new();
+    collect_all_labels(fb_dlg.upcast_ref(), &mut err_labels);
+    assert!(
+        err_labels
+            .iter()
+            .any(|l| l.contains("No browser handler configured")),
+        "Visible error message expected on UriLauncher failure: {err_labels:?}"
+    );
+    copy_url_btn.emit_clicked();
+    flush_events(6);
+    let copied_url = read_clipboard_text(fb_dlg.upcast_ref()).expect("copied issue URL");
+    assert!(
+        copied_url.starts_with("https://github.com/aka-0x4C3DD/rpmx/issues/new?")
+            && copied_url.len() <= MAX_GITHUB_URL_LEN,
+        "Copied fallback URL invalid or too long: {copied_url}"
+    );
+    assert_eq!(launched_urls.borrow().as_slice(), &[copied_url]);
+
+    fb_dlg.close();
+    flush_events(6);
+
+    // Direct save_redacted_report_to_file verification
+    let save_target = base_dir.join("saved-diagnostics/rpmx-diagnostics.md");
+    let sample_report = DiagnosticReport {
+        app_version: "0.1.0".to_owned(),
+        distro: "Fedora Linux 42".to_owned(),
+        package_manager: "dnf5".to_owned(),
+        upgrade_mode: "upgrade".to_owned(),
+        is_immutable: false,
+        enabled_sources: vec!["native".to_owned()],
+        priority: vec!["native".to_owned()],
+        parallel_downloads: 4,
+        download_accelerator: "auto".to_owned(),
+        zypp_max_concurrent_connections: None,
+        log_dir: "~/.local/state/rpmx/logs".to_owned(),
+        log_files: vec!["rpmx.log".to_owned()],
+        recent_logs: vec!["[INFO] saved cleanly".to_owned()],
+        redacted_config: "enabled = [\"native\"]".to_owned(),
+    };
+    let gio_target = gio::File::for_path(&save_target);
+    dialogs::save_redacted_report_to_file(&gio_target, &sample_report)
+        .expect("save_redacted_report_to_file");
+    let saved_body = fs::read_to_string(&save_target).expect("read saved diagnostics");
+    assert!(saved_body.contains("# YAPA Diagnostics Report"));
+    assert!(saved_body.contains("[INFO] saved cleanly"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&save_target)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // parse_diagnostics_ndjson_output + early-close safety
+    let ndjson_line = serde_json::to_string(&EventEnvelope::now(Event::Item {
+        kind: "diagnostics".to_owned(),
+        data: serde_json::json!({
+            "issue_url": "https://github.com/aka-0x4C3DD/rpmx/issues/new",
+            "report": sample_report,
+        }),
+    }))
+    .expect("ndjson item");
+    assert_eq!(
+        parse_diagnostics_ndjson_output(&ndjson_line)
+            .expect("parse diagnostics ndjson")
+            .package_manager,
+        "dnf5"
+    );
+    dialogs::present_feedback_dialog_with_context(
+        &win,
+        &cfg,
+        &CliBridge::MissingHostCli,
+        None,
+        &activity_logs,
+    );
+    if let Some(early_dlg) = win.visible_dialog() {
+        early_dlg.close();
+    }
+    flush_events(6);
 
     win.close();
     ctrl.detach_runtime();

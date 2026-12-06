@@ -1371,10 +1371,26 @@ impl AppModel {
             AppMsg::OpenAbout => dialogs::present_about_dialog(root),
             AppMsg::OpenShortcuts => dialogs::present_shortcuts_dialog(root),
             AppMsg::OpenTaskCentre => dialogs::present_task_centre_dialog(root, &self.scheduler),
-            AppMsg::OpenFeedback => dialogs::present_feedback_dialog(root, self.model.config()),
+            AppMsg::OpenFeedback => {
+                let logs: Vec<String> = self.model.activity_logs().iter().cloned().collect();
+                dialogs::present_feedback_dialog_with_context(
+                    root,
+                    self.model.config(),
+                    self.model.bridge(),
+                    self.model.distro(),
+                    &logs,
+                );
+            }
             AppMsg::BannerAction => match self.model.banner().clone() {
                 UiBanner::MissingHostCli => {
-                    dialogs::present_feedback_dialog(root, self.model.config());
+                    let logs: Vec<String> = self.model.activity_logs().iter().cloned().collect();
+                    dialogs::present_feedback_dialog_with_context(
+                        root,
+                        self.model.config(),
+                        self.model.bridge(),
+                        self.model.distro(),
+                        &logs,
+                    );
                 }
                 UiBanner::Offline => {
                     if self.model.is_transient_offline() {

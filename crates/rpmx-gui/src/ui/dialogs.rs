@@ -15,7 +15,9 @@ use rpmx_core::config::{
     DownloadAccelerator, RpmxConfig, ScopeSetting, StartupTab, UiColorScheme, UiDensity,
     UiSurfaceStyle, UiTheme,
 };
-use rpmx_core::diagnostics::IssueTemplate;
+use rpmx_core::diagnostics::{
+    DiagnosticReport, IssueTemplate, RedactionContext, export_report, redact_text,
+};
 use rpmx_core::distro::DistroInfo;
 use rpmx_core::events::unix_now_secs;
 use rpmx_core::scheduler::{ExecutionScheduler, PlanDelta, ScopeChoice, TaskState};
@@ -25,11 +27,13 @@ use super::pages::{
     set_button_a11y_label, source_pill,
 };
 use super::themes::preview_accent_rgb;
+use crate::bridge::CliBridge;
 use crate::model::{
-    ConfirmationDraft, FeedbackDraft, PreferencesPageId, clear_local_caches, format_bytes_human,
-    format_task_state_label, ignore_update_package, local_cache_root, measure_local_cache_bytes,
-    move_source_priority, read_updates_cache_timestamp, reset_preferences_page,
-    toggle_enabled_source, unignore_update_package,
+    ConfirmationDraft, FeedbackDraft, PreferencesPageId, clear_local_caches,
+    fetch_host_diagnostics_via_bridge, format_bytes_human, format_task_state_label,
+    ignore_update_package, local_cache_root, measure_local_cache_bytes, move_source_priority,
+    read_updates_cache_timestamp, reset_preferences_page, toggle_enabled_source,
+    unignore_update_package,
 };
 use crate::systemd::{TimerOperation, TimerStatus, apply_timer_operation, query_timer_status};
 
@@ -2867,12 +2871,213 @@ fn format_cache_subtitle() -> String {
     format!("Cache size: {bytes} • Last updates check: {checked}")
 }
 
+struct FeedbackDialogState {
+    config: RpmxConfig,
+    activity_logs: Vec<String>,
+    base_report: DiagnosticReport,
+    draft: FeedbackDraft,
+    full_report: DiagnosticReport,
+    last_issue_url: String,
+}
+
+type UriLaunchCallback = Box<dyn FnOnce(Result<(), String>)>;
+
+/// Saves a redacted [`DiagnosticReport`] Markdown bundle to a portal/local [`gio::File`].
+///
+/// # Errors
+/// Returns an error string if writing the file fails.
+pub fn save_redacted_report_to_file(
+    file: &gio::File,
+    report: &DiagnosticReport,
+) -> Result<String, String> {
+    if let Some(path) = file.path() {
+        export_report(&path, report)?;
+        return Ok(path.display().to_string());
+    }
+    let body = report.to_markdown();
+    file.replace_contents(
+        body.as_bytes(),
+        None,
+        false,
+        gio::FileCreateFlags::PRIVATE,
+        gio::Cancellable::NONE,
+    )
+    .map_err(|e| format!("failed saving diagnostics: {e}"))?;
+    Ok(file.uri().to_string())
+}
+
+fn launch_uri_via_gtk(dialog: &adw::Dialog, url: &str, done: UriLaunchCallback) {
+    let win = dialog.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+    gtk::UriLauncher::new(url).launch(win.as_ref(), gio::Cancellable::NONE, move |res| {
+        done(res.map_err(|e| e.to_string()));
+    });
+}
+
+fn sync_feedback_preview_and_url(
+    state: &Rc<RefCell<FeedbackDialogState>>,
+    preview_tv: &gtk::TextView,
+) {
+    let md = {
+        let mut guard = state.borrow_mut();
+        let cfg = guard.config.clone();
+        let base = guard.base_report.clone();
+        let logs = guard.activity_logs.clone();
+        guard.full_report = guard
+            .draft
+            .build_full_report_with_logs(&cfg, Some(&base), &logs);
+        guard.last_issue_url = guard
+            .draft
+            .build_url_and_report_with_logs(&cfg, Some(&base), &logs)
+            .0;
+        guard.full_report.to_markdown()
+    };
+    preview_tv.buffer().set_text(&md);
+}
+
 /// Shows the `"Report Issue / Send Feedback"` dialog with opt-in redacted log export.
 pub fn present_feedback_dialog(parent: &adw::ApplicationWindow, config: &RpmxConfig) {
+    present_feedback_dialog_with_context(parent, config, &CliBridge::MissingHostCli, None, &[]);
+}
+
+/// Shows the `"Report Issue / Send Feedback"` dialog using session bridge, distro, and activity log context.
+pub fn present_feedback_dialog_with_context(
+    parent: &adw::ApplicationWindow,
+    config: &RpmxConfig,
+    bridge: &CliBridge,
+    distro: Option<&DistroInfo>,
+    activity_logs: &[String],
+) {
+    present_feedback_dialog_with_launcher(
+        parent,
+        config,
+        bridge,
+        distro,
+        activity_logs,
+        launch_uri_via_gtk,
+    );
+}
+
+fn build_initial_feedback_state(
+    config: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+    activity_logs: &[String],
+) -> FeedbackDialogState {
+    let draft = FeedbackDraft::for_template(IssueTemplate::BugReport);
+    let mut initial_base = draft.build_full_report_with_logs(config, None, &[]);
+    if let Some(d) = distro
+        && initial_base.package_manager == "unknown"
+    {
+        let ctx = RedactionContext::from_env();
+        initial_base.distro = redact_text(&d.pretty_name, &ctx);
+        d.package_manager
+            .as_str()
+            .clone_into(&mut initial_base.package_manager);
+        d.upgrade_mode
+            .as_str()
+            .clone_into(&mut initial_base.upgrade_mode);
+        initial_base.is_immutable = d.is_immutable;
+    }
+    let full_report = draft.build_full_report_with_logs(config, Some(&initial_base), activity_logs);
+    let last_issue_url = draft
+        .build_url_and_report_with_logs(config, Some(&initial_base), activity_logs)
+        .0;
+    FeedbackDialogState {
+        config: config.clone(),
+        activity_logs: activity_logs.to_vec(),
+        base_report: initial_base,
+        draft,
+        full_report,
+        last_issue_url,
+    }
+}
+
+fn build_preview_expander(markdown: &str) -> (gtk::Expander, gtk::TextView) {
+    let preview_tv = gtk::TextView::builder()
+        .editable(false)
+        .accepts_tab(false)
+        .monospace(true)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .build();
+    preview_tv.add_css_class("rpmx-terminal-text");
+    preview_tv.update_property(&[gtk::accessible::Property::Label(
+        "Redacted diagnostics bundle preview",
+    )]);
+    preview_tv.buffer().set_text(markdown);
+    let preview_sw = gtk::ScrolledWindow::builder()
+        .min_content_height(180)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&preview_tv)
+        .build();
+    let preview_card = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .css_classes(["rpmx-terminal-card", "card"])
+        .margin_top(6)
+        .build();
+    preview_card.append(&preview_sw);
+    let exp_lbl = gtk::Label::builder()
+        .label("Preview Redacted Bundle")
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .xalign(0.0)
+        .build();
+    let expander = gtk::Expander::builder()
+        .label_widget(&exp_lbl)
+        .expanded(false)
+        .child(&preview_card)
+        .build();
+    (expander, preview_tv)
+}
+
+fn spawn_host_diagnostics_refresh(
+    bridge: &CliBridge,
+    dialog: &adw::Dialog,
+    state: &Rc<RefCell<FeedbackDialogState>>,
+    preview_tv: &gtk::TextView,
+    export_status: &gtk::Label,
+) {
+    if !matches!(bridge, CliBridge::FlatpakHost) {
+        return;
+    }
+    let bridge_clone = bridge.clone();
+    let dlg_weak = dialog.downgrade();
+    let state_weak = Rc::downgrade(state);
+    let tv_weak = preview_tv.downgrade();
+    let status_weak = export_status.downgrade();
+    glib::MainContext::default().spawn_local(async move {
+        let res =
+            gio::spawn_blocking(move || fetch_host_diagnostics_via_bridge(&bridge_clone, 80)).await;
+        let (Some(_dlg), Some(st), Some(tv), Some(status_lbl)) = (
+            dlg_weak.upgrade(),
+            state_weak.upgrade(),
+            tv_weak.upgrade(),
+            status_weak.upgrade(),
+        ) else {
+            return;
+        };
+        if let Ok(Ok(host_report)) = res {
+            st.borrow_mut().base_report = host_report;
+            sync_feedback_preview_and_url(&st, &tv);
+            status_lbl.set_text("Loaded redacted diagnostics from host rpmx.");
+            status_lbl.set_visible(true);
+        }
+    });
+}
+
+/// Shows the `"Report Issue / Send Feedback"` dialog with a custom URI launcher callback (used by tests).
+pub fn present_feedback_dialog_with_launcher<F>(
+    parent: &adw::ApplicationWindow,
+    config: &RpmxConfig,
+    bridge: &CliBridge,
+    distro: Option<&DistroInfo>,
+    activity_logs: &[String],
+    launcher: F,
+) where
+    F: Fn(&adw::Dialog, &str, UriLaunchCallback) + 'static,
+{
     let dialog = adw::Dialog::builder()
         .title("Report Issue / Send Feedback")
-        .content_width(480)
-        .content_height(380)
+        .content_width(540)
+        .content_height(460)
         .build();
     let toolbar = adw::ToolbarView::new();
     toolbar.set_top_bar_style(adw::ToolbarStyle::Raised);
@@ -2887,8 +3092,10 @@ pub fn present_feedback_dialog(parent: &adw::ApplicationWindow, config: &RpmxCon
         .margin_end(16)
         .build();
 
-    let draft = Rc::new(RefCell::new(FeedbackDraft::for_template(
-        IssueTemplate::BugReport,
+    let state = Rc::new(RefCell::new(build_initial_feedback_state(
+        config,
+        distro,
+        activity_logs,
     )));
     let group = adw::PreferencesGroup::builder()
         .title("GitHub Support and Feedback")
@@ -2908,20 +3115,25 @@ pub fn present_feedback_dialog(parent: &adw::ApplicationWindow, config: &RpmxCon
     group.add(&attach_sw);
     box_ui.append(&group);
 
+    let (expander, preview_tv) = build_preview_expander(&state.borrow().full_report.to_markdown());
+    box_ui.append(&expander);
+
     let export_status = gtk::Label::new(None);
     export_status.set_wrap(true);
+    export_status.set_xalign(0.0);
     export_status.set_visible(false);
     export_status.add_css_class("dim-label");
     box_ui.append(&export_status);
 
-    wire_feedback_controls(&tmpl_combo, &attach_sw, &draft);
+    wire_feedback_controls(&tmpl_combo, &attach_sw, &preview_tv, &state);
     let btns = build_feedback_buttons(
         &dialog,
-        config,
-        &draft,
-        export_status,
+        &state,
+        &export_status,
         is_narrow_parent(parent),
+        launcher,
     );
+    spawn_host_diagnostics_refresh(bridge, &dialog, &state, &preview_tv, &export_status);
 
     toolbar.set_content(Some(
         &gtk::ScrolledWindow::builder()
@@ -2937,10 +3149,12 @@ pub fn present_feedback_dialog(parent: &adw::ApplicationWindow, config: &RpmxCon
 fn wire_feedback_controls(
     tmpl_combo: &adw::ComboRow,
     attach_sw: &adw::SwitchRow,
-    draft: &Rc<RefCell<FeedbackDraft>>,
+    preview_tv: &gtk::TextView,
+    state: &Rc<RefCell<FeedbackDialogState>>,
 ) {
-    let dr = Rc::clone(draft);
+    let st1 = Rc::clone(state);
     let sw = attach_sw.clone();
+    let tv1 = preview_tv.clone();
     tmpl_combo.connect_selected_notify(move |c| {
         let tmpl = match c.selected() {
             1 => IssueTemplate::FeatureRequest,
@@ -2948,22 +3162,141 @@ fn wire_feedback_controls(
             _ => IssueTemplate::BugReport,
         };
         let next = FeedbackDraft::for_template(tmpl);
-        sw.set_active(next.attach_diagnostics);
-        *dr.borrow_mut() = next;
+        if matches!(tmpl, IssueTemplate::BugReport) {
+            sw.set_sensitive(true);
+            sw.set_active(next.attach_diagnostics);
+            sw.set_subtitle("Scrubs $USER, $HOME, credentials, and tokens automatically");
+        } else {
+            sw.set_active(false);
+            sw.set_sensitive(false);
+            sw.set_subtitle(
+                "Bug Report URL only — Copy or Save below still exports the full redacted bundle.",
+            );
+        }
+        st1.borrow_mut().draft = next;
+        sync_feedback_preview_and_url(&st1, &tv1);
     });
-    let dr2 = Rc::clone(draft);
+    let st2 = Rc::clone(state);
+    let tv2 = preview_tv.clone();
     attach_sw.connect_active_notify(move |switch_row| {
-        dr2.borrow_mut().attach_diagnostics = switch_row.is_active();
+        st2.borrow_mut().draft.attach_diagnostics = switch_row.is_active();
+        sync_feedback_preview_and_url(&st2, &tv2);
     });
 }
 
-fn build_feedback_buttons(
+fn wire_save_bundle_button(
+    save_btn: &gtk::Button,
     dialog: &adw::Dialog,
-    config: &RpmxConfig,
-    draft: &Rc<RefCell<FeedbackDraft>>,
-    export_status: gtk::Label,
+    state: &Rc<RefCell<FeedbackDialogState>>,
+    export_status: &gtk::Label,
+) {
+    let st_save = Rc::clone(state);
+    let dlg_save = dialog.clone();
+    let status_save = export_status.clone();
+    save_btn.connect_clicked(move |_| {
+        let fd = gtk::FileDialog::builder()
+            .title("Save Redacted Diagnostics Bundle")
+            .initial_name("rpmx-diagnostics.md")
+            .build();
+        let win = dlg_save.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+        let st = Rc::clone(&st_save);
+        let status_lbl = status_save.clone();
+        fd.save(win.as_ref(), gio::Cancellable::NONE, move |res| match res {
+            Ok(file) => {
+                let report = st.borrow().full_report.clone();
+                match save_redacted_report_to_file(&file, &report) {
+                    Ok(dest) => {
+                        status_lbl.set_text(&format!(
+                            "Saved redacted bundle to {dest} — attach or paste into the GitHub issue."
+                        ));
+                        status_lbl.set_visible(true);
+                    }
+                    Err(err) => {
+                        status_lbl.set_text(&format!("Failed saving diagnostics: {err}"));
+                        status_lbl.set_visible(true);
+                    }
+                }
+            }
+            Err(err) => {
+                let is_cancelled = matches!(
+                    err.kind::<gtk::DialogError>(),
+                    Some(gtk::DialogError::Dismissed | gtk::DialogError::Cancelled)
+                );
+                if !is_cancelled {
+                    status_lbl.set_text(&format!("Failed opening save dialog: {err}"));
+                    status_lbl.set_visible(true);
+                }
+            }
+        });
+    });
+}
+
+fn wire_open_github_button<F>(
+    open_btn: &gtk::Button,
+    copy_url_btn: &gtk::Button,
+    dialog: &adw::Dialog,
+    state: &Rc<RefCell<FeedbackDialogState>>,
+    export_status: &gtk::Label,
+    launcher: F,
+) where
+    F: Fn(&adw::Dialog, &str, UriLaunchCallback) + 'static,
+{
+    let st_open = Rc::clone(state);
+    let dlg_open = dialog.clone();
+    let status_open = export_status.clone();
+    let copy_url_for_open = copy_url_btn.clone();
+    let launch_fn = Rc::new(launcher);
+    open_btn.connect_clicked(move |_| {
+        let url = {
+            let mut guard = st_open.borrow_mut();
+            let cfg_snap = guard.config.clone();
+            let base_snap = guard.base_report.clone();
+            let logs_snap = guard.activity_logs.clone();
+            let (u, _, _) =
+                guard
+                    .draft
+                    .build_url_and_report_with_logs(&cfg_snap, Some(&base_snap), &logs_snap);
+            guard.last_issue_url.clone_from(&u);
+            u
+        };
+        let dlg_weak = dlg_open.downgrade();
+        let status_weak = status_open.downgrade();
+        let copy_url_weak = copy_url_for_open.downgrade();
+        launch_fn(
+            &dlg_open,
+            &url,
+            Box::new(move |res| match res {
+                Ok(()) => {
+                    if let Some(d) = dlg_weak.upgrade() {
+                        d.close();
+                    }
+                }
+                Err(err) => {
+                    if let Some(lbl) = status_weak.upgrade() {
+                        lbl.set_text(&format!(
+                            "Could not open browser ({err}). Use Copy Issue URL or Copy/Save Redacted Bundle below."
+                        ));
+                        lbl.set_visible(true);
+                    }
+                    if let Some(btn) = copy_url_weak.upgrade() {
+                        btn.set_visible(true);
+                    }
+                }
+            }),
+        );
+    });
+}
+
+fn build_feedback_buttons<F>(
+    dialog: &adw::Dialog,
+    state: &Rc<RefCell<FeedbackDialogState>>,
+    export_status: &gtk::Label,
     narrow: bool,
-) -> adw::WrapBox {
+    launcher: F,
+) -> adw::WrapBox
+where
+    F: Fn(&adw::Dialog, &str, UriLaunchCallback) + 'static,
+{
     let btns = adw::WrapBox::builder()
         .child_spacing(8)
         .line_spacing(8)
@@ -2972,44 +3305,60 @@ fn build_feedback_buttons(
         .margin_start(16)
         .margin_end(16)
         .build();
-    let export_btn = gtk::Button::with_label("Export Redacted Logs");
-    export_btn.add_css_class("rpmx-btn");
-    configure_button_wrap(&export_btn, narrow);
+    let copy_btn = gtk::Button::with_label("Copy Redacted Bundle");
+    copy_btn.add_css_class("rpmx-btn");
+    configure_button_wrap(&copy_btn, narrow);
+
+    let save_btn = gtk::Button::with_label("Save Redacted Bundle…");
+    save_btn.add_css_class("rpmx-btn");
+    configure_button_wrap(&save_btn, narrow);
+
+    let copy_url_btn = gtk::Button::with_label("Copy Issue URL");
+    copy_url_btn.add_css_class("rpmx-btn");
+    configure_button_wrap(&copy_url_btn, narrow);
+    copy_url_btn.set_visible(false);
+
     let open_btn = gtk::Button::with_label("Open on GitHub");
     open_btn.add_css_class("suggested-action");
     open_btn.add_css_class("rpmx-btn");
     configure_button_wrap(&open_btn, narrow);
 
-    let cfg1 = config.clone();
-    let dr1 = Rc::clone(draft);
-    export_btn.connect_clicked(move |_| match dr1.borrow().export_bundle(&cfg1) {
-        Ok(path) => {
-            export_status.set_text(&format!(
-                "Saved redacted bundle to {} — attach or paste into the GitHub issue.",
-                path.display()
-            ));
-            export_status.set_visible(true);
-            if let Some(parent_dir) = path.parent() {
-                let uri = gio::File::for_path(parent_dir).uri();
-                let _ = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE);
-            }
-        }
-        Err(err) => {
-            export_status.set_text(&err);
-            export_status.set_visible(true);
-        }
+    let st_copy = Rc::clone(state);
+    let dlg_copy = dialog.clone();
+    let status_copy = export_status.clone();
+    copy_btn.connect_clicked(move |_| {
+        let md = st_copy.borrow().full_report.to_markdown();
+        gtk::prelude::WidgetExt::clipboard(&dlg_copy).set_text(&md);
+        status_copy.set_text(
+            "Copied redacted Markdown bundle to clipboard — paste it into the GitHub issue.",
+        );
+        status_copy.set_visible(true);
     });
 
-    let cfg2 = config.clone();
-    let dr2 = Rc::clone(draft);
-    let dlg = dialog.clone();
-    open_btn.connect_clicked(move |_| {
-        let (url, _, _) = dr2.borrow().build_url_and_report(&cfg2);
-        let _ = gio::AppInfo::launch_default_for_uri(&url, gio::AppLaunchContext::NONE);
-        dlg.close();
+    wire_save_bundle_button(&save_btn, dialog, state, export_status);
+
+    let st_url = Rc::clone(state);
+    let dlg_url = dialog.clone();
+    let status_url = export_status.clone();
+    copy_url_btn.connect_clicked(move |_| {
+        let url = st_url.borrow().last_issue_url.clone();
+        gtk::prelude::WidgetExt::clipboard(&dlg_url).set_text(&url);
+        status_url.set_text("Copied pre-filled GitHub issue URL to clipboard.");
+        status_url.set_visible(true);
     });
 
-    btns.append(&export_btn);
+    wire_open_github_button(
+        &open_btn,
+        &copy_url_btn,
+        dialog,
+        state,
+        export_status,
+        launcher,
+    );
+
+    btns.append(&copy_btn);
+    btns.append(&save_btn);
+    btns.append(&copy_url_btn);
     btns.append(&open_btn);
     btns
 }
@@ -3070,7 +3419,8 @@ pub fn present_about_dialog(parent: &adw::ApplicationWindow) {
         .version(env!("CARGO_PKG_VERSION"))
         .website("https://github.com/aka-0x4C3DD/rpmx")
         .issue_url("https://github.com/aka-0x4C3DD/rpmx/issues/new/choose")
-        .license_type(gtk::License::MitX11)
+        .license_type(gtk::License::Custom)
+        .license("MIT OR Apache-2.0\nSee LICENSE-MIT and LICENSE-APACHE.")
         .comments("Yet Another Package management Application — Fedora and openSUSE software manager driving the headless rpmx CLI.")
         .build();
     about.present(Some(parent));

@@ -10,7 +10,7 @@ use rpmx_core::config::{
     FlatpakScope, RpmxConfig, ScopeSetting, StartupTab, UiColorScheme, UiDensity, UiSurfaceStyle,
     UiTheme,
 };
-use rpmx_core::diagnostics::IssueTemplate;
+use rpmx_core::diagnostics::{DiagnosticReport, IssueTemplate, RedactionContext};
 use rpmx_core::events::{Event, EventEnvelope, PlannedChange};
 use rpmx_core::scheduler::{
     CancelHandle, CommandExecutor, CommandInvocation, ConfirmPlan, ExecutionScheduler, PlanDelta,
@@ -25,12 +25,14 @@ use rpmx_gui::catalog::{
 use rpmx_gui::model::{
     ActionAvailability, ArtifactKind, ConfirmationDraft, FeedbackDraft, GuiModel, LayoutMode,
     MAX_ACTIVITY_LOG_LINES, PackageSortOrder, PreferencesPageId, TwoStepRepoTrust, UiBanner,
-    ViewTab, action_availability_for_locks, classify_local_artifact, clear_local_caches_at,
-    filter_preferences_entries, format_task_state_label, ignore_update_package, locks_for_updates,
-    measure_cache_bytes_at, move_source_priority, render_systemd_user_units,
-    should_refresh_updates_cache, source_provider_id, source_supports_toggle,
-    supports_delete_data_for, third_party_repo_id, toggle_enabled_source, unignore_update_package,
-    verification_badge_label, verification_detail_text,
+    ViewTab, action_availability_for_locks, build_opt_out_report_with_context,
+    classify_local_artifact, clear_local_caches_at, fetch_host_diagnostics_via_bridge,
+    filter_preferences_entries, format_task_state_label, ignore_update_package,
+    local_cache_root_with_inputs, locks_for_updates, measure_cache_bytes_at,
+    merge_redacted_activity_logs, move_source_priority, parse_diagnostics_ndjson_output,
+    render_systemd_user_units, should_refresh_updates_cache, source_provider_id,
+    source_supports_toggle, supports_delete_data_for, third_party_repo_id, toggle_enabled_source,
+    unignore_update_package, verification_badge_label, verification_detail_text,
 };
 use rpmx_gui::systemd::{
     FlatpakHostProbe, TimerOperation, TimerProbe, TimerStatus, TimerTarget,
@@ -3755,4 +3757,245 @@ fn collect_icon_cache_dirs_discovers_depth_5_and_6_flatpak_appstream_offline() {
     assert!(rpmx_gui::catalog::looks_like_valid_cached_image(&svg_file));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn feedback_draft_merges_redacted_activity_logs_and_redacts_opt_out_log_dir() {
+    let cfg = RpmxConfig::default();
+    let ctx = RedactionContext {
+        username: Some("alice".to_owned()),
+        home_dir: Some("/home/alice".to_owned()),
+    };
+    let raw_logs = vec![
+        "[task 1] fetch https://alice:pw123@example.com/repo from /home/alice/pkgs".to_owned(),
+        "[task 2] error token=ghp_0123456789abcdef0123\nsecond line".to_owned(),
+        "[task 2] error token=ghp_0123456789abcdef0123\nsecond line".to_owned(),
+        "   ".to_owned(),
+    ];
+
+    let opt_out = build_opt_out_report_with_context(
+        &cfg,
+        Path::new("/home/alice/.local/state/rpmx/logs"),
+        &ctx,
+    );
+    assert!(!opt_out.log_dir.contains("/home/alice"), "{opt_out:?}");
+    assert!(!opt_out.log_dir.contains("alice"), "{opt_out:?}");
+    assert!(opt_out.log_dir.contains("~/.local/state/rpmx/logs"));
+
+    let mut base = opt_out.clone();
+    merge_redacted_activity_logs(&mut base, &raw_logs, &ctx);
+    assert_eq!(base.recent_logs.len(), 2);
+    for line in &base.recent_logs {
+        assert!(!line.contains("pw123"), "{line}");
+        assert!(!line.contains("ghp_0123456789abcdef0123"), "{line}");
+        assert!(!line.contains("/home/alice"), "{line}");
+        assert!(!line.contains("alice"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+    }
+
+    let bug_draft = FeedbackDraft::for_template(IssueTemplate::BugReport);
+    let (bug_url, bug_report_opt, _) = bug_draft.build_url_and_report_with_logs(
+        &cfg,
+        Some(&base),
+        &["[task 3] warning X-API-Key: super_key_999".to_owned()],
+    );
+    let bug_report = bug_report_opt.expect("bug draft attaches diagnostics");
+    assert!(bug_url.contains("template=bug_report.yml"));
+    assert!(bug_url.contains("&diagnostics="));
+    assert!(!bug_url.contains("super_key_999"));
+    assert!(
+        bug_report
+            .recent_logs
+            .iter()
+            .any(|l| l.contains("X-API-Key: <REDACTED>"))
+    );
+
+    for tmpl in [IssueTemplate::FeatureRequest, IssueTemplate::Feedback] {
+        let draft = FeedbackDraft::for_template(tmpl);
+        let (url, report_opt, _) = draft.build_url_and_report_with_logs(
+            &cfg,
+            Some(&base),
+            &["[task 4] token=ghp_0123456789abcdef0123".to_owned()],
+        );
+        assert!(report_opt.is_none());
+        assert!(!url.contains("&diagnostics="), "{url}");
+        assert!(!url.contains("ghp_"));
+        let full = draft.build_full_report_with_logs(
+            &cfg,
+            Some(&base),
+            &["[task 4] token=ghp_0123456789abcdef0123".to_owned()],
+        );
+        assert!(!full.to_markdown().contains("ghp_0123456789abcdef0123"));
+        assert!(
+            full.recent_logs
+                .iter()
+                .any(|l| l.contains("token=<REDACTED>"))
+        );
+    }
+}
+
+#[test]
+fn feedback_export_bundle_uses_local_cache_root_instead_of_tmp_when_xdg_cache_unset() {
+    assert_eq!(
+        local_cache_root_with_inputs(None, Some("/home/tester")),
+        PathBuf::from("/home/tester/.cache/rpmx")
+    );
+    assert_eq!(
+        local_cache_root_with_inputs(Some("/xdg/cache"), Some("/home/tester")),
+        PathBuf::from("/xdg/cache/rpmx")
+    );
+    assert_eq!(
+        local_cache_root_with_inputs(Some("  "), Some("/home/tester")),
+        PathBuf::from("/home/tester/.cache/rpmx")
+    );
+
+    let dir = temp_dir("export-bundle-cache");
+    let cfg = RpmxConfig::default();
+    let draft = FeedbackDraft::for_template(IssueTemplate::BugReport);
+    let out_path = draft
+        .export_bundle_to_dir(&cfg, &dir)
+        .expect("export bundle to dir");
+    assert_eq!(out_path, dir.join("rpmx-diagnostics.md"));
+    let body = fs::read_to_string(&out_path).expect("read exported bundle");
+    assert!(body.starts_with("# YAPA Diagnostics Report"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&out_path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_diagnostics_bridge_parses_ndjson_merges_activity_logs_and_falls_back_on_error() {
+    let sample_report = DiagnosticReport {
+        app_version: "0.1.0".to_owned(),
+        distro: "Fedora Linux 42 (Silverblue)".to_owned(),
+        package_manager: "rpm-ostree".to_owned(),
+        upgrade_mode: "upgrade".to_owned(),
+        is_immutable: true,
+        enabled_sources: vec!["native".to_owned(), "flatpak".to_owned()],
+        priority: vec!["native".to_owned(), "flatpak".to_owned()],
+        parallel_downloads: 4,
+        download_accelerator: "auto".to_owned(),
+        zypp_max_concurrent_connections: None,
+        log_dir: "~/.local/state/rpmx/logs".to_owned(),
+        log_files: vec!["rpmx.log".to_owned()],
+        recent_logs: vec!["[INFO] host log line".to_owned()],
+        redacted_config: "enabled = [\"native\", \"flatpak\"]".to_owned(),
+    };
+
+    let ndjson = format!(
+        "{}\n{}\n{}\n",
+        serde_json::to_string(&EventEnvelope::now(Event::Start {
+            command: "diagnostics".to_owned(),
+            dry_run: false,
+            elevated: false,
+        }))
+        .expect("start"),
+        serde_json::to_string(&EventEnvelope::now(Event::Item {
+            kind: "diagnostics".to_owned(),
+            data: json!({
+                "issue_url": "https://github.com/aka-0x4C3DD/rpmx/issues/new",
+                "report": sample_report,
+            }),
+        }))
+        .expect("item"),
+        serde_json::to_string(&EventEnvelope::now(Event::Done {
+            ok: true,
+            exit_code: 0,
+            staged: false,
+            reboot_required: false,
+            summary: Some("Collected redacted diagnostics.".to_owned()),
+        }))
+        .expect("done"),
+    );
+
+    let parsed = parse_diagnostics_ndjson_output(&ndjson).expect("parse diagnostics ndjson");
+    assert_eq!(parsed.package_manager, "rpm-ostree");
+    assert!(parsed.is_immutable);
+
+    assert!(parse_diagnostics_ndjson_output("").is_err());
+    assert!(fetch_host_diagnostics_via_bridge(&CliBridge::MissingHostCli, 80).is_err());
+
+    let dir = temp_dir("host-diag-bridge");
+    let args_log = dir.join("args.log");
+    let ndjson_file = dir.join("diag.ndjson");
+    fs::write(&ndjson_file, &ndjson).expect("write ndjson");
+
+    let ok_script = dir.join("mock-rpmx-ok");
+    fs::write(
+        &ok_script,
+        format!(
+            "#!/bin/sh\necho \"$@\" > \"{}\"\ncat \"{}\"\n",
+            args_log.display(),
+            ndjson_file.display()
+        ),
+    )
+    .expect("write ok script");
+    let fail_script = dir.join("mock-rpmx-fail");
+    fs::write(&fail_script, "#!/bin/sh\necho boom >&2\nexit 15\n").expect("write fail script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).expect("chmod ok");
+        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o755)).expect("chmod fail");
+    }
+
+    let ok_bridge = CliBridge::Direct {
+        program: ok_script.to_string_lossy().into_owned(),
+    };
+    let mut fetched = fetch_host_diagnostics_via_bridge(&ok_bridge, 80).expect("bridge fetch");
+    let recorded_args = fs::read_to_string(&args_log).expect("read recorded args");
+    assert_eq!(recorded_args.trim(), "--output json diagnostics --tail 80");
+
+    let ctx = RedactionContext {
+        username: Some("bob".to_owned()),
+        home_dir: Some("/home/bob".to_owned()),
+    };
+    merge_redacted_activity_logs(
+        &mut fetched,
+        &["[task 9] failed /home/bob/app.rpm for bob".to_owned()],
+        &ctx,
+    );
+    assert_eq!(fetched.recent_logs.len(), 2);
+    assert!(fetched.recent_logs.iter().any(|l| l.contains("~/app.rpm")));
+
+    let fail_bridge = CliBridge::Direct {
+        program: fail_script.to_string_lossy().into_owned(),
+    };
+    assert!(fetch_host_diagnostics_via_bridge(&fail_bridge, 80).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_redacted_activity_logs_preserves_lines_after_cookie_newline() {
+    let cfg = RpmxConfig::default();
+    let ctx = RedactionContext {
+        username: Some("alice".to_owned()),
+        home_dir: Some("/home/alice".to_owned()),
+    };
+    let mut report = build_opt_out_report_with_context(
+        &cfg,
+        Path::new("/home/alice/.local/state/rpmx/logs"),
+        &ctx,
+    );
+    merge_redacted_activity_logs(
+        &mut report,
+        &["Cookie: a=1; b=2\nnormal error message".to_owned()],
+        &ctx,
+    );
+    assert_eq!(report.recent_logs.len(), 1);
+    let line = &report.recent_logs[0];
+    assert!(
+        line.contains("Cookie: <REDACTED>"),
+        "expected Cookie redacted in: {line}"
+    );
+    assert!(
+        line.contains("normal error message"),
+        "expected text after newline preserved in: {line}"
+    );
+    assert!(!line.contains("a=1"), "cookie value leaked in: {line}");
 }

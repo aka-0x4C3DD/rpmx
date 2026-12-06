@@ -4067,3 +4067,102 @@ fn cli_immutable_tukit_104_ostree_deployment_update_and_usr_local_symlink() {
     );
     assert!(root.join("var/usrlocal/bin/sbtool").is_file());
 }
+
+#[test]
+fn diagnostics_export_dash_writes_redacted_markdown_to_stdout_and_rejects_json_combo() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let log_dir = mock.dir.join("logs");
+    fs::create_dir_all(&log_dir).expect("mkdir logs");
+    fs::write(
+        log_dir.join("rpmx.log"),
+        "[2026-12-06T07:00:00Z] [INFO] fetch https://alice:secret_pw@example.com/repo token=ghp_0123456789abcdef0123 from /home/alice/pkgs\n",
+    )
+    .expect("write log");
+
+    let cfg_path = mock.dir.join("rpmx.toml");
+    fs::write(&cfg_path, "").expect("write cfg");
+    let log_dir_s = log_dir.to_string_lossy().into_owned();
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let home_s = mock.dir.join("home-alice").to_string_lossy().into_owned();
+
+    let text_out = Command::new(env!("CARGO_BIN_EXE_rpmx"))
+        .current_dir(&mock.dir)
+        .args(["diagnostics", "--export", "-"])
+        .env("MOCK_BACKEND", &mock.dir)
+        .env("RPMX_OSTREE_BOOTED", "0")
+        .env("RPMX_ASSUME_ROOT", "0")
+        .env("RPMX_CONFIG", &cfg_s)
+        .env("RPMX_LOG_DIR", &log_dir_s)
+        .env("HOME", &home_s)
+        .env("USER", "alice")
+        .output()
+        .expect("run rpmx diagnostics --export -");
+    assert_eq!(
+        text_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    assert!(
+        !mock.dir.join("-").exists(),
+        "--export - must write to stdout, not create ./-"
+    );
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        stdout.starts_with("# YAPA Diagnostics Report"),
+        "expected raw Markdown on stdout, got: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Distro: ")
+            && !stdout.contains("Log dir: ")
+            && !stdout.contains("Issue URL: ")
+            && !stdout.contains("Exported: ")
+            && !stdout.contains("Collected redacted diagnostics."),
+        "unexpected text summary lines mixed into stdout Markdown: {stdout}"
+    );
+    assert!(stdout.trim_end().ends_with("```"), "{stdout}");
+    assert!(!stdout.contains("secret_pw"), "{stdout}");
+    assert!(!stdout.contains("ghp_0123456789abcdef0123"), "{stdout}");
+    assert!(!stdout.contains("/home/alice"), "{stdout}");
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_rpmx"))
+        .current_dir(&mock.dir)
+        .args(["--output", "json", "diagnostics", "--export", "-"])
+        .env("MOCK_BACKEND", &mock.dir)
+        .env("RPMX_OSTREE_BOOTED", "0")
+        .env("RPMX_ASSUME_ROOT", "0")
+        .env("RPMX_CONFIG", &cfg_s)
+        .env("RPMX_LOG_DIR", &log_dir_s)
+        .output()
+        .expect("run rpmx --output json diagnostics --export -");
+    assert_eq!(json_out.status.code(), Some(2));
+    assert!(!mock.dir.join("-").exists());
+    let events = parse_ndjson(&json_out.stdout);
+    assert_eq!(events[0]["type"], "start");
+    assert_eq!(events[1]["type"], "error");
+    assert_eq!(events[1]["code"], "invalid_export_target");
+    assert_eq!(events[2]["type"], "done");
+    assert_eq!(events[2]["ok"], false);
+    assert_eq!(events[2]["exit_code"], 2);
+}
+
+#[test]
+fn cli_help_documents_cargo_binstall_and_github_releases_on_info_rollback_and_sha256() {
+    let mock = MockEnv::new("fedora-41-workstation");
+
+    let info_help = run_rpmx(&mock.dir, &[], &["info", "--help"]);
+    assert_eq!(info_help.status.code(), Some(0));
+    let info_txt = String::from_utf8_lossy(&info_help.stdout);
+    assert!(info_txt.contains("cargo-binstall"), "{info_txt}");
+    assert!(info_txt.contains("github-releases"), "{info_txt}");
+
+    let install_help = run_rpmx(&mock.dir, &[], &["install", "--help"]);
+    assert_eq!(install_help.status.code(), Some(0));
+    let install_txt = String::from_utf8_lossy(&install_help.stdout);
+    assert!(install_txt.contains("github-releases"), "{install_txt}");
+
+    let rollback_help = run_rpmx(&mock.dir, &[], &["rollback", "--help"]);
+    assert_eq!(rollback_help.status.code(), Some(0));
+    let rollback_txt = String::from_utf8_lossy(&rollback_help.stdout);
+    assert!(rollback_txt.contains("github-releases"), "{rollback_txt}");
+}

@@ -142,7 +142,7 @@ enum Command {
     Info {
         /// Package name or identifier.
         pkg: String,
-        /// Override source routing (`native`, `flatpak`, `copr`, `obs`, `appimage`, `tarball`).
+        /// Override source routing (`native`, `flatpak`, `copr`, `obs`, `cargo-binstall`, `github-releases`, `appimage`, `tarball`).
         #[arg(long)]
         from: Option<String>,
     },
@@ -164,7 +164,7 @@ enum Command {
         /// Override source routing.
         #[arg(long)]
         from: Option<String>,
-        /// Optional expected SHA256 hex checksum (verified on tarball installs).
+        /// Optional expected SHA256 hex checksum (verified on `tarball` and `github-releases` installs).
         #[arg(long)]
         sha256: Option<String>,
     },
@@ -201,7 +201,7 @@ enum Command {
     },
     /// Inspect, redact, and export diagnostic logs and GitHub issue links.
     Diagnostics {
-        /// Write a redacted Markdown diagnostic bundle to PATH.
+        /// Write a redacted Markdown diagnostic bundle to PATH (use `-` for stdout).
         #[arg(long)]
         export: Option<PathBuf>,
         /// GitHub issue template (`bug`, `feature`, `feedback`).
@@ -217,7 +217,7 @@ enum Command {
     Rollback {
         /// Optional transaction or deployment ID.
         tx_id: Option<String>,
-        /// Restrict rollback to a specific provider (`native`, `flatpak`, `appimage`, `tarball`).
+        /// Restrict rollback to a specific provider (`native`, `flatpak`, `github-releases`, `appimage`, `tarball`).
         #[arg(long)]
         from: Option<String>,
     },
@@ -1850,6 +1850,17 @@ fn run_diagnostics_command(
     template: &str,
     tail: usize,
 ) -> ExitCode {
+    let export_stdout = export.is_some_and(|p| p == Path::new("-"));
+    if export_stdout && cli.output == OutputFormat::Json {
+        return emit_failure(
+            cli.output,
+            ExitCode::CliUsage,
+            "invalid_export_target",
+            "`--export -` cannot be combined with `--output json`; omit `--output json` or pass a file path.",
+            None,
+        );
+    }
+
     let tmpl = match IssueTemplate::parse(template) {
         Ok(t) => t,
         Err(msg) => {
@@ -1865,6 +1876,24 @@ fn run_diagnostics_command(
     let cfg = load_for_config_cmd().unwrap_or_default();
     let logger = DiagnosticLogger::from_env(cfg.logs.retention);
     let report = collect_diagnostics(&cfg, &logger, tail);
+
+    if export_stdout {
+        let md = report.to_markdown();
+        let mut out = io::stdout().lock();
+        match out.write_all(md.as_bytes()).and_then(|()| out.flush()) {
+            Ok(()) => return ExitCode::Ok,
+            Err(err) if err.kind() == ErrorKind::BrokenPipe => return ExitCode::Ok,
+            Err(err) => {
+                return emit_failure(
+                    cli.output,
+                    ExitCode::GeneralError,
+                    "diagnostics_export_failed",
+                    &format!("failed writing diagnostics to stdout: {err}"),
+                    None,
+                );
+            }
+        }
+    }
 
     let exported_path = if let Some(path) = export {
         if let Err(msg) = export_report(path, &report) {

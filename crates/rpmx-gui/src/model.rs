@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use rpmx_core::adapter::{HistoryRecord, MutatingOp, PackageSummary, RepoSource};
 use rpmx_core::config::{FlatpakScope, RpmxConfig, ScopeSetting, StartupTab};
 use rpmx_core::diagnostics::{
-    DEFAULT_REPO_URL, DiagnosticLogger, DiagnosticReport, IssueTemplate, build_github_issue_url,
-    collect_diagnostics, export_report,
+    DEFAULT_REPO_URL, DiagnosticLogger, DiagnosticReport, IssueTemplate, RedactionContext,
+    build_github_issue_url, collect_diagnostics, export_report, redact_text,
 };
 use rpmx_core::distro::DistroInfo;
-use rpmx_core::events::unix_now_secs;
+use rpmx_core::events::{Event, EventEnvelope, unix_now_secs};
 use rpmx_core::scheduler::{
     CommandInvocation, ConfirmOverrides, ConfirmPlan, PlanDelta, ResourceLock, SchedulerEvent,
     SchedulerSnapshot, ScopeChoice, TaskId, TaskState,
@@ -758,6 +758,117 @@ pub fn reset_preferences_page(cfg: &mut RpmxConfig, page: PreferencesPageId) {
     }
 }
 
+/// Builds a minimal diagnostic snapshot when the user opts out of system/log URL attachment.
+#[must_use]
+pub fn build_opt_out_report_with_context(
+    config: &RpmxConfig,
+    log_dir: &Path,
+    ctx: &RedactionContext,
+) -> DiagnosticReport {
+    DiagnosticReport {
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        distro: "omitted (user opted out)".to_owned(),
+        package_manager: "omitted".to_owned(),
+        upgrade_mode: "omitted".to_owned(),
+        is_immutable: false,
+        enabled_sources: Vec::new(),
+        priority: Vec::new(),
+        parallel_downloads: config.downloads.parallel,
+        download_accelerator: config.downloads.accelerator.as_str().to_owned(),
+        zypp_max_concurrent_connections: None,
+        log_dir: redact_text(&log_dir.to_string_lossy(), ctx),
+        log_files: Vec::new(),
+        recent_logs: Vec::new(),
+        redacted_config: "(omitted)".to_owned(),
+    }
+}
+
+/// Appends scrubbed GUI activity log lines onto `report.recent_logs`, skipping empties and duplicates.
+pub fn merge_redacted_activity_logs(
+    report: &mut DiagnosticReport,
+    activity_logs: &[String],
+    ctx: &RedactionContext,
+) {
+    let mut seen: HashSet<String> = report.recent_logs.iter().cloned().collect();
+    for raw in activity_logs {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let redacted = redact_text(raw, ctx).replace(['\r', '\n'], " ");
+        let trimmed = redacted.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry = trimmed.to_owned();
+        if seen.insert(entry.clone()) {
+            report.recent_logs.push(entry);
+        }
+    }
+}
+
+/// Extracts a [`DiagnosticReport`] from `rpmx --output json diagnostics` NDJSON stdout.
+///
+/// # Errors
+/// Returns an error string if the output contains an error event, malformed JSON, or no diagnostics item.
+pub fn parse_diagnostics_ndjson_output(stdout: &str) -> Result<DiagnosticReport, String> {
+    let mut last_error: Option<String> = None;
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let env: EventEnvelope = serde_json::from_str(line)
+            .map_err(|e| format!("invalid diagnostics NDJSON line: {e}"))?;
+        match env.payload {
+            Event::Item { kind, data } if kind == "diagnostics" => {
+                let report_val = data
+                    .get("report")
+                    .ok_or_else(|| "diagnostics item missing report field".to_owned())?;
+                return serde_json::from_value(report_val.clone())
+                    .map_err(|e| format!("invalid diagnostics report payload: {e}"));
+            }
+            Event::Error { message, .. } => {
+                last_error = Some(message);
+            }
+            _ => {}
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "no diagnostics item emitted by rpmx".to_owned()))
+}
+
+/// Queries host `rpmx --output json diagnostics --tail N` via [`CliBridge`].
+///
+/// # Errors
+/// Returns an error string if the bridge is unavailable, the subprocess fails, or NDJSON parsing fails.
+pub fn fetch_host_diagnostics_via_bridge(
+    bridge: &CliBridge,
+    tail_lines: usize,
+) -> Result<DiagnosticReport, String> {
+    let tail_str = tail_lines.to_string();
+    let inv = bridge
+        .invocation(&["diagnostics", "--tail", &tail_str])
+        .ok_or_else(|| "host rpmx CLI is unavailable".to_owned())?;
+    let mut cmd = std::process::Command::new(&inv.program);
+    cmd.args(&inv.args);
+    for (k, v) in &inv.env {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed spawning {}: {e}", inv.program))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        if let Err(parsed_err) = parse_diagnostics_ndjson_output(&stdout)
+            && !parsed_err.starts_with("no diagnostics item")
+        {
+            return Err(parsed_err);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("host diagnostics exited with status {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    parse_diagnostics_ndjson_output(&stdout)
+}
+
 /// In-app support/feedback draft state with opt-in redacted diagnostics attachment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedbackDraft {
@@ -781,51 +892,70 @@ impl FeedbackDraft {
         &self,
         config: &RpmxConfig,
     ) -> (String, Option<DiagnosticReport>, PathBuf) {
+        self.build_url_and_report_with_logs(config, None, &[])
+    }
+
+    /// Builds the GitHub issue URL and optional attached report, merging scrubbed GUI activity logs.
+    #[must_use]
+    pub fn build_url_and_report_with_logs(
+        &self,
+        config: &RpmxConfig,
+        base_report: Option<&DiagnosticReport>,
+        activity_logs: &[String],
+    ) -> (String, Option<DiagnosticReport>, PathBuf) {
         let logger = DiagnosticLogger::from_env(config.logs.retention);
         let log_dir = logger.dir().to_path_buf();
+        let ctx = RedactionContext::from_env();
         let report = if self.attach_diagnostics {
-            collect_diagnostics(config, &logger, 60)
+            let mut full = base_report
+                .cloned()
+                .unwrap_or_else(|| collect_diagnostics(config, &logger, 60));
+            merge_redacted_activity_logs(&mut full, activity_logs, &ctx);
+            full
         } else {
-            DiagnosticReport {
-                app_version: env!("CARGO_PKG_VERSION").to_owned(),
-                distro: "omitted (user opted out)".to_owned(),
-                package_manager: "omitted".to_owned(),
-                upgrade_mode: "omitted".to_owned(),
-                is_immutable: false,
-                enabled_sources: Vec::new(),
-                priority: Vec::new(),
-                parallel_downloads: config.downloads.parallel,
-                download_accelerator: config.downloads.accelerator.as_str().to_owned(),
-                zypp_max_concurrent_connections: None,
-                log_dir: log_dir.to_string_lossy().into_owned(),
-                log_files: Vec::new(),
-                recent_logs: Vec::new(),
-                redacted_config: "(omitted)".to_owned(),
-            }
+            build_opt_out_report_with_context(config, &log_dir, &ctx)
         };
         let url = build_github_issue_url(DEFAULT_REPO_URL, self.template, &report);
         (url, self.attach_diagnostics.then_some(report), log_dir)
     }
 
-    /// Exports a redacted Markdown bundle to `$XDG_CACHE_HOME/rpmx/rpmx-diagnostics.md` or `/tmp`.
+    /// Always builds the full redacted diagnostic report (for preview/copy/save) regardless of URL toggle.
+    #[must_use]
+    pub fn build_full_report_with_logs(
+        &self,
+        config: &RpmxConfig,
+        base_report: Option<&DiagnosticReport>,
+        activity_logs: &[String],
+    ) -> DiagnosticReport {
+        let logger = DiagnosticLogger::from_env(config.logs.retention);
+        let ctx = RedactionContext::from_env();
+        let mut full = base_report
+            .cloned()
+            .unwrap_or_else(|| collect_diagnostics(config, &logger, 60));
+        merge_redacted_activity_logs(&mut full, activity_logs, &ctx);
+        full
+    }
+
+    /// Exports a redacted Markdown bundle into `dir/rpmx-diagnostics.md` with `0o600` permissions.
     ///
     /// # Errors
-    /// Returns an error string if writing the report fails.
-    pub fn export_bundle(&self, config: &RpmxConfig) -> Result<PathBuf, String> {
+    /// Returns an error string if creating the directory or writing the report fails.
+    pub fn export_bundle_to_dir(&self, config: &RpmxConfig, dir: &Path) -> Result<PathBuf, String> {
         let logger = DiagnosticLogger::from_env(config.logs.retention);
         let report = collect_diagnostics(config, &logger, 120);
-        let dir = env::var("XDG_CACHE_HOME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map_or_else(
-                || env::temp_dir().join("rpmx"),
-                |xdg| PathBuf::from(xdg).join("rpmx"),
-            );
-        fs::create_dir_all(&dir)
+        fs::create_dir_all(dir)
             .map_err(|e| format!("failed creating diagnostics folder {}: {e}", dir.display()))?;
         let path = dir.join("rpmx-diagnostics.md");
         export_report(&path, &report)?;
         Ok(path)
+    }
+
+    /// Exports a redacted Markdown bundle to [`local_cache_root`]`/rpmx-diagnostics.md`.
+    ///
+    /// # Errors
+    /// Returns an error string if writing the report fails.
+    pub fn export_bundle(&self, config: &RpmxConfig) -> Result<PathBuf, String> {
+        self.export_bundle_to_dir(config, &local_cache_root())
     }
 }
 
@@ -845,22 +975,29 @@ pub const fn should_refresh_updates_cache(
     now_secs.saturating_sub(last) >= (ttl_minutes as u64).saturating_mul(60)
 }
 
-/// User cache root (`$XDG_CACHE_HOME/rpmx`, `~/.cache/rpmx`, or temp fallback).
+/// Resolves user cache root (`$XDG_CACHE_HOME/rpmx`, `$HOME/.cache/rpmx`, or temp fallback).
 #[must_use]
-pub fn local_cache_root() -> PathBuf {
-    let base = env::var("XDG_CACHE_HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+pub fn local_cache_root_with_inputs(xdg_cache_home: Option<&str>, home: Option<&str>) -> PathBuf {
+    let base = xdg_cache_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map_or_else(
             || {
-                env::var("HOME")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
+                home.map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map_or_else(env::temp_dir, |h| PathBuf::from(h).join(".cache"))
             },
             PathBuf::from,
         );
     base.join("rpmx")
+}
+
+/// User cache root (`$XDG_CACHE_HOME/rpmx`, `~/.cache/rpmx`, or temp fallback).
+#[must_use]
+pub fn local_cache_root() -> PathBuf {
+    let xdg = env::var("XDG_CACHE_HOME").ok();
+    let home = env::var("HOME").ok();
+    local_cache_root_with_inputs(xdg.as_deref(), home.as_deref())
 }
 
 /// Path to the unprivileged GUI updates-check timestamp marker.

@@ -154,36 +154,146 @@ fn scrub_url_userinfo(input: &str) -> String {
     out
 }
 
+fn find_next_bounded(
+    haystack: &str,
+    mut start: usize,
+    pattern: &str,
+    pred: impl Fn(&str, usize) -> bool,
+) -> Option<usize> {
+    while start <= haystack.len()
+        && let Some(rel) = haystack[start..].find(pattern)
+    {
+        let abs = start + rel;
+        if pred(haystack, abs) {
+            return Some(abs);
+        }
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
+    }
+    None
+}
+
+fn emit_quoted_secret(out: &mut String, rest: &str, quote: char, check_scheme: bool) -> usize {
+    let inner = &rest[1..];
+    let mut escaped = false;
+    let mut end_rel = inner.len();
+    let mut has_close = false;
+    for (idx, ch) in inner.char_indices() {
+        if ch == '\r' || ch == '\n' {
+            end_rel = idx;
+            break;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            end_rel = idx;
+            has_close = true;
+            break;
+        }
+    }
+    let quoted_body = &inner[..end_rel];
+    out.push(quote);
+    let mut inner_consumed = 0usize;
+    if check_scheme {
+        let body_lower = quoted_body.to_ascii_lowercase();
+        for scheme in ["bearer ", "basic ", "token "] {
+            if body_lower.starts_with(scheme) {
+                out.push_str(&quoted_body[..scheme.len()]);
+                inner_consumed = scheme.len();
+                break;
+            }
+        }
+    }
+    if end_rel > inner_consumed {
+        out.push_str("<REDACTED>");
+    }
+    if has_close {
+        out.push(quote);
+    }
+    1 + end_rel + usize::from(has_close)
+}
+
+fn scan_cookie_value_end(token_tail: &str, outer_quote: Option<char>) -> usize {
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev_ch: Option<char> = None;
+    for (idx, ch) in token_tail.char_indices() {
+        if ch == '\r' || ch == '\n' {
+            return idx;
+        }
+        if escaped {
+            escaped = false;
+            prev_ch = Some(ch);
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            prev_ch = Some(ch);
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            prev_ch = Some(ch);
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            if prev_ch == Some('=') && outer_quote != Some(ch) {
+                in_quote = Some(ch);
+            } else {
+                return idx;
+            }
+        }
+        prev_ch = Some(ch);
+    }
+    token_tail.len()
+}
+
 fn scrub_auth_headers(input: &str) -> String {
     const HEADERS: &[&str] = &[
         "authorization:",
         "proxy-authorization:",
         "private-token:",
         "x-auth-token:",
+        "x-api-key:",
+        "cookie:",
+        "set-cookie:",
     ];
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
 
     while cursor < input.len() {
-        let mut next_match: Option<(usize, usize)> = None;
+        let mut next_match: Option<(usize, &str)> = None;
         for header in HEADERS {
-            if let Some(rel) = lower[cursor..].find(header) {
-                let abs = cursor + rel;
-                let prev_ok = abs == 0
-                    || lower[..abs]
+            if let Some(abs) = find_next_bounded(&lower, cursor, header, |haystack, abs| {
+                abs == 0
+                    || haystack[..abs]
                         .chars()
                         .next_back()
-                        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '-');
-                if prev_ok && next_match.is_none_or(|(best, _)| abs < best) {
-                    next_match = Some((abs, header.len()));
-                }
+                        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            }) && next_match.is_none_or(|(best, _)| abs < best)
+            {
+                next_match = Some((abs, *header));
             }
         }
-        let Some((pos, hlen)) = next_match else {
+        let Some((pos, header)) = next_match else {
             out.push_str(&input[cursor..]);
             break;
         };
+        let hlen = header.len();
+        let is_cookie = matches!(header, "cookie:" | "set-cookie:");
+        let outer_quote = input[..pos]
+            .chars()
+            .next_back()
+            .filter(|c| *c == '"' || *c == '\'');
 
         out.push_str(&input[cursor..pos + hlen]);
         let after_colon = &input[pos + hlen..];
@@ -196,19 +306,43 @@ fn scrub_auth_headers(input: &str) -> String {
         out.push_str(&after_colon[..ws_len]);
 
         let val_slice = &after_colon[ws_len..];
-        let val_lower = val_slice.to_ascii_lowercase();
+        if let Some(quote) = val_slice.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let qlen = emit_quoted_secret(&mut out, val_slice, quote, !is_cookie);
+            cursor = pos + hlen + ws_len + qlen;
+            continue;
+        }
+
         let mut consumed = 0usize;
-        for scheme in ["bearer ", "basic ", "token "] {
-            if val_lower.starts_with(scheme) {
-                out.push_str(&val_slice[..scheme.len()]);
-                consumed = scheme.len();
-                break;
+        if !is_cookie {
+            let val_lower = val_slice.to_ascii_lowercase();
+            for scheme in ["bearer ", "basic ", "token "] {
+                if val_lower.starts_with(scheme) {
+                    out.push_str(&val_slice[..scheme.len()]);
+                    consumed = scheme.len();
+                    break;
+                }
             }
         }
         let token_tail = &val_slice[consumed..];
-        let end_rel = token_tail
-            .find(|c: char| matches!(c, '\r' | '\n' | '\'' | '"' | ';' | ',') || c.is_whitespace())
-            .unwrap_or(token_tail.len());
+        if let Some(quote) = token_tail
+            .chars()
+            .next()
+            .filter(|c| *c == '"' || *c == '\'')
+        {
+            let qlen = emit_quoted_secret(&mut out, token_tail, quote, false);
+            cursor = pos + hlen + ws_len + consumed + qlen;
+            continue;
+        }
+
+        let end_rel = if is_cookie {
+            scan_cookie_value_end(token_tail, outer_quote)
+        } else {
+            token_tail
+                .find(|c: char| {
+                    matches!(c, '\r' | '\n' | '\'' | '"' | ';' | ',') || c.is_whitespace()
+                })
+                .unwrap_or(token_tail.len())
+        };
         if end_rel > 0 {
             out.push_str("<REDACTED>");
         }
@@ -235,16 +369,15 @@ fn scrub_key_value_secrets(input: &str) -> String {
     while cursor < input.len() {
         let mut next_match: Option<(usize, usize)> = None;
         for key in KEYS {
-            if let Some(rel) = lower[cursor..].find(key) {
-                let abs = cursor + rel;
-                let prev_ok = abs == 0
-                    || lower[..abs]
+            if let Some(abs) = find_next_bounded(&lower, cursor, key, |haystack, abs| {
+                abs == 0
+                    || haystack[..abs]
                         .chars()
                         .next_back()
-                        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_');
-                if prev_ok && next_match.is_none_or(|(best, _)| abs < best) {
-                    next_match = Some((abs, key.len()));
-                }
+                        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
+            }) && next_match.is_none_or(|(best, _)| abs < best)
+            {
+                next_match = Some((abs, key.len()));
             }
         }
         let Some((pos, klen)) = next_match else {
@@ -254,6 +387,11 @@ fn scrub_key_value_secrets(input: &str) -> String {
 
         out.push_str(&input[cursor..pos + klen]);
         let rest = &input[pos + klen..];
+        if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let qlen = emit_quoted_secret(&mut out, rest, quote, false);
+            cursor = pos + klen + qlen;
+            continue;
+        }
         let val_end = rest
             .find(|c: char| {
                 c.is_whitespace() || matches!(c, '&' | '#' | '\'' | '"' | ')' | ']' | ',' | ';')
@@ -284,16 +422,15 @@ fn scrub_known_token_prefixes(input: &str) -> String {
     while cursor < input.len() {
         let mut next_match: Option<(usize, usize)> = None;
         for prefix in PREFIXES {
-            if let Some(rel) = input[cursor..].find(prefix) {
-                let abs = cursor + rel;
-                let prev_ok = abs == 0
-                    || input[..abs]
+            if let Some(abs) = find_next_bounded(input, cursor, prefix, |haystack, abs| {
+                abs == 0
+                    || haystack[..abs]
                         .chars()
                         .next_back()
-                        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_');
-                if prev_ok && next_match.is_none_or(|(best, _)| abs < best) {
-                    next_match = Some((abs, prefix.len()));
-                }
+                        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
+            }) && next_match.is_none_or(|(best, _)| abs < best)
+            {
+                next_match = Some((abs, prefix.len()));
             }
         }
         let Some((pos, plen)) = next_match else {
@@ -320,30 +457,30 @@ fn scrub_known_token_prefixes(input: &str) -> String {
     out
 }
 
+fn home_username_seg_len(after: &str) -> usize {
+    after
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, '/' | ':' | '"' | '\'' | ')' | ']' | ',' | ';' | '@')
+        })
+        .unwrap_or(after.len())
+}
+
 fn scrub_home_paths(input: &str, prefix: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
-    while let Some(rel) = input[cursor..].find(prefix) {
-        let pos = cursor + rel;
-        let prev_ok = pos == 0
-            || input[..pos].chars().next_back().is_some_and(|c| {
+    while let Some(pos) = find_next_bounded(input, cursor, prefix, |haystack, abs| {
+        let prev_ok = abs == 0
+            || haystack[..abs].ends_with("://")
+            || haystack[..abs].ends_with("://localhost")
+            || haystack[..abs].chars().next_back().is_some_and(|c| {
                 c.is_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | '(' | '[')
             });
-        let after = &input[pos + prefix.len()..];
-        let seg_len = after
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '/' | ':' | '"' | '\'' | ')' | ']' | ',' | ';' | '@')
-            })
-            .unwrap_or(after.len());
-        if prev_ok && seg_len > 0 {
-            out.push_str(&input[cursor..pos + prefix.len()]);
-            out.push_str("<USER>");
-            cursor = pos + prefix.len() + seg_len;
-        } else {
-            out.push_str(&input[cursor..pos + prefix.len()]);
-            cursor = pos + prefix.len();
-        }
+        prev_ok && home_username_seg_len(&haystack[abs + prefix.len()..]) > 0
+    }) {
+        let seg_len = home_username_seg_len(&input[pos + prefix.len()..]);
+        out.push_str(&input[cursor..pos + prefix.len()]);
+        out.push_str("<USER>");
+        cursor = pos + prefix.len() + seg_len;
     }
     out.push_str(&input[cursor..]);
     out
@@ -813,53 +950,147 @@ pub fn build_github_issue_url(
     template: IssueTemplate,
     report: &DiagnosticReport,
 ) -> String {
-    let base = format!(
-        "{}/issues/new?template={}&labels={}&rpmx_version={}&distro={}",
+    let base_prefix = format!(
+        "{}/issues/new?template={}&labels={}&rpmx_version={}&distro=",
         repo_url.trim_end_matches('/'),
         url_encode(template.filename()),
         url_encode(template.label()),
         url_encode(&report.app_version),
-        url_encode(&report.distro),
     );
+    let encoded_distro = url_encode(&report.distro);
+    let base = if base_prefix.len() + encoded_distro.len() <= MAX_GITHUB_URL_LEN {
+        format!("{base_prefix}{encoded_distro}")
+    } else if base_prefix.len() <= MAX_GITHUB_URL_LEN {
+        let distro_budget = MAX_GITHUB_URL_LEN - base_prefix.len();
+        format!(
+            "{base_prefix}{}",
+            encode_up_to(&report.distro, distro_budget)
+        )
+    } else {
+        return clamp_percent_encoded_len(&base_prefix, MAX_GITHUB_URL_LEN);
+    };
     if !matches!(template, IssueTemplate::BugReport) {
-        return clamp_utf8_len(&base, MAX_GITHUB_URL_LEN);
+        return base;
     }
 
     let snippet_header = "&diagnostics=";
-    let tail_joined = report
-        .recent_logs
-        .iter()
-        .rev()
-        .take(20)
-        .cloned()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
-    let full_diag = format!(
-        "backend={} ({}, immutable={})\nsources={}\n{}\n",
+    let budget = MAX_GITHUB_URL_LEN
+        .saturating_sub(base.len())
+        .saturating_sub(snippet_header.len());
+    if budget == 0 {
+        return base;
+    }
+
+    let header = format!(
+        "backend={} ({}, immutable={})\nsources={}\n",
         report.package_manager,
         report.upgrade_mode,
         report.is_immutable,
         report.enabled_sources.join(","),
-        tail_joined
     );
+    let encoded_header = url_encode(&header);
+    if encoded_header.len() >= budget {
+        let encoded_diag = encode_up_to(&header, budget);
+        return format!("{base}{snippet_header}{encoded_diag}");
+    }
 
-    let budget = MAX_GITHUB_URL_LEN
-        .saturating_sub(base.len())
-        .saturating_sub(snippet_header.len());
-    let encoded_diag = encode_up_to(&full_diag, budget);
-    format!("{base}{snippet_header}{encoded_diag}")
+    let mut tail_lines: Vec<&str> = report
+        .recent_logs
+        .iter()
+        .rev()
+        .take(20)
+        .map(String::as_str)
+        .collect();
+    tail_lines.reverse();
+
+    let rem_budget = budget - encoded_header.len();
+    let encoded_lines: Vec<String> = tail_lines
+        .iter()
+        .map(|line| url_encode(&format!("{line}\n")))
+        .collect();
+    let total_lines_len: usize = encoded_lines.iter().map(String::len).sum();
+    if total_lines_len <= rem_budget {
+        return format!(
+            "{base}{snippet_header}{encoded_header}{}",
+            encoded_lines.concat()
+        );
+    }
+
+    let marker = url_encode("...[truncated]\n");
+    if marker.len() >= rem_budget {
+        return format!("{base}{snippet_header}{encoded_header}");
+    }
+    let lines_budget = rem_budget - marker.len();
+    let mut kept_rev = Vec::new();
+    let mut used = 0usize;
+    for enc in encoded_lines.iter().rev() {
+        if used + enc.len() > lines_budget {
+            break;
+        }
+        used += enc.len();
+        kept_rev.push(enc.as_str());
+    }
+    if !kept_rev.is_empty() {
+        kept_rev.reverse();
+        return format!(
+            "{base}{snippet_header}{encoded_header}{marker}{}",
+            kept_rev.concat()
+        );
+    }
+
+    let newest = tail_lines.last().copied().unwrap_or("");
+    let mut tail_rev = Vec::new();
+    let mut tail_used = 0usize;
+    for ch in newest.chars().rev() {
+        let mut buf = [0u8; 4];
+        let enc = url_encode(ch.encode_utf8(&mut buf));
+        if tail_used + enc.len() > lines_budget {
+            break;
+        }
+        tail_used += enc.len();
+        tail_rev.push(enc);
+    }
+    tail_rev.reverse();
+    format!(
+        "{base}{snippet_header}{encoded_header}{marker}{}",
+        tail_rev.concat()
+    )
 }
 
-fn clamp_utf8_len(s: &str, max_bytes: usize) -> String {
+fn clamp_percent_encoded_len(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_owned();
     }
     let mut end = max_bytes;
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
+    }
+    let bytes = s.as_bytes();
+    if end >= 1 && bytes[end - 1] == b'%' {
+        end -= 1;
+    } else if end >= 2 && bytes[end - 2] == b'%' {
+        end -= 2;
+    }
+    let mut seq_start = end;
+    while seq_start >= 3 && bytes[seq_start - 3] == b'%' {
+        let Ok(hex) = std::str::from_utf8(&bytes[seq_start - 2..seq_start]) else {
+            break;
+        };
+        let Ok(val) = u8::from_str_radix(hex, 16) else {
+            break;
+        };
+        if (val & 0xC0) == 0x80 {
+            seq_start -= 3;
+        } else if val >= 0xC0 {
+            let expected = val.leading_ones() as usize;
+            let actual = (end - (seq_start - 3)) / 3;
+            if actual < expected {
+                end = seq_start - 3;
+            }
+            break;
+        } else {
+            break;
+        }
     }
     s[..end].to_owned()
 }
