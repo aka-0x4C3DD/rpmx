@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Report a Security Vulnerability (Private Advisory)
+    url: https://github.com/aka-0x4C3DD/rpmx/security/advisories/new
+    about: Privately report Polkit/pkexec, privilege-boundary, input-validation, or redaction vulnerabilities (do not open public issues).
   - name: Contributing & Agent Guidelines
     url: https://github.com/aka-0x4C3DD/rpmx/blob/main/CONTRIBUTING.md
     about: Read setup instructions, coding rules, and test expectations before contributing.

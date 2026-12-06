@@ -11,6 +11,7 @@ Repository instructions for AI coding assistants working in `rpmx`. Keep changes
 - [`crates/rpmx-gui/`](crates/rpmx-gui/) — GUI consumer crate (`Relm4 0.11` + `GTK4` + `libadwaita` behind `--features gtk`; spawns `rpmx --output json` via `ExecutionScheduler`, never links adapters directly).
 - [`dist/polkit/io.github.aka_0x4C3DD.rpmx.policy`](dist/polkit/io.github.aka_0x4C3DD.rpmx.policy) — App-specific Polkit `pkexec` policy.
 - [`docs/events.md`](docs/events.md) — Frozen `v1` NDJSON event schema & exit code contract.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md), [`CHANGELOG.md`](CHANGELOG.md) — Contributor guide, private security reporting & privilege invariants, and Keep-a-Changelog release notes.
 
 ## Non-Negotiable Invariants
 

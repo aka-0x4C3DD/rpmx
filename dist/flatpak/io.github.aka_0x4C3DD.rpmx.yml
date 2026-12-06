@@ -13,7 +13,6 @@ finish-args:
   - --share=ipc
   - --share=network
   - --talk-name=org.freedesktop.Flatpak
-  - --env=PATH=/app/bin:/usr/bin:/usr/lib/sdk/rust-stable/bin
 
 modules:
   - name: yapa-rpmx

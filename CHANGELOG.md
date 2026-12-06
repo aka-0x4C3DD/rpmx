@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to **YAPA / rpmX** (`rpmx-core`, `rpmx`, and `rpmx-gui`) are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with independent `cli-v*` and `gui-v*` release tags.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-06
+
+Initial public **`gui-v0.1.0`** release of **YAPA** (*Yet Another Package management Application* — GTK4/Libadwaita desktop app + hardened multi-source `rpmx` CLI), building on the standalone **`cli-v0.1.0`** CLI baseline.
+
+### Added
+
+- **Desktop GUI (`rpmx-gui`, `gui-v0.1.0`):**
+  - Idiomatic `Relm4 0.11` + `GTK4` + `libadwaita` application (`io.github.aka_0x4C3DD.rpmx`) behind `--features gtk`, backed by the headless resource-aware `ExecutionScheduler` (`12`-state task lifecycle, single active Polkit slot, pre-commit plan-drift revalidation, and cooperative/deferred cancellation).
+  - Responsive `adw::NavigationSplitView` (`<= 360px` narrow mobile reflow through desktop widths) across **Dashboard**, **Browse**, **Installed**, **Updates**, **Sources**, and **Activity & History**, plus drag-and-drop / local package opening (`.rpm`, `.AppImage`, `.tar.*`, `.flatpak`).
+  - System-first appearance (`ui.theme = "system"` default respecting host GTK4 & icon themes without overriding custom accents, plus optional Libadwaita presets), host OS hero logos, full-color AppStream/hicolor icons with bounded HTTPS caching, and compact verified checkmark badges (`.rpmx-verified-badge`).
+  - Searchable 4-page `adw::PreferencesDialog` (**Sources**, **Appearance**, **Updates & Behavior**, **Advanced**), guided 2-step COPR/OBS trust confirmation, explicit **Roll Back** actions in Activity & History, and packaging-aware `systemd --user` update-check timer management (`rpmx-gui --check-updates`).
+  - Zero-auth **Diagnostics & Feedback** dialog (`Copy Redacted Bundle`, portal-safe `Save Redacted Bundle…`, collapsible read-only monospace redacted Markdown preview, and `Open on GitHub` with `Copy Issue URL` fallback).
+- **Headless CLI & Core (`rpmx` / `rpmx-core`, `cli-v0.1.0` -> `gui-v0.1.0`):**
+  - Frozen `v1` NDJSON event stream (`start`, `item`, `progress`, `confirm-required`, `warning`, `error`, `done`) and deterministic exit codes (`0`, `1`, `2`, `10`–`15`) documented in [`docs/events.md`](docs/events.md).
+  - Mutable and immutable distro adapters for Fedora (`dnf5`/`dnf`, `rpm-ostree` with `staged` & `reboot_required` tracking) and openSUSE (`zypper`, `transactional-update` + `snapper` snapshots/rollback).
+  - Multi-source `SourceProvider` routing across `native`, `flatpak` (`--user`/`--system`), `copr`, `obs`, `appimage`, SHA256-verified FHS `tarball`, `cargo-binstall`, and `github-releases`, plus `--delete-data` / `--purge-data` user-data cleanup safeguards.
+  - Split embedded `rusqlite` (`0.43`, `DELETE` journal mode) state stores (`/var/lib/rpmx/state.db` and `$XDG_DATA_HOME/rpmx/state.db`) with `tx_journal` and two-phase rollback across native, immutable, Flatpak, tarball, AppImage, and GitHub Releases backends.
+  - Layered `RpmxConfig` (`rpmx config list|get|set|reset|export|import`), size-rotated redacted logs, and `rpmx diagnostics` (`--template`, `--tail`, `--export <path|->`).
+- **Release & Distribution Packaging (`gui-v0.1.0`):**
+  - Automated `.github/workflows/release.yml` building portable `glibc 2.40` `x86_64` and `aarch64` CLI/GUI tarballs, split Fedora & openSUSE `rpmx` / `rpmx-gui` RPMs + SRPMs + offline `cargo vendor` archive (`dist/rpm/rpmx.spec`), AppStream metainfo, `.desktop` launcher, Polkit policy, and GPU-accelerated (`--device=dri`) Flatpak bundle (`yapa-gui-v0.1.0.flatpak`) with `SHA256SUMS.txt`.
+
+### Security
+
+- Enforced workspace-wide `#![forbid(unsafe_code)]` and `cargo-deny` (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Unicode-3.0`; zero ignored advisories).
+- Restricted Polkit action `io.github.aka_0x4C3DD.rpmx.pkexec` to `/usr/bin/rpmx --elevated-worker` (`auth_admin_keep`/`no`/`no`), `FIXED_SYSTEM_DIRS` backend resolution, `/etc/passwd` `PKEXEC_UID` lookup with zero root-owned files in `$HOME`, `validate_non_flag` option-injection guards, tarball symlink/hardlink/ancestor-symlink rejection, and automatic `$USER`/`$HOME`/credential/token redaction (`SECURITY.md`).
+
+[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/gui-v0.1.0...HEAD
+[0.1.0]: https://github.com/aka-0x4C3DD/rpmx/releases/tag/gui-v0.1.0

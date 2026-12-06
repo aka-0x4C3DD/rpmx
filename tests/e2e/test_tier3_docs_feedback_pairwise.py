@@ -220,11 +220,15 @@ class TestTier3DocsFeedbackReleasePairwise(unittest.TestCase):
         fp = (PROJECT_ROOT / "dist" / "flatpak" / f"{app_id}.yml").read_text(encoding="utf-8")
         self.assertIn(f"id: {app_id}", fp)
         self.assertIn(f"tag: gui-v{version}", fp)
+        self.assertIn("--device=dri", fp)
+        self.assertNotIn("--env=PATH=", fp)
         self.assertIn(f"/app/share/licenses/{app_id}/LICENSE-MIT", fp)
         self.assertIn(f"/app/share/licenses/{app_id}/LICENSE-APACHE", fp)
 
         rel = (PROJECT_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertIn(f'default: "gui-v{version}"', rel)
+        self.assertIn("--device=dri", rel)
+        self.assertNotIn("cat <<EOF > ~/.oscrc", rel)
         self.assertIn("LICENSE-MIT", rel)
         self.assertIn("LICENSE-APACHE", rel)
 

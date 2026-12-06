@@ -160,12 +160,33 @@ class TestTier1R1ContributionDocs(unittest.TestCase):
         self.assertTrue("gtk4-devel" in contrib or "libgtk-4-dev" in contrib)
         self.assertTrue("libadwaita-devel" in contrib or "libadwaita-1-dev" in contrib)
         self.assertTrue("pkgconf" in contrib or "pkg-config" in contrib)
-        for token in ("MOCK_BACKEND", "tests/e2e/", "AGENTS.md", "GEMINI.md", "DESIGN.md", "docs/journal.md"):
+        for token in (
+            "MOCK_BACKEND",
+            "tests/e2e/",
+            "AGENTS.md",
+            "GEMINI.md",
+            "DESIGN.md",
+            "docs/journal.md",
+            "SECURITY.md",
+            "CHANGELOG.md",
+        ):
             self.assertIn(token, contrib)
 
         agents = (PROJECT_ROOT / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("cargo clippy -p rpmx-gui --no-default-features -- -D warnings", agents)
+        self.assertIn("SECURITY.md", agents)
+        self.assertIn("CHANGELOG.md", agents)
         self.assertRegex(agents, r"\bmain\b")
+
+        sec = (PROJECT_ROOT / "SECURITY.md").read_text(encoding="utf-8")
+        self.assertIn("https://github.com/aka-0x4C3DD/rpmx/security/advisories/new", sec)
+        self.assertIn("--elevated-worker", sec)
+
+        changelog = (PROJECT_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("Keep a Changelog", changelog)
+        self.assertIn("## [0.1.0] - 2026-12-06", changelog)
+        self.assertIn("gui-v0.1.0", changelog)
+        self.assertIn("cli-v0.1.0", changelog)
 
     @skip_if_pending_impl("M2", "bug_report.yml rpmx-diagnostics.md alignment pending M2")
     def test_r1_issue_templates_structure_and_diagnostics_filename(self) -> None:
@@ -507,6 +528,8 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             p = PROJECT_ROOT / fname
             self.assertTrue(p.is_file(), f"Missing {fname}")
             self.assertGreater(p.stat().st_size, 100)
+        mit_text = (PROJECT_ROOT / "LICENSE-MIT").read_text(encoding="utf-8")
+        self.assertTrue(mit_text.startswith("MIT License\n\nCopyright (c) 2026 aka-0x4C3DD\n\n"))
         cargo = tomllib.loads((PROJECT_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
         self.assertEqual(cargo["workspace"]["package"]["license"], "MIT OR Apache-2.0")
 

@@ -77,6 +77,8 @@ def _copy_repo_metadata_subset(dest: Path) -> Path:
     for rel in (
         "README.md",
         "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CHANGELOG.md",
         "AGENTS.md",
         "GEMINI.md",
         "PLAN.md",
