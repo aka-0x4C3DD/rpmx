@@ -17,6 +17,11 @@
       desktops (rpm-ostree, transactional-update) and user-scoped application sources including
       Flatpak, Fedora COPR, openSUSE OBS, AppImage, verified tarballs, cargo-binstall, and GitHub Releases.
     </p>
+    <p>
+      Flatpak builds run sandboxed and invoke rpmx on the host via flatpak-spawn --host rpmx;
+      install yapa-cli (or place rpmx in host PATH) before running package actions from the
+      Flatpak app. Native yapa-gui RPM and portable .tar.gz releases include rpmx automatically.
+    </p>
   </description>
 
   <launchable type="desktop-id">io.github.aka_0x4C3DD.rpmx.desktop</launchable>

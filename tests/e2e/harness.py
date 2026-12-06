@@ -3220,13 +3220,15 @@ def validate_release_and_license_metadata(
         if not lp.is_file() or lp.stat().st_size == 0:
             violations.append(f"Missing or empty license file: {lic_name}")
 
-    # 2. Cargo.toml license
+    # 2. Cargo.toml license & version
+    cargo_version = "0.1.0"
     cargo_toml = repo_root / "Cargo.toml"
     if not cargo_toml.is_file():
         violations.append("Missing Cargo.toml")
     else:
         try:
             ct = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+            cargo_version = str(ct.get("workspace", {}).get("package", {}).get("version") or "0.1.0")
             lic = ct.get("workspace", {}).get("package", {}).get("license")
             if lic != "MIT OR Apache-2.0":
                 violations.append(f"Cargo.toml workspace.package.license is {lic!r}, expected 'MIT OR Apache-2.0'")
@@ -3298,10 +3300,12 @@ def validate_release_and_license_metadata(
                 violations.append(f"metainfo.xml launchable desktop-id is {launchable!r}")
             releases = mroot.findall("./releases/release")
             if not any(
-                r.attrib.get("version") == "0.1.0" and r.attrib.get("date") == "2026-12-06"
+                r.attrib.get("version") == cargo_version and r.attrib.get("date") == "2026-12-06"
                 for r in releases
             ):
-                violations.append("metainfo.xml missing <release version='0.1.0' date='2026-12-06'>")
+                violations.append(
+                    f"metainfo.xml missing <release version='{cargo_version}' date='2026-12-06'>"
+                )
         except ET.ParseError as exc:
             violations.append(f"Malformed metainfo.xml: {exc}")
 
@@ -3350,19 +3354,24 @@ def validate_release_and_license_metadata(
             violations.append("rpmx.spec missing `License: MIT OR Apache-2.0`")
         src0_match = re.search(r"^Source0:\s*(.+)$", spec_text, re.MULTILINE)
         src0_val = src0_match.group(1).strip() if src0_match else ""
-        if not src0_val or "cli-v%{version}" in src0_val or (
-            "gui-v%{version}" not in src0_val and "tag_prefix" not in src0_val
+        if (
+            not src0_val
+            or "cli-v%{version}" in src0_val
+            or "gui-v%{version}" in src0_val
+            or "v%{version}" not in src0_val
         ):
             violations.append(
-                "rpmx.spec Source0 must use `gui-v%{version}` or a parameterized `tag_prefix` macro"
+                "rpmx.spec Source0 must use unified `v%{version}` (not `cli-v%{version}` or `gui-v%{version}`)"
             )
 
         sec_end = r"(?=^%(?:files|changelog|package|prep|build|install|check|clean|description|post|pre|postun|preun)\b|\Z)"
-        files_sec = re.search(rf"^%files\s*$(.*?){sec_end}", spec_text, re.MULTILINE | re.DOTALL)
-        files_gui_sec = re.search(
-            rf"^%files\s+gui\s*$(.*?){sec_end}", spec_text, re.MULTILINE | re.DOTALL
+        files_cli_sec = re.search(
+            rf"^%files\s+-n\s+yapa-cli\s*$(.*?){sec_end}", spec_text, re.MULTILINE | re.DOTALL
         )
-        for sec_name, sec_match in (("%files", files_sec), ("%files gui", files_gui_sec)):
+        files_gui_sec = re.search(
+            rf"^%files\s+-n\s+yapa-gui\s*$(.*?){sec_end}", spec_text, re.MULTILINE | re.DOTALL
+        )
+        for sec_name, sec_match in (("%files -n yapa-cli", files_cli_sec), ("%files -n yapa-gui", files_gui_sec)):
             if not sec_match:
                 violations.append(f"rpmx.spec missing {sec_name} section")
             else:
@@ -3372,6 +3381,13 @@ def validate_release_and_license_metadata(
                 if not (has_mit and has_apache):
                     violations.append(
                         f"rpmx.spec {sec_name} missing `%license` entries for LICENSE-MIT and LICENSE-APACHE"
+                    )
+        if files_gui_sec:
+            gui_body = files_gui_sec.group(1)
+            for req_entry in ("%{_bindir}/rpmx", "%{_bindir}/rpmx-gui", "io.github.aka_0x4C3DD.rpmx.policy"):
+                if req_entry not in gui_body:
+                    violations.append(
+                        f"rpmx.spec %files -n yapa-gui missing standalone entry `{req_entry}`"
                     )
 
         changelog_sec = re.search(r"^%changelog\s*$(.*)$", spec_text, re.MULTILINE | re.DOTALL)
@@ -3408,8 +3424,8 @@ def validate_release_and_license_metadata(
             joined_fp_lines.append(cont_buf)
         fp_joined = "\n".join(joined_fp_lines)
 
-        if not re.search(r"^\s*tag:\s*['\"]?gui-v0\.1\.0['\"]?\s*$", fp_no_comments, re.MULTILINE):
-            violations.append("Flatpak manifest missing `tag: gui-v0.1.0`")
+        if not re.search(rf"^\s*tag:\s*['\"]?v{re.escape(cargo_version)}['\"]?\s*$", fp_no_comments, re.MULTILINE):
+            violations.append(f"Flatpak manifest missing `tag: v{cargo_version}`")
         if re.search(r"--filesystem=(?:home|xdg-state|xdg-cache)\b", fp_no_comments):
             violations.append("Flatpak manifest must not expose --filesystem=home/xdg-state/xdg-cache")
         for lic_name in ("LICENSE-MIT", "LICENSE-APACHE"):
@@ -3445,6 +3461,12 @@ def validate_release_and_license_metadata(
         fp_job = re.search(r"(?ms)^  build-flatpak:\s*(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", rel_text)
         if fp_job and ("LICENSE-MIT" not in fp_job.group(1) or "LICENSE-APACHE" not in fp_job.group(1)):
             violations.append("release.yml build-flatpak job missing LICENSE-MIT / LICENSE-APACHE installation")
+        if "cli-v*" in rel_text or "gui-v*" in rel_text:
+            violations.append("release.yml must use unified v* tags instead of cli-v* / gui-v*")
+        if "yapa-cli-" not in rel_text or "yapa-gui-" not in rel_text:
+            violations.append("release.yml must package yapa-cli- and yapa-gui- release assets")
+        if "fc45" in rel_text:
+            violations.append("release.yml must not reference fc45")
 
     return violations
 

@@ -3,15 +3,19 @@ name: Release
 on:
   push:
     tags:
-      - "cli-v*"
-      - "gui-v*"
+      - "v*"
   workflow_dispatch:
     inputs:
       tag:
         description: "Tag or label to package (dry-run; skips publishing GitHub Release/COPR/OBS)"
         type: string
         required: false
-        default: "gui-v0.1.0"
+        default: "v0.1.0"
+      prerelease:
+        description: "Mark GitHub Release as prerelease (auto-enabled for v0.* and -alpha/-beta/-rc tags)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -26,7 +30,6 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
-      is_gui: ${{ steps.meta.outputs.is_gui }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -40,16 +43,10 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          VER="${TAG#cli-v}"
-          VER="${VER#gui-v}"
-          IS_GUI="false"
-          case "$TAG" in
-            gui-v*) IS_GUI="true" ;;
-          esac
+          VER="${TAG#v}"
           {
             echo "tag=$TAG"
             echo "version=$VER"
-            echo "is_gui=$IS_GUI"
           } >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -122,20 +119,14 @@ jobs:
         run: |
           TAG="${{ needs.verify-and-source.outputs.tag }}"
           ARCH="${{ matrix.arch }}"
-          IS_GUI="${{ needs.verify-and-source.outputs.is_gui }}"
           mkdir -p /tmp/bin-out /tmp/release-bins
           podman run --rm \
             -v "$GITHUB_WORKSPACE:/work:ro" \
             -v /tmp/bin-sources:/sources:ro \
             -v /tmp/bin-out:/out \
-            -e IS_GUI="$IS_GUI" \
             registry.opensuse.org/opensuse/leap:16.0 sh -eu -c '
               zypper --non-interactive refresh
-              if [ "$IS_GUI" = "true" ]; then
-                zypper --non-interactive install --no-recommends rust cargo gcc pkgconf gtk4-devel libadwaita-devel tar gzip xz
-              else
-                zypper --non-interactive install --no-recommends rust cargo gcc pkgconf tar gzip xz
-              fi
+              zypper --non-interactive install --no-recommends rust cargo gcc pkgconf gtk4-devel libadwaita-devel tar gzip xz
               mkdir -p /tmp/src/.cargo
               tar -C /work --exclude=target --exclude=.git -cf /tmp/work.tar .
               tar -C /tmp/src -xf /tmp/work.tar
@@ -146,27 +137,22 @@ jobs:
               export CARGO_TARGET_DIR=/tmp/target
               cargo build --release --locked --offline -p rpmx
               cp /tmp/target/release/rpmx /out/rpmx
-              if [ "$IS_GUI" = "true" ]; then
-                cargo build --release --locked --offline -p rpmx-gui --features gtk
-                cp /tmp/target/release/rpmx-gui /out/rpmx-gui
-              fi
+              cargo build --release --locked --offline -p rpmx-gui --features gtk
+              cp /tmp/target/release/rpmx-gui /out/rpmx-gui
             '
-          mkdir -p /tmp/pkg-cli
+          mkdir -p /tmp/pkg-cli /tmp/pkg-gui
           cp /tmp/bin-out/rpmx dist/polkit/io.github.aka_0x4C3DD.rpmx.policy README.md LICENSE-MIT LICENSE-APACHE /tmp/pkg-cli/
-          tar -C /tmp/pkg-cli -czf "/tmp/release-bins/rpmx-${TAG}-linux-${ARCH}.tar.gz" .
+          tar -C /tmp/pkg-cli -czf "/tmp/release-bins/yapa-cli-${TAG}-linux-${ARCH}.tar.gz" .
 
-          if [ "$IS_GUI" = "true" ]; then
-            mkdir -p /tmp/pkg-gui
-            cp /tmp/bin-out/rpmx /tmp/bin-out/rpmx-gui \
-               dist/applications/io.github.aka_0x4C3DD.rpmx.desktop \
-               dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml \
-               assets/icon.svg \
-               dist/polkit/io.github.aka_0x4C3DD.rpmx.policy \
-               dist/systemd/rpmx-update-check.service \
-               dist/systemd/rpmx-update-check.timer \
-               README.md LICENSE-MIT LICENSE-APACHE /tmp/pkg-gui/
-            tar -C /tmp/pkg-gui -czf "/tmp/release-bins/yapa-${TAG}-linux-${ARCH}.tar.gz" .
-          fi
+          cp /tmp/bin-out/rpmx /tmp/bin-out/rpmx-gui \
+             dist/applications/io.github.aka_0x4C3DD.rpmx.desktop \
+             dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml \
+             assets/icon.svg \
+             dist/polkit/io.github.aka_0x4C3DD.rpmx.policy \
+             dist/systemd/rpmx-update-check.service \
+             dist/systemd/rpmx-update-check.timer \
+             README.md LICENSE-MIT LICENSE-APACHE /tmp/pkg-gui/
+          tar -C /tmp/pkg-gui -czf "/tmp/release-bins/yapa-gui-${TAG}-linux-${ARCH}.tar.gz" .
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -200,8 +186,8 @@ jobs:
 
       - name: Build RPMs and SRPM inside ${{ matrix.label }}
         run: |
-          mkdir -p /tmp/rpm-out
-          podman run --rm -v /tmp/rpm-sources:/sources:ro -v /tmp/rpm-out:/out \
+          mkdir -p /tmp/rpm-out /tmp/srpm-out
+          podman run --rm -v /tmp/rpm-sources:/sources:ro -v /tmp/rpm-out:/out -v /tmp/srpm-out:/srpm-out \
             "${{ matrix.image }}" sh -eu -c '
               if [ "${{ matrix.kind }}" = "fedora" ]; then
                 dnf install -y --setopt=install_weak_deps=False rpm-build rpmdevtools cargo rust gcc gtk4-devel libadwaita-devel desktop-file-utils systemd-rpm-macros tar gzip xz findutils
@@ -214,11 +200,12 @@ jobs:
               cp /sources/rpmx-*.tar.gz /sources/rpmx-*-vendor.tar.xz "$TOP/SOURCES/"
               cp /sources/rpmx.spec "$TOP/SPECS/rpmx.spec"
               if [ "${{ matrix.kind }}" = "fedora" ]; then
-                rpmbuild --define "_topdir $TOP" -ba "$TOP/SPECS/rpmx.spec"
+                rpmbuild --define "_topdir $TOP" --define "dist .fedora" -ba "$TOP/SPECS/rpmx.spec"
               else
                 rpmbuild --define "_topdir $TOP" --define "dist .opensuse" -ba "$TOP/SPECS/rpmx.spec"
               fi
-              find "$TOP/RPMS" "$TOP/SRPMS" -name "*.rpm" ! -name "*-debuginfo-*" ! -name "*-debugsource-*" -exec cp {} /out/ \;
+              find "$TOP/RPMS" -name "*.rpm" ! -name "*-debuginfo-*" ! -name "*-debugsource-*" -exec cp {} /out/ \;
+              find "$TOP/SRPMS" -name "*.src.rpm" -exec cp {} /srpm-out/ \;
             '
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -226,10 +213,14 @@ jobs:
           name: rpms-${{ matrix.label }}
           path: /tmp/rpm-out/*.rpm
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: srpms-${{ matrix.label }}
+          path: /tmp/srpm-out/*.src.rpm
+
   build-flatpak:
     name: Build Flatpak Bundle
     needs: verify-and-source
-    if: needs.verify-and-source.outputs.is_gui == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -289,7 +280,7 @@ jobs:
           flatpak build-export "$REPO_DIR" "$APP_DIR"
           flatpak build-bundle \
             --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-            "$REPO_DIR" "/tmp/fp-bundle/yapa-${{ needs.verify-and-source.outputs.tag }}.flatpak" io.github.aka_0x4C3DD.rpmx
+            "$REPO_DIR" "/tmp/fp-bundle/yapa-gui-${{ needs.verify-and-source.outputs.tag }}.flatpak" io.github.aka_0x4C3DD.rpmx
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -299,7 +290,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release, COPR & OBS
     needs: [verify-and-source, build-binaries, build-rpm, build-flatpak]
-    if: always() && startsWith(github.ref, 'refs/tags/') && needs.verify-and-source.result == 'success' && needs.build-binaries.result == 'success' && needs.build-rpm.result == 'success' && (needs.build-flatpak.result == 'success' || needs.build-flatpak.result == 'skipped')
+    if: always() && startsWith(github.ref, 'refs/tags/') && needs.verify-and-source.result == 'success' && needs.build-binaries.result == 'success' && needs.build-rpm.result == 'success' && needs.build-flatpak.result == 'success'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -314,27 +305,31 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.verify-and-source.outputs.tag }}
         run: |
+          rm -rf /tmp/release-upload
           mkdir -p /tmp/release-upload
-          find /tmp/all-artifacts -type f \
-            ! -name "release-notes.md" \
-            ! -name "*.sha256" \
-            ! -name "*-debuginfo-*" \
-            ! -name "*-debugsource-*" \
-            ! -name "rpmx.spec" \
-            -exec cp {} /tmp/release-upload/ \;
+          find /tmp/all-artifacts/binaries-* -maxdepth 1 -type f -name "yapa-*.tar.gz" -exec cp {} /tmp/release-upload/ \;
+          find /tmp/all-artifacts/rpms-* -maxdepth 1 -type f -name "yapa-*.rpm" ! -name "*.src.rpm" ! -name "*-debuginfo-*" ! -name "*-debugsource-*" -exec cp {} /tmp/release-upload/ \;
+          find /tmp/all-artifacts/flatpak-bundle -maxdepth 1 -type f -name "yapa-gui-*.flatpak" -exec cp {} /tmp/release-upload/ \;
+          if find /tmp/release-upload -maxdepth 1 -type f \( -name "*.src.rpm" -o -name "*-vendor.tar.xz" -o -name "rpmx-*.tar.gz" \) | grep -q .; then
+            echo "Refusing to upload internal build/source artifacts to GitHub Release" >&2
+            ls -la /tmp/release-upload >&2
+            exit 1
+          fi
           cp /tmp/all-artifacts/release-sources/release-notes.md /tmp/release-notes.md
           (
             cd /tmp/release-upload
-            sha256sum * > SHA256SUMS.txt
+            rm -f SHA256SUMS.txt
+            sha256sum yapa-* > SHA256SUMS.txt
           )
           PRE_FLAG=""
           case "$TAG" in
-            *-*)
-              if printf '%s' "$TAG" | grep -qE -- '-(alpha|beta|rc)'; then
-                PRE_FLAG="--prerelease"
-              fi
+            v0.*|*-alpha*|*-beta*|*-rc*)
+              PRE_FLAG="--prerelease"
               ;;
           esac
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            PRE_FLAG="--prerelease"
+          fi
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release delete "$TAG" --repo "$GH_REPO" --yes
           fi
@@ -359,7 +354,7 @@ jobs:
           umask 077
           mkdir -p ~/.config
           printf '%s\n' "$COPR_CONFIG" > ~/.config/copr
-          SRPM=$(ls /tmp/all-artifacts/rpms-fedora-latest/*.src.rpm | head -n1)
+          SRPM=$(ls /tmp/all-artifacts/srpms-fedora-latest/*.src.rpm | head -n1)
           copr-cli build --nowait "$COPR_PROJECT" "$SRPM"
           rm -f ~/.config/copr
 

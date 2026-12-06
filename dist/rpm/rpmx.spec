@@ -1,19 +1,14 @@
 %{!?_userunitdir:%global _userunitdir %{_prefix}/lib/systemd/user}
-%{!?tag_prefix:%global tag_prefix gui-v}
 
-Name:           rpmx
+Name:           yapa
 Version:        0.1.0
 Release:        1%{?dist}
-Summary:        YAPA headless multi-source package manager CLI and Polkit worker
+Summary:        YAPA (Yet Another Package management Application) for Fedora and openSUSE
 
 License:        MIT OR Apache-2.0
 URL:            https://github.com/aka-0x4C3DD/rpmx
-%if "%{tag_prefix}" == "gui-v"
-Source0:        https://github.com/aka-0x4C3DD/rpmx/archive/refs/tags/gui-v%{version}/%{name}-%{version}.tar.gz
-%else
-Source0:        https://github.com/aka-0x4C3DD/rpmx/archive/refs/tags/%{tag_prefix}%{version}/%{name}-%{version}.tar.gz
-%endif
-Source1:        %{name}-%{version}-vendor.tar.xz
+Source0:        https://github.com/aka-0x4C3DD/rpmx/archive/refs/tags/v%{version}/rpmx-%{version}.tar.gz
+Source1:        rpmx-%{version}-vendor.tar.xz
 
 ExclusiveArch:  x86_64 aarch64
 
@@ -29,30 +24,44 @@ BuildRequires:  systemd-rpm-macros
 BuildRequires:  systemd
 %endif
 
-Requires:       curl
-Requires:       polkit
-Recommends:     flatpak
-Recommends:     zstd
-
 %description
 YAPA (powered by the headless rpmx CLI and its frozen v1 NDJSON contract)
 is a policy-safe software manager for Fedora and openSUSE supporting mutable
 and immutable host backends alongside Flatpak, COPR, OBS, AppImage, verified
 tarball, cargo-binstall, and GitHub Releases sources.
 
-%package gui
-Summary:        YAPA (Yet Another Package management Application) — GTK4/Libadwaita GUI
-Requires:       %{name} = %{version}-%{release}
-Requires:       hicolor-icon-theme
+%package -n yapa-cli
+Summary:        YAPA headless multi-source package manager CLI (rpmx) and Polkit worker
+Requires:       curl
+Requires:       polkit
 Recommends:     flatpak
+Recommends:     zstd
+Provides:       rpmx = %{version}-%{release}
+Conflicts:      yapa-gui
 
-%description gui
-Graphical GTK4 / Libadwaita application for YAPA that drives the headless rpmx
-CLI, integrates with desktop files and AppStream metadata, and ships an optional
-systemd user update-check timer.
+%description -n yapa-cli
+Headless rpmx CLI and Polkit worker for YAPA supporting mutable and immutable
+Fedora/openSUSE host backends alongside Flatpak, COPR, OBS, AppImage, verified
+tarballs, cargo-binstall, and GitHub Releases sources with a frozen v1 NDJSON contract.
+
+%package -n yapa-gui
+Summary:        YAPA (Yet Another Package management Application) — GTK4/Libadwaita GUI
+Requires:       curl
+Requires:       hicolor-icon-theme
+Requires:       polkit
+Recommends:     flatpak
+Recommends:     zstd
+Provides:       rpmx = %{version}-%{release}
+Provides:       rpmx-gui = %{version}-%{release}
+Conflicts:      yapa-cli
+
+%description -n yapa-gui
+Standalone graphical GTK4 / Libadwaita application for YAPA. Bundles the headless
+rpmx CLI and Polkit policy alongside desktop integration, AppStream metadata,
+and an optional systemd user update-check timer.
 
 %prep
-%setup -q -a 1
+%setup -q -n rpmx-%{version} -a 1
 mkdir -p .cargo
 cat << 'EOF' > .cargo/config.toml
 [source.crates-io]
@@ -89,16 +98,18 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.aka_0x4C3DD
 %{buildroot}%{_bindir}/rpmx --version
 %{buildroot}%{_bindir}/rpmx-gui --version
 
-%files
+%files -n yapa-cli
 %license LICENSE-MIT LICENSE-APACHE
 %doc README.md docs/events.md
 %{_bindir}/rpmx
 %{_datadir}/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy
 
-%files gui
+%files -n yapa-gui
 %license LICENSE-MIT LICENSE-APACHE
-%doc README.md
+%doc README.md docs/events.md
+%{_bindir}/rpmx
 %{_bindir}/rpmx-gui
+%{_datadir}/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy
 %{_datadir}/applications/io.github.aka_0x4C3DD.rpmx.desktop
 %{_datadir}/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg
@@ -107,4 +118,4 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.aka_0x4C3DD
 
 %changelog
 * Sun Dec 06 2026 aka-0x4C3DD <noreply@github.com> - 0.1.0-1
-- Initial split rpmx (CLI/Polkit) and rpmx-gui (YAPA GTK4/Libadwaita UI) RPM packaging
+- Unified v0.1.0 yapa-cli and standalone yapa-gui RPM packaging

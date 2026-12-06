@@ -889,7 +889,9 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
             "steps:\n"
             "  - run: git-cliff --config cliff.toml\n"
             "  - run: cp LICENSE-MIT LICENSE-APACHE /tmp/pkg/\n"
-            "  - run: sha256sum * > SHA256SUMS.txt\n"
+            "  - run: tar -czf yapa-cli-${TAG}-linux-${ARCH}.tar.gz .\n"
+            "  - run: tar -czf yapa-gui-${TAG}-linux-${ARCH}.tar.gz .\n"
+            "  - run: sha256sum yapa-* > SHA256SUMS.txt\n"
             '  - env:\n      COPR_CONFIG: ${{ secrets.COPR_CONFIG }}\n    run: echo "skipping COPR"\n'
             '  - env:\n      OBS_USER: ${{ secrets.OBS_USER }}\n    run: echo "skipping openSUSE OBS"\n',
             encoding="utf-8",
@@ -941,10 +943,11 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
             encoding="utf-8",
         )
         (rpm_dir / "rpmx.spec").write_text(
-            "Name: rpmx\nVersion: 0.1.0\nLicense: MIT OR Apache-2.0\n"
-            "Source0: https://example.org/gui-v%{version}/%{name}-%{version}.tar.gz\n"
-            "%files\n%license LICENSE-MIT LICENSE-APACHE\n%{_bindir}/rpmx\n"
-            "%files gui\n%license LICENSE-MIT LICENSE-APACHE\n%{_bindir}/rpmx-gui\n"
+            "Name: yapa\nVersion: 0.1.0\nLicense: MIT OR Apache-2.0\n"
+            "Source0: https://example.org/v%{version}/rpmx-%{version}.tar.gz\n"
+            "%files -n yapa-cli\n%license LICENSE-MIT LICENSE-APACHE\n%{_bindir}/rpmx\n"
+            "%files -n yapa-gui\n%license LICENSE-MIT LICENSE-APACHE\n%{_bindir}/rpmx\n%{_bindir}/rpmx-gui\n"
+            "%{_datadir}/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy\n"
             "%changelog\n* Sun Dec 06 2026 aka-0x4C3DD <noreply@github.com> - 0.1.0-1\n- Release\n",
             encoding="utf-8",
         )
@@ -954,7 +957,7 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
             "modules:\n  - name: yapa-rpmx\n    build-commands:\n"
             "      - install -Dm644 LICENSE-MIT /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-MIT\n"
             "      - install -Dm644 LICENSE-APACHE /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-APACHE\n"
-            "    sources:\n      - type: git\n        tag: gui-v0.1.0\n",
+            "    sources:\n      - type: git\n        tag: v0.1.0\n",
             encoding="utf-8",
         )
 
@@ -1077,7 +1080,7 @@ exit 2
             (bad1 / "dist" / "rpm" / "rpmx.spec").write_text(
                 (bad1 / "dist" / "rpm" / "rpmx.spec")
                 .read_text(encoding="utf-8")
-                .replace("gui-v%{version}", "cli-v%{version}"),
+                .replace("v%{version}", "cli-v%{version}"),
                 encoding="utf-8",
             )
             v1 = validate_release_and_license_metadata(bad1, run_external_validators=False)
@@ -1097,7 +1100,7 @@ exit 2
             v2 = validate_release_and_license_metadata(bad2, run_external_validators=False)
             self.assertTrue(any("LICENSE-APACHE" in v and "Flatpak" in v for v in v2), v2)
 
-            # 3) Wrong Cargo.toml license and missing %license in %files gui
+            # 3) Wrong Cargo.toml license and missing %license in %files -n yapa-gui
             bad3 = env.root / "r3_bad_lic"
             shutil.copytree(repo, bad3)
             (bad3 / "Cargo.toml").write_text(
@@ -1107,14 +1110,14 @@ exit 2
             spec_p = bad3 / "dist" / "rpm" / "rpmx.spec"
             spec_p.write_text(
                 spec_p.read_text(encoding="utf-8").replace(
-                    "%files gui\n%license LICENSE-MIT LICENSE-APACHE\n",
-                    "%files gui\n",
+                    "%files -n yapa-gui\n%license LICENSE-MIT LICENSE-APACHE\n",
+                    "%files -n yapa-gui\n",
                 ),
                 encoding="utf-8",
             )
             v3 = validate_release_and_license_metadata(bad3, run_external_validators=False)
             self.assertTrue(any("Cargo.toml" in v for v in v3), v3)
-            self.assertTrue(any("%files gui" in v and "%license" in v for v in v3), v3)
+            self.assertTrue(any("yapa-gui" in v and "%license" in v for v in v3), v3)
 
     def test_validate_contribution_docs_regression_edge_cases(self) -> None:
         with IsolatedEnv() as env:
@@ -1208,10 +1211,12 @@ exit 2
 
             # Separate %license lines + space-padded `Dec  6 2026` must pass
             (repo / "dist" / "rpm" / "rpmx.spec").write_text(
-                "Name: rpmx\nVersion: 0.1.0\nLicense: MIT OR Apache-2.0\n"
-                "Source0: https://example.org/gui-v%{version}/%{name}-%{version}.tar.gz\n"
-                "%files\n%license LICENSE-MIT\n%license LICENSE-APACHE\n%{_bindir}/rpmx\n"
-                "%files gui\n%license LICENSE-MIT\n%license LICENSE-APACHE\n%{_bindir}/rpmx-gui\n"
+                "Name: yapa\nVersion: 0.1.0\nLicense: MIT OR Apache-2.0\n"
+                "Source0: https://example.org/v%{version}/rpmx-%{version}.tar.gz\n"
+                "%files -n yapa-cli\n%license LICENSE-MIT\n%license LICENSE-APACHE\n%{_bindir}/rpmx\n"
+                "%files -n yapa-gui\n%license LICENSE-MIT\n%license LICENSE-APACHE\n"
+                "%{_bindir}/rpmx\n%{_bindir}/rpmx-gui\n"
+                "%{_datadir}/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy\n"
                 "%changelog\n* Sun Dec  6 2026 aka-0x4C3DD <noreply@github.com> - 0.1.0-1\n- Release\n",
                 encoding="utf-8",
             )
@@ -1227,7 +1232,7 @@ exit 2
                 "      - |\n"
                 "        install -Dm644 LICENSE-APACHE \\\n"
                 "          /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-APACHE\n"
-                "    sources:\n      - type: git\n        tag: gui-v0.1.0 # release tag\n",
+                "    sources:\n      - type: git\n        tag: v0.1.0 # release tag\n",
                 encoding="utf-8",
             )
             self.assertEqual(
@@ -1235,13 +1240,13 @@ exit 2
                 [],
             )
 
-            # Bogus Source0 `v%{version}` (not gui-v%{version} or tag_prefix) must fail
+            # Bogus Source0 `gui-v%{version}` (not unified `v%{version}`) must fail
             bad_src0 = env.root / "r3_bad_src0"
             shutil.copytree(repo, bad_src0)
             (bad_src0 / "dist" / "rpm" / "rpmx.spec").write_text(
                 (bad_src0 / "dist" / "rpm" / "rpmx.spec")
                 .read_text(encoding="utf-8")
-                .replace("gui-v%{version}", "v%{version}"),
+                .replace("v%{version}", "gui-v%{version}"),
                 encoding="utf-8",
             )
             self.assertTrue(
@@ -1258,7 +1263,9 @@ exit 2
                 "    steps:\n"
                 "      - run: echo cliff.toml\n"
                 "      - run: cp LICENSE-MIT LICENSE-APACHE /tmp/pkg/\n"
-                "      - run: sha256sum * > SHA256SUMS.txt\n"
+                "      - run: tar -czf yapa-cli-${TAG}-linux-${ARCH}.tar.gz .\n"
+                "      - run: tar -czf yapa-gui-${TAG}-linux-${ARCH}.tar.gz .\n"
+                "      - run: sha256sum yapa-* > SHA256SUMS.txt\n"
                 "  build-flatpak:\n"
                 "    steps:\n"
                 "      - run: echo build flatpak without licenses\n"

@@ -3130,7 +3130,7 @@ fn sync_banner(widget: &adw::Banner, model: &GuiModel) {
         }
         UiBanner::MissingHostCli => {
             widget.set_title(
-                "Host rpmx CLI not found. Install rpmx on the host to execute package actions.",
+                "Host rpmx CLI not found. Install yapa-cli or place rpmx on host PATH (/usr/bin/rpmx or /usr/local/bin/rpmx).",
             );
             widget.set_button_label(Some("Report Issue"));
             widget.set_revealed(true);

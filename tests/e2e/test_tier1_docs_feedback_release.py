@@ -583,9 +583,12 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             (root.findtext("./launchable[@type='desktop-id']") or "").strip(),
             "io.github.aka_0x4C3DD.rpmx.desktop",
         )
+        cargo_version = tomllib.loads((PROJECT_ROOT / "Cargo.toml").read_text(encoding="utf-8"))[
+            "workspace"
+        ]["package"]["version"]
         self.assertTrue(
             any(
-                r.attrib.get("version") == "0.1.0" and r.attrib.get("date") == "2026-12-06"
+                r.attrib.get("version") == cargo_version and r.attrib.get("date") == "2026-12-06"
                 for r in root.findall("./releases/release")
             )
         )

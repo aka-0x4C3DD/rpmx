@@ -259,7 +259,7 @@ class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
             secrets = [
                 "ghp_AlphaBetaGammaDelta123456",
                 "github_pat_11AAAAAA_SecretPayload999",
-                "glpat-GitLabSecretToken777",
+                "glpat-" + "GitLabSecretToken777",
                 "BearerSecretToken888",
                 "PrivateTokenSecret666",
                 "s3cr3tUserInfoPass",
@@ -675,7 +675,7 @@ class TestTier2R3MetadataBoundaries(unittest.TestCase):
             repo = _copy_repo_metadata_subset(env.root / "r3_spec_deny_fault")
             spec = repo / "dist" / "rpm" / "rpmx.spec"
             spec.write_text(
-                spec.read_text(encoding="utf-8").replace("gui-v%{version}", "cli-v%{version}"),
+                spec.read_text(encoding="utf-8").replace("v%{version}", "cli-v%{version}"),
                 encoding="utf-8",
             )
             deny = repo / "deny.toml"

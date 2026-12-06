@@ -6,6 +6,12 @@ sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
 command: rpmx-gui
 
+# Flatpak sandboxes cannot access host /etc/os-release, host package managers
+# (dnf, dnf5, zypper, rpm-ostree, transactional-update), /var/lib/rpmx, or
+# /usr/bin/pkexec directly, so rpmx is NOT bundled as /app/bin/rpmx.
+# Instead, --talk-name=org.freedesktop.Flatpak allows /app/bin/rpmx-via-host
+# to invoke `flatpak-spawn --host rpmx`, requiring `rpmx` (via yapa-cli/yapa-gui
+# RPM or yapa-cli .tar.gz) on the host PATH.
 finish-args:
   - --socket=wayland
   - --socket=fallback-x11
@@ -37,6 +43,7 @@ modules:
       - install -Dm644 assets/icon.svg /app/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg
       - install -Dm644 LICENSE-MIT /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-MIT
       - install -Dm644 LICENSE-APACHE /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-APACHE
+      # Flatpak bridge wrapper; host PATH must provide `rpmx` (via yapa-cli/yapa-gui RPM or yapa-cli .tar.gz).
       - |
         cat << 'EOF' > /app/bin/rpmx-via-host
         #!/bin/sh
@@ -46,6 +53,6 @@ modules:
     sources:
       - type: git
         url: https://github.com/aka-0x4C3DD/rpmx.git
-        tag: gui-v0.1.0
+        tag: v0.1.0
       # For offline Flathub submissions, generate cargo-sources.json via flatpak-cargo-generator
       # against Cargo.lock and include it cleanly in `sources`.
