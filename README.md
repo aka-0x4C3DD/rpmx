@@ -5,15 +5,13 @@
 
   *Yet Another Package management Application for Fedora and openSUSE*
 
-  [![CI](https://img.shields.io/github/actions/workflow/status/aka-0x4C3DD/rpmx/ci.yml?style=flat-square&label=CI)](https://github.com/aka-0x4C3DD/rpmx/actions/workflows/ci.yml)
-  [![GUI CI](https://img.shields.io/github/actions/workflow/status/aka-0x4C3DD/rpmx/gui-ci.yml?style=flat-square&label=GUI%20CI)](https://github.com/aka-0x4C3DD/rpmx/actions/workflows/gui-ci.yml)
-  [![Immutable VM CI](https://img.shields.io/github/actions/workflow/status/aka-0x4C3DD/rpmx/vm-immutable.yml?style=flat-square&label=Immutable%20VM)](https://github.com/aka-0x4C3DD/rpmx/actions/workflows/vm-immutable.yml)
-  [![Release](https://img.shields.io/github/actions/workflow/status/aka-0x4C3DD/rpmx/release.yml?style=flat-square&label=Release)](https://github.com/aka-0x4C3DD/rpmx/actions/workflows/release.yml)
+  [![CI](https://img.shields.io/github/actions/workflow/status/aka-0x4C3DD/rpmx/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/aka-0x4C3DD/rpmx/actions/workflows/ci.yml)
+  [![Release](https://img.shields.io/github/v/release/aka-0x4C3DD/rpmx?include_prereleases&style=flat-square&label=Release)](https://github.com/aka-0x4C3DD/rpmx/releases)
   ![Rust](https://img.shields.io/badge/Rust-1.93%2B-dea584?style=flat-square&logo=rust)
   ![Safety](https://img.shields.io/badge/unsafe_code-forbid-2ec27e?style=flat-square)
   [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-3584e4?style=flat-square)](LICENSE-MIT)
 
-  [Overview](#overview) • [Features](#features) • [Getting started](#getting-started) • [Usage](#usage) • [Architecture](#architecture) • [Configuration](#configuration) • [Verification](#verification) • [Resources](#resources)
+  [Overview](#overview) • [Features](#features) • [Download & Installation](#download--installation) • [Getting started](#getting-started) • [Usage](#usage) • [Architecture](#architecture) • [Configuration](#configuration) • [Verification](#verification) • [Resources](#resources)
 
   <br />
   <img src="assets/banner.svg" width="100%" alt="YAPA overview banner" />
@@ -58,6 +56,96 @@ Linux desktops split software across native repositories, OSTree/Btrfs deploymen
 | `cargo-binstall` | Opt-in (`--from` or `sources.enabled`) | User (`$CARGO_HOME`) | Queries `crates.io`, inspects `.crates2.json`, installs/updates via `cargo-binstall`, removes via `cargo uninstall`. |
 | `github-releases` | Opt-in (`--from` or `sources.enabled`) | User (`~/.local`) | Strict `github.com` / `objects.githubusercontent.com` HTTPS allowlist, host-arch asset selection, `--sha256` verification. |
 
+## Download & Installation
+
+Download pre-built packages for `x86_64` and `aarch64` from [GitHub Releases](https://github.com/aka-0x4C3DD/rpmx/releases). GitHub Releases publish end-user installable packages and `SHA256SUMS.txt` (internal source archives, vendored crate bundles, and `.src.rpm` files stay inside CI, COPR, and OBS build pipelines).
+
+### Choosing between `yapa-gui` and `yapa-cli`
+
+| Package | Contents & Intended Use | Standalone CLI Included? |
+|---|---|---|
+| **`yapa-gui`** | Full **YAPA** GTK4 / Libadwaita desktop app (`rpmx-gui`), `.desktop` launcher, AppStream metainfo, SVG icon, Polkit policy, and `systemd --user` update-check units. | **Yes** in native `.rpm` and `.tar.gz` (`yapa-gui` `.rpm` sets `Provides: rpmx` and `Conflicts: yapa-cli`; no separate CLI install needed). **No** in `.flatpak` (sandbox invokes host `rpmx`). |
+| **`yapa-cli`** | Headless `rpmx` CLI + Polkit policy (`io.github.aka_0x4C3DD.rpmx.policy`) for terminal/automation (`--output json`) and serving as the host CLI for the Flatpak app. | Headless CLI only (`Conflicts: yapa-gui` on RPM). |
+
+### Release assets (`v0.1.0`)
+
+- **Portable archives (`x86_64`, `aarch64`):** `yapa-gui-v0.1.0-linux-x86_64.tar.gz`, `yapa-gui-v0.1.0-linux-aarch64.tar.gz`, `yapa-cli-v0.1.0-linux-x86_64.tar.gz`, `yapa-cli-v0.1.0-linux-aarch64.tar.gz`
+- **Fedora RPMs (`x86_64`, `aarch64`):** `yapa-gui-0.1.0-1.fedora.x86_64.rpm`, `yapa-cli-0.1.0-1.fedora.x86_64.rpm` (and `.fedora.aarch64.rpm`)
+- **openSUSE RPMs (`x86_64`, `aarch64`):** `yapa-gui-0.1.0-1.opensuse.x86_64.rpm`, `yapa-cli-0.1.0-1.opensuse.x86_64.rpm` (and `.opensuse.aarch64.rpm`)
+- **Flatpak bundle (`x86_64`):** `yapa-gui-v0.1.0.flatpak`
+- **Checksums:** `SHA256SUMS.txt`
+
+### Verify checksums
+
+Before installing any downloaded release file, verify it against `SHA256SUMS.txt`:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+### Fedora (`.rpm`)
+
+```bash
+# Desktop GUI + bundled rpmx CLI (replace x86_64 with aarch64 on ARM64)
+sudo dnf install ./yapa-gui-0.1.0-1.fedora.x86_64.rpm
+
+# Or headless CLI only
+sudo dnf install ./yapa-cli-0.1.0-1.fedora.x86_64.rpm
+
+# Fedora Atomic / Silverblue / Kinoite (then reboot)
+sudo rpm-ostree install ./yapa-gui-0.1.0-1.fedora.x86_64.rpm
+```
+
+### openSUSE (`.rpm`)
+
+GitHub Release RPMs are unsigned; pass `--no-gpg-checks` (or confirm interactively with `sudo zypper install ...`):
+
+```bash
+# Desktop GUI + bundled rpmx CLI (replace x86_64 with aarch64 on ARM64)
+sudo zypper --no-gpg-checks install ./yapa-gui-0.1.0-1.opensuse.x86_64.rpm
+
+# Or headless CLI only
+sudo zypper --no-gpg-checks install ./yapa-cli-0.1.0-1.opensuse.x86_64.rpm
+
+# openSUSE Aeon / MicroOS (then reboot)
+sudo transactional-update pkg install ./yapa-gui-0.1.0-1.opensuse.x86_64.rpm
+```
+
+### Portable `.tar.gz` (`x86_64` & `aarch64`)
+
+Extract `yapa-gui` and launch it directly (`rpmx-gui` automatically resolves the bundled sibling `./rpmx` binary in the same directory):
+
+```bash
+mkdir -p yapa-gui && tar -xzf yapa-gui-v0.1.0-linux-x86_64.tar.gz -C yapa-gui
+./yapa-gui/rpmx-gui
+```
+
+For headless CLI usage only:
+
+```bash
+mkdir -p yapa-cli && tar -xzf yapa-cli-v0.1.0-linux-x86_64.tar.gz -C yapa-cli
+./yapa-cli/rpmx --version
+```
+
+> [!NOTE]
+> Native distro backends (`dnf`, `dnf5`, `zypper`, `rpm-ostree`, `transactional-update`, `flatpak --system`) elevate directly via `/usr/bin/pkexec /usr/bin/<pm>`. System-scoped tarball operations (`rpmx --system --from tarball ...`) use Polkit action `io.github.aka_0x4C3DD.rpmx.pkexec`, which requires `/usr/bin/rpmx` and `/usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy` to be installed at those fixed system paths (as done by the `.rpm` packages).
+
+### Flatpak (`.flatpak`)
+
+```bash
+flatpak install --user ./yapa-gui-v0.1.0.flatpak
+flatpak run io.github.aka_0x4C3DD.rpmx
+```
+
+> [!IMPORTANT]
+> Because Flatpak sandboxes cannot access `/etc/os-release`, host package managers, `/var/lib/rpmx`, or `/usr/bin/pkexec` directly, `io.github.aka_0x4C3DD.rpmx` requests `--talk-name=org.freedesktop.Flatpak` and executes `flatpak-spawn --host rpmx`. You must have `rpmx` installed on your **host `PATH`** before launching the Flatpak:
+> - Install the `yapa-cli` RPM (`sudo dnf install ./yapa-cli-0.1.0-1.fedora.x86_64.rpm` or `sudo zypper --no-gpg-checks install ./yapa-cli-0.1.0-1.opensuse.x86_64.rpm`), **or**
+> - Copy `rpmx` from the CLI tarball onto host `PATH`:
+>   ```bash
+>   mkdir -p yapa-cli && tar -xzf yapa-cli-v0.1.0-linux-x86_64.tar.gz -C yapa-cli
+>   sudo install -m 0755 yapa-cli/rpmx /usr/local/bin/rpmx
+>   ```
+
 ## Getting started
 
 <details open>
@@ -82,11 +170,12 @@ cargo build --release -p rpmx --no-default-features
 <details>
 <summary><h3>Build split Fedora / openSUSE RPMs</h3></summary>
 
-[`dist/rpm/rpmx.spec`](dist/rpm/rpmx.spec) builds two subpackages from an offline vendored source archive: `rpmx` (CLI + Polkit policy) and `rpmx-gui` (YAPA desktop + `.desktop` + AppStream + hicolor icon + `systemd --user` `rpmx-update-check.{service,timer}`):
+[`dist/rpm/rpmx.spec`](dist/rpm/rpmx.spec) (`Name: yapa`) builds two mutually exclusive subpackages from an offline vendored source archive: `yapa-cli` (`rpmx` CLI + Polkit policy) and standalone `yapa-gui` (YAPA desktop + bundled `rpmx` CLI + Polkit policy + `.desktop` + AppStream + hicolor icon + `systemd --user` `rpmx-update-check.{service,timer}`, with `Provides: rpmx` and `Conflicts: yapa-cli`):
 
 ```bash
 sh dist/rpm/build-vendor-tarball.sh 0.1.0 /tmp/rpmx-rpm-out
-rpmbuild -ba dist/rpm/rpmx.spec --define "_sourcedir /tmp/rpmx-rpm-out"
+# Use --define "dist .fedora" for Fedora or --define "dist .opensuse" for openSUSE
+rpmbuild -ba dist/rpm/rpmx.spec --define "_sourcedir /tmp/rpmx-rpm-out" --define "dist .fedora"
 ```
 
 </details>
@@ -94,7 +183,7 @@ rpmbuild -ba dist/rpm/rpmx.spec --define "_sourcedir /tmp/rpmx-rpm-out"
 <details>
 <summary><h3>Flatpak sandbox</h3></summary>
 
-[`dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`](dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml) targets `org.gnome.Platform//49` and delegates host operations via `/app/bin/rpmx-via-host` (`flatpak-spawn --host rpmx`). Run the local OSTree/Flatpak integration harness with:
+[`dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`](dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml) targets `org.gnome.Platform//49` and delegates host operations via `/app/bin/rpmx-via-host` (`flatpak-spawn --host rpmx`), so running the Flatpak requires `rpmx` on the host `PATH`. Run the local OSTree/Flatpak integration harness with:
 
 ```bash
 sh scripts/flatpak-integration.sh /tmp/rpmx-fp-stage

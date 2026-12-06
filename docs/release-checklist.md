@@ -1,6 +1,6 @@
 # Release VM & Host Verification Checklist
 
-Run every check below on real host/VM targets before tagging a `cli-v*` or `gui-v*` release. Automated `MOCK_BACKEND` and container CI cannot verify kernel ostree boot commits, Btrfs transactional snapshots, or interactive Polkit prompts.
+Run every check below on real host/VM targets before tagging a `v*` release. Automated `MOCK_BACKEND` and container CI cannot verify kernel ostree boot commits, Btrfs transactional snapshots, or interactive Polkit prompts.
 
 ## 1. Polkit Policy & Privilege Boundary
 
@@ -43,13 +43,13 @@ The following components are implemented in code and covered via `MOCK_BACKEND` 
 
 - [x] **Phase 3 (`rpmx-gui` & Flatpak bridge):** Relm4 + GTK4/libadwaita GUI behind `--features gtk`, `flatpak-spawn --host rpmx` inside `/.flatpak-info` Flatpak sandbox, missing host-CLI onboarding banner, searchable 4-page `adw::PreferencesDialog`, guided `"Enable Repo -> Install"` modal for COPR/OBS hits, `"Report Issue / Send Feedback"` dialog (collapsible redacted preview, `Copy Redacted Bundle`, `Save Redacted Bundle…`, zero-auth `Open on GitHub` with `Copy Issue URL` fallback), backpressure/cancel stress checks, UI-state/narrow-width matrix, and `.github/workflows/gui-ci.yml` (`xvfb`).
 - [x] **Phase 4 (Rollback & Stress Hardening):** split-SQLite transaction journaling + explicit backend rollback (`snapper undochange`, `flatpak update --commit=<prev>`, backup blobs on tarball/AppImage overwrite or removal), `proptest` parser/event/redactor fuzzing + `25k`-package soak benchmarks across `stable` & `1.93.0`.
-- [x] **Phase 5 (Packaging & Automated Releases):** Public **YAPA** (*Yet Another Package management Application*) branding & custom SVG icon ([`assets/icon.svg`](../assets/icon.svg)), split RPM spec & vendor builder ([`dist/rpm/rpmx.spec`](../dist/rpm/rpmx.spec), [`dist/rpm/build-vendor-tarball.sh`](../dist/rpm/build-vendor-tarball.sh)), AppStream metainfo ([`io.github.aka_0x4C3DD.rpmx.metainfo.xml`](../dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml)), Flathub Flatpak manifest ([`dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`](../dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml)), `.github/workflows/release.yml`, and `cli-v0.2.0` stretch providers (`cargo-binstall`, `github-releases`).
+- [x] **Phase 5 (Packaging & Automated Releases):** Public **YAPA** (*Yet Another Package management Application*) branding & custom SVG icon ([`assets/icon.svg`](../assets/icon.svg)), `yapa-cli` / standalone `yapa-gui` RPM spec (`.fedora` / `.opensuse`) & vendor builder ([`dist/rpm/rpmx.spec`](../dist/rpm/rpmx.spec), [`dist/rpm/build-vendor-tarball.sh`](../dist/rpm/build-vendor-tarball.sh)), AppStream metainfo ([`io.github.aka_0x4C3DD.rpmx.metainfo.xml`](../dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml)), Flathub Flatpak manifest ([`dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`](../dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml)), `.github/workflows/release.yml` (unified `v*` triggers, `--prerelease` on `v0.*` / `-(alpha|beta|rc)`, end-user-only GitHub Release uploads + `SHA256SUMS.txt` while keeping SRPMs and source/vendor tarballs internal to COPR/OBS), and stretch providers (`cargo-binstall`, `github-releases`).
 
 ## 7. Sign-Off Record
 
 Remaining interactive/remote sign-off items tied to release tagging:
 - Interactive graphical GNOME Silverblue / Aeon desktop session `pkexec` dialog confirmation/dismissal (non-interactive CLI & headless KVM immutable checks already pass).
-- Remote GitHub Actions `cli-v*` / `gui-v*` tag trigger with optional repository COPR/OBS secrets (`COPR_CONFIG`/`COPR_PROJECT`, `OBS_USER`/`OBS_PASSWORD`/`OBS_PROJECT`); when those secrets are unset, `.github/workflows/release.yml` cleanly skips COPR/OBS uploads while still publishing the full GitHub Release.
+- Remote GitHub Actions `v*` tag trigger with optional repository COPR/OBS secrets (`COPR_CONFIG`/`COPR_PROJECT`, `OBS_USER`/`OBS_PASSWORD`/`OBS_PROJECT`); when those secrets are unset, `.github/workflows/release.yml` cleanly skips COPR/OBS uploads while still publishing the full GitHub Release.
 
 - **Release tag:**
 - **Tester / Date:**

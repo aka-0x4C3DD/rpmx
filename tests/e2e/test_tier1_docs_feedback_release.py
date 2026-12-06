@@ -181,12 +181,17 @@ class TestTier1R1ContributionDocs(unittest.TestCase):
         sec = (PROJECT_ROOT / "SECURITY.md").read_text(encoding="utf-8")
         self.assertIn("https://github.com/aka-0x4C3DD/rpmx/security/advisories/new", sec)
         self.assertIn("--elevated-worker", sec)
+        self.assertRegex(sec, r"v0\.1\.(?:x|0|1)")
+        self.assertIsNone(re.search(r"(?<![A-Za-z0-9_-])(?:cli|gui)-v", sec))
 
         changelog = (PROJECT_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("Keep a Changelog", changelog)
+        self.assertIn("## [Unreleased]", changelog)
         self.assertIn("## [0.1.0] - 2026-12-06", changelog)
-        self.assertIn("gui-v0.1.0", changelog)
-        self.assertIn("cli-v0.1.0", changelog)
+        self.assertIn("yapa-cli", changelog)
+        self.assertIn("yapa-gui", changelog)
+        self.assertIn("releases/tag/v0.1.0", changelog)
+        self.assertIsNone(re.search(r"(?<![A-Za-z0-9_-])(?:cli|gui)-v", changelog))
 
     @skip_if_pending_impl("M2", "bug_report.yml rpmx-diagnostics.md alignment pending M2")
     def test_r1_issue_templates_structure_and_diagnostics_filename(self) -> None:
@@ -222,6 +227,9 @@ class TestTier1R1ContributionDocs(unittest.TestCase):
 
         rc = (PROJECT_ROOT / "docs" / "release-checklist.md").read_text(encoding="utf-8")
         self.assertNotIn("15.6", rc)
+        self.assertNotIn("fc45", rc.lower())
+        self.assertIn("v*", rc)
+        self.assertIsNone(re.search(r"(?<![A-Za-z0-9_-])(?:cli|gui)-v", rc))
         self.assertIn("system.zypp.max_concurrent_connections", rc)
         self.assertNotIn("downloads.zypp_max_concurrent_connections", rc)
         rc_low = rc.lower()

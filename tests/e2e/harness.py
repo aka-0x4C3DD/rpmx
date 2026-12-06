@@ -3154,12 +3154,16 @@ def validate_contribution_docs(
                 "docs/architecture.md must document `rollback` alongside `install` and `remove` for `--elevated-worker` `--from tarball`"
             )
 
-    # 7. `docs/release-checklist.md` distro & OBS/COPR skip accuracy
+    # 7. `docs/release-checklist.md` distro & OBS/COPR skip accuracy + unified v* tags
     rc_path = repo_root / "docs" / "release-checklist.md"
     if rc_path.is_file():
         rc_text = rc_path.read_text(encoding="utf-8")
         if re.search(r"\bLeap\s+15\.6\b", rc_text, re.IGNORECASE):
             violations.append("docs/release-checklist.md cites EOL openSUSE Leap 15.6")
+        if re.search(r"(?<![A-Za-z0-9_-])(?:cli|gui)-v", rc_text):
+            violations.append("docs/release-checklist.md contains legacy split cli-v*/gui-v* tag reference")
+        if "fc45" in rc_text.lower():
+            violations.append("docs/release-checklist.md contains legacy fc45 distro label")
         rc_low = rc_text.lower()
         if not ("obs" in rc_low and "copr" in rc_low and "skip" in rc_low and "secret" in rc_low):
             violations.append(

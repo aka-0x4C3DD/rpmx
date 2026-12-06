@@ -4,7 +4,7 @@
 
 | Version | Release Tags | Supported |
 |---|---|---|
-| `0.1.x` | `gui-v0.1.0`, `cli-v0.1.0` | Yes |
+| `0.1.x` | `v0.1.x` (`v0.1.0` pre-release) | Yes |
 | `< 0.1.0` | Pre-release snapshots | No |
 
 ## Reporting a Vulnerability

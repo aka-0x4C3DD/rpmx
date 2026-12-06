@@ -183,6 +183,18 @@ class TestTier2R1DocBoundaries(unittest.TestCase):
             self.assertTrue(any("rollback" in v for v in violations), violations)
             self.assertTrue(any("15.6" in v for v in violations), violations)
 
+    def test_b_r1_rejects_legacy_split_tags_and_fc45_in_release_checklist(self) -> None:
+        with IsolatedEnv() as env:
+            repo = _copy_repo_metadata_subset(env.root / "repo_legacy_rc_tags")
+            rc = repo / "docs" / "release-checklist.md"
+            rc.write_text(
+                rc.read_text(encoding="utf-8") + "\nTag gui-v0.1.0 / cli-v* with .fc45 RPMs.\n",
+                encoding="utf-8",
+            )
+            violations = validate_contribution_docs(repo, check_live_binaries=False)
+            self.assertTrue(any("cli-v*/gui-v*" in v for v in violations), violations)
+            self.assertTrue(any("fc45" in v for v in violations), violations)
+
 
 class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
     """R2: 4096-byte URL budget, redaction boundaries, invalid flags/paths, zero tokens & zero telemetry."""
