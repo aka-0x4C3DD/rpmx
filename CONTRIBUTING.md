@@ -5,7 +5,7 @@ Thank you for helping build rpmX (`io.github.aka_0x4C3DD.rpmx`)! Both human cont
 ## Development Setup
 
 - **Rust toolchain:** Rust `1.93.0` MSRV or newer (`rust-version = "1.93"` in [`Cargo.toml`](Cargo.toml); [`rust-toolchain.toml`](rust-toolchain.toml) defaults local dev/IDE to `stable`, while CI enforces MSRV `1.93.0`).
-- **Native build dependencies:** a C compiler (`gcc`) for the bundled `sqlite3` compilation inside `rusqlite`, GTK4 + Libadwaita dev headers and `pkg-config`/`pkgconf` when building `--features gtk` (`libgtk-4-dev libadwaita-1-dev pkg-config` plus `xvfb dbus-x11` for headless widget tests on Ubuntu/Debian; `gtk4-devel libadwaita-devel pkgconf` on Fedora/openSUSE), plus `tar`, `sha256sum`, and `rpm` for integration tests.
+- **Native build dependencies:** a C compiler (`gcc`) for the bundled `sqlite3` compilation inside `rusqlite`, GTK4 + Libadwaita dev headers and `pkg-config`/`pkgconf` when building `--features gtk` (`libgtk-4-dev libadwaita-1-dev pkg-config` plus `xvfb dbus-x11` for headless widget tests on Ubuntu/Debian; `gtk4-devel libadwaita-devel pkgconf` on Fedora/openSUSE), plus `tar`, `gzip`, `sha256sum`, and `rpm` for integration tests.
 - **License & supply-chain checks:** [`deny.toml`](deny.toml) restricts workspace dependencies to `MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, and `Unicode-3.0`. Install `cargo-deny` (`cargo install cargo-deny`) before adding or upgrading crates.
 
 ## Coding Standards

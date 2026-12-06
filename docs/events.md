@@ -62,7 +62,7 @@ Emitted zero or more times by query and listing commands (`detect`, `search`, `l
 }
 ```
 
-Standard `kind` values: `"distro"`, `"package"` (carries optional additive `"verified"` boolean when upstream/repository provenance is known: `true` for verified publishers/official distro repositories, `false` for unverified/third-party sources, omitted when unavailable or offline), `"package-info"`, `"source"` (each `source` entry carries optional `"source"` owning provider ID), `"history-entry"` (carries optional additive `"source"` and `"rollback_id"` for explicit transaction rollback), and `"config-entry"`.
+Standard `kind` values: `"distro"`, `"package"` (carries optional additive `"verified"` boolean when upstream/repository provenance is known: `true` for verified publishers/official distro repositories, `false` for unverified/third-party sources, omitted when unavailable or offline), `"package-info"`, `"source"` (each `source` entry carries optional `"source"` owning provider ID), `"history-entry"` (carries optional additive `"source"` and `"rollback_id"` for explicit transaction rollback), `"config-entry"`, and `"diagnostics"`.
 
 ### `progress`
 Emitted during multi-step or long-running backend execution.
