@@ -53,6 +53,15 @@
   </branding>
 
   <releases>
+    <release version="0.1.2" date="2026-12-07" type="development">
+      <description>
+        <p>
+          YAPA v0.1.2 pre-release fixing Dashboard GPU stat-number glyph clipping, isolating Flatpak
+          FUSE document portal test sessions with live bundle verification, and syncing openSUSE
+          Tumbleweed container snapshots.
+        </p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-06">
       <description>
         <p>

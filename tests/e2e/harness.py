@@ -3304,11 +3304,13 @@ def validate_release_and_license_metadata(
                 violations.append(f"metainfo.xml launchable desktop-id is {launchable!r}")
             releases = mroot.findall("./releases/release")
             if not any(
-                r.attrib.get("version") == cargo_version and r.attrib.get("date") == "2026-12-06"
+                r.attrib.get("version") == cargo_version
+                and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", r.attrib.get("date") or ""))
+                and (r.attrib.get("date") or "") >= "2026-12-06"
                 for r in releases
             ):
                 violations.append(
-                    f"metainfo.xml missing <release version='{cargo_version}' date='2026-12-06'>"
+                    f"metainfo.xml missing <release version='{cargo_version}' date>='2026-12-06'>"
                 )
         except ET.ParseError as exc:
             violations.append(f"Malformed metainfo.xml: {exc}")

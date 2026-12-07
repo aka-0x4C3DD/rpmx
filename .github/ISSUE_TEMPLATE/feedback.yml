@@ -7,7 +7,7 @@ body:
     id: rpmx_version
     attributes:
       label: rpmX version
-      placeholder: e.g. 0.1.1
+      placeholder: e.g. 0.1.2
   - type: input
     id: distro
     attributes:

@@ -600,7 +600,8 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
         ]["package"]["version"]
         self.assertTrue(
             any(
-                r.attrib.get("version") == cargo_version and r.attrib.get("date") == "2026-12-06"
+                r.attrib.get("version") == cargo_version
+                and (r.attrib.get("date") or "") >= "2026-12-06"
                 for r in root.findall("./releases/release")
             )
         )

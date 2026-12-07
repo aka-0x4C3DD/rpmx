@@ -650,7 +650,7 @@ class TestTier2R3MetadataBoundaries(unittest.TestCase):
             meta = repo / "dist" / "metainfo" / "io.github.aka_0x4C3DD.rpmx.metainfo.xml"
             orig = meta.read_text(encoding="utf-8")
 
-            meta.write_text(orig.replace('date="2026-12-06"', 'date="2026-12-03"').replace("2026-12-03", "2025-01-01"), encoding="utf-8")
+            meta.write_text(re.sub(r'date="[^"]+"', 'date="2025-01-01"', orig), encoding="utf-8")
             v_date = validate_release_and_license_metadata(repo, run_external_validators=False)
             self.assertTrue(any("metainfo.xml" in v and "2026-12-06" in v for v in v_date), v_date)
 

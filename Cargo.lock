@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "rpmx"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "ctrlc",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "rpmx-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proptest",
  "rusqlite",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "rpmx-gui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "relm4",

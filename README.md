@@ -67,16 +67,16 @@ Download pre-built packages for `x86_64` (and portable `aarch64` archives) from 
 | **`yapa-gui`** | Full **YAPA** GTK4 / Libadwaita desktop app (`rpmx-gui`), `.desktop` launcher, AppStream metainfo, SVG icon, Polkit policy, and `systemd --user` update-check units. | **Yes** in native `.rpm` and `.tar.gz` (`yapa-gui` `.rpm` sets `Provides: rpmx` and `Conflicts: yapa-cli`; no separate CLI install needed). **No** in `.flatpak` (sandbox invokes host `rpmx`). |
 | **`yapa-cli`** | Headless `rpmx` CLI + Polkit policy (`io.github.aka_0x4C3DD.rpmx.policy`) for terminal/automation (`--output json`) and serving as the host CLI for the Flatpak app. | Headless CLI only (`Conflicts: yapa-gui` on RPM). |
 
-### Release assets (`v0.1.1`)
+### Release assets (`v0.1.2`)
 
-- **Portable archives (`x86_64`, `aarch64`):** `yapa-gui-v0.1.1-linux-x86_64.tar.gz`, `yapa-gui-v0.1.1-linux-aarch64.tar.gz`, `yapa-cli-v0.1.1-linux-x86_64.tar.gz`, `yapa-cli-v0.1.1-linux-aarch64.tar.gz`
-- **Fedora RPMs (`x86_64`):** `yapa-gui-0.1.1-1.fedora.x86_64.rpm`, `yapa-cli-0.1.1-1.fedora.x86_64.rpm`
-- **openSUSE RPMs (`x86_64`):** `yapa-gui-0.1.1-1.opensuse.x86_64.rpm`, `yapa-cli-0.1.1-1.opensuse.x86_64.rpm`
-- **Flatpak bundle (`x86_64`):** `yapa-gui-v0.1.1.flatpak`
+- **Portable archives (`x86_64`, `aarch64`):** `yapa-gui-v0.1.2-linux-x86_64.tar.gz`, `yapa-gui-v0.1.2-linux-aarch64.tar.gz`, `yapa-cli-v0.1.2-linux-x86_64.tar.gz`, `yapa-cli-v0.1.2-linux-aarch64.tar.gz`
+- **Fedora RPMs (`x86_64`):** `yapa-gui-0.1.2-1.fedora.x86_64.rpm`, `yapa-cli-0.1.2-1.fedora.x86_64.rpm`
+- **openSUSE RPMs (`x86_64`):** `yapa-gui-0.1.2-1.opensuse.x86_64.rpm`, `yapa-cli-0.1.2-1.opensuse.x86_64.rpm`
+- **Flatpak bundle (`x86_64`):** `yapa-gui-v0.1.2.flatpak`
 - **Checksums:** `SHA256SUMS.txt`
 
 > [!NOTE]
-> Pre-built `.rpm` and `.flatpak` release assets target `x86_64` only. ARM64 (`aarch64`) users should use the portable `yapa-gui-v0.1.1-linux-aarch64.tar.gz` / `yapa-cli-v0.1.1-linux-aarch64.tar.gz` archives (or build RPMs locally on `aarch64` via `rpmbuild` from [`dist/rpm/rpmx.spec`](dist/rpm/rpmx.spec)).
+> Pre-built `.rpm` and `.flatpak` release assets target `x86_64` only. ARM64 (`aarch64`) users should use the portable `yapa-gui-v0.1.2-linux-aarch64.tar.gz` / `yapa-cli-v0.1.2-linux-aarch64.tar.gz` archives (or build RPMs locally on `aarch64` via `rpmbuild` from [`dist/rpm/rpmx.spec`](dist/rpm/rpmx.spec)).
 
 ### Verify checksums
 
@@ -90,13 +90,13 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ```bash
 # Desktop GUI + bundled rpmx CLI
-sudo dnf install ./yapa-gui-0.1.1-1.fedora.x86_64.rpm
+sudo dnf install ./yapa-gui-0.1.2-1.fedora.x86_64.rpm
 
 # Or headless CLI only
-sudo dnf install ./yapa-cli-0.1.1-1.fedora.x86_64.rpm
+sudo dnf install ./yapa-cli-0.1.2-1.fedora.x86_64.rpm
 
 # Fedora Atomic / Silverblue / Kinoite (then reboot)
-sudo rpm-ostree install ./yapa-gui-0.1.1-1.fedora.x86_64.rpm
+sudo rpm-ostree install ./yapa-gui-0.1.2-1.fedora.x86_64.rpm
 ```
 
 ### openSUSE (`.rpm`)
@@ -105,13 +105,13 @@ GitHub Release RPMs are unsigned; pass `--no-gpg-checks` (or confirm interactive
 
 ```bash
 # Desktop GUI + bundled rpmx CLI
-sudo zypper --no-gpg-checks install ./yapa-gui-0.1.1-1.opensuse.x86_64.rpm
+sudo zypper --no-gpg-checks install ./yapa-gui-0.1.2-1.opensuse.x86_64.rpm
 
 # Or headless CLI only
-sudo zypper --no-gpg-checks install ./yapa-cli-0.1.1-1.opensuse.x86_64.rpm
+sudo zypper --no-gpg-checks install ./yapa-cli-0.1.2-1.opensuse.x86_64.rpm
 
 # openSUSE Aeon / MicroOS (then reboot)
-sudo transactional-update pkg install ./yapa-gui-0.1.1-1.opensuse.x86_64.rpm
+sudo transactional-update pkg install ./yapa-gui-0.1.2-1.opensuse.x86_64.rpm
 ```
 
 ### Portable `.tar.gz` (`x86_64` & `aarch64`)
@@ -119,14 +119,14 @@ sudo transactional-update pkg install ./yapa-gui-0.1.1-1.opensuse.x86_64.rpm
 Extract `yapa-gui` and launch it directly (`rpmx-gui` automatically resolves the bundled sibling `./rpmx` binary in the same directory):
 
 ```bash
-mkdir -p yapa-gui && tar -xzf yapa-gui-v0.1.1-linux-x86_64.tar.gz -C yapa-gui
+mkdir -p yapa-gui && tar -xzf yapa-gui-v0.1.2-linux-x86_64.tar.gz -C yapa-gui
 ./yapa-gui/rpmx-gui
 ```
 
 For headless CLI usage only:
 
 ```bash
-mkdir -p yapa-cli && tar -xzf yapa-cli-v0.1.1-linux-x86_64.tar.gz -C yapa-cli
+mkdir -p yapa-cli && tar -xzf yapa-cli-v0.1.2-linux-x86_64.tar.gz -C yapa-cli
 ./yapa-cli/rpmx --version
 ```
 
@@ -136,16 +136,16 @@ mkdir -p yapa-cli && tar -xzf yapa-cli-v0.1.1-linux-x86_64.tar.gz -C yapa-cli
 ### Flatpak (`.flatpak`)
 
 ```bash
-flatpak install --user ./yapa-gui-v0.1.1.flatpak
+flatpak install --user ./yapa-gui-v0.1.2.flatpak
 flatpak run io.github.aka_0x4C3DD.rpmx
 ```
 
 > [!IMPORTANT]
 > Because Flatpak sandboxes cannot access `/etc/os-release`, host package managers, `/var/lib/rpmx`, or `/usr/bin/pkexec` directly, `io.github.aka_0x4C3DD.rpmx` requests `--talk-name=org.freedesktop.Flatpak` and executes `flatpak-spawn --host rpmx`. You must have `rpmx` installed on your **host `PATH`** before launching the Flatpak:
-> - Install the `yapa-cli` RPM (`sudo dnf install ./yapa-cli-0.1.1-1.fedora.x86_64.rpm` or `sudo zypper --no-gpg-checks install ./yapa-cli-0.1.1-1.opensuse.x86_64.rpm`), **or**
+> - Install the `yapa-cli` RPM (`sudo dnf install ./yapa-cli-0.1.2-1.fedora.x86_64.rpm` or `sudo zypper --no-gpg-checks install ./yapa-cli-0.1.2-1.opensuse.x86_64.rpm`), **or**
 > - Copy `rpmx` from the CLI tarball onto host `PATH`:
 >   ```bash
->   mkdir -p yapa-cli && tar -xzf yapa-cli-v0.1.1-linux-x86_64.tar.gz -C yapa-cli
+>   mkdir -p yapa-cli && tar -xzf yapa-cli-v0.1.2-linux-x86_64.tar.gz -C yapa-cli
 >   sudo install -m 0755 yapa-cli/rpmx /usr/local/bin/rpmx
 >   ```
 
@@ -176,7 +176,7 @@ cargo build --release -p rpmx --no-default-features
 [`dist/rpm/rpmx.spec`](dist/rpm/rpmx.spec) (`Name: yapa`) builds two mutually exclusive subpackages from an offline vendored source archive: `yapa-cli` (`rpmx` CLI + Polkit policy) and standalone `yapa-gui` (YAPA desktop + bundled `rpmx` CLI + Polkit policy + `.desktop` + AppStream + hicolor icon + `systemd --user` `rpmx-update-check.{service,timer}`, with `Provides: rpmx` and `Conflicts: yapa-cli`):
 
 ```bash
-sh dist/rpm/build-vendor-tarball.sh 0.1.1 /tmp/rpmx-rpm-out
+sh dist/rpm/build-vendor-tarball.sh 0.1.2 /tmp/rpmx-rpm-out
 # Use --define "dist .fedora" for Fedora or --define "dist .opensuse" for openSUSE
 rpmbuild -ba dist/rpm/rpmx.spec --define "_sourcedir /tmp/rpmx-rpm-out" --define "dist .fedora"
 ```

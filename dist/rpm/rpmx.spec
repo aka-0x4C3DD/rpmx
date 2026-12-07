@@ -2,7 +2,7 @@
 %{!?upstream_version:%global upstream_version %{version}}
 
 Name:           yapa
-Version:        0.1.1
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        YAPA (Yet Another Package management Application) for Fedora and openSUSE
 
@@ -118,6 +118,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.aka_0x4C3DD
 %{_userunitdir}/rpmx-update-check.timer
 
 %changelog
+* Mon Dec 07 2026 aka-0x4C3DD <noreply@github.com> - 0.1.2-1
+- Fix Dashboard GPU stat-number glyph clipping, isolate Flatpak FUSE portal sessions with live bundle gate, and sync Tumbleweed snapshots
+
 * Sun Dec 06 2026 aka-0x4C3DD <noreply@github.com> - 0.1.1-1
 - Bump YAPA yapa-cli and standalone yapa-gui release to 0.1.1
 

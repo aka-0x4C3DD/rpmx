@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-07
+
+Patch **`v0.1.2`** pre-release of **YAPA** (`yapa-gui` and `yapa-cli`) fixing Dashboard GPU stat-number glyph clipping, hardening Flatpak FUSE portal testing with a live `.flatpak` release gate, and syncing openSUSE Tumbleweed container snapshots.
+
+### Fixed
+
+- **Dashboard GPU stat-number glyph clipping (`rpmx-gui`):** Switched `.rpmx-stat-value` from fractional `1.38em` to Libadwaita `.title-2` integer scale `font-size: 1.5em` and moved 6px vertical insets onto the stat-cell inner `vbox` (`margin_top(6)` / `margin_bottom(6)`), preventing FreeType synthetic-bold digit crowns from clipping flat in GTK4 GPU glyph atlases (`GskVulkanRenderer` / `GskGLRenderer`) and guarding against user `button` padding rules, backed by the `assert_stat_value_gpu_glyph_top_unclipped` GPU scanline taper regression test.
+- **Isolated Flatpak FUSE portal testing & live `.flatpak` release smoke gate:** Updated `scripts/flatpak-integration.sh` to auto-wrap in an ephemeral `0700` `XDG_RUNTIME_DIR` and `dbus-run-session` whenever `$XDG_RUNTIME_DIR/doc` lacks an active `fuse.portal` mount, added `--bundle <bundle.flatpak> [host-rpmx-bin]` verification, and gated `build-flatpak` in `.github/workflows/release.yml` on a live post-export `yapa-gui-v0.1.2.flatpak` smoke check.
+- **openSUSE Tumbleweed container snapshot sync:** Added `zypper --non-interactive dup --no-recommends` after `zypper refresh` in `scripts/distro-container-integration.sh` and `.github/workflows/release.yml` before installing `gtk4-devel` / `libadwaita-devel` to prevent rolling base-image vs. mirror snapshot skew.
+
 ## [0.1.1] - 2026-12-06
 
 Synchronized **`v0.1.1`** pre-release of **YAPA** (`yapa-gui` and `yapa-cli`) aligning crate versions, provider HTTP `User-Agent` headers, and distribution metadata.
@@ -44,6 +54,7 @@ Initial **`v0.1.0`** pre-release of **YAPA** (*Yet Another Package management Ap
 - Enforced workspace-wide `#![forbid(unsafe_code)]` and `cargo-deny` (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Unicode-3.0`; zero ignored advisories).
 - Restricted Polkit action `io.github.aka_0x4C3DD.rpmx.pkexec` to `/usr/bin/rpmx --elevated-worker` (`auth_admin_keep`/`no`/`no`), `FIXED_SYSTEM_DIRS` backend resolution, `/etc/passwd` `PKEXEC_UID` lookup with zero root-owned files in `$HOME`, `validate_non_flag` option-injection guards, tarball symlink/hardlink/ancestor-symlink rejection, and automatic `$USER`/`$HOME`/credential/token redaction (`SECURITY.md`).
 
-[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/aka-0x4C3DD/rpmx/releases/tag/v0.1.0
