@@ -681,7 +681,7 @@ button.rpmx-stat-cell {
   min-width: 0;
   min-height: 0;
   border-radius: 8px;
-  padding: 10px 6px;
+  padding: 4px 6px;
 }
 .rpmx-custom-accent button.rpmx-stat-cell {
   color: @window_fg_color;
@@ -692,7 +692,7 @@ button.rpmx-stat-cell {
   transition: all 140ms ease;
 }
 .rpmx-compact button.rpmx-stat-cell {
-  padding: 8px 6px;
+  padding: 2px 6px;
 }
 .rpmx-custom-accent button.rpmx-stat-cell:hover {
   background-color: alpha(@rpmx_accent_bg, 0.10);
@@ -703,7 +703,7 @@ button.rpmx-stat-cell:focus-visible {
   outline-offset: -2px;
 }
 .rpmx-stat-value {
-  font-size: 1.38em;
+  font-size: 1.5em;
   line-height: 1.35;
   font-weight: 700;
   color: @window_fg_color;
@@ -1209,8 +1209,10 @@ mod tests {
             "KIT_CSS must override host row.entry.error color with @rpmx_status_err"
         );
         assert!(
-            KIT_CSS.contains("line-height:") && KIT_CSS.contains("min-width: 0;"),
-            "KIT_CSS must set line-height on .rpmx-stat-value and min-width: 0 on stat cells"
+            KIT_CSS.contains(".rpmx-stat-value {\n  font-size: 1.5em;\n  line-height: 1.35;")
+                && !KIT_CSS.contains("1.38em")
+                && KIT_CSS.contains("min-width: 0;"),
+            "KIT_CSS must set integer 1.5em font-size + 1.35 line-height on .rpmx-stat-value and min-width: 0 on stat cells"
         );
         assert!(
             KIT_CSS.contains(".rpmx-btn:disabled"),

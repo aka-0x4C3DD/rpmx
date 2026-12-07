@@ -196,17 +196,31 @@ fn capture_png(widget: &gtk::Widget, path: &Path, width: i32, height: i32) {
     let Some(node) = snapshot.to_node() else {
         return;
     };
-    let renderer = gsk::CairoRenderer::new();
-    let realized = widget.native().and_then(|n| n.surface()).map_or_else(
-        || {
-            let d = widget.display();
-            renderer.realize_for_display(&d)
-        },
-        |s| renderer.realize(Some(&s)),
-    );
-    if realized.is_err() {
-        return;
-    }
+    let prefer_cairo = env::var_os("GSK_RENDERER").is_some_and(|v| v == "cairo");
+    let gpu_renderer = if prefer_cairo {
+        None
+    } else {
+        widget
+            .native()
+            .and_then(|n| n.surface())
+            .and_then(|s| gsk::Renderer::for_surface(&s))
+    };
+    let renderer: gsk::Renderer = if let Some(r) = gpu_renderer {
+        r
+    } else {
+        let cairo = gsk::CairoRenderer::new();
+        let realized = widget.native().and_then(|n| n.surface()).map_or_else(
+            || {
+                let d = widget.display();
+                cairo.realize_for_display(&d)
+            },
+            |s| cairo.realize(Some(&s)),
+        );
+        if realized.is_err() {
+            return;
+        }
+        cairo.upcast()
+    };
     #[allow(clippy::cast_precision_loss)]
     let rect = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
     let tex = renderer.render_texture(&node, Some(&rect));
@@ -5197,6 +5211,66 @@ impl Drop for DpiResetGuard {
     }
 }
 
+fn assert_stat_value_gpu_glyph_top_unclipped(win: &adw::ApplicationWindow) {
+    let prefer_cairo = env::var_os("GSK_RENDERER").is_some_and(|v| v == "cairo");
+    let gpu_renderer = if prefer_cairo {
+        None
+    } else {
+        win.surface().and_then(|s| gsk::Renderer::for_surface(&s))
+    };
+    let renderer: gsk::Renderer = if let Some(r) = gpu_renderer {
+        r
+    } else {
+        let cairo = gsk::CairoRenderer::new();
+        let realized = win.surface().map_or_else(
+            || cairo.realize_for_display(&gtk::prelude::WidgetExt::display(win)),
+            |s| cairo.realize(Some(&s)),
+        );
+        if realized.is_err() {
+            return;
+        }
+        cairo.upcast()
+    };
+
+    let lbl = gtk::Label::builder()
+        .label("8")
+        .css_classes(["rpmx-stat-value", "numeric"])
+        .build();
+    let rect = graphene::Rect::new(0.0, 0.0, 64.0, 64.0);
+    let dark = gtk::gdk::RGBA::new(36.0 / 255.0, 36.0 / 255.0, 36.0 / 255.0, 1.0);
+    let snapshot = gtk::Snapshot::new();
+    snapshot.append_color(&dark, &rect);
+    snapshot.append_layout(&lbl.layout(), &gtk::gdk::RGBA::WHITE);
+    let Some(node) = snapshot.to_node() else {
+        renderer.unrealize();
+        panic!("stat value glyph snapshot returned None");
+    };
+    let tex = renderer.render_texture(&node, Some(&rect));
+    renderer.unrealize();
+
+    let mut dl = gtk::gdk::TextureDownloader::new(&tex);
+    dl.set_format(gtk::gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = dl.download_bytes();
+    let buf = bytes.as_ref();
+    let mut row_widths = Vec::new();
+    for y in 0..64usize {
+        let row_start = y * stride;
+        let width = (0..64usize)
+            .filter(|&x| buf[row_start + x * 4].saturating_sub(36) > 60)
+            .count();
+        if width > 0 {
+            row_widths.push(width);
+        }
+    }
+    let font_name = gtk::Settings::default()
+        .and_then(|s| s.gtk_font_name())
+        .map_or_else(|| "<default>".to_owned(), |s| s.to_string());
+    assert!(
+        row_widths.len() >= 3 && row_widths[0] < row_widths[1].max(row_widths[2]),
+        ".rpmx-stat-value digit '8' top arch clipped flat under font '{font_name}': scanline widths={row_widths:?}"
+    );
+}
+
 #[allow(clippy::too_many_lines)]
 fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
     let icon_dir = base_dir.join("icons-m3-a11y");
@@ -5347,7 +5421,10 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
         "content_scroll must set hscrollbar_policy(Never)"
     );
 
-    // 2. Stat-strip geometry & scaling checks across (1280,800), (740,700), (360,700) at 1.0x and 2.0x
+    // 2. GPU glyph-atlas top-arch check (reproduces synthetic-bold fractional em clipping on Vulkan/GL)
+    assert_stat_value_gpu_glyph_top_unclipped(&win);
+
+    // 3. Stat-strip geometry & scaling checks across (1280,800), (740,700), (360,700) at 1.0x and 2.0x
     let gtk_settings = gtk::Settings::default().expect("gtk::Settings");
     let orig_dpi = gtk_settings.gtk_xft_dpi();
     let _dpi_guard = DpiResetGuard(gtk_settings.clone(), orig_dpi);
@@ -5456,6 +5533,10 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
                     vbox.valign(),
                     gtk::Align::Center,
                     "stat cell vbox must be vertically centered"
+                );
+                assert!(
+                    vbox.margin_top() >= 6 && vbox.margin_bottom() >= 6,
+                    "stat cell vbox must carry >=6px vertical margins so user button padding cannot squash digits"
                 );
                 let vb_bounds = vbox.compute_bounds(&btn).expect("vbox bounds in btn");
                 #[allow(clippy::cast_precision_loss)]

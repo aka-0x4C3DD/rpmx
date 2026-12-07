@@ -379,6 +379,8 @@ fn build_stat_cell<C: PageCallbacks>(
     let vbox = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(2)
+        .margin_top(6)
+        .margin_bottom(6)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();
