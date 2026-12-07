@@ -21,6 +21,7 @@ if [ "$KIND" = "fedora" ]; then
     desktop-file-utils tar gzip
 elif [ "$KIND" = "opensuse-tumbleweed" ]; then
   zypper --non-interactive refresh
+  zypper --non-interactive dup --no-recommends
   zypper --non-interactive install --no-recommends \
     rust cargo gcc pkgconf gtk4-devel libadwaita-devel \
     dejavu-fonts glycin-loaders rpm-build flatpak ostree xvfb-run \

@@ -201,6 +201,7 @@ jobs:
                 dnf install -y --setopt=install_weak_deps=False rpm-build rpmdevtools cargo rust gcc gtk4-devel libadwaita-devel desktop-file-utils systemd-rpm-macros tar gzip xz findutils
               else
                 zypper --non-interactive refresh
+                zypper --non-interactive dup --no-recommends
                 zypper --non-interactive install --no-recommends rpm-build cargo rust gcc gtk4-devel libadwaita-devel desktop-file-utils systemd tar gzip xz findutils
               fi
               TOP=/tmp/rpmbuild
