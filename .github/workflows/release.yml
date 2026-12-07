@@ -237,10 +237,11 @@ jobs:
           name: release-sources
           path: /tmp/fp-sources
 
-      - name: Install Flatpak, OSTree & Podman
+      - name: Install Flatpak, OSTree, Portal & Podman
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak ostree podman
+          sudo apt-get install -y --no-install-recommends \
+            flatpak ostree podman dbus-x11 xdg-desktop-portal fuse3 xvfb xauth
           sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           sudo flatpak install -y flathub org.gnome.Platform//49
 
@@ -286,9 +287,22 @@ jobs:
             --socket=wayland --socket=fallback-x11 --device=dri --share=ipc --share=network \
             --talk-name=org.freedesktop.Flatpak --command=rpmx-gui
           flatpak build-export "$REPO_DIR" "$APP_DIR"
+          BUNDLE_OUT="/tmp/fp-bundle/yapa-gui-${{ needs.verify-and-source.outputs.tag }}.flatpak"
           flatpak build-bundle \
             --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-            "$REPO_DIR" "/tmp/fp-bundle/yapa-gui-${{ needs.verify-and-source.outputs.tag }}.flatpak" io.github.aka_0x4C3DD.rpmx
+            "$REPO_DIR" "$BUNDLE_OUT" io.github.aka_0x4C3DD.rpmx
+          sha256sum "$BUNDLE_OUT"
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Smoke-test exported Flatpak bundle & host-CLI bridge
+        run: |
+          BUNDLE="/tmp/fp-bundle/yapa-gui-${{ needs.verify-and-source.outputs.tag }}.flatpak"
+          mkdir -p .cargo
+          tar -xf /tmp/fp-sources/rpmx-*-vendor.tar.xz
+          printf '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "vendor"\n' > .cargo/config.toml
+          cargo build --release --locked --offline -p rpmx
+          xvfb-run -a sh scripts/flatpak-integration.sh --bundle "$BUNDLE" ./target/release/rpmx
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

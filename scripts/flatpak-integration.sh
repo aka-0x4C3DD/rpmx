@@ -1,99 +1,288 @@
 #!/usr/bin/env sh
 # Reproducible local/CI Flatpak sandbox integration test.
-# Stages prebuilt binaries from STAGE_DIR (default /tmp/rpmx-fp-stage), builds an
-# unsigned local OSTree repo, installs io.github.aka_0x4C3DD.rpmx under an isolated
-# FLATPAK_USER_DIR, and exercises startup, /.flatpak-info, flatpak-spawn --host,
-# --check-updates, --headless-smoke, and optionally FlatpakHost systemd timers.
+# Supports two modes:
+#   1) Stage mode:  sh scripts/flatpak-integration.sh [STAGE_DIR]
+#   2) Bundle mode: sh scripts/flatpak-integration.sh --bundle <BUNDLE.flatpak> [HOST_RPMX_BIN]
+# Automatically wraps execution in an isolated 0700 XDG_RUNTIME_DIR + dbus-run-session
+# when XDG_RUNTIME_DIR/doc is not an active fuse.portal mount in this mount namespace.
 set -eu
 
-STAGE="${1:-/tmp/rpmx-fp-stage}"
-[ -x "$STAGE/rpmx-gui" ] || { echo "Missing executable $STAGE/rpmx-gui" >&2; exit 2; }
-[ -x "$STAGE/rpmx" ] || { echo "Missing executable $STAGE/rpmx" >&2; exit 2; }
+APP_ID="io.github.aka_0x4C3DD.rpmx"
 
-FP_USER="$(mktemp -d /tmp/rpmx-fp-user.XXXXXX)"
-APP_DIR="$STAGE/app"
-REPO_DIR="$STAGE/repo"
-cleanup() {
-  rm -rf "$FP_USER" "$APP_DIR" "$REPO_DIR"
+abs_file() {
+  dir="$(cd "$(dirname "$1")" && pwd)"
+  printf '%s/%s\n' "$dir" "$(basename "$1")"
 }
-trap cleanup EXIT
 
-rm -rf "$APP_DIR" "$REPO_DIR"
-mkdir -p "$APP_DIR/files/bin" \
-  "$APP_DIR/files/share/applications" \
-  "$APP_DIR/files/share/metainfo" \
-  "$APP_DIR/files/share/icons/hicolor/scalable/apps" \
-  "$REPO_DIR"
+has_fuse_doc_portal() {
+  [ -n "${XDG_RUNTIME_DIR:-}" ] || return 1
+  [ -r /proc/self/mountinfo ] || return 1
+  awk -v mp="${XDG_RUNTIME_DIR%/}/doc" '
+    $5 == mp {
+      for (i = 6; i <= NF; i++) {
+        if ($i == "-" && $(i + 1) == "fuse.portal") {
+          found = 1
+        }
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' /proc/self/mountinfo
+}
 
-cp "$STAGE/rpmx-gui" "$APP_DIR/files/bin/rpmx-gui"
-chmod 755 "$APP_DIR/files/bin/rpmx-gui"
-cat <<EOF > "$APP_DIR/files/bin/rpmx-via-host"
-#!/bin/sh
-exec flatpak-spawn --host "$STAGE/rpmx" "\$@"
-EOF
-chmod 755 "$APP_DIR/files/bin/rpmx-via-host"
+has_live_dbus_session() {
+  [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 1
+  case "$DBUS_SESSION_BUS_ADDRESS" in
+    unix:path=*)
+      bus_sock="${DBUS_SESSION_BUS_ADDRESS#unix:path=}"
+      bus_sock="${bus_sock%%,*}"
+      [ -S "$bus_sock" ]
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
 
-if [ -x "$STAGE/rpmx-fp-systemd-test" ]; then
-  cp "$STAGE/rpmx-fp-systemd-test" "$APP_DIR/files/bin/rpmx-fp-systemd-test"
-  chmod 755 "$APP_DIR/files/bin/rpmx-fp-systemd-test"
+has_xdg_document_portal_bin() {
+  command -v xdg-document-portal >/dev/null 2>&1 \
+    || [ -x /usr/libexec/xdg-document-portal ] \
+    || [ -x /usr/lib/xdg-document-portal ]
+}
+
+MODE="stage"
+STAGE=""
+BUNDLE=""
+HOST_RPMX=""
+
+if [ "${1:-}" = "--bundle" ]; then
+  MODE="bundle"
+  [ -n "${2:-}" ] || { echo "Usage: $0 --bundle <bundle.flatpak> [host-rpmx-bin]" >&2; exit 2; }
+  [ -f "$2" ] || { echo "Missing Flatpak bundle $2" >&2; exit 2; }
+  BUNDLE="$(abs_file "$2")"
+  if [ -n "${3:-}" ]; then
+    [ -x "$3" ] || { echo "Missing executable $3" >&2; exit 2; }
+    HOST_RPMX="$(abs_file "$3")"
+  elif command -v rpmx >/dev/null 2>&1; then
+    HOST_RPMX="$(command -v rpmx)"
+  fi
+else
+  STAGE_RAW="${1:-/tmp/rpmx-fp-stage}"
+  [ -x "$STAGE_RAW/rpmx-gui" ] || { echo "Missing executable $STAGE_RAW/rpmx-gui" >&2; exit 2; }
+  [ -x "$STAGE_RAW/rpmx" ] || { echo "Missing executable $STAGE_RAW/rpmx" >&2; exit 2; }
+  STAGE="$(cd "$STAGE_RAW" && pwd)"
+  HOST_RPMX="$STAGE/rpmx"
 fi
 
-cp dist/applications/io.github.aka_0x4C3DD.rpmx.desktop \
-  "$APP_DIR/files/share/applications/io.github.aka_0x4C3DD.rpmx.desktop"
-cp dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml \
-  "$APP_DIR/files/share/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml"
-cp assets/icon.svg \
-  "$APP_DIR/files/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg"
+if [ "${RPMX_REAL_FLATPAK_SYSTEMD_TEST:-}" != "1" ] && [ "${RPMX_FLATPAK_ISOLATED_SESSION:-}" != "1" ]; then
+  NEED_ISOLATED_SESSION=0
+  if ! has_live_dbus_session || ! has_fuse_doc_portal; then
+    NEED_ISOLATED_SESSION=1
+  elif [ "$MODE" = "bundle" ] && [ -n "$HOST_RPMX" ]; then
+    NEED_ISOLATED_SESSION=1
+  fi
+
+  if [ "$NEED_ISOLATED_SESSION" -eq 1 ] && command -v dbus-run-session >/dev/null 2>&1; then
+    XDG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/rpmx-fp-xdg.XXXXXX")"
+    chmod 700 "$XDG_TMP"
+    mkdir -p "$XDG_TMP/host-bin"
+    cleanup_xdg_tmp() {
+      fusermount3 -u "$XDG_TMP/doc" >/dev/null 2>&1 || fusermount -u "$XDG_TMP/doc" >/dev/null 2>&1 || true
+      rm -rf "$XDG_TMP"
+    }
+    trap cleanup_xdg_tmp EXIT INT TERM
+
+    OLD_XDG="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    WL_NAME="${WAYLAND_DISPLAY:-wayland-0}"
+    case "$WL_NAME" in
+      /*)
+        if [ -S "$WL_NAME" ]; then
+          ln -s "$WL_NAME" "$XDG_TMP/$(basename "$WL_NAME")"
+        fi
+        ;;
+      *)
+        if [ -S "$OLD_XDG/$WL_NAME" ]; then
+          ln -s "$OLD_XDG/$WL_NAME" "$XDG_TMP/$WL_NAME"
+        fi
+        ;;
+    esac
+    if [ -z "${XAUTHORITY:-}" ] && [ -f "$OLD_XDG/Xauthority" ]; then
+      XAUTHORITY="$OLD_XDG/Xauthority"
+      export XAUTHORITY
+    fi
+
+    CLEAN_PATH="$XDG_TMP/host-bin"
+    OLD_IFS="$IFS"
+    IFS=:
+    for pdir in $PATH; do
+      [ -n "$pdir" ] || continue
+      if [ -x "$pdir/rpmx" ] && [ ! -x "$pdir/sh" ] && [ ! -x "$pdir/flatpak" ]; then
+        continue
+      fi
+      CLEAN_PATH="$CLEAN_PATH:$pdir"
+    done
+    IFS="$OLD_IFS"
+
+    ISO_RC=0
+    env -u DBUS_SESSION_BUS_ADDRESS \
+      RPMX_FLATPAK_ISOLATED_SESSION=1 \
+      XDG_RUNTIME_DIR="$XDG_TMP" \
+      GTK_A11Y="${GTK_A11Y:-none}" \
+      PATH="$CLEAN_PATH" \
+      dbus-run-session -- sh "$0" "$@" || ISO_RC=$?
+    exit "$ISO_RC"
+  fi
+fi
 
 RUNTIME_VER="${RPMX_FLATPAK_RUNTIME:-49}"
 SDK_VER="${RPMX_FLATPAK_SDK:-25.08}"
-cat <<EOF > "$APP_DIR/metadata"
+ARCH="$(uname -m)"
+
+FP_USER=""
+if [ -z "${FLATPAK_USER_DIR:-}" ] && flatpak --system info "org.gnome.Platform/$ARCH/$RUNTIME_VER" >/dev/null 2>&1; then
+  FP_USER="$(mktemp -d "${TMPDIR:-/tmp}/rpmx-fp-user.XXXXXX")"
+  export FLATPAK_USER_DIR="$FP_USER"
+fi
+
+APP_DIR=""
+REPO_DIR=""
+REMOTE_NAME=""
+INSTALLED_APP=0
+
+cleanup() {
+  if [ "$INSTALLED_APP" -eq 1 ]; then
+    flatpak --user uninstall -y "$APP_ID" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$REMOTE_NAME" ]; then
+    flatpak --user remote-delete --force "$REMOTE_NAME" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$FP_USER" ]; then
+    rm -rf "$FP_USER"
+  fi
+  if [ -n "$APP_DIR" ]; then
+    rm -rf "$APP_DIR"
+  fi
+  if [ -n "$REPO_DIR" ]; then
+    rm -rf "$REPO_DIR"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+if [ "$MODE" = "bundle" ]; then
+  INSTALLED_APP=1
+  flatpak --user install -y --reinstall --bundle "$BUNDLE"
+else
+  APP_DIR="$STAGE/app"
+  REPO_DIR="$STAGE/repo"
+  rm -rf "$APP_DIR" "$REPO_DIR"
+  mkdir -p "$APP_DIR/files/bin" \
+    "$APP_DIR/files/share/applications" \
+    "$APP_DIR/files/share/metainfo" \
+    "$APP_DIR/files/share/icons/hicolor/scalable/apps" \
+    "$REPO_DIR"
+
+  cp "$STAGE/rpmx-gui" "$APP_DIR/files/bin/rpmx-gui"
+  chmod 755 "$APP_DIR/files/bin/rpmx-gui"
+  cat <<EOF > "$APP_DIR/files/bin/rpmx-via-host"
+#!/bin/sh
+exec flatpak-spawn --host "$STAGE/rpmx" "\$@"
+EOF
+  chmod 755 "$APP_DIR/files/bin/rpmx-via-host"
+
+  if [ -x "$STAGE/rpmx-fp-systemd-test" ]; then
+    cp "$STAGE/rpmx-fp-systemd-test" "$APP_DIR/files/bin/rpmx-fp-systemd-test"
+    chmod 755 "$APP_DIR/files/bin/rpmx-fp-systemd-test"
+  fi
+
+  cp dist/applications/io.github.aka_0x4C3DD.rpmx.desktop \
+    "$APP_DIR/files/share/applications/io.github.aka_0x4C3DD.rpmx.desktop"
+  cp dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml \
+    "$APP_DIR/files/share/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml"
+  cp assets/icon.svg \
+    "$APP_DIR/files/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg"
+
+  cat <<EOF > "$APP_DIR/metadata"
 [Application]
-name=io.github.aka_0x4C3DD.rpmx
+name=$APP_ID
 runtime=org.gnome.Platform/x86_64/$RUNTIME_VER
 sdk=org.freedesktop.Sdk/x86_64/$SDK_VER
 command=rpmx-gui
 EOF
 
-ostree --repo="$REPO_DIR" init --mode=archive-z2
-flatpak build-finish "$APP_DIR" \
-  --socket=wayland \
-  --socket=fallback-x11 \
-  --share=ipc \
-  --share=network \
-  --talk-name=org.freedesktop.Flatpak \
-  --command=rpmx-gui >/dev/null
-flatpak build-export "$REPO_DIR" "$APP_DIR" >/dev/null
+  ostree --repo="$REPO_DIR" init --mode=archive-z2
+  flatpak build-finish "$APP_DIR" \
+    --socket=wayland \
+    --socket=fallback-x11 \
+    --device=dri \
+    --share=ipc \
+    --share=network \
+    --talk-name=org.freedesktop.Flatpak \
+    --command=rpmx-gui >/dev/null
+  flatpak build-export "$REPO_DIR" "$APP_DIR" >/dev/null
 
-export FLATPAK_USER_DIR="$FP_USER"
-flatpak --user remote-add --no-gpg-verify rpmx-local "file://$REPO_DIR"
-flatpak --user install -y rpmx-local io.github.aka_0x4C3DD.rpmx
-
-flatpak run io.github.aka_0x4C3DD.rpmx --version
-flatpak run io.github.aka_0x4C3DD.rpmx --help >/dev/null
-
-flatpak run --command=sh io.github.aka_0x4C3DD.rpmx -c "
-  test -f /.flatpak-info
-  flatpak-spawn --host uname -s
-  flatpak-spawn --host \"$STAGE/rpmx\" --output json --version || true
-"
-
-set +e
-flatpak run io.github.aka_0x4C3DD.rpmx --check-updates >/dev/null 2>&1
-MISSING_RC=$?
-set -e
-[ "$MISSING_RC" -ne 0 ]
-
-flatpak run --env=RPMX_CLI_BIN=/app/bin/rpmx-via-host \
-  io.github.aka_0x4C3DD.rpmx --check-updates || [ "$?" -eq 11 ]
-
-if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
-  GSK_RENDERER=cairo flatpak run io.github.aka_0x4C3DD.rpmx --headless-smoke
+  REMOTE_NAME="rpmx-local-$$"
+  flatpak --user remote-add --if-not-exists --no-gpg-verify "$REMOTE_NAME" "file://$REPO_DIR"
+  INSTALLED_APP=1
+  flatpak --user install -y --reinstall "$REMOTE_NAME" "$APP_ID"
 fi
 
-if [ "${RPMX_REAL_FLATPAK_SYSTEMD_TEST:-}" = "1" ] && [ -x "$STAGE/rpmx-fp-systemd-test" ]; then
+flatpak run "$APP_ID" --version
+flatpak run "$APP_ID" --help >/dev/null
+
+HOST_UID="$(id -u)"
+EXPECT_DOC_PORTAL=0
+if has_xdg_document_portal_bin; then
+  EXPECT_DOC_PORTAL=1
+fi
+
+flatpak run --command=sh "$APP_ID" -c '
+  set -eu
+  test -f /.flatpak-info
+  grep -q "^name=io\.github\.aka_0x4C3DD\.rpmx$" /.flatpak-info
+  if [ "$1" = "1" ]; then
+    test -d "/run/user/$2/doc"
+  fi
+  flatpak-spawn --host uname -s
+  if [ -n "$3" ]; then
+    flatpak-spawn --host "$3" --output json --version || true
+  fi
+' sh "$EXPECT_DOC_PORTAL" "$HOST_UID" "$HOST_RPMX"
+
+if [ "$EXPECT_DOC_PORTAL" -eq 1 ]; then
+  has_fuse_doc_portal
+fi
+
+MISSING_RC=0
+if command -v rpmx >/dev/null 2>&1; then
+  flatpak run --env=RPMX_CLI_BIN=/app/bin/missing-rpmx "$APP_ID" --check-updates >/dev/null 2>&1 || MISSING_RC=$?
+else
+  flatpak run "$APP_ID" --check-updates >/dev/null 2>&1 || MISSING_RC=$?
+fi
+[ "$MISSING_RC" -ne 0 ]
+
+if [ -n "$HOST_RPMX" ] && [ -d "${XDG_RUNTIME_DIR:-}/host-bin" ]; then
+  ln -sf "$HOST_RPMX" "$XDG_RUNTIME_DIR/host-bin/rpmx"
+fi
+
+if [ "$MODE" = "stage" ] || [ -n "$HOST_RPMX" ]; then
+  UPDATE_RC=0
+  flatpak run --env=RPMX_CLI_BIN=/app/bin/rpmx-via-host \
+    "$APP_ID" --check-updates || UPDATE_RC=$?
+  [ "$UPDATE_RC" -eq 0 ] || [ "$UPDATE_RC" -eq 11 ]
+
+  if [ -n "$HOST_RPMX" ] && [ -x "${XDG_RUNTIME_DIR:-}/host-bin/rpmx" ]; then
+    HOST_BRIDGE_RC=0
+    flatpak run "$APP_ID" --check-updates || HOST_BRIDGE_RC=$?
+    [ "$HOST_BRIDGE_RC" -eq 0 ] || [ "$HOST_BRIDGE_RC" -eq 11 ]
+  fi
+fi
+
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+  GSK_RENDERER=cairo flatpak run "$APP_ID" --headless-smoke
+fi
+
+if [ "${RPMX_REAL_FLATPAK_SYSTEMD_TEST:-}" = "1" ] && [ -n "$STAGE" ] && [ -x "$STAGE/rpmx-fp-systemd-test" ]; then
   flatpak run --env=RPMX_REAL_FLATPAK_SYSTEMD_TEST=1 \
-    --command=rpmx-fp-systemd-test io.github.aka_0x4C3DD.rpmx \
+    --command=rpmx-fp-systemd-test "$APP_ID" \
     real_systemd_user_timer_and_dbus_integration --nocapture
 fi
 

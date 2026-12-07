@@ -7,7 +7,9 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 import urllib.parse
@@ -22,6 +24,8 @@ from tests.e2e.harness import (
     _parse_issue_template_yaml,
     filter_real_layout_findings,
     open_feedback_dialog_via_mcp,
+    resolve_rpmx_bin,
+    resolve_rpmx_gui_bin,
     skip_if_pending_impl,
     validate_contribution_docs,
     validate_release_and_license_metadata,
@@ -683,6 +687,189 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
                 ).get("matches", [])
                 all_text = lic_str + "\n" + "\n".join(str(m.get("text") or "") for m in labels)
                 self.assertIn("MIT OR Apache-2.0", all_text)
+
+    @staticmethod
+    def _flatpak_runtime_available() -> bool:
+        if not (shutil.which("flatpak") and shutil.which("ostree") and shutil.which("dbus-run-session")):
+            return False
+        proc = subprocess.run(
+            ["flatpak", "list", "--runtime", "--columns=application,branch"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return proc.returncode == 0 and any(
+            ln.strip().startswith("org.gnome.Platform") and "49" in ln.split()
+            for ln in proc.stdout.splitlines()
+        )
+
+    @staticmethod
+    def _unmounted_doc_portal_env(fake_xdg: Path, tmp_root: Path) -> dict[str, str]:
+        fake_xdg.mkdir(parents=True, exist_ok=True)
+        os.chmod(fake_xdg, 0o700)
+        (fake_xdg / "doc").mkdir(exist_ok=True)
+        os.chmod(fake_xdg / "doc", 0o700)
+        tmp_root.mkdir(parents=True, exist_ok=True)
+
+        old_xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        wl_name = os.environ.get("WAYLAND_DISPLAY", "wayland-0")
+        outer_wl = Path(wl_name) if wl_name.startswith("/") else Path(old_xdg) / wl_name
+        if outer_wl.is_socket():
+            (fake_xdg / outer_wl.name).symlink_to(outer_wl)
+
+        env = os.environ.copy()
+        env.pop("RPMX_FLATPAK_ISOLATED_SESSION", None)
+        env.pop("RPMX_REAL_FLATPAK_SYSTEMD_TEST", None)
+        env.pop("FLATPAK_USER_DIR", None)
+        env["XDG_RUNTIME_DIR"] = str(fake_xdg)
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent/rpmx-stale-session-bus"
+        env["TMPDIR"] = str(tmp_root)
+        return env
+
+    def test_r3_flatpak_integration_isolates_unmounted_doc_portal_session(self) -> None:
+        if not self._flatpak_runtime_available():
+            self.skipTest("flatpak / ostree / dbus-run-session / org.gnome.Platform//49 unavailable")
+        rpmx_bin = resolve_rpmx_bin()
+        gui_bin = resolve_rpmx_gui_bin()
+        self.assertTrue(rpmx_bin.is_file() and os.access(rpmx_bin, os.X_OK), f"Missing {rpmx_bin}")
+        self.assertTrue(gui_bin.is_file() and os.access(gui_bin, os.X_OK), f"Missing {gui_bin}")
+
+        with tempfile.TemporaryDirectory(prefix="fp-tdd-") as td:
+            root = Path(td)
+            stage = root / "stage"
+            stage.mkdir()
+            shutil.copy2(rpmx_bin, stage / "rpmx")
+            shutil.copy2(gui_bin, stage / "rpmx-gui")
+            os.chmod(stage / "rpmx", 0o755)
+            os.chmod(stage / "rpmx-gui", 0o755)
+
+            tmp_root = root / "tmp"
+            env = self._unmounted_doc_portal_env(root / "xdg", tmp_root)
+            proc = subprocess.run(
+                ["sh", str(PROJECT_ROOT / "scripts" / "flatpak-integration.sh"), str(stage)],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("FLATPAK_INTEGRATION_OK", proc.stdout)
+            self.assertEqual(list(tmp_root.iterdir()), [], "Expected isolated TMPDIR artifacts cleaned up")
+
+    def test_r3_flatpak_integration_bundle_mode_and_release_workflow_gate(self) -> None:
+        rel_text = (PROJECT_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        fp_job = re.search(r"(?ms)^  build-flatpak:\s*(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", rel_text)
+        self.assertIsNotNone(fp_job, "release.yml missing build-flatpak job")
+        assert fp_job is not None
+        fp_body = fp_job.group(1)
+        for pkg in ("dbus-x11", "xdg-desktop-portal", "fuse3", "xvfb"):
+            self.assertIn(pkg, fp_body, f"release.yml build-flatpak missing apt package {pkg!r}")
+        self.assertRegex(
+            fp_body,
+            r"sh\s+scripts/flatpak-integration\.sh\s+--bundle\b",
+            "release.yml build-flatpak missing post-bundle live smoke gate",
+        )
+
+        if not self._flatpak_runtime_available():
+            return
+        rpmx_bin = resolve_rpmx_bin()
+        gui_bin = resolve_rpmx_gui_bin()
+        self.assertTrue(rpmx_bin.is_file() and os.access(rpmx_bin, os.X_OK), f"Missing {rpmx_bin}")
+        self.assertTrue(gui_bin.is_file() and os.access(gui_bin, os.X_OK), f"Missing {gui_bin}")
+
+        with tempfile.TemporaryDirectory(prefix="fp-bndl-") as td:
+            root = Path(td)
+            app_dir = root / "app"
+            repo_dir = root / "repo"
+            bundle_path = root / "yapa-gui-test.flatpak"
+            for sub in (
+                "files/bin",
+                "files/share/applications",
+                "files/share/metainfo",
+                "files/share/icons/hicolor/scalable/apps",
+                "files/share/licenses/io.github.aka_0x4C3DD.rpmx",
+            ):
+                (app_dir / sub).mkdir(parents=True, exist_ok=True)
+            repo_dir.mkdir()
+
+            shutil.copy2(gui_bin, app_dir / "files/bin/rpmx-gui")
+            os.chmod(app_dir / "files/bin/rpmx-gui", 0o755)
+            wrapper = app_dir / "files/bin/rpmx-via-host"
+            wrapper.write_text('#!/bin/sh\nexec flatpak-spawn --host rpmx "$@"\n', encoding="utf-8")
+            os.chmod(wrapper, 0o755)
+            shutil.copy2(
+                PROJECT_ROOT / "dist/applications/io.github.aka_0x4C3DD.rpmx.desktop",
+                app_dir / "files/share/applications/",
+            )
+            shutil.copy2(
+                PROJECT_ROOT / "dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml",
+                app_dir / "files/share/metainfo/",
+            )
+            shutil.copy2(
+                PROJECT_ROOT / "assets/icon.svg",
+                app_dir / "files/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg",
+            )
+            for lic in ("LICENSE-MIT", "LICENSE-APACHE"):
+                shutil.copy2(PROJECT_ROOT / lic, app_dir / "files/share/licenses/io.github.aka_0x4C3DD.rpmx/")
+            (app_dir / "metadata").write_text(
+                "[Application]\n"
+                "name=io.github.aka_0x4C3DD.rpmx\n"
+                "runtime=org.gnome.Platform/x86_64/49\n"
+                "sdk=org.freedesktop.Sdk/x86_64/25.08\n"
+                "command=rpmx-gui\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["ostree", f"--repo={repo_dir}", "init", "--mode=archive-z2"], check=True, timeout=30)
+            subprocess.run(
+                [
+                    "flatpak",
+                    "build-finish",
+                    str(app_dir),
+                    "--socket=wayland",
+                    "--socket=fallback-x11",
+                    "--device=dri",
+                    "--share=ipc",
+                    "--share=network",
+                    "--talk-name=org.freedesktop.Flatpak",
+                    "--command=rpmx-gui",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+            subprocess.run(
+                ["flatpak", "build-export", str(repo_dir), str(app_dir)],
+                check=True,
+                capture_output=True,
+                timeout=60,
+            )
+            subprocess.run(
+                ["flatpak", "build-bundle", str(repo_dir), str(bundle_path), "io.github.aka_0x4C3DD.rpmx"],
+                check=True,
+                capture_output=True,
+                timeout=60,
+            )
+
+            tmp_root = root / "tmp"
+            env = self._unmounted_doc_portal_env(root / "xdg", tmp_root)
+            proc = subprocess.run(
+                [
+                    "sh",
+                    str(PROJECT_ROOT / "scripts" / "flatpak-integration.sh"),
+                    "--bundle",
+                    str(bundle_path),
+                    str(rpmx_bin),
+                ],
+                cwd=PROJECT_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("FLATPAK_INTEGRATION_OK", proc.stdout)
+            self.assertEqual(list(tmp_root.iterdir()), [], "Expected isolated TMPDIR artifacts cleaned up")
 
 
 if __name__ == "__main__":
