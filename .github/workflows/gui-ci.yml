@@ -56,7 +56,7 @@ jobs:
       - run: cargo run -p rpmx-gui -- --help
 
   gtk-ui-ubuntu:
-    name: GTK4 / Libadwaita Build & Xvfb Smoke
+    name: GTK4 / Libadwaita Build, Wayland & X11 Smoke
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -64,12 +64,12 @@ jobs:
         toolchain: ["1.93.0", "stable"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install GTK4 / Libadwaita & Xvfb dependencies
+      - name: Install GTK4, Libadwaita, Mutter and Xvfb dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libadwaita-1-dev pkg-config xvfb dbus-x11 desktop-file-utils \
-            adwaita-icon-theme fonts-dejavu-core
+            libgtk-4-dev libadwaita-1-dev pkg-config xvfb xauth dbus-x11 desktop-file-utils \
+            adwaita-icon-theme fonts-dejavu-core mutter python3-gi libgl1-mesa-dri
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ matrix.toolchain }}
@@ -78,6 +78,10 @@ jobs:
       - run: cargo clippy -p rpmx-gui --all-targets --features gtk -- -D warnings
       - run: dbus-run-session -- sh -c "RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' cargo test -p rpmx-gui --features gtk"
       - run: cargo build -p rpmx-gui --features gtk
+      - name: Test GTK widgets and startup on native Wayland
+        run: |
+          scripts/test-wayland.sh
+          scripts/test-wayland.sh target/debug/rpmx-gui --headless-smoke --offline
       - run: dbus-run-session -- sh -c "GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' target/debug/rpmx-gui --headless-smoke"
       - run: desktop-file-validate dist/applications/io.github.aka_0x4C3DD.rpmx.desktop
 
@@ -118,7 +122,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            podman flatpak ostree xvfb dbus-x11 systemd
+            podman flatpak ostree xvfb xauth dbus-x11 systemd xdg-desktop-portal fuse3
           sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           sudo flatpak install -y flathub org.gnome.Platform//49
       - name: Build glibc-2.40 Flatpak-compatible binaries via openSUSE Leap 16.0 Podman
@@ -161,6 +165,7 @@ jobs:
         run: |
           cargo test --workspace --all-features
           RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1440x900x24" cargo test -p rpmx-gui --features gtk --test gtk_widgets
+          scripts/test-wayland.sh
           if command -v systemctl >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
             RPMX_REAL_SYSTEMD_TEST=1 cargo test -p rpmx-gui --features gtk --test gui_model real_systemd_user_timer_and_dbus_integration -- --nocapture
           else

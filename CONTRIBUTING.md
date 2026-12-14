@@ -30,13 +30,24 @@ cargo clippy -p rpmx --no-default-features -- -D warnings
 cargo clippy -p rpmx-gui --no-default-features -- -D warnings
 cargo test --workspace --all-features
 cargo test -p rpmx-core --no-default-features
+cargo test --workspace --no-default-features
 cargo-deny --offline --all-features check
 ```
 
-To run `--features gtk` widget tests headlessly on Linux, use `xvfb-run` and `dbus-run-session` with the software renderer:
+For headless Wayland tests on Linux, install Mutter with headless support, `dbus-run-session`, and Python 3 with PyGObject (`gi.repository.Gio`). The helper starts a private D-Bus session and a fresh Wayland compositor with X11 disabled. It creates a virtual keyboard so the window can receive focus during Tab traversal.
 
 ```bash
-RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1440x900x24" \
+scripts/test-wayland.sh
+```
+
+The helper runs the GTK widget suite by default. To run another command in the same environment, pass it as arguments, for example `scripts/test-wayland.sh cargo test --workspace --all-features`.
+
+`scripts/flatpak-integration.sh` checks both the sandbox and host bridge. Local runs without a document portal or FUSE device report that the portal mount is unverified. CI and `RPMX_REAL_FLATPAK_SYSTEMD_TEST=1` require the mount. The script uses a temporary Flatpak installation when the runtime is available system-wide and refuses to replace an existing copy of the app in the selected user installation.
+
+For headless X11 tests on Linux, run the same GTK suite under Xvfb.
+
+```bash
+GDK_BACKEND=x11 RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1440x900x24" \
   dbus-run-session -- cargo test -p rpmx-gui --features gtk --test gtk_widgets
 ```
 
