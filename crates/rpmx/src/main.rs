@@ -175,7 +175,8 @@ enum Command {
         /// Limit removal to a specific source.
         #[arg(long)]
         from: Option<String>,
-        /// Also remove per-app user XDG data/cache and Flatpak ~/.var/app data (leaves custom ~/.<dotfolder> paths untouched).
+        /// Also delete per-app XDG data/cache, `AppImage` portable folders or Flatpak ~/.var/app data.
+        /// Custom ~/.<dotfolder> paths stay untouched. Rollback cannot restore deleted data.
         #[arg(long, visible_alias = "purge-data")]
         delete_data: bool,
     },
@@ -971,6 +972,21 @@ fn run_mutating(
         }
     }
 
+    // The GUI can collect the digest during confirmation. Enforce it before applying
+    // or forwarding a system install to the worker, which ignores user config.
+    if ctx.config.security.require_sha256
+        && provider.id() == "tarball"
+        && matches!(cli.command, Command::Install { sha256: None, .. })
+    {
+        return emit_failure(
+            cli.output,
+            ExitCode::CliUsage,
+            "checksum_required",
+            "The security.require_sha256 setting requires a checksum for tarball installs.",
+            Some("Pass --sha256 with the SHA-256 digest from a trusted source.".to_owned()),
+        );
+    }
+
     if provider.id() == "tarball" && provider.requires_elevation_for(op) && !is_effective_root() {
         return elevate_self_single_pkexec(cli, op, ctx.runner);
     }
@@ -1219,10 +1235,23 @@ fn run_routed_mutation(
     op: &MutatingOp,
     action: &str,
 ) -> ExitCode {
-    let targets = match select_providers(ctx.cli.output, from, ctx.ordered, ctx.registry) {
+    let mut targets = match select_providers(ctx.cli.output, from, ctx.ordered, ctx.registry) {
         Ok(t) => t,
         Err(code) => return code,
     };
+    // Restrict discovery as well as execution when the same package exists in both scopes.
+    if matches!(op, MutatingOp::Remove { .. }) && (ctx.cli.user || ctx.cli.system) {
+        targets.retain(|provider| provider.requires_elevation_for(op) == ctx.cli.system);
+        if targets.is_empty() {
+            let scope = if ctx.cli.system { "--system" } else { "--user" };
+            return fail_backend(
+                ctx.cli.output,
+                &BackendError::UnsupportedOp(format!(
+                    "The selected sources do not support {scope} removal."
+                )),
+            );
+        }
+    }
     let provider = if from.is_some() {
         targets[0]
     } else {
@@ -1555,19 +1584,49 @@ fn run_elevated_worker(cli: &Cli, cancel_flag: Arc<AtomicBool>) -> ExitCode {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
-    let logger = Arc::new(DiagnosticLogger::from_env(
-        RpmxConfig::default().logs.retention,
-    ));
+    let system_worker = match rpmx_core::adapter::effective_uid() {
+        Some(0) => true,
+        // Only unprivileged test processes may use mock tools and temporary state.
+        Some(_)
+            if is_effective_root()
+                && env::var_os("MOCK_BACKEND").is_some_and(|v| !v.is_empty()) =>
+        {
+            false
+        }
+        _ => {
+            return fail_backend(
+                cli.output,
+                &BackendError::ElevationFailed(
+                    "The system tarball worker requires administrator authorization.".to_owned(),
+                ),
+            );
+        }
+    };
+    let defaults = RpmxConfig::default();
+    let logger = Arc::new(DiagnosticLogger::from_env(defaults.logs.retention));
     let gate = Arc::new(AtomicBool::new(true));
     let runner = SystemRunner {
         verbose: cli.verbose,
+        system_tarball_worker: system_worker,
         cancel_flag: Some(cancel_flag),
         timeout: None,
         progress_sink: Some(make_progress_sink(cli.output, gate)),
         raw_v1_sink: None,
         log_sink: Some(make_log_sink(logger)),
     };
-    let provider = TarballProvider::from_env(StateScope::System, sha256, &runner);
+    let provider = if system_worker {
+        let paths = rpmx_core::source::TarballPaths {
+            prefix: PathBuf::from("/usr/local"),
+            state: rpmx_core::state::resolve_state_paths_with(None, None, None, None),
+        };
+        TarballProvider::with_paths(StateScope::System, paths, sha256, &runner)
+    } else {
+        TarballProvider::from_env(StateScope::System, sha256, &runner)
+    }
+    .with_backup_policy(
+        defaults.rollback.backup_on_overwrite,
+        defaults.rollback.max_backups as usize,
+    );
     match provider.apply(&op) {
         Ok(outcome) => emit_done(
             cli.output,
@@ -1988,8 +2047,8 @@ fn main() -> ProcessExitCode {
                         cli.output,
                         Arc::clone(&stream_progress),
                     )),
-                    raw_v1_sink: None,
                     log_sink: Some(make_log_sink(Arc::clone(&logger))),
+                    ..SystemRunner::default()
                 };
                 let adapter = adapter_for_settings(
                     &info,

@@ -77,6 +77,8 @@ pub trait CommandRunner {
 #[derive(Default, Clone)]
 pub struct SystemRunner {
     pub verbose: bool,
+    /// Only permit fixed-path archive tools with a clean environment in the system worker.
+    pub system_tarball_worker: bool,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub timeout: Option<Duration>,
     pub progress_sink: Option<ProgressSink>,
@@ -108,14 +110,31 @@ impl CommandRunner for SystemRunner {
             return Err(BackendError::Cancelled("interrupted by signal".to_owned()));
         }
 
-        let mock_dir = env::var_os("MOCK_BACKEND")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let needs_pkexec = req.elevate && !is_effective_root();
-
-        let target_program = resolve_program(&req.program, needs_pkexec, mock_dir.as_deref())?;
-        let (exec_bin, exec_args, via_pkexec) =
-            build_invocation(&target_program, &req.args, req.elevate, mock_dir.as_deref());
+        let (exec_bin, exec_args, via_pkexec) = if self.system_tarball_worker {
+            if req.elevate
+                || !matches!(
+                    req.program.as_str(),
+                    "tar" | "sha256sum" | "curl" | "aria2c"
+                )
+            {
+                return Err(BackendError::UnsupportedOp(
+                    "unexpected command in system tarball worker".to_owned(),
+                ));
+            }
+            let dirs: Vec<_> = FIXED_SYSTEM_DIRS.iter().map(Path::new).collect();
+            (
+                resolve_fixed_program(&req.program, &dirs)?,
+                req.args.clone(),
+                false,
+            )
+        } else {
+            let mock_dir = env::var_os("MOCK_BACKEND")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let needs_pkexec = req.elevate && !is_effective_root();
+            let target_program = resolve_program(&req.program, needs_pkexec, mock_dir.as_deref())?;
+            build_invocation(&target_program, &req.args, req.elevate, mock_dir.as_deref())
+        };
 
         let exec_summary = format!("exec: {} {}", exec_bin.display(), exec_args.join(" "));
         if self.verbose {
@@ -125,7 +144,14 @@ impl CommandRunner for SystemRunner {
             sink("DEBUG", &exec_summary);
         }
 
-        let child = Command::new(&exec_bin)
+        let mut command = Command::new(&exec_bin);
+        if self.system_tarball_worker {
+            command
+                .env_clear()
+                .env("PATH", FIXED_SYSTEM_DIRS.join(":"))
+                .env("LC_ALL", "C");
+        }
+        let child = command
             .args(&exec_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -759,6 +785,10 @@ pub fn resolve_elevated_backend_in(
             "program `{program}` is not allowlisted for privilege elevation"
         )));
     }
+    resolve_fixed_program(program, fixed_dirs)
+}
+
+fn resolve_fixed_program(program: &str, fixed_dirs: &[&Path]) -> Result<PathBuf, BackendError> {
     for dir in fixed_dirs {
         let candidate = dir.join(program);
         if is_executable(&candidate) {
@@ -1143,14 +1173,19 @@ fn build_invocation(
     (PathBuf::from("/usr/bin/pkexec"), full, true)
 }
 
-/// Returns `true` if the process is running with effective UID `0` (or `RPMX_ASSUME_ROOT=1`).
+/// Kernel-reported effective UID, independent of test overrides.
+#[must_use]
+pub fn effective_uid() -> Option<u32> {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| parse_effective_uid(&s))
+}
+
+/// Test fixtures may simulate elevation, but cannot hide a real root process.
 #[must_use]
 pub fn is_effective_root() -> bool {
-    if let Ok(val) = env::var("RPMX_ASSUME_ROOT") {
-        return matches!(val.trim(), "1" | "true" | "TRUE");
-    }
-    fs::read_to_string("/proc/self/status")
-        .is_ok_and(|content| parse_effective_uid(&content) == Some(0))
+    effective_uid() == Some(0)
+        || env::var("RPMX_ASSUME_ROOT").is_ok_and(|val| matches!(val.trim(), "1" | "true" | "TRUE"))
 }
 
 fn parse_effective_uid(proc_status: &str) -> Option<u32> {

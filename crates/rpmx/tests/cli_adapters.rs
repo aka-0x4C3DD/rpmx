@@ -466,8 +466,9 @@ done
     );
 }
 
+#[cfg(feature = "provider-copr")]
 #[test]
-fn copr_and_obs_sources_and_disable_route_via_cli() {
+fn copr_search_and_disable_route_via_cli() {
     let fedora = MockEnv::new("fedora-41-workstation");
     fedora.write_script(
         "dnf5",
@@ -515,7 +516,11 @@ exit 0
     assert_eq!(copr_disable.status.code(), Some(0));
     let pk_log = fs::read_to_string(fedora.dir.join("pkexec.log")).expect("pkexec log");
     assert!(pk_log.contains("copr disable atim/lazygit"));
+}
 
+#[cfg(feature = "provider-obs")]
+#[test]
+fn obs_sources_add_routes_via_cli() {
     let suse = MockEnv::new("opensuse-tumbleweed");
     suse.write_script(
         "zypper",
@@ -551,8 +556,34 @@ exit 0
 }
 
 #[test]
+fn remove_refuses_user_scope_for_native_before_invoking_backend() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", r#"touch "$(dirname "$0")/dnf5.log""#);
+    mock.write_script("pkexec", r#"touch "$(dirname "$0")/pkexec.log""#);
+    for mode in ["--yes", "--dry-run"] {
+        let output = run_rpmx(
+            &mock.dir,
+            &[("RPMX_OSTREE_BOOTED", "0")],
+            &[
+                "--output", "json", "--user", mode, "remove", "--from", "native", "example",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            parse_ndjson(&output.stdout)
+                .iter()
+                .any(|e| e["code"] == "unsupported_operation")
+        );
+    }
+    assert!(!mock.dir.join("pkexec.log").exists());
+    assert!(!mock.dir.join("dnf5.log").exists());
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
 fn appimage_auto_routes_via_cli_without_elevation() {
     let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("sha256sum", r#"exec sha256sum "$@""#);
     mock.write_script(
         "dnf5",
         r#"
@@ -611,6 +642,26 @@ exit 0
     assert_eq!(i_lines[1]["kind"], "package-info");
     assert_eq!(i_lines[1]["data"]["source"], "appimage");
 
+    let system_remove = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &[
+            "--output", "json", "--yes", "--system", "remove", "--from", "appimage", "DemoApp",
+        ],
+    );
+    assert_eq!(system_remove.status.code(), Some(1));
+    assert!(app_dir.join("DemoApp.AppImage").is_file());
+
+    mock.write_script("dnf5", r#"touch "$(dirname "$0")/dnf5.log""#);
+    let user_plan = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "--user", "remove", "DemoApp"],
+    );
+    assert_eq!(user_plan.status.code(), Some(10));
+    assert_eq!(parse_ndjson(&user_plan.stdout)[1]["source"], "appimage");
+    assert!(!mock.dir.join("dnf5.log").exists());
+
     let app_rm = run_rpmx(
         &mock.dir,
         &env_vars,
@@ -620,6 +671,7 @@ exit 0
     assert!(!app_dir.join("DemoApp.AppImage").exists());
 }
 
+#[cfg(feature = "provider-tarball")]
 fn build_mock_tarball(base: &Path) -> (PathBuf, String) {
     let stage_root = base.join("tar-stage");
     fs::create_dir_all(stage_root.join("demo/bin")).expect("mkdir tar bin");
@@ -651,6 +703,7 @@ fn build_mock_tarball(base: &Path) -> (PathBuf, String) {
     (tar_path, sha_hex)
 }
 
+#[cfg(feature = "provider-tarball")]
 fn write_mock_tarball_tools(mock: &MockEnv) {
     mock.write_script("dnf5", "exit 0");
     mock.write_script(
@@ -664,6 +717,59 @@ RPMX_ASSUME_ROOT=1 exec "$@"
     mock.write_script("sha256sum", r#"exec sha256sum "$@""#);
 }
 
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn require_sha256_allows_planning_but_blocks_unchecked_tarball_apply_before_elevation() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    write_mock_tarball_tools(&mock);
+    let (archive, digest) = build_mock_tarball(&mock.dir);
+    let config = mock.dir.join("config.toml");
+    fs::write(&config, "[security]\nrequire_sha256 = true\n").unwrap();
+    let prefix = mock.dir.join("prefix");
+    let user_db = mock.dir.join("user.db");
+    let system_db = mock.dir.join("system.db");
+    let env = [
+        ("RPMX_CONFIG", config.to_str().unwrap()),
+        ("RPMX_USER_PREFIX", prefix.to_str().unwrap()),
+        ("RPMX_SYSTEM_PREFIX", prefix.to_str().unwrap()),
+        ("RPMX_USER_STATE_DB", user_db.to_str().unwrap()),
+        ("RPMX_SYSTEM_STATE_DB", system_db.to_str().unwrap()),
+    ];
+    let path = archive.to_str().unwrap();
+    for scope in ["--user", "--system"] {
+        let plan = run_rpmx(
+            &mock.dir,
+            &env,
+            &["--output", "json", scope, "install", path],
+        );
+        assert_eq!(plan.status.code(), Some(10));
+        let unchecked = run_rpmx(
+            &mock.dir,
+            &env,
+            &["--output", "json", scope, "--yes", "install", path],
+        );
+        assert_eq!(unchecked.status.code(), Some(2));
+        assert!(
+            parse_ndjson(&unchecked.stdout)
+                .iter()
+                .any(|e| e["code"] == "checksum_required")
+        );
+        assert!(!prefix.join("bin/demotool").exists());
+        assert!(!mock.dir.join("pkexec.log").exists());
+    }
+    let checked = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output", "json", "--user", "--yes", "install", "--from", "tarball", "--sha256",
+            &digest, path,
+        ],
+    );
+    assert_eq!(checked.status.code(), Some(0));
+    assert!(prefix.join("bin/demotool").is_file());
+}
+
+#[cfg(feature = "provider-tarball")]
 #[test]
 fn tarball_system_uses_single_pkexec_and_history_merges_readonly() {
     let mock = MockEnv::new("fedora-41-workstation");
@@ -753,6 +859,55 @@ fn tarball_system_uses_single_pkexec_and_history_merges_readonly() {
 }
 
 #[test]
+fn elevated_config_write_cannot_use_an_explicit_user_path() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let config = mock.dir.join("config.toml");
+    fs::write(&config, "offline = false\n").unwrap();
+    let out = run_rpmx(
+        &mock.dir,
+        &[
+            ("RPMX_CONFIG", config.to_str().unwrap()),
+            ("RPMX_ASSUME_ROOT", "1"),
+            ("PKEXEC_UID", "1000"),
+        ],
+        &["--output", "json", "config", "set", "offline", "true"],
+    );
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(config).unwrap(), "offline = false\n");
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn worker_refuses_to_run_unprivileged_before_staging_an_archive() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    write_mock_tarball_tools(&mock);
+    let (archive, _) = build_mock_tarball(&mock.dir);
+    let prefix = mock.dir.join("prefix");
+    let db = mock.dir.join("state.db");
+    let out = run_rpmx(
+        &mock.dir,
+        &[
+            ("RPMX_SYSTEM_PREFIX", prefix.to_str().unwrap()),
+            ("RPMX_SYSTEM_STATE_DB", db.to_str().unwrap()),
+        ],
+        &[
+            "--elevated-worker",
+            "--output",
+            "json",
+            "--system",
+            "--yes",
+            "install",
+            "--from",
+            "tarball",
+            archive.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(12));
+    assert!(!prefix.exists());
+    assert!(!db.exists());
+}
+
+#[test]
 fn elevated_worker_rejects_untrusted_commands_flags_and_user_scope() {
     let mock = MockEnv::new("fedora-41-workstation");
     mock.write_script("dnf5", "exit 0");
@@ -832,6 +987,7 @@ fn elevated_worker_rejects_untrusted_commands_flags_and_user_scope() {
     }
 }
 
+#[cfg(feature = "provider-tarball")]
 #[test]
 fn tarball_elevation_always_forwards_from_tarball_without_relying_on_user_config() {
     let mock = MockEnv::new("fedora-41-workstation");
@@ -920,6 +1076,7 @@ fn pkexec_dismissal_and_missing_backend_map_cleanly_across_all_backend_families(
             vec!["--output", "json", "--yes", "upgrade"],
             "transactional-update",
         ),
+        #[cfg(feature = "provider-flatpak")]
         (
             "fedora-41-workstation",
             vec![("RPMX_OSTREE_BOOTED", "0")],
@@ -1265,8 +1422,9 @@ done
     assert_eq!(done_exit, Some(0));
 }
 
+#[cfg(feature = "provider-flatpak")]
 #[test]
-fn ask_scope_rejects_yes_without_explicit_user_or_system_flag() {
+fn flatpak_ask_scope_rejects_yes_without_explicit_user_or_system_flag() {
     let mock = MockEnv::new("fedora-41-workstation");
     mock.write_script("dnf5", "exit 0");
     mock.write_script(
@@ -1340,8 +1498,16 @@ exit 0
         ],
     );
     assert_eq!(explicit_user.status.code(), Some(0));
+}
 
-    // Tarball with --yes and ask scope (no --user/--system) also rejects with exit 2.
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_ask_scope_rejects_yes_without_explicit_user_or_system_flag() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    let cfg_path = mock.dir.join("config.toml");
+    fs::write(&cfg_path, "[tarball]\nscope = \"ask\"\n").expect("write ask config");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
     let dummy_tar = mock.dir.join("sample-1.0.tar.gz");
     fs::write(&dummy_tar, b"not-reached").expect("dummy tar placeholder");
     let dummy_s = dummy_tar.to_string_lossy().into_owned();
@@ -1482,11 +1648,12 @@ exit 0
             .any(|s| s["data"]["id"] == "fedora" && s["data"]["source"] == "native"),
         "expected native repo tagged with source=native: {sources:?}"
     );
-    assert!(
+    assert_eq!(
         sources
             .iter()
             .any(|s| s["data"]["id"] == "flathub" && s["data"]["source"] == "flatpak"),
-        "expected flatpak remote tagged with source=flatpak: {sources:?}"
+        cfg!(feature = "provider-flatpak"),
+        "Flatpak remotes must match the enabled providers: {sources:?}"
     );
 }
 
@@ -1561,6 +1728,7 @@ exec "$@"
     assert!(pk_lines.contains("undochange 20..21"), "{pk_lines}");
 }
 
+#[cfg(feature = "provider-flatpak")]
 #[test]
 fn rollback_routes_through_from_flatpak_with_confirm_and_commit() {
     let fed = MockEnv::new("fedora-41-workstation");
@@ -1628,6 +1796,7 @@ exit 0
     );
 }
 
+#[cfg(feature = "provider-tarball")]
 fn build_versioned_mock_tarball(base: &Path, ver: &str, body: &str) -> PathBuf {
     let stage = base.join(format!("st-{ver}/syspkg-{ver}/bin"));
     let dl_dir = base.join(format!("dl-{ver}"));
@@ -1654,6 +1823,7 @@ fn build_versioned_mock_tarball(base: &Path, ver: &str, body: &str) -> PathBuf {
     tar_path
 }
 
+#[cfg(feature = "provider-tarball")]
 #[test]
 fn tarball_system_rollback_elevates_single_pkexec_and_rejects_flag_injection() {
     let mock = MockEnv::new("fedora-41-workstation");
@@ -2077,6 +2247,7 @@ fn setup_appimage_cli_env(
     PathBuf,
 ) {
     mock.write_script("dnf5", "exit 0");
+    mock.write_script("sha256sum", r#"exec sha256sum "$@""#);
     let (data_home, cache_home) = (mock.dir.join("xdg-data"), mock.dir.join("xdg-cache"));
     let (appimages_dir, applications_dir) =
         (mock.dir.join("appimages"), mock.dir.join("applications"));
@@ -4012,7 +4183,7 @@ fn cli_immutable_tukit_104_ostree_deployment_update_and_usr_local_symlink() {
     assert_aeon_tukit_104_and_sb_ostree_deployment_update();
 
     let sb = MockEnv::new("fedora-41-silverblue");
-    sb.write_script("pkexec", r#"exec "$@""#);
+    sb.write_script("pkexec", r#"RPMX_ASSUME_ROOT=1 exec "$@""#);
     sb.write_script("tar", r#"exec /usr/bin/tar "$@""#);
     sb.write_script("sha256sum", r#"exec /usr/bin/sha256sum "$@""#);
 

@@ -18,20 +18,20 @@ if [ "$KIND" = "fedora" ]; then
   dnf install -y --setopt=install_weak_deps=False \
     rust cargo gcc pkgconf-pkg-config gtk4-devel libadwaita-devel \
     rpm-build flatpak ostree xorg-x11-server-Xvfb dbus-daemon dbus-x11 \
-    desktop-file-utils tar gzip
+    desktop-file-utils tar gzip util-linux
 elif [ "$KIND" = "opensuse-tumbleweed" ]; then
   zypper --non-interactive refresh
   zypper --non-interactive dup --no-recommends
   zypper --non-interactive install --no-recommends \
     rust cargo gcc pkgconf gtk4-devel libadwaita-devel \
     dejavu-fonts glycin-loaders rpm-build flatpak ostree xvfb-run \
-    desktop-file-utils dbus-1 tar gzip
+    desktop-file-utils dbus-1 tar gzip util-linux
 else
   zypper --non-interactive refresh
   zypper --non-interactive install --no-recommends \
     rust cargo gcc pkgconf gtk4-devel libadwaita-devel \
     dejavu-fonts gdk-pixbuf-loader-rsvg glycin-loaders rpm-build flatpak ostree \
-    xvfb-run desktop-file-utils dbus-1 tar gzip
+    xvfb-run desktop-file-utils dbus-1 tar gzip util-linux
 fi
 
 SRC_DIR="/tmp/rpmx-src"
@@ -56,18 +56,29 @@ fi
 export CARGO_TARGET_DIR=/tmp/rpmx-target
 cd "$SRC_DIR"
 
+# Keep GTK and package fixtures unprivileged even in a rootful container.
+TEST_HOME="$(mktemp -d)"
+export CARGO_HOME=/tmp/rpmx-cargo
+mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR"
+chown -R 65534:65534 "$TEST_HOME" "$SRC_DIR" "$CARGO_HOME" "$CARGO_TARGET_DIR"
+as_test_user() {
+  setpriv --reuid=65534 --regid=65534 --clear-groups \
+    env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u RPMX_LOG_DIR \
+    HOME="$TEST_HOME" "$@"
+}
+
 echo "=== 1. Workspace & Xvfb GTK widget tests ($KIND) ==="
-dbus-run-session -- sh -c "RPMX_ASSUME_ROOT=0 RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' cargo test --workspace --all-features $CARGO_OFFLINE"
-RPMX_ASSUME_ROOT=0 cargo test -p rpmx-core --no-default-features $CARGO_OFFLINE
-cargo build --workspace --all-features $CARGO_OFFLINE
+as_test_user dbus-run-session -- sh -c "RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' cargo test --workspace --all-features $CARGO_OFFLINE"
+as_test_user cargo test -p rpmx-core --no-default-features $CARGO_OFFLINE
+as_test_user cargo build --workspace --all-features $CARGO_OFFLINE
 
 echo "=== 2. Offline smoke suite ($KIND) ==="
-sh scripts/offline-container-smoke.sh /tmp/rpmx-target/debug/rpmx
+as_test_user sh scripts/offline-container-smoke.sh /tmp/rpmx-target/debug/rpmx
 
 echo "=== 3. Real non-mock backend + GUI integration ($KIND) ==="
 export PATH="/tmp/rpmx-target/debug:$PATH"
 SANDBOX_HOME="$(mktemp -d /tmp/rpmx-live.XXXXXX)"
-trap 'rm -rf "$SANDBOX_HOME" "$SRC_DIR" /tmp/rpmx-target /tmp/rpmx-cargo' EXIT
+trap 'rm -rf "$SANDBOX_HOME" "$TEST_HOME" "$SRC_DIR" /tmp/rpmx-target /tmp/rpmx-cargo' EXIT
 export HOME="$SANDBOX_HOME/home"
 export XDG_CONFIG_HOME="$SANDBOX_HOME/cfg"
 export XDG_DATA_HOME="$SANDBOX_HOME/data"
@@ -123,7 +134,10 @@ if [ "$KIND" = "fedora" ]; then
   [ "$(cat /usr/share/rpmx-dummy/marker)" = "installed-by-rpmx" ]
   rpmx --output json list --installed | grep -q "rpmx-dummy"
   rpmx --output json --yes remove --from native rpmx-dummy | grep -q '"ok":true'
-  ! rpm -q rpmx-dummy >/dev/null 2>&1
+  if rpm -q rpmx-dummy >/dev/null 2>&1; then
+    echo "rpmx-dummy is still installed after removal" >&2
+    exit 1
+  fi
 else
   rpmx --output json search --from native tree | head -n 5
   rpmx --output json info --from native tree | grep -q '"kind":"package-info"'
@@ -142,10 +156,13 @@ else
   rpm -q tree
   rpmx --output json list --installed | grep -q '"name":"tree"'
   rpmx --output json --yes remove --from native tree | grep -q '"ok":true'
-  ! rpm -q tree >/dev/null 2>&1
+  if rpm -q tree >/dev/null 2>&1; then
+    echo "tree is still installed after removal" >&2
+    exit 1
+  fi
 fi
 
 desktop-file-validate dist/applications/io.github.aka_0x4C3DD.rpmx.desktop
-dbus-run-session -- sh -c "GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' /tmp/rpmx-target/debug/rpmx-gui --headless-smoke"
-/tmp/rpmx-target/debug/rpmx-gui --check-updates
+as_test_user dbus-run-session -- sh -c "GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' /tmp/rpmx-target/debug/rpmx-gui --headless-smoke"
+as_test_user /tmp/rpmx-target/debug/rpmx-gui --check-updates
 echo "DISTRO_INTEGRATION_OK:$KIND"

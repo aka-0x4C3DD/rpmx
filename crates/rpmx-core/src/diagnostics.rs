@@ -545,11 +545,11 @@ pub fn resolve_log_dir_with_inputs(
     xdg_state_home: Option<&str>,
     home: Option<&str>,
 ) -> PathBuf {
-    if let Some(dir) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
-        return PathBuf::from(dir);
-    }
     if effective_root {
         return PathBuf::from("/var/log/rpmx");
+    }
+    if let Some(dir) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir);
     }
     if let Some(state_home) = xdg_state_home.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(state_home).join("rpmx").join("logs");

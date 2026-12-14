@@ -100,6 +100,15 @@ fn root_process_never_resolves_log_dir_inside_user_home() {
         log_dir.display()
     );
     assert_eq!(log_dir, std::path::PathBuf::from("/var/log/rpmx"));
+    assert_eq!(
+        rpmx_core::diagnostics::resolve_log_dir_with_inputs(
+            Some("/home/alice/logs"),
+            true,
+            None,
+            None
+        ),
+        log_dir
+    );
 }
 
 #[test]
