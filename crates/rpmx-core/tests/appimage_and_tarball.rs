@@ -1,4 +1,4 @@
-#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+#[cfg(feature = "provider-appimage")]
 use std::cell::RefCell;
 #[cfg(feature = "provider-appimage")]
 use std::collections::VecDeque;
@@ -9,7 +9,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 use std::path::{Path, PathBuf};
-#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+#[cfg(feature = "provider-tarball")]
 use std::process::Command;
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +60,9 @@ impl StubRunner {
 impl CommandRunner for StubRunner {
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
         self.calls.borrow_mut().push(req.clone());
+        if req.program == "sha256sum" {
+            return SystemRunner::default().run(req);
+        }
         Ok(self
             .responses
             .borrow_mut()
@@ -295,6 +298,79 @@ fn tarball_verifies_sha256_installs_fhs_records_sqlite_and_cleans_on_remove() {
 }
 
 #[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_removal_preserves_replacements_and_tolerates_missing_files() {
+    let base = temp_dir("rpmx-tar-replaced");
+    let paths = TarballPaths {
+        prefix: base.join("prefix"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let stage = base.join("stage");
+    fs::create_dir_all(stage.join("bin")).expect("bin");
+    fs::create_dir_all(stage.join("share/doc/demo")).expect("doc");
+    fs::write(stage.join("bin/demo"), "#!/bin/sh\necho demo\n").expect("bin");
+    #[cfg(unix)]
+    fs::set_permissions(stage.join("bin/demo"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    fs::write(stage.join("share/doc/demo/README"), "original").expect("doc");
+    let archive = base.join("demo.tar.gz");
+    let _ = build_tar_gz(&stage, &archive);
+    let runner = SystemRunner::default();
+    let provider = TarballProvider::with_paths(StateScope::User, paths.clone(), None, &runner);
+    provider
+        .apply(&MutatingOp::Install {
+            target: archive.to_string_lossy().into_owned(),
+        })
+        .expect("install demo");
+    let remove = MutatingOp::Remove {
+        pkg: "demo".to_owned(),
+        delete_data: false,
+    };
+    provider.plan(&remove).expect("plan unchanged demo");
+    let bin = paths.prefix.join("bin/demo");
+    let doc = paths.prefix.join("share/doc/demo/README");
+    fs::write(&bin, "replacement").expect("replace after plan");
+    let result = provider.apply(&remove);
+    assert_eq!(fs::read_to_string(&bin).expect("bin"), "replacement");
+    assert_eq!(fs::read_to_string(&doc).expect("doc"), "original");
+    assert!(matches!(result, Err(BackendError::UnsupportedOp(_))));
+    assert!(matches!(
+        provider.plan(&remove),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    let no_backups = TarballProvider::with_paths(StateScope::User, paths, None, &runner)
+        .with_backup_policy(false, 0);
+    assert!(matches!(
+        no_backups.apply(&remove),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(provider.info("demo").expect("manifest").installed);
+    assert!(!base.join("backups").exists());
+
+    fs::rename(&bin, base.join("replacement")).expect("move replacement out of the way");
+    provider.plan(&remove).expect("plan with missing binary");
+    provider.apply(&remove).expect("remove remaining files");
+    assert!(!doc.exists());
+    provider
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("restore remaining files");
+    assert_eq!(fs::read_to_string(&doc).expect("doc"), "original");
+    assert!(!bin.exists());
+    fs::remove_file(&doc).unwrap();
+    provider.apply(&remove).expect("forget the empty manifest");
+    assert_eq!(provider.list(ListFilter::Installed).unwrap(), []);
+    assert!(
+        provider
+            .plan(&MutatingOp::Rollback { tx_id: None })
+            .is_err(),
+        "removing an empty manifest must not create an empty rollback"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-tarball")]
 struct EvilTarRunner;
 
 #[cfg(feature = "provider-tarball")]
@@ -440,6 +516,406 @@ fn tarball_rejects_hardlinks_special_files_and_symlink_parent_escapes() {
         assert!(!outside.join("esc").exists());
     }
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_download_credentials_stay_out_of_launcher_and_history() {
+    struct DownloadRunner;
+    impl CommandRunner for DownloadRunner {
+        fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            if req.program != "curl" {
+                return SystemRunner::default().run(req);
+            }
+            let output = req
+                .args
+                .iter()
+                .position(|arg| arg == "-o")
+                .expect("curl output");
+            assert!(req.args.last().expect("download").contains("token=secret"));
+            let dir = Path::new(&req.args[output + 1]).parent().unwrap();
+            assert_ne!(dir, std::env::temp_dir());
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            fs::write(&req.args[output + 1], b"\x7fELF-demo").expect("download fixture");
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+    let base = temp_dir("rpmx-ai-download");
+    let paths = appimage_backup_fixture(&base);
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &DownloadRunner);
+    let op = MutatingOp::Install {
+        target: "https://user:secret@example.test/tool.AppImage?token=secret#fragment".to_owned(),
+    };
+    let installed = provider.apply(&op).expect("install");
+    let launcher = paths.applications_dir.join("rpmx-appimage-tool.desktop");
+    let contents = fs::read_to_string(&launcher).expect("launcher");
+    assert!(contents.contains("X-Rpmx-Origin=https://example.test/tool.AppImage\n"));
+    assert_eq!(installed.changes[0].name, "tool");
+    // Earlier launchers can contain the original download URL. Keep the app discoverable.
+    fs::write(
+        &launcher,
+        "X-Rpmx-Origin=https://user:secret@example.test/tool.AppImage#secret\n",
+    )
+    .expect("legacy launcher");
+    let info = provider.info("tool").expect("info");
+    assert_eq!(
+        info.summary.as_deref(),
+        Some("https://example.test/tool.AppImage")
+    );
+    assert!(
+        provider
+            .list(ListFilter::Installed)
+            .expect("installed")
+            .iter()
+            .any(|app| app.name == "tool" && app.summary == info.summary)
+    );
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "tool".to_owned(),
+            delete_data: false,
+        })
+        .expect("remove");
+    let rollback = provider
+        .plan(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback");
+    assert_eq!(
+        rollback.changes[0].version.as_deref(),
+        Some("https://example.test/tool.AppImage")
+    );
+    for entry in provider.history().expect("history") {
+        assert!(!entry.summary.unwrap_or_default().contains("secret"));
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+fn appimage_backup_fixture(base: &Path) -> AppImagePaths {
+    let paths = AppImagePaths {
+        appimages_dir: base.join("apps"),
+        applications_dir: base.join("desktop"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    fs::create_dir_all(&paths.appimages_dir).expect("app directory");
+    fs::create_dir_all(&paths.applications_dir).expect("launcher directory");
+    fs::write(paths.appimages_dir.join("Demo.AppImage"), b"\x7fELF-demo").expect("binary");
+    fs::write(
+        paths.applications_dir.join("rpmx-appimage-Demo.desktop"),
+        "Exec=Demo",
+    )
+    .expect("launcher");
+    paths
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_refuses_ambiguous_removal_and_unreadable_ownership() {
+    let base = temp_dir("rpmx-ai-ownership");
+    let paths = appimage_backup_fixture(&base);
+    let runner = SystemRunner::default();
+    let provider =
+        AppImageProvider::with_paths(paths.clone(), false, &runner).with_backup_policy(false, 0);
+    let first = paths.appimages_dir.join("Demo.AppImage");
+    let second = paths.appimages_dir.join("demo.AppImage");
+    fs::write(&second, b"\x7fELF-second").unwrap();
+    let remove = |name: &str| MutatingOp::Remove {
+        pkg: name.to_owned(),
+        delete_data: false,
+    };
+    assert!(provider.plan(&remove("DEMO")).is_err());
+    assert!(provider.apply(&remove("DEMO")).is_err());
+    assert!(first.exists() && second.exists());
+    provider.apply(&remove("demo")).expect("exact ID");
+    assert!(first.exists() && !second.exists());
+    fs::remove_file(&paths.state.user_db).unwrap();
+    fs::create_dir(&paths.state.user_db).unwrap();
+    assert!(provider.plan(&remove("Demo")).is_err());
+    fs::remove_dir(&paths.state.user_db).unwrap();
+    fs::write(&paths.state.user_db, b"unreadable state").unwrap();
+    assert!(provider.plan(&remove("Demo")).is_err());
+    assert!(provider.apply(&remove("Demo")).is_err());
+    assert!(first.exists());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_rejects_invalid_payloads_before_replacement() {
+    let base = temp_dir("rpmx-ai-payload");
+    let paths = appimage_backup_fixture(&base);
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &runner);
+    let src = base.join("Demo.AppImage");
+    fs::write(&src, b"upstream temporarily unavailable").unwrap();
+    let install = MutatingOp::Install {
+        target: src.to_string_lossy().into_owned(),
+    };
+    assert!(provider.plan(&install).is_err());
+    assert!(provider.apply(&install).is_err());
+    assert_eq!(
+        fs::read(paths.appimages_dir.join("Demo.AppImage")).unwrap(),
+        b"\x7fELF-demo"
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_reinstalling_a_managed_file_preserves_its_bytes() {
+    let base = temp_dir("rpmx-ai-self-copy");
+    let paths = appimage_backup_fixture(&base);
+    let bin = paths.appimages_dir.join("Demo.AppImage");
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths, false, &runner);
+    provider
+        .apply(&MutatingOp::Install {
+            target: bin.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    assert_eq!(fs::read(&bin).unwrap(), b"\x7fELF-demo");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(all(feature = "provider-appimage", unix))]
+#[test]
+fn appimage_replacement_preserves_other_hardlinks() {
+    let base = temp_dir("rpmx-ai-linked-dest");
+    let paths = appimage_backup_fixture(&base);
+    let bin = paths.appimages_dir.join("Demo.AppImage");
+    let original = base.join("original");
+    fs::hard_link(&bin, &original).unwrap();
+    let src = base.join("Demo.AppImage");
+    fs::write(&src, b"\x7fELF-new").unwrap();
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths, false, &runner).with_backup_policy(false, 0);
+    assert!(
+        provider
+            .apply(&MutatingOp::Install {
+                target: src.to_string_lossy().into_owned()
+            })
+            .is_err()
+    );
+    assert_eq!(fs::read(original).unwrap(), b"\x7fELF-demo");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_unicode_lookup_without_extension_is_safe() {
+    let base = temp_dir("rpmx-ai-unicode");
+    let paths = appimage_backup_fixture(&base);
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths, false, &runner);
+    assert!(matches!(
+        provider.info("é12345678"),
+        Err(BackendError::NotFound(_))
+    ));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_removal_validates_launchers_even_when_backups_are_disabled() {
+    let base = temp_dir("rpmx-ai-launcher-check");
+    let paths = appimage_backup_fixture(&base);
+    let runner = SystemRunner::default();
+    let provider =
+        AppImageProvider::with_paths(paths.clone(), false, &runner).with_backup_policy(false, 0);
+    let remove = MutatingOp::Remove {
+        pkg: "Demo".to_owned(),
+        delete_data: false,
+    };
+    provider.plan(&remove).unwrap();
+    let desktop = paths.applications_dir.join("rpmx-appimage-Demo.desktop");
+    fs::remove_file(&desktop).unwrap();
+    fs::create_dir(&desktop).unwrap();
+    assert!(provider.apply(&remove).is_err());
+    assert!(provider.plan(&remove).is_err());
+    assert!(paths.appimages_dir.join("Demo.AppImage").is_file());
+    assert!(desktop.is_dir());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_removal_keeps_originals_when_backup_verification_fails() {
+    struct CorruptLauncher;
+    impl CommandRunner for CorruptLauncher {
+        fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            if let Some(blob) = req.args.iter().find(|arg| arg.ends_with("/app.desktop")) {
+                fs::write(blob, "damaged").expect("corrupt launcher copy before hashing");
+            }
+            SystemRunner::default().run(req)
+        }
+    }
+    let base = temp_dir("rpmx-ai-backup-mismatch");
+    let paths = appimage_backup_fixture(&base);
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &CorruptLauncher);
+    let result = provider.apply(&MutatingOp::Remove {
+        pkg: "Demo".to_owned(),
+        delete_data: false,
+    });
+    assert!(matches!(result, Err(BackendError::Io(msg)) if msg.contains("SHA256")));
+    assert_eq!(
+        fs::read(paths.appimages_dir.join("Demo.AppImage")).expect("binary"),
+        b"\x7fELF-demo"
+    );
+    assert_eq!(
+        fs::read(paths.applications_dir.join("rpmx-appimage-Demo.desktop")).expect("launcher"),
+        b"Exec=Demo"
+    );
+    assert!(matches!(
+        provider.plan(&MutatingOp::Rollback { tx_id: None }),
+        Err(BackendError::NotFound(_))
+    ));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_removal_refuses_to_reuse_an_existing_backup_directory() {
+    let base = temp_dir("rpmx-ai-backup-collision");
+    let paths = appimage_backup_fixture(&base);
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &runner);
+    let dir = base.join("backups/user/appimage/1");
+    fs::create_dir_all(&dir).expect("existing backup");
+    fs::write(dir.join("app.AppImage"), "previous").expect("old backup");
+    assert!(
+        provider
+            .apply(&MutatingOp::Remove {
+                pkg: "Demo".to_owned(),
+                delete_data: false,
+            })
+            .is_err()
+    );
+    assert!(paths.appimages_dir.join("Demo.AppImage").exists());
+    assert_eq!(
+        fs::read(dir.join("app.AppImage")).expect("old backup"),
+        b"previous"
+    );
+    assert!(matches!(
+        provider.plan(&MutatingOp::Rollback { tx_id: None }),
+        Err(BackendError::NotFound(_))
+    ));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(all(feature = "provider-appimage", unix))]
+#[test]
+fn appimage_removal_refuses_symlinked_backup_parents() {
+    let base = temp_dir("rpmx-ai-backup-parent");
+    let paths = appimage_backup_fixture(&base);
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &runner);
+    let other = base.join("other");
+    fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, base.join("backups")).unwrap();
+    assert!(
+        provider
+            .apply(&MutatingOp::Remove {
+                pkg: "Demo".to_owned(),
+                delete_data: false,
+            })
+            .is_err()
+    );
+    assert!(paths.appimages_dir.join("Demo.AppImage").exists());
+    assert!(!other.join("user").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_rollback_verifies_every_blob_before_writing() {
+    let base = temp_dir("rpmx-ai-rollback-corruption");
+    let paths = appimage_backup_fixture(&base);
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &runner);
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "Demo".to_owned(),
+            delete_data: false,
+        })
+        .expect("remove");
+    let rollback = MutatingOp::Rollback { tx_id: None };
+    let bin = paths.appimages_dir.join("Demo.AppImage");
+    let desktop = paths.applications_dir.join("rpmx-appimage-Demo.desktop");
+    let dir = base.join("backups/user/appimage/1");
+    for name in ["app.desktop", "app.AppImage"] {
+        provider.plan(&rollback).expect("valid backup");
+        let blob = dir.join(name);
+        let original = fs::read(&blob).expect("backup");
+        fs::write(&blob, "damaged").expect("corrupt after planning");
+        assert!(
+            matches!(provider.apply(&rollback), Err(BackendError::Io(msg)) if msg.contains("SHA256"))
+        );
+        assert!(!bin.exists() && !desktop.exists(), "no partial rollback");
+        assert!(provider.plan(&rollback).is_err());
+        fs::write(&blob, original).expect("repair backup");
+    }
+    #[cfg(unix)]
+    {
+        let blob = dir.join("app.desktop");
+        let real = base.join("real.desktop");
+        fs::rename(&blob, &real).expect("move launcher");
+        std::os::unix::fs::symlink(&real, &blob).expect("symlink with correct bytes");
+        assert!(matches!(
+            provider.apply(&rollback),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(!bin.exists() && !desktop.exists());
+        fs::rename(real, blob).expect("restore regular file");
+    }
+    provider.apply(&rollback).expect("retry intact backup");
+    assert_eq!(fs::read(&bin).expect("binary"), b"\x7fELF-demo");
+    assert_eq!(fs::read(&desktop).expect("launcher"), b"Exec=Demo");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_legacy_backup_is_preserved_but_cannot_be_verified() {
+    let base = temp_dir("rpmx-ai-legacy");
+    let paths = appimage_backup_fixture(&base);
+    let runner = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(paths.clone(), false, &runner);
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "Demo".to_owned(),
+            delete_data: false,
+        })
+        .expect("remove");
+    let store =
+        rpmx_core::state::StateStore::with_paths(paths.state.user_db, paths.state.system_db);
+    let dir = store.backup_dir_for(StateScope::User, "appimage", 1);
+    let legacy =
+        r#"{"id":"Demo","mode":493,"bin_blob":"app.AppImage","desktop_blob":"app.desktop"}"#;
+    store
+        .update_journal_backup(
+            StateScope::User,
+            1,
+            Some(&dir.to_string_lossy()),
+            Some(legacy),
+        )
+        .expect("legacy journal");
+    let rollback = MutatingOp::Rollback { tx_id: None };
+    assert!(
+        matches!(provider.apply(&rollback), Err(BackendError::UnsupportedOp(msg)) if msg.contains("reinstall"))
+    );
+    assert!(provider.plan(&rollback).is_err());
+    assert!(!paths.appimages_dir.join("Demo.AppImage").exists());
+    assert!(dir.join("app.AppImage").is_file() && dir.join("app.desktop").is_file());
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -1235,7 +1711,7 @@ fn appimage_delete_data_preserves_shared_multi_version_xdg_stem() {
         .with_xdg_dirs(Some(data_home.clone()), Some(cache_home));
     let stage = base.join("stage");
     fs::create_dir_all(&stage).expect("stage");
-    for name in ["Blender-4.1", "Blender-4.2"] {
+    for name in ["Blender", "Blender-4.1", "Blender-4.2"] {
         let src = stage.join(format!("{name}.AppImage"));
         fs::write(&src, b"\x7fELF-appimage").expect("write appimage");
         provider
@@ -1246,6 +1722,16 @@ fn appimage_delete_data_preserves_shared_multi_version_xdg_stem() {
     }
     fs::create_dir_all(data_home.join("Blender")).expect("shared stem data");
     fs::create_dir_all(data_home.join("Blender-4.1")).expect("4.1 data");
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "Blender".to_owned(),
+            delete_data: true,
+        })
+        .expect("remove unversioned Blender");
+    assert!(
+        data_home.join("Blender").is_dir(),
+        "an exact name can also be the shared stem of installed versions"
+    );
     provider
         .apply(&MutatingOp::Remove {
             pkg: "Blender-4.1".to_owned(),

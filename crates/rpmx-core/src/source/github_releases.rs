@@ -3,7 +3,6 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
@@ -20,8 +19,11 @@ use crate::source::{
         derive_app_id, has_appimage_ext, render_desktop_entry_for_source, strip_appimage_ext,
         validate_appimage_payload,
     },
-    copy_regular_file_no_symlinks, encode_query_component, resolve_user_xdg_dirs,
-    tarball::{ensure_safe_destination_ancestors, resolve_tarball_paths, validate_sha256_hex},
+    copy_regular_file_no_symlinks, encode_query_component, metadata_uri, regular_file_exists,
+    resolve_user_xdg_dirs, safe_single_component,
+    staging::ArchiveStage,
+    tarball::{ensure_safe_destination_ancestors, resolve_tarball_paths},
+    validate_sha256_hex,
 };
 use crate::state::{InstalledFileEntry, InstalledTarball, StateScope, StateStore};
 
@@ -31,7 +33,6 @@ const GITHUB_USER_AGENT: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (https://github.com/aka-0x4C3DD/rpmx)"
 );
-static DL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Resolved installation prefixes and DB paths for user-scoped GitHub Releases.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -558,8 +559,8 @@ impl GithubReleasesProvider<'_> {
         release: &ReleaseMeta,
         op: &MutatingOp,
     ) -> Result<ActionOutcome, BackendError> {
-        let dl_guard = DlTempDir::new()?;
-        let dest = dl_guard.path.join(&release.asset_name);
+        let stage = ArchiveStage::new(StateScope::User)?;
+        let dest = stage.payload();
         let _ = run_checked(
             self.runner,
             "curl",
@@ -579,12 +580,12 @@ impl GithubReleasesProvider<'_> {
             .to_ascii_lowercase()
             .ends_with(".appimage")
         {
-            return self.install_appimage_release(repo, release, &dest, op);
+            return self.install_appimage_release(repo, release, &stage, op);
         }
 
         let prev_desktop_ids = self.appimage_desktop_ids_for_repo(repo);
-        let outcome = self.tarball_delegate().apply_local_archive_install(
-            &dest,
+        let outcome = self.tarball_delegate().apply_staged_archive_install(
+            &stage,
             repo,
             Some(&release.tag_name),
             &release.asset_url,
@@ -612,14 +613,7 @@ impl GithubReleasesProvider<'_> {
             .paths
             .applications_dir
             .join(format!("rpmx-appimage-{id}.desktop"));
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(BackendError::UnsupportedOp(format!(
-                "refusing symlink .desktop destination `{}`",
-                path.display()
-            )));
-        }
+        regular_file_exists(&path)?;
         let desktop = render_desktop_entry_for_source(id, dest_bin, origin, "github-releases");
         fs::write(&path, desktop)
             .map_err(|e| BackendError::Io(format!("failed writing .desktop entry: {e}")))?;
@@ -630,23 +624,17 @@ impl GithubReleasesProvider<'_> {
         &self,
         repo: &str,
         release: &ReleaseMeta,
-        dest: &Path,
+        stage: &ArchiveStage,
         op: &MutatingOp,
     ) -> Result<ActionOutcome, BackendError> {
         let tarball = self.tarball_delegate();
         if let Some(ref expected) = self.expected_sha256 {
             validate_sha256_hex(expected)?;
         }
-        let actual_sha = tarball.compute_sha256(dest)?;
-        if let Some(ref expected) = self.expected_sha256
-            && !actual_sha.eq_ignore_ascii_case(expected)
-        {
-            return Err(BackendError::UnsupportedOp(format!(
-                "SHA256 mismatch for {}: expected {expected}, got {actual_sha}",
-                dest.display()
-            )));
-        }
-        validate_appimage_payload(dest)?;
+        let actual_sha = tarball.verified_sha256(stage)?;
+        let dest = stage.payload();
+        validate_appimage_payload(&dest)?;
+        let origin = metadata_uri(&release.asset_url);
 
         let id = derive_app_id(&release.asset_name)?;
         let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
@@ -656,7 +644,15 @@ impl GithubReleasesProvider<'_> {
         let owned_by_repo = previous
             .as_ref()
             .is_some_and(|(_, files)| files.iter().any(|f| f.path == dest_bin_str));
-        if (dest_bin.exists() || fs::symlink_metadata(&dest_bin).is_ok()) && !owned_by_repo {
+        if self.desktop_entry {
+            regular_file_exists(
+                &self
+                    .paths
+                    .applications_dir
+                    .join(format!("rpmx-appimage-{id}.desktop")),
+            )?;
+        }
+        if regular_file_exists(&dest_bin)? && !owned_by_repo {
             return Err(BackendError::Io(format!(
                 "refusing to overwrite existing unowned file `{dest_bin_str}`"
             )));
@@ -672,10 +668,10 @@ impl GithubReleasesProvider<'_> {
         if let Some((ref prev_row, ref prev_files)) = previous {
             tarball.save_tarball_backup(&store, prev_row, prev_files, "install")?;
         }
-        let _ = copy_regular_file_no_symlinks(dest, &dest_bin, Some(0o755))?;
+        let _ = copy_regular_file_no_symlinks(&dest, &dest_bin, Some(0o755))?;
 
         let desktop_path = if self.desktop_entry {
-            match self.write_appimage_desktop(&id, &dest_bin, &release.asset_url) {
+            match self.write_appimage_desktop(&id, &dest_bin, &origin) {
                 Ok(path) => Some(path),
                 Err(err) => {
                     let _ = fs::remove_file(&dest_bin);
@@ -694,7 +690,7 @@ impl GithubReleasesProvider<'_> {
             version: release.tag_name.clone(),
             prefix: self.paths.appimages_dir.to_string_lossy().into_owned(),
             sha256: Some(actual_sha.clone()),
-            uri: Some(release.asset_url.clone()),
+            uri: Some(origin),
             installed_at,
         };
         let manifest_entries = vec![InstalledFileEntry {
@@ -765,26 +761,6 @@ fn appimage_ids_from_files(files: &[InstalledFileEntry]) -> Vec<String> {
                 .map(|name| strip_appimage_ext(name).to_owned())
         })
         .collect()
-}
-
-struct DlTempDir {
-    path: PathBuf,
-}
-
-impl DlTempDir {
-    fn new() -> Result<Self, BackendError> {
-        let id = DL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("rpmx-gh-dl-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path)
-            .map_err(|e| BackendError::Io(format!("failed creating download temp dir: {e}")))?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for DlTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 struct ReleaseMeta {
@@ -887,6 +863,7 @@ fn parse_release_json(stdout: &str, repo: &str) -> Result<ReleaseMeta, BackendEr
             "no compatible Linux release tarball/AppImage found for `{repo}` ({tag_name})"
         ))
     })?;
+    safe_single_component(&asset_name, "GitHub release asset name")?;
     validate_asset_url(&asset_url)?;
 
     Ok(ReleaseMeta {
@@ -949,4 +926,10 @@ fn score_linux_asset(name: &str) -> u8 {
 
     let os_bonus: u8 = if lower.contains("linux") { 10 } else { 0 };
     ext_score + arch_score + os_bonus
+}
+
+#[test]
+fn staging_tests_reject_release_names_with_directories() {
+    let metadata = r#"{"assets":[{"name":"folder/demo-linux.tar.gz","browser_download_url":"https://github.com/example/demo/releases/download/v1/demo-linux.tar.gz"}]}"#;
+    assert!(parse_release_json(metadata, "example/demo").is_err());
 }
