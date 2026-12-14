@@ -610,12 +610,23 @@ impl StateStore {
         scope: StateScope,
     ) -> Result<Option<(Connection, &Path)>, BackendError> {
         let db = self.db_path(scope);
-        if fs::symlink_metadata(db).is_err() {
-            return Ok(None);
-        }
+        // An unreadable database cannot establish that a file is unowned.
+        let meta = match fs::symlink_metadata(db) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(BackendError::Io(format!(
+                    "failed inspecting SQLite database `{}`: {e}",
+                    db.display()
+                )));
+            }
+        };
         ensure_safe_db_path(db)?;
-        if !db.is_file() {
-            return Ok(None);
+        if !meta.is_file() {
+            return Err(BackendError::Io(format!(
+                "SQLite database `{}` must be a regular file",
+                db.display()
+            )));
         }
         // Default DELETE journal mode avoids requiring write permission for -shm/-wal in /var/lib/rpmx.
         let conn = Connection::open_with_flags(
@@ -632,11 +643,7 @@ impl StateStore {
     where
         F: FnOnce(&Transaction<'_>, &Path) -> Result<T, BackendError>,
     {
-        if scope == StateScope::User
-            && is_effective_root()
-            && env::var_os("PKEXEC_UID").is_some()
-            && env::var_os("RPMX_USER_STATE_DB").is_none_or(|v| v.is_empty())
-        {
+        if scope == StateScope::User && is_effective_root() && env::var_os("PKEXEC_UID").is_some() {
             return Err(BackendError::UnsupportedOp(
                 "refusing to write user state database as root under pkexec".to_owned(),
             ));
@@ -750,6 +757,45 @@ impl StateStore {
     #[must_use]
     pub fn backup_dir_for(&self, scope: StateScope, source: &str, id: i64) -> PathBuf {
         self.backup_root(scope, source).join(id.to_string())
+    }
+
+    /// Derive the path from the transaction identity. Never use a journal string
+    /// as the authority for which directory to create, restore or delete.
+    pub(crate) fn checked_backup_dir(
+        &self,
+        scope: StateScope,
+        source: &str,
+        id: i64,
+        recorded: Option<&Path>,
+    ) -> Result<PathBuf, BackendError> {
+        let dir = self.backup_dir_for(scope, source, id);
+        if recorded.is_some_and(|path| path != dir) {
+            return Err(BackendError::UnsupportedOp(format!(
+                "backup directory does not match {source} transaction {id}"
+            )));
+        }
+        // Check each component below the database directory, including the
+        // source and scope. New backups may need to create missing directories.
+        let base = self.db_path(scope).parent();
+        for part in dir.ancestors().take_while(|part| Some(*part) != base) {
+            match fs::symlink_metadata(part) {
+                Ok(meta) if meta.is_dir() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(BackendError::UnsupportedOp(format!(
+                        "refusing symlink or non-directory backup path `{}`",
+                        part.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(BackendError::Io(format!(
+                        "failed inspecting backup path `{}`: {e}",
+                        part.display()
+                    )));
+                }
+            }
+        }
+        Ok(dir)
     }
 
     /// Records a rollbackable transaction entry into the scoped `tx_journal` table and returns its row ID.
@@ -936,8 +982,7 @@ impl StateStore {
         if self.open_readonly(scope)?.is_none() {
             return Ok(0);
         }
-        let source_root = self.backup_root(scope, source);
-        let to_prune: Vec<(i64, String)> = self.with_write_tx(scope, |tx, db_path| {
+        let to_prune = self.with_write_tx(scope, |tx, db_path| {
             let mut stmt = tx
                 .prepare(
                     "SELECT id, backup_dir, rolled_back FROM tx_journal \
@@ -962,7 +1007,9 @@ impl StateStore {
                 if !rolled_back && kept_active < max_backups {
                     kept_active += 1;
                 } else {
-                    prune.push((id, dir));
+                    let checked =
+                        self.checked_backup_dir(scope, source, id, Some(Path::new(&dir)))?;
+                    prune.push((id, checked));
                 }
             }
             for (id, _) in &prune {
@@ -976,22 +1023,16 @@ impl StateStore {
         })?;
 
         let mut pruned = 0usize;
-        for (_, dir_str) in to_prune {
-            let dir_path = Path::new(&dir_str);
-            if !dir_path.starts_with(&source_root) {
-                continue;
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(dir_path)
-                && !meta.file_type().is_symlink()
-                && meta.is_dir()
-            {
-                std::fs::remove_dir_all(dir_path).map_err(|e| {
-                    BackendError::Io(format!(
+        for (_, dir_path) in to_prune {
+            match fs::remove_dir_all(&dir_path) {
+                Ok(()) => pruned += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(BackendError::Io(format!(
                         "failed to prune backup dir {}: {e}",
                         dir_path.display()
-                    ))
-                })?;
-                pruned += 1;
+                    )));
+                }
             }
         }
         Ok(pruned)

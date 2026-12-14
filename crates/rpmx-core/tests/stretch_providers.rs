@@ -611,20 +611,24 @@ fn github_releases_appimage_asset_verifies_sha256_lists_removes_and_rolls_back()
     fs::create_dir_all(cache_home.join("myghapp")).expect("repo cache");
     fs::create_dir_all(data_home.join("acme")).expect("owner dir");
 
-    let plan = provider
-        .plan(&MutatingOp::Remove {
-            pkg: "acme/myghapp".to_owned(),
-            delete_data: true,
-        })
-        .expect("plan remove gh appimage");
+    let remove = MutatingOp::Remove {
+        pkg: "acme/myghapp".to_owned(),
+        delete_data: true,
+    };
+    let plan = provider.plan(&remove).expect("plan remove gh appimage");
     assert!(plan.summary.contains("user data/cache"));
 
-    provider
-        .apply(&MutatingOp::Remove {
-            pkg: "acme/myghapp".to_owned(),
-            delete_data: true,
-        })
-        .expect("remove gh appimage");
+    let original = fs::read(&expected_bin).expect("read installed appimage");
+    fs::write(&expected_bin, "local changes").expect("replace installed appimage");
+    assert!(matches!(
+        provider.apply(&remove),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(expected_desktop.is_file());
+    assert!(data_home.join("myghapp").exists());
+    assert!(cache_home.join("myghapp").exists());
+    fs::write(&expected_bin, original).expect("restore installed appimage");
+    provider.apply(&remove).expect("remove gh appimage");
 
     assert!(!expected_bin.exists());
     assert!(!expected_desktop.exists());

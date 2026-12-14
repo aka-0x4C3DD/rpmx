@@ -743,6 +743,9 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             shutil.copy2(gui_bin, stage / "rpmx-gui")
             os.chmod(stage / "rpmx", 0o755)
             os.chmod(stage / "rpmx-gui", 0o755)
+            for name in ("app", "repo"):
+                (stage / name).mkdir()
+                (stage / name / "keep").write_text("existing", encoding="utf-8")
 
             tmp_root = root / "tmp"
             env = self._unmounted_doc_portal_env(root / "xdg", tmp_root)
@@ -756,6 +759,8 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("FLATPAK_INTEGRATION_OK", proc.stdout)
+            for name in ("app", "repo"):
+                self.assertEqual((stage / name / "keep").read_text(encoding="utf-8"), "existing")
             self.assertEqual(list(tmp_root.iterdir()), [], "Expected isolated TMPDIR artifacts cleaned up")
 
     def test_r3_flatpak_integration_bundle_mode_and_release_workflow_gate(self) -> None:

@@ -24,6 +24,12 @@ Every line on stdout shares this top-level envelope:
 - Consumers (including `rpmx-gui`) **must** ignore unknown fields on any event.
 - Consumers **must** ignore unknown `type` values so additive event types in `v1.x` remain non-breaking.
 
+### Validating a command result
+
+Each CLI process owns one event stream. The GUI scheduler accepts a successful result only when the stream has one `start`, no `error`, and one final `done` with `ok: true` and a matching process exit code. Exit `10` requires exactly one `confirm-required`. Exit `0` requires none. Both the initial plan and the plan rechecked before applying a change must return `10`.
+
+Malformed known events, a different schema version, a missing result or a conflicting status invalidate success. A failing CLI exit code still identifies the failure even if the process stopped before writing a complete stream. If a mutation was interrupted, check the installed state before retrying. The event stream alone cannot establish which filesystem changes persisted.
+
 ---
 
 ## 2. Event Types

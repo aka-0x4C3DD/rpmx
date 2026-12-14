@@ -5,7 +5,6 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
@@ -13,17 +12,17 @@ use crate::adapter::{
 };
 use crate::distro::is_binary_available;
 use crate::events::{PlannedChange, unix_now_secs};
+use crate::source::staging::ArchiveStage;
 use crate::source::{
-    SourceProvider, UserXdgDirs, cleanup_user_xdg_dirs, copy_regular_file_no_symlinks,
-    ensure_unprivileged_for_data_cleanup, parse_rollback_id, preflight_user_xdg_dirs,
+    SourceProvider, UserXdgDirs, cleanup_user_xdg_dirs, compute_sha256,
+    copy_regular_file_no_symlinks, ensure_unprivileged_for_data_cleanup, metadata_uri,
+    parse_rollback_id, preflight_user_xdg_dirs, regular_file_exists, reserve_backup_dir,
     resolve_user_xdg_dirs, safe_single_component, strip_version_and_arch_suffix,
-    verified_backup_dir, xdg_candidates_for_name,
+    validate_sha256_hex, verified_backup_dir, xdg_candidates_for_name,
 };
 use crate::state::{
     JournalEntry, NewJournalEntry, StatePaths, StateScope, StateStore, resolve_state_paths,
 };
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Resolved managed directories for user `AppImage` storage and desktop entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,57 +158,75 @@ impl<'r> AppImageProvider<'r> {
         )
     }
 
-    fn find_installed(&self, pkg: &str) -> Option<(String, PathBuf)> {
-        let needle = normalize_pkg_lookup(pkg);
-        let gh_owned = self.github_owned_appimage_paths();
-        let Ok(entries) = fs::read_dir(&self.paths.appimages_dir) else {
-            return None;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || gh_owned.contains(&path) {
-                continue;
-            }
-            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !has_appimage_ext(file_name) {
-                continue;
-            }
-            let id = strip_appimage_ext(file_name);
-            if id.eq_ignore_ascii_case(&needle) || file_name.eq_ignore_ascii_case(pkg) {
-                return Some((id.to_owned(), path));
-            }
+    fn find_installed(&self, pkg: &str) -> Result<(String, PathBuf), BackendError> {
+        let needle = strip_appimage_ext(pkg.trim());
+        let mut matches: Vec<_> = self
+            .installed_images()?
+            .into_iter()
+            .filter(|(id, _)| id.eq_ignore_ascii_case(needle))
+            .collect();
+        if matches.len() > 1 && matches.iter().any(|(id, _)| id == needle) {
+            matches.retain(|(id, _)| id == needle);
         }
-        None
+        if matches.len() > 1 {
+            return Err(BackendError::UnsupportedOp(format!(
+                "multiple AppImages match `{pkg}`. Specify an unambiguous application ID"
+            )));
+        }
+        matches
+            .pop()
+            .ok_or_else(|| BackendError::NotFound(pkg.to_owned()))
     }
 
-    fn github_owned_appimage_paths(&self) -> std::collections::HashSet<PathBuf> {
-        let mut owned = std::collections::HashSet::new();
-        if !self.paths.state.user_db.is_file() {
-            return owned;
-        }
-        let store = self.state_store();
-        let Ok(rows) = store.list_manifests_for_source(Some(StateScope::User), "github-releases")
-        else {
-            return owned;
+    fn installed_images(&self) -> Result<Vec<(String, PathBuf)>, BackendError> {
+        let scan_error =
+            |err| BackendError::Io(format!("failed scanning installed AppImages: {err}"));
+        let entries = match fs::read_dir(&self.paths.appimages_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(scan_error(e)),
         };
-        for row in rows {
-            if let Ok(Some((_, files))) =
-                store.find_manifest_for_source(StateScope::User, "github-releases", &row.name)
+        let gh_owned = self.github_owned_appimage_paths()?;
+        let mut images = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(scan_error)?;
+            let path = entry.path();
+            if !entry.file_type().map_err(scan_error)?.is_file() || gh_owned.contains(&path) {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|s| s.to_str())
+                && has_appimage_ext(name)
             {
-                for file in files {
-                    if has_appimage_ext(&file.path) {
-                        owned.insert(PathBuf::from(file.path));
-                    }
+                images.push((strip_appimage_ext(name).to_owned(), path));
+            }
+        }
+        Ok(images)
+    }
+
+    fn github_owned_appimage_paths(
+        &self,
+    ) -> Result<std::collections::HashSet<PathBuf>, BackendError> {
+        let mut owned = std::collections::HashSet::new();
+        let store = self.state_store();
+        // A failed ownership lookup must not expose GitHub-managed files to removal.
+        let rows = store.list_manifests_for_source(Some(StateScope::User), "github-releases")?;
+        for row in rows {
+            let (_, files) = store
+                .find_manifest_for_source(StateScope::User, "github-releases", &row.name)?
+                .ok_or_else(|| {
+                    BackendError::Io("GitHub release ownership changed during lookup".to_owned())
+                })?;
+            for file in files {
+                if has_appimage_ext(&file.path) {
+                    owned.insert(PathBuf::from(file.path));
                 }
             }
         }
-        owned
+        Ok(owned)
     }
 
     fn ensure_not_github_owned(&self, dest_bin: &Path) -> Result<(), BackendError> {
-        if self.github_owned_appimage_paths().contains(dest_bin) {
+        if self.github_owned_appimage_paths()?.contains(dest_bin) {
             return Err(BackendError::Io(format!(
                 "refusing to overwrite existing github-releases-managed AppImage `{}`",
                 dest_bin.display()
@@ -228,15 +245,17 @@ impl<'r> AppImageProvider<'r> {
         );
     }
 
-    fn appimage_xdg_candidates(&self, id: &str) -> Vec<String> {
+    fn appimage_xdg_candidates(
+        &self,
+        id: &str,
+        bin_path: &Path,
+    ) -> Result<Vec<String>, BackendError> {
         let mut cands = xdg_candidates_for_name(id, false);
-        let Ok(entries) = fs::read_dir(&self.paths.appimages_dir) else {
-            return cands;
-        };
-        let mut shared_stems = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
+        let scan_error =
+            |err| BackendError::Io(format!("failed checking for shared AppImage data: {err}"));
+        for entry in fs::read_dir(&self.paths.appimages_dir).map_err(scan_error)? {
+            let path = entry.map_err(scan_error)?.path();
+            if path == bin_path {
                 continue;
             }
             let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
@@ -246,18 +265,21 @@ impl<'r> AppImageProvider<'r> {
                 continue;
             }
             let other_id = strip_appimage_ext(fname);
-            if !other_id.eq_ignore_ascii_case(id) {
-                shared_stems.push(other_id.to_ascii_lowercase());
-                shared_stems.push(strip_version_and_arch_suffix(other_id).to_ascii_lowercase());
-            }
+            let stem = strip_version_and_arch_suffix(other_id);
+            // Even an exact ID can be the shared stem of a versioned sibling.
+            cands.retain(|c| !c.eq_ignore_ascii_case(other_id) && !c.eq_ignore_ascii_case(stem));
         }
-        if !shared_stems.is_empty() {
-            cands.retain(|c| {
-                c.eq_ignore_ascii_case(id)
-                    || !shared_stems.iter().any(|s| s.eq_ignore_ascii_case(c))
-            });
+        Ok(cands)
+    }
+
+    fn removal_files(&self, pkg: &str) -> Result<(String, PathBuf, Option<PathBuf>), BackendError> {
+        let (id, bin) = self.find_installed(pkg)?;
+        if !regular_file_exists(&bin)? {
+            return Err(BackendError::NotFound(pkg.to_owned()));
         }
-        cands
+        let desktop = self.desktop_path(&id);
+        let launcher = regular_file_exists(&desktop)?.then_some(desktop);
+        Ok((id, bin, launcher))
     }
 
     fn collect_verified_portable_sidecars(&self, id: &str) -> Result<Vec<PathBuf>, BackendError> {
@@ -359,11 +381,9 @@ impl SourceProvider for AppImageProvider<'_> {
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
-        let Some((id, bin_path)) = self.find_installed(pkg) else {
-            return Err(BackendError::NotFound(pkg.to_owned()));
-        };
+        let (id, bin_path) = self.find_installed(pkg)?;
         let desktop_path = self.desktop_path(&id);
-        let summary = read_desktop_field(&desktop_path, "X-Rpmx-Origin")
+        let summary = read_desktop_origin(&desktop_path)
             .unwrap_or_else(|| format!("Installed at {}", bin_path.display()));
         Ok(PackageDetails {
             name: id,
@@ -382,25 +402,10 @@ impl SourceProvider for AppImageProvider<'_> {
         if filter == ListFilter::Updates {
             return Ok(Vec::new());
         }
-        let gh_owned = self.github_owned_appimage_paths();
-        let Ok(entries) = fs::read_dir(&self.paths.appimages_dir) else {
-            return Ok(Vec::new());
-        };
         let mut items = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || gh_owned.contains(&path) {
-                continue;
-            }
-            let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !has_appimage_ext(file_name) {
-                continue;
-            }
-            let id = strip_appimage_ext(file_name).to_owned();
+        for (id, path) in self.installed_images()? {
             let desktop_path = self.desktop_path(&id);
-            let summary = read_desktop_field(&desktop_path, "X-Rpmx-Origin")
+            let summary = read_desktop_origin(&desktop_path)
                 .or_else(|| Some(path.to_string_lossy().into_owned()));
             items.push(PackageSummary {
                 name: id,
@@ -436,7 +441,7 @@ impl SourceProvider for AppImageProvider<'_> {
         validate_op(op)?;
         match op {
             MutatingOp::Install { target } => {
-                let id = derive_app_id(target)?;
+                let id = derive_app_id(&metadata_uri(target))?;
                 let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
                 self.ensure_not_github_owned(&dest_bin)?;
                 if !is_http_url(target) {
@@ -460,12 +465,10 @@ impl SourceProvider for AppImageProvider<'_> {
                 })
             }
             MutatingOp::Remove { pkg, delete_data } => {
-                let (id, _) = self
-                    .find_installed(pkg)
-                    .ok_or_else(|| BackendError::NotFound(pkg.clone()))?;
+                let (id, bin_path, _) = self.removal_files(pkg)?;
                 if *delete_data {
                     ensure_unprivileged_for_data_cleanup()?;
-                    let candidates = self.appimage_xdg_candidates(&id);
+                    let candidates = self.appimage_xdg_candidates(&id, &bin_path)?;
                     preflight_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
                     let _ = self.collect_verified_portable_sidecars(&id)?;
                 }
@@ -489,10 +492,8 @@ impl SourceProvider for AppImageProvider<'_> {
                             .to_owned(),
                     ));
                 }
-                if let Some(name) = pkg
-                    && self.find_installed(name).is_none()
-                {
-                    return Err(BackendError::NotFound(name.clone()));
+                if let Some(name) = pkg {
+                    self.find_installed(name)?;
                 }
                 let (_action, base_summary, changes) = op_action_and_changes(op, "appimage");
                 Ok(ActionOutcome {
@@ -541,10 +542,45 @@ struct AppImageBackupMeta {
     id: String,
     bin_blob: String,
     desktop_blob: Option<String>,
+    // Older journals have no digests. Never establish trust from the backup itself.
+    bin_sha256: Option<String>,
+    desktop_sha256: Option<String>,
     mode: u32,
 }
 
 impl AppImageProvider<'_> {
+    fn verify_backup(&self, dir: &Path, meta: &AppImageBackupMeta) -> Result<(), BackendError> {
+        if meta.bin_sha256.is_none() || meta.desktop_blob.is_some() != meta.desktop_sha256.is_some()
+        {
+            return Err(BackendError::UnsupportedOp(
+                "This AppImage backup lacks SHA256 digests. Please reinstall from a trusted source."
+                    .to_owned(),
+            ));
+        }
+        for (name, expected) in [
+            Some(&meta.bin_blob).zip(meta.bin_sha256.as_ref()),
+            meta.desktop_blob.as_ref().zip(meta.desktop_sha256.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            safe_single_component(name, "AppImage backup blob")?;
+            validate_sha256_hex(expected)?;
+            let path = dir.join(name);
+            if !regular_file_exists(&path)? {
+                return Err(BackendError::Io(format!(
+                    "missing AppImage backup blob `{name}`"
+                )));
+            }
+            if !compute_sha256(self.runner, &path)?.eq_ignore_ascii_case(expected) {
+                return Err(BackendError::Io(format!(
+                    "AppImage backup SHA256 mismatch for `{name}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_rollback(
         &self,
         tx_id: Option<&str>,
@@ -571,9 +607,10 @@ impl AppImageProvider<'_> {
             .appimages_dir
             .join(format!("{}.AppImage", meta.id));
         self.ensure_not_github_owned(&dest_bin)?;
-        safe_single_component(&meta.bin_blob, "AppImage backup blob")?;
-        if let Some(ref desk) = meta.desktop_blob {
-            safe_single_component(desk, "AppImage desktop backup")?;
+        self.verify_backup(&dir, &meta)?;
+        regular_file_exists(&dest_bin)?;
+        if meta.desktop_blob.is_some() {
+            regular_file_exists(&self.desktop_path(&meta.id))?;
         }
         Ok((store, entry, meta, dir))
     }
@@ -585,10 +622,7 @@ impl AppImageProvider<'_> {
         op: &str,
         origin_hint: Option<&str>,
     ) -> Result<(), BackendError> {
-        if !self.backup_on_overwrite
-            || self.max_backups == 0
-            || fs::symlink_metadata(bin_path).is_err()
-        {
+        if !self.backup_on_overwrite || self.max_backups == 0 || !regular_file_exists(bin_path)? {
             return Ok(());
         }
         safe_single_component(id, "AppImage ID")?;
@@ -606,24 +640,31 @@ impl AppImageProvider<'_> {
                 ts,
             },
         )?;
-        let dir = store.backup_dir_for(StateScope::User, "appimage", jid);
+        let dir = reserve_backup_dir(&store, StateScope::User, "appimage", jid)?;
         let bin_blob = "app.AppImage".to_owned();
         let desktop_path = self.desktop_path(id);
         let backup_res = (|| -> Result<AppImageBackupMeta, BackendError> {
             let mode = copy_regular_file_no_symlinks(bin_path, &dir.join(&bin_blob), None)?;
-            let desktop_blob = if fs::symlink_metadata(&desktop_path).is_ok() {
+            let (desktop_blob, desktop_sha256) = if regular_file_exists(&desktop_path)? {
                 let dname = "app.desktop".to_owned();
                 let _ = copy_regular_file_no_symlinks(&desktop_path, &dir.join(&dname), None)?;
-                Some(dname)
+                (
+                    Some(dname),
+                    Some(compute_sha256(self.runner, &desktop_path)?),
+                )
             } else {
-                None
+                (None, None)
             };
-            Ok(AppImageBackupMeta {
+            let meta = AppImageBackupMeta {
                 id: id.to_owned(),
                 bin_blob,
+                bin_sha256: Some(compute_sha256(self.runner, bin_path)?),
                 desktop_blob,
+                desktop_sha256,
                 mode,
-            })
+            };
+            self.verify_backup(&dir, &meta)?;
+            Ok(meta)
         })();
         let meta = match backup_res {
             Ok(m) => m,
@@ -684,7 +725,8 @@ impl AppImageProvider<'_> {
     }
 
     fn apply_install(&self, target: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
-        let id = derive_app_id(target)?;
+        let origin = metadata_uri(target);
+        let id = derive_app_id(&origin)?;
         let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
         self.ensure_not_github_owned(&dest_bin)?;
         fs::create_dir_all(&self.paths.appimages_dir).map_err(|e| {
@@ -701,56 +743,38 @@ impl AppImageProvider<'_> {
                     self.paths.applications_dir.display()
                 ))
             })?;
-            if let Ok(meta) = fs::symlink_metadata(&desktop_dest)
-                && meta.file_type().is_symlink()
-            {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "refusing symlink .desktop destination `{}`",
-                    desktop_dest.display()
-                )));
-            }
+            regular_file_exists(&desktop_dest)?;
         }
 
-        let downloaded_tmp = if is_http_url(target) {
-            let tmp = env::temp_dir().join(format!(
-                "rpmx-dl-{}-{}.AppImage",
-                std::process::id(),
-                TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
+        regular_file_exists(&dest_bin)?;
+        // Always validate and install the same bytes, even on a self-reinstall.
+        let stage = ArchiveStage::new(StateScope::User)?;
+        let source_file = stage.payload();
+        if is_http_url(target) {
             let _ = run_checked(
                 self.runner,
                 "curl",
                 &[
                     "-fsSL".to_owned(),
                     "-o".to_owned(),
-                    tmp.to_string_lossy().into_owned(),
+                    source_file.to_string_lossy().into_owned(),
                     target.to_owned(),
                 ],
                 false,
             )?;
-            Some(tmp)
         } else {
-            None
-        };
-
-        let source_file = downloaded_tmp
-            .as_deref()
-            .unwrap_or_else(|| Path::new(target));
-        let copy_res = validate_appimage_payload(source_file).and_then(|()| {
-            let prev_origin = read_desktop_field(&desktop_dest, "X-Rpmx-Origin");
-            self.save_backup(
-                &id,
-                &dest_bin,
-                "install",
-                prev_origin.as_deref().or(Some("overwritten")),
-            )?;
-            let _ = copy_regular_file_no_symlinks(source_file, &dest_bin, Some(0o755))?;
-            Ok(())
-        });
-        if let Some(tmp) = downloaded_tmp {
-            let _ = fs::remove_file(tmp);
+            stage.copy_local(Path::new(target))?;
         }
-        copy_res?;
+
+        validate_appimage_payload(&source_file)?;
+        let prev_origin = read_desktop_origin(&desktop_dest);
+        self.save_backup(
+            &id,
+            &dest_bin,
+            "install",
+            prev_origin.as_deref().or(Some("overwritten")),
+        )?;
+        copy_regular_file_no_symlinks(&source_file, &dest_bin, Some(0o755))?;
 
         #[cfg(unix)]
         fs::set_permissions(&dest_bin, fs::Permissions::from_mode(0o755)).map_err(|e| {
@@ -761,21 +785,17 @@ impl AppImageProvider<'_> {
         })?;
 
         if self.desktop_entry {
-            if let Ok(meta) = fs::symlink_metadata(&desktop_dest)
-                && meta.file_type().is_symlink()
-            {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "refusing symlink .desktop destination `{}`",
-                    desktop_dest.display()
-                )));
-            }
-            let desktop = render_desktop_entry(&id, &dest_bin, target);
+            regular_file_exists(&desktop_dest)?;
+            let desktop = render_desktop_entry(&id, &dest_bin, &origin);
             fs::write(&desktop_dest, desktop)
                 .map_err(|e| BackendError::Io(format!("failed writing .desktop entry: {e}")))?;
         }
 
-        self.record_history_best_effort(&format!("install {id}"), Some(target));
-        let (_action, _, changes) = op_action_and_changes(op, "appimage");
+        self.record_history_best_effort(&format!("install {id}"), Some(&origin));
+        let (_action, _, mut changes) = op_action_and_changes(op, "appimage");
+        if let Some(first) = changes.first_mut() {
+            id.clone_into(&mut first.name);
+        }
         Ok(ActionOutcome {
             staged: false,
             reboot_required: false,
@@ -790,20 +810,17 @@ impl AppImageProvider<'_> {
         delete_data: bool,
         op: &MutatingOp,
     ) -> Result<ActionOutcome, BackendError> {
-        let (id, bin_path) = self
-            .find_installed(pkg)
-            .ok_or_else(|| BackendError::NotFound(pkg.to_owned()))?;
+        let (id, bin_path, launcher) = self.removal_files(pkg)?;
         let (candidates, sidecars) = if delete_data {
             ensure_unprivileged_for_data_cleanup()?;
-            let cands = self.appimage_xdg_candidates(&id);
+            let cands = self.appimage_xdg_candidates(&id, &bin_path)?;
             preflight_user_xdg_dirs(&self.xdg_dirs, &cands)?;
             let sc = self.collect_verified_portable_sidecars(&id)?;
             (cands, sc)
         } else {
             (Vec::new(), Vec::new())
         };
-        let desktop = self.desktop_path(&id);
-        let prev_origin = read_desktop_field(&desktop, "X-Rpmx-Origin");
+        let prev_origin = launcher.as_deref().and_then(read_desktop_origin);
         self.save_backup(
             &id,
             &bin_path,
@@ -813,8 +830,10 @@ impl AppImageProvider<'_> {
         fs::remove_file(&bin_path).map_err(|e| {
             BackendError::Io(format!("failed removing {}: {e}", bin_path.display()))
         })?;
-        if desktop.is_file() {
-            let _ = fs::remove_file(desktop);
+        if let Some(desktop) = launcher {
+            fs::remove_file(&desktop).map_err(|e| {
+                BackendError::Io(format!("failed removing {}: {e}", desktop.display()))
+            })?;
         }
         let cleaned_dirs = if delete_data {
             let mut total = cleanup_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
@@ -858,15 +877,9 @@ impl AppImageProvider<'_> {
             ));
         }
         let targets: Vec<(String, PathBuf)> = if let Some(name) = pkg {
-            let found = self
-                .find_installed(name)
-                .ok_or_else(|| BackendError::NotFound(name.to_owned()))?;
-            vec![found]
+            vec![self.find_installed(name)?]
         } else {
-            self.list(ListFilter::Installed)?
-                .into_iter()
-                .filter_map(|p| self.find_installed(&p.name))
-                .collect()
+            self.installed_images()?
         };
         if targets.is_empty() {
             return Err(BackendError::NotFound("no AppImages installed".to_owned()));
@@ -901,15 +914,10 @@ pub(crate) fn has_appimage_ext(name: &str) -> bool {
 }
 
 pub(crate) fn strip_appimage_ext(name: &str) -> &str {
-    if name.len() > 9 && name[name.len() - 9..].eq_ignore_ascii_case(".appimage") {
-        &name[..name.len() - 9]
-    } else {
-        name
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case("appimage") => stem,
+        _ => name,
     }
-}
-
-fn normalize_pkg_lookup(pkg: &str) -> String {
-    strip_appimage_ext(pkg.trim()).to_owned()
 }
 
 pub(crate) fn derive_app_id(target: &str) -> Result<String, BackendError> {
@@ -943,6 +951,9 @@ pub(crate) fn derive_app_id(target: &str) -> Result<String, BackendError> {
 pub(crate) fn validate_appimage_payload(path: &Path) -> Result<(), BackendError> {
     use std::io::Read as _;
 
+    if !regular_file_exists(path)? {
+        return Err(BackendError::NotFound(path.display().to_string()));
+    }
     let mut file = fs::File::open(path)
         .map_err(|e| BackendError::Io(format!("failed opening {}: {e}", path.display())))?;
     let mut head = [0_u8; 256];
@@ -955,11 +966,12 @@ pub(crate) fn validate_appimage_payload(path: &Path) -> Result<(), BackendError>
             path.display()
         )));
     }
-    let lower = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
-    let trimmed = lower.trim_start();
-    if trimmed.starts_with("<!doctype") || trimmed.starts_with("<html") {
+    // Type 1 images can use an interpreter. This checks only the executable
+    // header, not provenance or the embedded filesystem.
+    let header = &head[..n];
+    if !header.starts_with(b"\x7fELF") && !header.starts_with(b"#!") {
         return Err(BackendError::UnsupportedOp(format!(
-            "target `{}` appears to be HTML rather than an AppImage binary",
+            "target `{}` has no ELF or interpreter header",
             path.display()
         )));
     }
@@ -998,11 +1010,12 @@ pub(crate) fn render_desktop_entry_for_source(
     )
 }
 
-fn read_desktop_field(path: &Path, key: &str) -> Option<String> {
+fn read_desktop_origin(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
-    let prefix = format!("{key}=");
-    raw.lines()
-        .find_map(|line| line.strip_prefix(&prefix).map(|v| v.trim().to_owned()))
+    raw.lines().find_map(|line| {
+        line.strip_prefix("X-Rpmx-Origin=")
+            .map(|v| metadata_uri(v.trim()))
+    })
 }
 
 fn expand_tilde_path(raw: &str) -> PathBuf {

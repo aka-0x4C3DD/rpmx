@@ -16,6 +16,7 @@ from tests.e2e.harness import (
     IsolatedEnv,
     MockIconServer,
     _parse_issue_template_yaml,
+    assert_atspi_verified_symbol,
     assert_gui_verified_symbol_contract,
     assert_text_verified_badge,
     assert_verified_field,
@@ -503,22 +504,9 @@ esac
                     target_names=("org.mozilla.firefox", "copr-tool", "offline-pkg"),
                     extra_env={"RPMX_CLI_BIN": str(cli)},
                 )
-                if is_pending_impl_skipped():
-                    self.assertTrue(
-                        any("verified" in l.lower() for l in rows["org.mozilla.firefox"]),
-                        f"Expected verified pill or symbol on verified row, got {rows['org.mozilla.firefox']!r}",
-                    )
-                else:
-                    self.assertFalse(
-                        any(l.lower() in ("verified", "[verified]") for l in rows["org.mozilla.firefox"]),
-                        f"Legacy Verified pill must be removed under F1, got {rows['org.mozilla.firefox']!r}",
-                    )
-                    self.assertTrue(
-                        any("verified" in l.lower() for l in rows["org.mozilla.firefox"]),
-                        f"Expected verified symbol a11y label on verified row, got {rows['org.mozilla.firefox']!r}",
-                    )
-                self.assertFalse(any(l.lower() in ("verified", "[verified]") for l in rows["copr-tool"]))
-                self.assertFalse(any(l.lower() in ("verified", "[verified]") for l in rows["offline-pkg"]))
+                assert_atspi_verified_symbol(rows["org.mozilla.firefox"], verified=True)
+                assert_atspi_verified_symbol(rows["copr-tool"], verified=False)
+                assert_atspi_verified_symbol(rows["offline-pkg"], verified=False)
 
     def test_s8_unprivileged_user_delete_data_lifecycle_across_all_four_providers(self) -> None:
         """Scenario 8: Unprivileged user --delete-data across flatpak --user, appimage, tarball --user, github-releases preserving config/state/dotfolders."""

@@ -666,6 +666,9 @@ def handle_pkexec(argv, sc):
     if not argv:
         sys.stderr.write("pkexec: missing command\n")
         return 127
+    if len(argv) > 1 and argv[1] == "--elevated-worker":
+        # Match the Rust fixtures. The process stays unprivileged in the mock directory.
+        os.environ["RPMX_ASSUME_ROOT"] = "1"
     os.execvp(argv[0], argv)
 
 
@@ -1172,8 +1175,8 @@ class IsolatedEnv:
         click_button_substr: str | None = None,
         extra_env: dict[str, str | None] | None = None,
         timeout_secs: float = 8.0,
-    ) -> dict[str, list[str]]:
-        """Launch `rpmx-gui` with `GTK_A11Y=atspi` and read child accessible labels per row."""
+    ) -> dict[str, list[tuple[str, str]]]:
+        """Read each row's accessible roles and names, including labelled images."""
         import gi
 
         gi.require_version("Atspi", "2.0")
@@ -1214,16 +1217,16 @@ class IsolatedEnv:
                     out.extend(walk_nodes(node.get_child_at_index(idx), depth + 1))
                 return out
 
-            def collect_texts(node: Any, depth: int = 0) -> list[str]:
-                texts: list[str] = []
+            def collect_labels(node: Any, depth: int = 0) -> list[tuple[str, str]]:
+                labels: list[tuple[str, str]] = []
                 if node is None or depth > 20:
-                    return texts
+                    return labels
                 name = (node.get_name() or "").strip()
                 if name:
-                    texts.append(name)
+                    labels.append((node.get_role_name(), name))
                 for idx in range(min(node.get_child_count(), 60)):
-                    texts.extend(collect_texts(node.get_child_at_index(idx), depth + 1))
-                return texts
+                    labels.extend(collect_labels(node.get_child_at_index(idx), depth + 1))
+                return labels
 
             if click_button_substr:
                 clicked = False
@@ -1240,13 +1243,13 @@ class IsolatedEnv:
                     if not clicked:
                         time.sleep(0.15)
 
-            found: dict[str, list[str]] = {}
+            found: dict[str, list[tuple[str, str]]] = {}
             while time.monotonic() < deadline:
                 for node in walk_nodes(app):
                     if node.get_role_name() == "list item":
                         rname = (node.get_name() or "").strip()
                         if rname in target_names:
-                            found[rname] = collect_texts(node)
+                            found[rname] = collect_labels(node)
                 if all(t in found for t in target_names):
                     break
                 time.sleep(0.15)
@@ -1258,6 +1261,19 @@ class IsolatedEnv:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+def assert_atspi_verified_symbol(labels: list[tuple[str, str]], *, verified: bool) -> None:
+    """Require the icon's accessible name and reject a visible Verified text pill."""
+    markers = [
+        (role, name.casefold()) for role, name in labels
+        if name.casefold() in ("verified", "[verified]") or name.casefold().startswith("verified •")
+    ]
+    if verified and is_pending_impl_skipped() and markers:
+        return
+    expected = [("image", "verified")] if verified else []
+    if markers != expected:
+        raise AssertionError(f"Expected verification markers {expected!r}, got {labels!r}")
 
 
 def is_pending_impl_skipped() -> bool:

@@ -38,8 +38,8 @@ jobs:
         run: cargo clippy -p rpmx --no-default-features -- -D warnings
       - name: Run tests (--all-features)
         run: cargo test --workspace --all-features
-      - name: Run core tests (--no-default-features)
-        run: cargo test -p rpmx-core --no-default-features
+      - name: Run workspace tests (--no-default-features)
+        run: cargo test --workspace --no-default-features
       - name: Check rpmx --version
         run: cargo run -p rpmx -- --version
 
@@ -67,8 +67,8 @@ jobs:
           cargo clippy -p rpmx-gui --no-default-features -- -D warnings
       - name: Check tests on MSRV (--all-features)
         run: cargo test --workspace --all-features
-      - name: Check core tests on MSRV (--no-default-features)
-        run: cargo test -p rpmx-core --no-default-features
+      - name: Check workspace tests on MSRV (--no-default-features)
+        run: cargo test --workspace --no-default-features
 
   deny:
     name: Cargo Deny (Licenses, Bans, Sources)
@@ -87,13 +87,13 @@ jobs:
       matrix:
         include:
           - image: registry.fedoraproject.org/fedora:latest
-            install_cmd: dnf install -y --setopt=install_weak_deps=False rust cargo gcc tar rpm-build flatpak ostree gzip
+            install_cmd: dnf install -y --setopt=install_weak_deps=False rust cargo gcc tar rpm-build flatpak ostree gzip util-linux
           - image: registry.fedoraproject.org/fedora:rawhide
-            install_cmd: dnf install -y --setopt=install_weak_deps=False rust cargo gcc tar rpm-build flatpak ostree gzip
+            install_cmd: dnf install -y --setopt=install_weak_deps=False rust cargo gcc tar rpm-build flatpak ostree gzip util-linux
           - image: registry.opensuse.org/opensuse/tumbleweed:latest
-            install_cmd: zypper --non-interactive install --no-recommends rust cargo gcc tar rpm-build flatpak ostree gzip
+            install_cmd: zypper --non-interactive install --no-recommends rust cargo gcc tar rpm-build flatpak ostree gzip util-linux
           - image: registry.opensuse.org/opensuse/leap:16.0
-            install_cmd: zypper --non-interactive install --no-recommends rust cargo gcc tar rpm-build flatpak ostree gzip
+            install_cmd: zypper --non-interactive install --no-recommends rust cargo gcc tar rpm-build flatpak ostree gzip util-linux
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Podman on Ubuntu VM runner
@@ -107,9 +107,12 @@ jobs:
             mkdir -p /tmp/src
             tar -C /work --exclude=target --exclude=.git -cf - . | tar -C /tmp/src -xf -
             cd /tmp/src
-            RPMX_ASSUME_ROOT=0 cargo test --workspace
-            cargo build -p rpmx
-            sh scripts/offline-container-smoke.sh target/debug/rpmx
+            export HOME="$(mktemp -d)"
+            chown -R 65534:65534 /tmp/src "$HOME"
+            as_test_user() { setpriv --reuid=65534 --regid=65534 --clear-groups "$@"; }
+            as_test_user cargo test --workspace
+            as_test_user cargo build -p rpmx
+            as_test_user sh scripts/offline-container-smoke.sh target/debug/rpmx
           '
 
   systemd-timer-integration:

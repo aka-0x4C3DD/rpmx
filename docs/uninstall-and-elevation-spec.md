@@ -41,13 +41,15 @@ Unprivileged CLI / GUI
 | Allowed worker operations | `install --from tarball [--sha256 <64-hex>] <target>`, `remove --from tarball <pkg>`, `rollback --from tarball [<tx_id>]` | `validate_elevated_worker` ([`crates/rpmx/src/main.rs`](../crates/rpmx/src/main.rs)) |
 | Required flags | `--system --yes` | `validate_elevated_worker` (else exit `2` `invalid_elevated_worker`) |
 | Forbidden flags | `--user`, `--dry-run`, `--delete-data` / `--purge-data`, non-tarball `--from`, flag-like targets | `validate_elevated_worker` (exit `2`) |
+| Worker identity | Kernel effective UID 0 for system operations. Only non-root fixtures with both `RPMX_ASSUME_ROOT=1` and `MOCK_BACKEND` may simulate the worker. | `run_elevated_worker` (exit `12` without authorization) |
+| Worker paths and tools | Uses `/usr/local` and `/var/lib/rpmx/state.db`. Only `tar`, `sha256sum`, `curl` and `aria2c` from the fixed system directories run with a fresh environment. | `run_elevated_worker`, `SystemRunner` |
 | Worker config & logging | Ignores user `config.toml`; logs strictly to `/var/log/rpmx/rpmx.log` | `run_elevated_worker`, `DiagnosticLogger::from_env` |
 | Event stream contract | Parent emits `Event::Start`; worker skips `start` and streams raw `v1` NDJSON lines | `main()` + `raw_v1_sink` |
 
 ### 1.3 Split State, `umask`-Safe System Permissions & Caller Redaction
 
 - **System SQLite DB (`/var/lib/rpmx/state.db`) & `umask 0077` resilience**: Root-owned, opened in `PRAGMA journal_mode = DELETE` ([`crates/rpmx-core/src/state.rs`](../crates/rpmx-core/src/state.rs)). `create_dir_all_for_scope` normalizes newly created `StateScope::System` directories (including `/var/lib/rpmx`, backup directories, and `/usr/local/*` parents) to `0o755`, and newly created system `state.db` files and non-executable system tarball files to `0o644` even when root runs under `umask 0077`. Because `DELETE` mode does not require `-shm` / `-wal` sidecars, unprivileged `rpmx list`, `rpmx info`, `rpmx history`, and Phase-1 `rollback` plans succeed via `SQLITE_OPEN_READ_ONLY` even when `/var/lib/rpmx` is `0o555` and `state.db` is `0o444`.
-- **`PKEXEC_UID` write guard**: `StateStore::with_write_tx` refuses `StateScope::User` writes whenever `is_effective_root() && PKEXEC_UID.is_some()` (unless `RPMX_USER_STATE_DB` is explicitly overridden in test harnesses). `RpmxConfig::save()` likewise refuses root writes under `PKEXEC_UID`.
+- **`PKEXEC_UID` write guard** prevents root from writing user state and configuration via `StateStore::with_write_tx` and `RpmxConfig::save()`, including when `RPMX_USER_STATE_DB` or `RPMX_CONFIG` is set.
 - **Caller identity redaction under `pkexec` / `sudo`**: `resolve_pkexec_user_identity` / `lookup_passwd_identity` ([`crates/rpmx-core/src/state.rs`](../crates/rpmx-core/src/state.rs)) and `RedactionContext::from_inputs` ([`crates/rpmx-core/src/diagnostics.rs`](../crates/rpmx-core/src/diagnostics.rs)) resolve the invoking unprivileged `(username, home_dir)` from `PKEXEC_UID` / `SUDO_USER` so caller usernames and non-standard home paths are scrubbed in `/var/log/rpmx/rpmx.log` and diagnostic exports even when `USER=root` and `HOME=/root`.
 
 ### 1.4 Isolated `pkexec` + `polkitd` Root-Mutation Verification ([`scripts/verify-pkexec-container.sh`](../scripts/verify-pkexec-container.sh))
@@ -81,7 +83,7 @@ Reproducibly automated via [`scripts/verify-pkexec-container.sh`](../scripts/ver
 
 **Why Option A is chosen over `$HOME/.<dotfolder>` expansion (Option B):**
 1. **No package-level ownership manifest for user data:** Tarballs, AppImages, and GitHub Releases carry no declarative user-data manifest. Deleting top-level `$HOME/.<name>` directories on heuristic string matching risks destroying irreplaceable personal dotfiles (e.g., `.ssh`, `.git`, `.vim`, `.gnupg`, `.mozilla`) because no static blocklist in `$HOME` is complete.
-2. **Configuration & state preservation:** Keeping `$XDG_CONFIG_HOME`, `$XDG_STATE_HOME`, and custom `~/.<dotfolder>` paths prevents accidental loss of user preferences, auth tokens, or logs unless the user explicitly removes them, matching CLI `remove --help` and the GUI confirmation subtitles (`"Deletes per-app XDG data and cache; custom ~/.dotfolders stay untouched."` and `"Deletes sandboxed app data under ~/.var/app/; custom ~/.dotfolders stay untouched."`).
+2. **Configuration and state preservation** protects host configuration, state and custom dotfolders. AppImage portable configuration and files inside a Flatpak sandbox are part of the opt-in cleanup. The confirmation dialog describes the affected data and warns that rollback cannot restore it.
 3. **Symlink & root-elevation safety:** Narrowing the cleanup boundary to `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`, and `<id>.AppImage.{home,config}` allows strict base-root validation, parent-canonicalization, and non-symlink preflight checks before any binary or manifest is mutated.
 
 ### 2.2 Provider Support Matrix
@@ -95,6 +97,14 @@ Reproducibly automated via [`scripts/verify-pkexec-container.sh`](../scripts/ver
 | `native`, `copr`, `obs`, `cargo-binstall` | `false` | N/A | None | Always rejected (`unsupported_operation`) |
 
 ### 2.3 Validation, Preflight & GUI State Rules
+
+Ordinary removal preserves user data. Explicit `--user` and `--system` selections restrict provider discovery before the CLI chooses a removal target. Use `--from` to disambiguate installations within a scope.
+
+Tarball and GitHub Releases removals check the existing files against the recorded manifest before making changes. If a file was modified, move it aside before retrying. With backups enabled, rpmX checks the backup copies against local SHA-256 digests before deleting the originals and checks them again on rollback. For AppImages this includes the launcher when present. Older AppImage backups without digests cannot be restored automatically. Reinstall those applications from a trusted source.
+
+Backup creation, restoration and pruning derive the directory from the database location, scope, provider and transaction ID. rpmX rejects mismatched journal paths and symlinks in the backup directory tree.
+
+These checks detect changes relative to local records. They cannot authenticate a publisher or make all filesystem and database operations atomic. After an interruption, verify which files remain before retrying. Rollback covers package files only.
 
 Implemented in [`crates/rpmx-core/src/source/mod.rs`](../crates/rpmx-core/src/source/mod.rs), [`crates/rpmx-core/src/source/appimage.rs`](../crates/rpmx-core/src/source/appimage.rs), [`crates/rpmx-core/src/scheduler.rs`](../crates/rpmx-core/src/scheduler.rs), and [`crates/rpmx-gui/src/model.rs`](../crates/rpmx-gui/src/model.rs):
 

@@ -8,6 +8,7 @@ import unittest
 from tests.e2e.harness import (
     GtkMcpSession,
     IsolatedEnv,
+    assert_atspi_verified_symbol,
     assert_gui_verified_symbol_contract,
     assert_text_verified_badge,
     assert_verified_field,
@@ -1001,31 +1002,9 @@ esac
             self.assertIn("org.mozilla.firefox", rows)
             self.assertIn("unverified-copr", rows)
             self.assertIn("unknown-meta-pkg", rows)
-            verified_labels = [lbl.lower() for lbl in rows["org.mozilla.firefox"]]
-            unverified_labels = [lbl.lower() for lbl in rows["unverified-copr"]]
-            unknown_labels = [lbl.lower() for lbl in rows["unknown-meta-pkg"]]
-            if is_pending_impl_skipped():
-                self.assertTrue(
-                    any("verified" in lbl for lbl in verified_labels),
-                    f"Expected verified pill or symbol on verified row, got {rows['org.mozilla.firefox']!r}",
-                )
-            else:
-                self.assertFalse(
-                    any(lbl in ("verified", "[verified]") for lbl in verified_labels),
-                    f"Legacy 'Verified' pill must be removed under F1, got {rows['org.mozilla.firefox']!r}",
-                )
-                self.assertTrue(
-                    any("verified" in lbl for lbl in verified_labels),
-                    f"Expected compact verified symbol accessible label on verified row, got {rows['org.mozilla.firefox']!r}",
-                )
-            self.assertFalse(
-                any(lbl in ("verified", "[verified]") for lbl in unverified_labels),
-                f"Unexpected Verified badge on verified=false row: {rows['unverified-copr']!r}",
-            )
-            self.assertFalse(
-                any(lbl in ("verified", "[verified]") for lbl in unknown_labels),
-                f"Unexpected Verified badge on unknown row: {rows['unknown-meta-pkg']!r}",
-            )
+            assert_atspi_verified_symbol(rows["org.mozilla.firefox"], verified=True)
+            assert_atspi_verified_symbol(rows["unverified-copr"], verified=False)
+            assert_atspi_verified_symbol(rows["unknown-meta-pkg"], verified=False)
 
 
 def load_tests(

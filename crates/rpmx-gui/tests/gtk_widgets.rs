@@ -28,7 +28,7 @@ use rpmx_gui::model::{
 };
 use rpmx_gui::ui::{AppInit, AppModel, AppMsg, dialogs};
 
-struct ScriptedDummyHandle;
+struct ScriptedDummyHandle(i32);
 
 struct DummyHandleCancel;
 impl CancelHandle for DummyHandleCancel {
@@ -41,7 +41,7 @@ impl RunningCommand for ScriptedDummyHandle {
     }
 
     fn wait(self: Box<Self>) -> Result<i32, String> {
-        Ok(0)
+        Ok(self.0)
     }
 }
 
@@ -80,7 +80,7 @@ impl CommandExecutor for MockUiExecutor {
                 summary: Some("Completed".to_owned()),
             }));
         }
-        Ok(Box::new(ScriptedDummyHandle))
+        Ok(Box::new(ScriptedDummyHandle(0)))
     }
 }
 
@@ -901,6 +901,15 @@ fn run_widget_checks() {
     );
     let mut pref_labels = Vec::new();
     collect_all_labels(prefs.upcast_ref(), &mut pref_labels);
+    assert!(
+        find_switch_row_by_title(prefs.upcast_ref(), "Automatic Snapshots").is_none(),
+        "Preferences cannot offer to create snapshots without a backend that honors the setting"
+    );
+    assert!(
+        pref_labels
+            .iter()
+            .any(|l| l.contains("Deleted app data is excluded"))
+    );
     for expected in [
         "Startup Tab",
         "Color Scheme",
@@ -1103,12 +1112,12 @@ impl CommandExecutor for TwoPhaseMockExecutor {
             .find(|a| !a.starts_with('-') && *a != "json")
             .cloned()
             .unwrap_or_else(|| "install".to_owned());
-        if !is_yes
+        let preview = !is_yes
             && matches!(
                 action.as_str(),
                 "install" | "remove" | "update" | "rollback"
-            )
-        {
+            );
+        if preview {
             on_event(EventEnvelope::now(Event::ConfirmRequired {
                 action: action.clone(),
                 source: "native".to_owned(),
@@ -1122,23 +1131,23 @@ impl CommandExecutor for TwoPhaseMockExecutor {
                     source: "native".to_owned(),
                 }],
             }));
-            on_event(EventEnvelope::now(Event::Done {
-                ok: true,
-                exit_code: 0,
-                staged: false,
-                reboot_required: false,
-                summary: Some("Preview complete".to_owned()),
-            }));
-        } else {
-            on_event(EventEnvelope::now(Event::Done {
-                ok: true,
-                exit_code: 0,
-                staged: false,
-                reboot_required: false,
-                summary: Some("Completed".to_owned()),
-            }));
         }
-        Ok(Box::new(ScriptedDummyHandle))
+        let exit_code = if preview { 10 } else { 0 };
+        on_event(EventEnvelope::now(Event::Done {
+            ok: true,
+            exit_code,
+            staged: false,
+            reboot_required: false,
+            summary: Some(
+                (if preview {
+                    "Preview complete"
+                } else {
+                    "Completed"
+                })
+                .to_owned(),
+            ),
+        }));
+        Ok(Box::new(ScriptedDummyHandle(exit_code)))
     }
 }
 
@@ -3550,7 +3559,8 @@ impl CommandExecutor for TwoPhaseUpgradeMockExecutor {
             .find(|a| !a.starts_with('-') && *a != "json")
             .cloned()
             .unwrap_or_else(|| "upgrade".to_owned());
-        if !is_yes && action == "upgrade" {
+        let preview = !is_yes && action == "upgrade";
+        if preview {
             on_event(EventEnvelope::now(Event::ConfirmRequired {
                 action: action.clone(),
                 source: "native".to_owned(),
@@ -3564,23 +3574,23 @@ impl CommandExecutor for TwoPhaseUpgradeMockExecutor {
                     source: "native".to_owned(),
                 }],
             }));
-            on_event(EventEnvelope::now(Event::Done {
-                ok: true,
-                exit_code: 0,
-                staged: false,
-                reboot_required: false,
-                summary: Some("Preview complete".to_owned()),
-            }));
-        } else {
-            on_event(EventEnvelope::now(Event::Done {
-                ok: true,
-                exit_code: 0,
-                staged: false,
-                reboot_required: false,
-                summary: Some("Completed".to_owned()),
-            }));
         }
-        Ok(Box::new(ScriptedDummyHandle))
+        let exit_code = if preview { 10 } else { 0 };
+        on_event(EventEnvelope::now(Event::Done {
+            ok: true,
+            exit_code,
+            staged: false,
+            reboot_required: false,
+            summary: Some(
+                (if preview {
+                    "Preview complete"
+                } else {
+                    "Completed"
+                })
+                .to_owned(),
+            ),
+        }));
+        Ok(Box::new(ScriptedDummyHandle(exit_code)))
     }
 }
 
@@ -3609,7 +3619,7 @@ impl CommandExecutor for MixedTaskCentreExecutor {
                 reboot_required: false,
                 summary: Some("Done fast".to_owned()),
             }));
-            Ok(Box::new(ScriptedDummyHandle))
+            Ok(Box::new(ScriptedDummyHandle(0)))
         }
     }
 }
@@ -4622,7 +4632,9 @@ impl CommandExecutor for RecordingExecutor {
             .find(|a| !a.starts_with('-') && *a != "json")
             .cloned()
             .unwrap_or_default();
-        if !is_yes && matches!(cmd.as_str(), "sources" | "rollback" | "install" | "update") {
+        let preview =
+            !is_yes && matches!(cmd.as_str(), "sources" | "rollback" | "install" | "update");
+        if preview {
             on_event(EventEnvelope::now(Event::ConfirmRequired {
                 action: cmd.clone(),
                 source: "flatpak".to_owned(),
@@ -4637,14 +4649,15 @@ impl CommandExecutor for RecordingExecutor {
                 }],
             }));
         }
+        let exit_code = if preview { 10 } else { 0 };
         on_event(EventEnvelope::now(Event::Done {
             ok: true,
-            exit_code: 0,
+            exit_code,
             staged: false,
             reboot_required: false,
             summary: Some("Done".to_owned()),
         }));
-        Ok(Box::new(ScriptedDummyHandle))
+        Ok(Box::new(ScriptedDummyHandle(exit_code)))
     }
 }
 
@@ -5929,7 +5942,9 @@ impl CommandExecutor for RecordingTwoPhaseExecutor {
         } else {
             self.default_requires_elevation
         };
-        if !is_yes && matches!(cmd.as_str(), "install" | "remove" | "update" | "rollback") {
+        let preview =
+            !is_yes && matches!(cmd.as_str(), "install" | "remove" | "update" | "rollback");
+        if preview {
             on_event(EventEnvelope::now(Event::ConfirmRequired {
                 action: cmd.clone(),
                 source: source.clone(),
@@ -5944,14 +5959,15 @@ impl CommandExecutor for RecordingTwoPhaseExecutor {
                 }],
             }));
         }
+        let exit_code = if preview { 10 } else { 0 };
         on_event(EventEnvelope::now(Event::Done {
             ok: true,
-            exit_code: 0,
+            exit_code,
             staged: false,
             reboot_required: false,
             summary: Some("Done".to_owned()),
         }));
-        Ok(Box::new(ScriptedDummyHandle))
+        Ok(Box::new(ScriptedDummyHandle(exit_code)))
     }
 }
 
@@ -6077,8 +6093,8 @@ fn verify_r3_gui_uninstall_delete_data(base_dir: &Path) {
         );
         let sub = sw.subtitle().unwrap_or_default().to_string();
         assert!(
-            !sub.is_empty(),
-            "Case 1: switch must have explanatory subtitle"
+            sub.contains("portable") && sub.contains("Rollback cannot restore"),
+            "Case 1: identify AppImage portable data and the consequence of deletion: {sub}"
         );
         assert!(
             !sub.contains("WARNING") && !sub.contains("DANGER"),
@@ -6163,6 +6179,8 @@ fn verify_r3_gui_uninstall_delete_data(base_dir: &Path) {
             .expect("Case 3a: Flatpak Ask SwitchRow");
         wait_for_switch_mapped(&win, &sw, "Case 3a");
         assert!(sw.is_sensitive());
+        let sub = sw.subtitle().unwrap_or_default();
+        assert!(sub.contains("~/.var/app/") && sub.contains("Rollback cannot restore"));
         assert!(!sw.is_active());
         sw.set_active(true);
         flush_events(3);
@@ -6609,15 +6627,25 @@ fn verify_m5_s1_gui_a11y_and_layout_fixes(base_dir: &Path) {
 
     // 2d. Sources focus traversal must step cleanly past Source Provider AdwComboRow to Add Source controls
     controller.emit(AppMsg::SelectTab(ViewTab::Sources));
-    flush_events(10);
-    let src_add_btn =
-        find_button_by_label(controller.widgets().content_box.upcast_ref(), "Add Source")
-            .expect("Sources Add Source button");
-    let src_chain = walk_focus_forward(&win, controller.widgets().content_stack.upcast_ref(), 40);
+    let content = controller.widgets().content_box.clone();
+    let find_add_source = || find_button_by_label(content.upcast_ref(), "Add Source");
     assert!(
-        src_chain
-            .iter()
-            .any(|w| w == src_add_btn.upcast_ref::<gtk::Widget>()),
+        wait_for_condition(Duration::from_secs(3), || {
+            win.is_active() && find_add_source().is_some_and(|b| b.is_mapped() && b.width() > 0)
+        }),
+        "Sources needs an active window and mapped Add Source button. For headless Wayland use scripts/test-wayland.sh"
+    );
+    let provider = find_combo_row_by_title(content.upcast_ref(), "Source Provider")
+        .expect("Source Provider ComboRow");
+    let src_add_btn = find_add_source().expect("Sources Add Source button");
+    let src_chain = walk_focus_forward(&win, controller.widgets().content_stack.upcast_ref(), 40);
+    let mut stops = src_chain.iter();
+    assert!(
+        stops.any(|w| w == provider.upcast_ref::<gtk::Widget>()),
+        "Sources Tab traversal must reach Source Provider"
+    );
+    assert!(
+        stops.any(|w| w == src_add_btn.upcast_ref::<gtk::Widget>()),
         "Sources Tab traversal must reach Add Source past Source Provider AdwComboRow"
     );
 
@@ -8111,7 +8139,7 @@ fn verify_f4_dashboard_os_logo(base_dir: &Path) {
                 reboot_required: false,
                 summary: Some("Detected".to_owned()),
             }));
-            Ok(Box::new(ScriptedDummyHandle))
+            Ok(Box::new(ScriptedDummyHandle(0)))
         }
     }
 
@@ -8196,10 +8224,10 @@ fn verify_f4_dashboard_os_logo(base_dir: &Path) {
 
     let img_none = rpmx_gui::ui::pages::distro_logo_image_with_theme(None, Some(&empty_theme));
     assert_eq!(img_none.pixel_size(), 32);
-    assert_ne!(
+    assert_eq!(
         img_none.icon_name().as_deref(),
-        Some("emblem-system-symbolic"),
-        "F4: pending distro fallback must never use emblem-system-symbolic"
+        Some("computer-symbolic"),
+        "F4: an empty theme must use the generic pending distro icon"
     );
 
     // Live AppModel Dashboard hero check across pending -> Fedora -> openSUSE
@@ -8258,14 +8286,22 @@ fn verify_f4_dashboard_os_logo(base_dir: &Path) {
     let content = ctrl.widgets().content_box.clone();
     let pending_img = find_hero_img(content.upcast_ref());
     assert_eq!(pending_img.pixel_size(), 32);
-    assert_ne!(
-        pending_img.icon_name().as_deref(),
-        Some("emblem-system-symbolic")
-    );
+    // The display theme can supply a full-color logo even before detection.
+    let theme = gtk::IconTheme::for_display(&pending_img.display());
+    let pending_icon =
+        if rpmx_gui::ui::pages::theme_has_full_color_icon(&theme, "distributor-logo", 32) {
+            "distributor-logo"
+        } else if !theme.has_icon("computer-symbolic")
+            && theme.has_icon("application-x-appliance-symbolic")
+        {
+            "application-x-appliance-symbolic"
+        } else {
+            "computer-symbolic"
+        };
     assert_eq!(
         pending_img.icon_name().as_deref(),
-        Some("computer-symbolic"),
-        "F4: pending distro hero must start on computer-symbolic"
+        Some(pending_icon),
+        "F4: pending distro hero must use the display theme or its fallback"
     );
 
     // Emit live detect distro events via scheduler so Dashboard hero updates dynamically.
@@ -8296,14 +8332,12 @@ fn verify_f4_dashboard_os_logo(base_dir: &Path) {
     flush_events(6);
     let live_img = find_hero_img(content.upcast_ref());
     assert_eq!(live_img.pixel_size(), 32);
-    assert_ne!(
-        live_img.icon_name().as_deref(),
-        Some("emblem-system-symbolic")
-    );
-    assert_ne!(
-        live_img.icon_name().as_deref(),
-        Some("computer-symbolic"),
-        "F4: live Fedora distro event must replace generic pending hero icon"
+    assert!(
+        matches!(
+            live_img.icon_name().as_deref(),
+            Some("fedora-logo-icon" | "distributor-logo-fedora" | "org.fedoraproject.Fedora")
+        ) || live_img.paintable().is_some(),
+        "F4: live Fedora distro event must replace the pending icon with a Fedora logo"
     );
 
     let fedora_hero =
@@ -8848,11 +8882,9 @@ fn verify_r2_r3_feedback_and_about_dialog(base_dir: &Path) {
         }),
     }))
     .expect("ndjson item");
-    assert_eq!(
-        parse_diagnostics_ndjson_output(&ndjson_line)
-            .expect("parse diagnostics ndjson")
-            .package_manager,
-        "dnf5"
+    assert!(
+        parse_diagnostics_ndjson_output(&ndjson_line).is_err(),
+        "A diagnostics item alone must not be treated as a completed report"
     );
     dialogs::present_feedback_dialog_with_context(
         &win,

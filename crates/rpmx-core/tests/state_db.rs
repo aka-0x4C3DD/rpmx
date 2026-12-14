@@ -463,13 +463,39 @@ fn split_state_db_records_queries_and_marks_transaction_journal_entries() {
 }
 
 #[test]
+fn pruning_cannot_delete_a_different_transactions_backup() {
+    use rpmx_core::state::NewJournalEntry;
+
+    let base = temp_dir("rpmx-state-backup-ownership");
+    let store = StateStore::with_paths(base.join("user.db"), base.join("system.db"));
+    let scope = StateScope::User;
+    let other = store.backup_dir_for(scope, "tarball", 2);
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("keep"), b"retained").unwrap();
+    let entry = NewJournalEntry {
+        source: "tarball",
+        op: "remove",
+        target: "demo",
+        previous_ref: None,
+        backup_dir: other.to_str(),
+        metadata_json: None,
+        ts: 1,
+    };
+    assert_eq!(store.record_journal(scope, &entry).unwrap(), 1);
+    assert_eq!(store.record_journal(scope, &entry).unwrap(), 2);
+    assert!(store.prune_backup_dirs(scope, "tarball", 1).is_err());
+    assert_eq!(fs::read(other.join("keep")).unwrap(), b"retained");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn split_state_db_prunes_old_backup_dirs_within_scope() {
     use rpmx_core::state::NewJournalEntry;
 
     let base = temp_dir("rpmx-state-backup-prune");
     let store = StateStore::with_paths(base.join("user.db"), base.join("system.db"));
-    let b1 = store.backup_dir_for(StateScope::System, "tarball", 10);
-    let b2 = store.backup_dir_for(StateScope::System, "tarball", 11);
+    let b1 = store.backup_dir_for(StateScope::System, "tarball", 1);
+    let b2 = store.backup_dir_for(StateScope::System, "tarball", 2);
     fs::create_dir_all(&b1).expect("b1");
     fs::create_dir_all(&b2).expect("b2");
     fs::write(b1.join("a"), b"1").expect("write b1");

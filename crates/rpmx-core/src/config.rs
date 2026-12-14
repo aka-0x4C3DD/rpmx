@@ -1091,13 +1091,13 @@ fn user_config_path() -> Option<PathBuf> {
 }
 
 fn writable_config_path() -> Result<PathBuf, String> {
-    if let Some(explicit) = env::var_os("RPMX_CONFIG").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(explicit));
-    }
     if is_effective_root() && env::var_os("PKEXEC_UID").is_some() {
         return Err(
             "refusing to write user config.toml while running elevated via pkexec".to_owned(),
         );
+    }
+    if let Some(explicit) = env::var_os("RPMX_CONFIG").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(explicit));
     }
     user_config_path().ok_or_else(|| "cannot resolve user config path ($HOME is unset)".to_owned())
 }

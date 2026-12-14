@@ -12,6 +12,8 @@ mod flatpak;
 mod github_releases;
 #[cfg(feature = "provider-obs")]
 mod obs;
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+mod staging;
 #[cfg(feature = "provider-tarball")]
 mod tarball;
 
@@ -212,6 +214,76 @@ pub(crate) fn safe_single_component(name: &str, label: &str) -> Result<(), Backe
 }
 
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn metadata_uri(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return uri.to_owned();
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return uri.to_owned();
+    }
+    // Keep the download location without persisting credentials or signed query parameters.
+    let public = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = public.split_at(public.find('/').unwrap_or(public.len()));
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}{path}")
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn validate_sha256_hex(hex: &str) -> Result<(), BackendError> {
+    let trimmed = hex.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+    Err(BackendError::UnsupportedOp(format!(
+        "invalid SHA256 checksum `{hex}` (expected 64 hex characters)"
+    )))
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn compute_sha256(
+    runner: &dyn crate::adapter::CommandRunner,
+    file_path: &std::path::Path,
+) -> Result<String, BackendError> {
+    let path = file_path.to_str().ok_or_else(|| {
+        BackendError::UnsupportedOp("cannot verify SHA256 of a non-UTF-8 path".to_owned())
+    })?;
+    let out = crate::adapter::run_checked(
+        runner,
+        "sha256sum",
+        &["--".to_owned(), path.to_owned()],
+        false,
+    )?;
+    let digest = out
+        .stdout
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| BackendError::Io("unexpected empty sha256sum output".to_owned()))?
+        .trim_start_matches('\\');
+    validate_sha256_hex(digest)?;
+    Ok(digest.to_ascii_lowercase())
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(super) fn regular_file_exists(path: &std::path::Path) -> Result<bool, BackendError> {
+    match std::fs::symlink_metadata(path) {
+        #[cfg(unix)]
+        Ok(meta) if meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) != 1 => Err(
+            BackendError::UnsupportedOp(format!("refusing hardlinked file `{}`", path.display())),
+        ),
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(BackendError::UnsupportedOp(format!(
+            "refusing symlink or non-regular file `{}`",
+            path.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(BackendError::Io(format!(
+            "failed inspecting {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn copy_regular_file_no_symlinks(
     src: &std::path::Path,
     dest: &std::path::Path,
@@ -225,14 +297,7 @@ pub(crate) fn copy_regular_file_no_symlinks(
             src.display()
         )));
     }
-    if let Ok(dest_meta) = std::fs::symlink_metadata(dest)
-        && dest_meta.file_type().is_symlink()
-    {
-        return Err(BackendError::UnsupportedOp(format!(
-            "refusing symlink destination `{}`",
-            dest.display()
-        )));
-    }
+    regular_file_exists(dest)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| BackendError::Io(format!("failed creating {}: {e}", parent.display())))?;
@@ -268,6 +333,48 @@ pub(crate) fn copy_regular_file_no_symlinks(
 }
 
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn reserve_backup_dir(
+    store: &crate::state::StateStore,
+    scope: crate::state::StateScope,
+    source: &str,
+    id: i64,
+) -> Result<std::path::PathBuf, BackendError> {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    // A restored database can reuse an ID. Only clean up a directory we created.
+    let reserve = || {
+        let dir = store.checked_backup_dir(scope, source, id, None)?;
+        crate::state::create_dir_all_for_scope(&store.backup_root(scope, source), scope)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&dir).map_err(|e| {
+            BackendError::Io(format!(
+                "failed creating new backup directory {}: {e}",
+                dir.display()
+            ))
+        })?;
+        // Keep system backups accessible for unprivileged rollback plans under umask 0077.
+        #[cfg(unix)]
+        if scope == crate::state::StateScope::System
+            && let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
+        {
+            let _ = fs::remove_dir(&dir);
+            return Err(BackendError::Io(format!(
+                "failed setting permissions on {}: {e}",
+                dir.display()
+            )));
+        }
+        Ok(dir)
+    };
+    reserve().inspect_err(|_| {
+        let _ = store.mark_journal_rolled_back(scope, id);
+    })
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn verified_backup_dir(
     store: &crate::state::StateStore,
     scope: crate::state::StateScope,
@@ -280,13 +387,8 @@ pub(crate) fn verified_backup_dir(
             entry.id
         ))
     })?;
-    let path = std::path::PathBuf::from(raw_dir);
-    let root = store.backup_root(scope, source);
-    if !path.starts_with(&root) {
-        return Err(BackendError::UnsupportedOp(format!(
-            "backup path `{raw_dir}` escapes scoped backup root"
-        )));
-    }
+    let path =
+        store.checked_backup_dir(scope, source, entry.id, Some(std::path::Path::new(raw_dir)))?;
     let meta = std::fs::symlink_metadata(&path).map_err(|e| {
         BackendError::Io(format!("backup directory {} missing: {e}", path.display()))
     })?;

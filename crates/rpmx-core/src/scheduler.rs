@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::events::{Event, EventEnvelope, PlannedChange};
+use crate::events::{Event, EventEnvelope, PlannedChange, read_v1_stdout};
 
 /// Exclusive resource domain used to serialize conflicting mutations safely.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -304,6 +304,8 @@ impl PlanDelta {
             && version_changed.is_empty()
             && !elevation_changed
             && !reboot_changed
+            && original.action == updated.action
+            && original.source == updated.source
         {
             None
         } else {
@@ -549,8 +551,8 @@ impl CancelHandle for SubprocessCancel {
 struct SubprocessHandle {
     cancel: Arc<SubprocessCancel>,
     child: Child,
-    stdout_join: Option<JoinHandle<()>>,
-    stderr_join: Option<JoinHandle<()>>,
+    stdout_join: JoinHandle<Option<i32>>,
+    stderr_join: JoinHandle<()>,
 }
 
 impl RunningCommand for SubprocessHandle {
@@ -565,13 +567,14 @@ impl RunningCommand for SubprocessHandle {
             .map_err(|e| format!("failed waiting for child process: {e}"))?;
         self.cancel.finished.store(true, Ordering::SeqCst);
 
-        if let Some(h) = self.stdout_join.take() {
-            let _ = h.join();
+        let terminal = self.stdout_join.join().ok().flatten();
+        let _ = self.stderr_join.join();
+        let code = status.code().unwrap_or(1);
+        // Preserve real CLI failures, including early argument errors without NDJSON.
+        if matches!(code, 0 | 10) && terminal != Some(code) {
+            return Err("Incomplete or inconsistent rpmx v1 event stream. Check the installed state before retrying.".to_owned());
         }
-        if let Some(h) = self.stderr_join.take() {
-            let _ = h.join();
-        }
-        Ok(status.code().unwrap_or(1))
+        Ok(code)
     }
 }
 
@@ -598,20 +601,9 @@ impl CommandExecutor for SubprocessExecutor {
 
         let cb_out = Arc::clone(&shared_cb);
         let stdout_join = thread::spawn(move || {
-            let Some(pipe) = stdout else {
-                return;
-            };
-            let mut reader = BufReader::new(pipe);
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                let trimmed = line.trim();
-                if !trimmed.is_empty()
-                    && let Ok(env) = serde_json::from_str::<EventEnvelope>(trimmed)
-                {
-                    (lock_unpoisoned(&cb_out))(env);
-                }
-                line.clear();
-            }
+            read_v1_stdout(BufReader::new(stdout?), |env| {
+                (lock_unpoisoned(&cb_out))(env);
+            })
         });
 
         let cb_err = Arc::clone(&shared_cb);
@@ -639,8 +631,8 @@ impl CommandExecutor for SubprocessExecutor {
                 finished: Arc::new(AtomicBool::new(false)),
             }),
             child,
-            stdout_join: Some(stdout_join),
-            stderr_join: Some(stderr_join),
+            stdout_join,
+            stderr_join,
         }))
     }
 }
@@ -1352,7 +1344,7 @@ fn execute_invocation(
         cancel_handle.cancel();
     }
 
-    let exit_code = running.wait()?;
+    let exit_code = running.wait();
 
     {
         let mut inner = lock_unpoisoned(&engine.inner);
@@ -1365,7 +1357,7 @@ fn execute_invocation(
         .lock()
         .map(|mut guard| std::mem::take(&mut *guard))
         .unwrap_or_default();
-    Ok((exit_code, captured))
+    Ok((exit_code?, captured))
 }
 
 fn finalize_terminal(
@@ -1447,6 +1439,18 @@ fn pause_for_confirmation(
     engine.broadcast(events);
 }
 
+fn execute_plan(
+    engine: &Arc<SharedEngine>,
+    task_id: TaskId,
+    invocation: &CommandInvocation,
+) -> Result<(i32, RunCapture), String> {
+    let (code, capture) = execute_invocation(engine, task_id, invocation, false)?;
+    if code == 0 || (code == 10 && capture.plan.is_none()) {
+        return Err("The package manager did not return a confirmation plan.".to_owned());
+    }
+    Ok((code, capture))
+}
+
 fn revalidate_before_apply(
     engine: &Arc<SharedEngine>,
     lease: &mut LeaseGuard,
@@ -1455,17 +1459,21 @@ fn revalidate_before_apply(
     let Some(ref plan_inv) = grant.plan_inv else {
         return true;
     };
-    match execute_invocation(engine, grant.id, plan_inv, false) {
-        Ok((code, cap)) if (code == 10 || code == 0) && cap.plan.is_some() => {
-            if let Some(fresh_plan) = cap.plan {
-                let delta = grant
-                    .confirmed_plan
-                    .as_ref()
-                    .and_then(|orig| PlanDelta::diff(orig, &fresh_plan));
-                if delta.is_some() {
-                    pause_for_confirmation(engine, lease, grant.id, fresh_plan, delta);
-                    return false;
-                }
+    match execute_plan(engine, grant.id, plan_inv) {
+        Ok((
+            10,
+            RunCapture {
+                plan: Some(fresh_plan),
+                ..
+            },
+        )) => {
+            let delta = grant
+                .confirmed_plan
+                .as_ref()
+                .and_then(|orig| PlanDelta::diff(orig, &fresh_plan));
+            if delta.is_some() {
+                pause_for_confirmation(engine, lease, grant.id, fresh_plan, delta);
+                return false;
             }
             let next_state = if grant.requires_elevation {
                 TaskState::AwaitingAuthorization
@@ -1524,11 +1532,14 @@ fn run_worker_grant(engine: &Arc<SharedEngine>, grant: DispatchGrant) {
                 );
                 return;
             };
-            match execute_invocation(engine, task_id, &plan_inv, false) {
-                Ok((code, cap)) if (code == 10 || code == 0) && cap.plan.is_some() => {
-                    if let Some(plan) = cap.plan {
-                        pause_for_confirmation(engine, &mut lease, task_id, plan, None);
-                    }
+            match execute_plan(engine, task_id, &plan_inv) {
+                Ok((
+                    10,
+                    RunCapture {
+                        plan: Some(plan), ..
+                    },
+                )) => {
+                    pause_for_confirmation(engine, &mut lease, task_id, plan, None);
                 }
                 Ok((code, cap)) => finalize_terminal(engine, &mut lease, task_id, code, cap, None),
                 Err(e) => {
@@ -2151,7 +2162,7 @@ mod tests {
                         }],
                     }));
                     on_event(EventEnvelope::now(Event::Done {
-                        ok: false,
+                        ok: true,
                         exit_code: 10,
                         staged: false,
                         reboot_required: false,

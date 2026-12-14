@@ -85,11 +85,10 @@ if [ "${RPMX_REAL_FLATPAK_SYSTEMD_TEST:-}" != "1" ] && [ "${RPMX_FLATPAK_ISOLATE
     XDG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/rpmx-fp-xdg.XXXXXX")"
     chmod 700 "$XDG_TMP"
     mkdir -p "$XDG_TMP/host-bin"
-    cleanup_xdg_tmp() {
+    trap '
       fusermount3 -u "$XDG_TMP/doc" >/dev/null 2>&1 || fusermount -u "$XDG_TMP/doc" >/dev/null 2>&1 || true
       rm -rf "$XDG_TMP"
-    }
-    trap cleanup_xdg_tmp EXIT INT TERM
+    ' EXIT INT TERM
 
     OLD_XDG="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     WL_NAME="${WAYLAND_DISPLAY:-wayland-0}"
@@ -143,8 +142,7 @@ if [ -z "${FLATPAK_USER_DIR:-}" ] && flatpak --system info "org.gnome.Platform/$
   export FLATPAK_USER_DIR="$FP_USER"
 fi
 
-APP_DIR=""
-REPO_DIR=""
+BUILD_DIR=""
 REMOTE_NAME=""
 INSTALLED_APP=0
 
@@ -158,22 +156,26 @@ cleanup() {
   if [ -n "$FP_USER" ]; then
     rm -rf "$FP_USER"
   fi
-  if [ -n "$APP_DIR" ]; then
-    rm -rf "$APP_DIR"
-  fi
-  if [ -n "$REPO_DIR" ]; then
-    rm -rf "$REPO_DIR"
+  if [ -n "$BUILD_DIR" ]; then
+    rm -rf "$BUILD_DIR"
   fi
 }
 trap cleanup EXIT INT TERM
 
+# When only the user runtime is available, the installation may be shared.
+installed_apps="$(flatpak --user list --app --columns=application)"
+if printf '%s\n' "$installed_apps" | grep -Fxq "$APP_ID"; then
+  echo "Refusing to replace an existing user installation of $APP_ID." >&2
+  exit 1
+fi
+
 if [ "$MODE" = "bundle" ]; then
+  flatpak --user install -y --bundle "$BUNDLE"
   INSTALLED_APP=1
-  flatpak --user install -y --reinstall --bundle "$BUNDLE"
 else
-  APP_DIR="$STAGE/app"
-  REPO_DIR="$STAGE/repo"
-  rm -rf "$APP_DIR" "$REPO_DIR"
+  BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rpmx-fp-build.XXXXXX")"
+  APP_DIR="$BUILD_DIR/app"
+  REPO_DIR="$BUILD_DIR/repo"
   mkdir -p "$APP_DIR/files/bin" \
     "$APP_DIR/files/share/applications" \
     "$APP_DIR/files/share/metainfo" \
@@ -182,9 +184,9 @@ else
 
   cp "$STAGE/rpmx-gui" "$APP_DIR/files/bin/rpmx-gui"
   chmod 755 "$APP_DIR/files/bin/rpmx-gui"
-  cat <<EOF > "$APP_DIR/files/bin/rpmx-via-host"
+  cat <<'EOF' > "$APP_DIR/files/bin/rpmx-via-host"
 #!/bin/sh
-exec flatpak-spawn --host "$STAGE/rpmx" "\$@"
+exec flatpak-spawn --host "${RPMX_TEST_HOST_BIN:?}" "$@"
 EOF
   chmod 755 "$APP_DIR/files/bin/rpmx-via-host"
 
@@ -219,10 +221,10 @@ EOF
     --command=rpmx-gui >/dev/null
   flatpak build-export "$REPO_DIR" "$APP_DIR" >/dev/null
 
+  flatpak --user remote-add --no-gpg-verify "rpmx-local-$$" "file://$REPO_DIR"
   REMOTE_NAME="rpmx-local-$$"
-  flatpak --user remote-add --if-not-exists --no-gpg-verify "$REMOTE_NAME" "file://$REPO_DIR"
+  flatpak --user install -y "$REMOTE_NAME" "$APP_ID"
   INSTALLED_APP=1
-  flatpak --user install -y --reinstall "$REMOTE_NAME" "$APP_ID"
 fi
 
 flatpak run "$APP_ID" --version
@@ -230,11 +232,13 @@ flatpak run "$APP_ID" --help >/dev/null
 
 HOST_UID="$(id -u)"
 EXPECT_DOC_PORTAL=0
-if has_xdg_document_portal_bin; then
+if [ -n "${CI:-}" ] || [ "${RPMX_REAL_FLATPAK_SYSTEMD_TEST:-}" = 1 ] || has_fuse_doc_portal || { has_xdg_document_portal_bin && [ -c /dev/fuse ]; }; then
   EXPECT_DOC_PORTAL=1
+else
+  echo "Document portal mount unverified (portal or /dev/fuse unavailable). Continuing with the Flatpak sandbox and host bridge checks." >&2
 fi
 
-flatpak run --command=sh "$APP_ID" -c '
+flatpak run --command=sh "$APP_ID" -s -- "$EXPECT_DOC_PORTAL" "$HOST_UID" "$HOST_RPMX" <<'CHECK_SANDBOX'
   set -eu
   test -f /.flatpak-info
   grep -q "^name=io\.github\.aka_0x4C3DD\.rpmx$" /.flatpak-info
@@ -243,9 +247,9 @@ flatpak run --command=sh "$APP_ID" -c '
   fi
   flatpak-spawn --host uname -s
   if [ -n "$3" ]; then
-    flatpak-spawn --host "$3" --output json --version || true
+    flatpak-spawn --host "$3" --output json --version
   fi
-' sh "$EXPECT_DOC_PORTAL" "$HOST_UID" "$HOST_RPMX"
+CHECK_SANDBOX
 
 if [ "$EXPECT_DOC_PORTAL" -eq 1 ]; then
   has_fuse_doc_portal
@@ -265,7 +269,7 @@ fi
 
 if [ "$MODE" = "stage" ] || [ -n "$HOST_RPMX" ]; then
   UPDATE_RC=0
-  flatpak run --env=RPMX_CLI_BIN=/app/bin/rpmx-via-host \
+  flatpak run --env=RPMX_CLI_BIN=/app/bin/rpmx-via-host --env=RPMX_TEST_HOST_BIN="$HOST_RPMX" \
     "$APP_ID" --check-updates || UPDATE_RC=$?
   [ "$UPDATE_RC" -eq 0 ] || [ "$UPDATE_RC" -eq 11 ]
 

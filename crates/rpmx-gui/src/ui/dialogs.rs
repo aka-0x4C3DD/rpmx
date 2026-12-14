@@ -456,12 +456,13 @@ fn append_delta_group(body: &gtk::Box, delta: &PlanDelta) {
 
 fn sync_delete_data_row_state(sw: &adw::SwitchRow, can_delete: bool, source: &str) {
     let active_sub = if source.trim().eq_ignore_ascii_case("flatpak") {
-        "Deletes sandboxed app data under ~/.var/app/; custom ~/.dotfolders stay untouched."
+        "Deletes this app’s sandbox under ~/.var/app/. Rollback cannot restore this data."
+    } else if source.trim().eq_ignore_ascii_case("appimage") {
+        "Deletes app data, cache and portable home and config folders. Rollback cannot restore this data."
     } else {
-        "Deletes per-app XDG data and cache; custom ~/.dotfolders stay untouched."
+        "Deletes matching XDG data and cache folders. Rollback cannot restore this data."
     };
-    let disabled_sub =
-        "Only available for User-scope uninstalls; system-wide app data is preserved.";
+    let disabled_sub = "Only available for user installations. System-wide app data is preserved.";
     let msg = if can_delete { active_sub } else { disabled_sub };
     if !can_delete && sw.is_active() {
         sw.set_active(false);
@@ -820,7 +821,6 @@ struct PrefControls {
     clear_cache_btn: gtk::Button,
     req_sha: adw::SwitchRow,
     trust_repos: adw::SwitchRow,
-    auto_snap: adw::SwitchRow,
     backup: adw::SwitchRow,
     max_bk: adw::SpinRow,
     log_ret: adw::SpinRow,
@@ -880,7 +880,6 @@ impl PrefControls {
         self.req_sha.set_active(cfg.security.require_sha256);
         self.trust_repos
             .set_active(cfg.security.confirm_third_party_repos);
-        self.auto_snap.set_active(cfg.rollback.auto_snapshot);
         self.backup.set_active(cfg.rollback.backup_on_overwrite);
         self.max_bk.set_value(f64::from(cfg.rollback.max_backups));
         self.log_ret.set_value(f64::from(cfg.logs.retention));
@@ -968,7 +967,6 @@ where
         clear_cache_btn: adv_parts.widgets.clear_cache_btn,
         req_sha: adv_parts.widgets.req_sha,
         trust_repos: adv_parts.widgets.trust_repos,
-        auto_snap: adv_parts.widgets.auto_snap,
         backup: adv_parts.widgets.backup,
         max_bk: adv_parts.widgets.max_bk,
         log_ret: adv_parts.widgets.log_ret,
@@ -2049,7 +2047,6 @@ struct AdvWidgets {
     clear_cache_btn: gtk::Button,
     req_sha: adw::SwitchRow,
     trust_repos: adw::SwitchRow,
-    auto_snap: adw::SwitchRow,
     backup: adw::SwitchRow,
     max_bk: adw::SpinRow,
     log_ret: adw::SpinRow,
@@ -2060,7 +2057,6 @@ struct SecurityExpanderWidgets {
     expander: adw::ExpanderRow,
     req_sha: adw::SwitchRow,
     trust_repos: adw::SwitchRow,
-    auto_snap: adw::SwitchRow,
     backup: adw::SwitchRow,
     max_bk: adw::SpinRow,
     log_ret: adw::SpinRow,
@@ -2202,7 +2198,6 @@ fn build_advanced_page(cfg: &RpmxConfig, narrow: bool) -> AdvPageParts {
             clear_cache_btn: clear_btn,
             req_sha: sec.req_sha,
             trust_repos: sec.trust_repos,
-            auto_snap: sec.auto_snap,
             backup: sec.backup,
             max_bk: sec.max_bk,
             log_ret: sec.log_ret,
@@ -2292,12 +2287,13 @@ fn build_security_expander(cfg: &RpmxConfig) -> SecurityExpanderWidgets {
         .title("Confirm Third-Party Repos (COPR / OBS)")
         .active(cfg.security.confirm_third_party_repos)
         .build();
-    let auto_snap = adw::SwitchRow::builder()
+    let auto_snap = adw::ActionRow::builder()
         .title("Automatic Snapshots")
-        .active(cfg.rollback.auto_snapshot)
+        .subtitle("Your distribution controls system snapshots. YAPA does not create additional snapshots.")
         .build();
     let backup = adw::SwitchRow::builder()
-        .title("Backup on Overwrite")
+        .title("Back Up Before Removal or Replacement")
+        .subtitle("Keep user-installed AppImages, tarballs and GitHub releases for rollback. Deleted app data is excluded.")
         .active(cfg.rollback.backup_on_overwrite)
         .build();
     let max_bk = new_named_spin_row(
@@ -2338,7 +2334,6 @@ fn build_security_expander(cfg: &RpmxConfig) -> SecurityExpanderWidgets {
         expander: exp,
         req_sha,
         trust_repos,
-        auto_snap,
         backup,
         max_bk,
         log_ret,
@@ -2505,7 +2500,6 @@ fn wire_instant_apply(c: &PrefControls, st: &Rc<RefCell<PrefState>>) {
     wire_switch(&c.trust_repos, st, |cfg, v| {
         cfg.security.confirm_third_party_repos = v;
     });
-    wire_switch(&c.auto_snap, st, |cfg, v| cfg.rollback.auto_snapshot = v);
     wire_switch(&c.backup, st, |cfg, v| cfg.rollback.backup_on_overwrite = v);
     wire_switch(&c.log_verb, st, |cfg, v| cfg.logs.verbose = v);
 }
