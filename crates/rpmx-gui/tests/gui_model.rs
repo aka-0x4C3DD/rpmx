@@ -808,6 +808,28 @@ exit 11
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn incomplete_update_check_cannot_mark_the_cache_fresh() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("truncated-update-check");
+    let cli = dir.join("rpmx");
+    fs::write(&cli, r#"#!/bin/sh
+echo '{"event":"v1","ts":"2026-12-14T00:00:00Z","type":"start","command":"list","dry_run":false,"elevated":false}'
+"#).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rpmx-gui"))
+        .env("RPMX_CLI_BIN", &cli)
+        .env("XDG_CACHE_HOME", &dir)
+        .arg("--check-updates")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("up to date"));
+    assert!(!dir.join("rpmx/updates-check.json").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn headless_offline_check_updates_propagates_rpmx_config() {
     use std::process::Command;
@@ -2721,7 +2743,7 @@ fn confirmation_draft_delete_data_resets_on_scope_switch_and_plan_delta() {
     assert!(!reprompt.delete_data && !reprompt.effective_delete_data());
 }
 
-struct MockCaptureHandle;
+struct MockCaptureHandle(i32);
 struct MockCaptureCancel;
 impl CancelHandle for MockCaptureCancel {
     fn cancel(&self) {}
@@ -2732,7 +2754,7 @@ impl RunningCommand for MockCaptureHandle {
     }
 
     fn wait(self: Box<Self>) -> Result<i32, String> {
-        Ok(0)
+        Ok(self.0)
     }
 }
 
@@ -2766,14 +2788,15 @@ impl CommandExecutor for MockCaptureExecutor {
                 }],
             }));
         }
+        let exit_code = if is_yes { 0 } else { 10 };
         on_event(EventEnvelope::now(Event::Done {
             ok: true,
-            exit_code: 0,
+            exit_code,
             staged: false,
             reboot_required: false,
             summary: Some("Done".to_owned()),
         }));
-        Ok(Box::new(MockCaptureHandle))
+        Ok(Box::new(MockCaptureHandle(exit_code)))
     }
 }
 
@@ -3915,6 +3938,16 @@ fn host_diagnostics_bridge_parses_ndjson_merges_activity_logs_and_falls_back_on_
     let parsed = parse_diagnostics_ndjson_output(&ndjson).expect("parse diagnostics ndjson");
     assert_eq!(parsed.package_manager, "rpm-ostree");
     assert!(parsed.is_immutable);
+
+    let (partial, done) = ndjson.trim_end().rsplit_once('\n').expect("done");
+    assert!(parse_diagnostics_ndjson_output(partial).is_err());
+    let item = partial.lines().nth(1).expect("diagnostics item");
+    assert!(parse_diagnostics_ndjson_output(&format!("{partial}\n{item}\n{done}")).is_err());
+    assert!(parse_diagnostics_ndjson_output(&ndjson.replace("\"v1\"", "\"v2\"")).is_err());
+    let future = r#"{"event":"v1","ts":"2026-12-14T00:00:00Z","type":"future"}"#;
+    assert!(parse_diagnostics_ndjson_output(&format!("{future}\n{ndjson}")).is_ok());
+    let error = r#"{"event":"v1","ts":"2026-12-14T00:00:00Z","type":"error","code":"failed","message":"failed collection"}"#;
+    assert!(parse_diagnostics_ndjson_output(&format!("{partial}\n{error}\n{done}")).is_err());
 
     assert!(parse_diagnostics_ndjson_output("").is_err());
     assert!(fetch_host_diagnostics_via_bridge(&CliBridge::MissingHostCli, 80).is_err());

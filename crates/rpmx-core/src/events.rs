@@ -1,5 +1,6 @@
 //! `v1` NDJSON event schema and process exit codes shared between `rpmx` and `rpmx-gui`.
 
+use std::io::BufRead;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,73 @@ impl EventEnvelope {
     pub fn to_json_line(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
+}
+
+// A future v1 event is ignorable. A malformed known event could hide a result or error.
+fn is_unknown_v1_event(line: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(line) else {
+        return false;
+    };
+    value["event"] == SCHEMA_VERSION
+        && value["ts"].is_string()
+        && value["type"].as_str().is_some_and(|kind| {
+            !matches!(
+                kind,
+                "start" | "item" | "progress" | "confirm-required" | "warning" | "error" | "done"
+            )
+        })
+}
+
+/// Drain a CLI stream and return the successful terminal code, if any.
+/// Forward known events as they arrive, including errors. Callers must compare the
+/// result with the process status before treating a plan or command as successful.
+pub fn read_v1_stdout(
+    mut reader: impl BufRead,
+    mut emit: impl FnMut(EventEnvelope),
+) -> Option<i32> {
+    let mut line = Vec::new();
+    let mut started = false;
+    let mut confirmed = false;
+    let mut valid = true;
+    let mut terminal = None;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(env) = serde_json::from_slice::<EventEnvelope>(&line) else {
+            valid &= is_unknown_v1_event(&line);
+            continue;
+        };
+        if env.event != SCHEMA_VERSION || terminal.is_some() {
+            valid = false;
+            continue;
+        }
+        match &env.payload {
+            Event::Start { .. } if !started => started = true,
+            Event::Start { .. } | Event::Error { .. } => valid = false,
+            _ if !started => valid = false,
+            Event::ConfirmRequired { .. } => {
+                valid &= !confirmed;
+                confirmed = true;
+            }
+            Event::Done { ok, exit_code, .. } => {
+                let expected = if confirmed {
+                    ExitCode::ConfirmRequired
+                } else {
+                    ExitCode::Ok
+                };
+                valid &= *ok && *exit_code == expected.code();
+                terminal = Some(*exit_code);
+            }
+            _ => {}
+        }
+        emit(env);
+    }
+    terminal.filter(|_| valid)
 }
 
 /// Event variants carried inside [`EventEnvelope`].

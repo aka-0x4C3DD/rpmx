@@ -49,12 +49,16 @@ Linux desktops split software across native repositories, OSTree/Btrfs deploymen
 |---|---|---|---|
 | `native` | Yes (`dnf5`, `dnf`, `zypper`, `rpm-ostree`, `transactional-update`) | System (`pkexec`) | Package & `--provides` file search, upgrades (`dup` on Tumbleweed, `up` on Leap), history, deployment/Snapper rollback. |
 | `flatpak` | Yes | `--user` (no root) / `--system` (`pkexec`) | AppStream metadata, remote management, previous-commit capture & rollback, `--delete-data` cleans `~/.var/app/<app-id>`. |
-| `appimage` | Yes | User (`~/.local/share/rpmx/appimages`) | ELF/AppImage header check, automatic `.desktop` launcher creation, `AppImageUpdate` delta support, backup rollback & `--delete-data` XDG cleanup. |
-| `tarball` | Yes | `--user` (`~/.local`) / `--system` (`/usr/local` via `--elevated-worker`) | Rejects hardlinks, device nodes, and escaping symlinks; optional `--sha256`; SQLite file manifest & backup rollback. |
+| `appimage` | Yes | User (`~/.local/share/rpmx/appimages`) | Basic ELF or interpreter header check, automatic `.desktop` launcher creation, `AppImageUpdate` delta support, backup rollback and `--delete-data` cleanup. |
+| `tarball` | Yes | `--user` (`~/.local`) / `--system` (`/usr/local` via `--elevated-worker`) | Rejects hardlinks, device nodes and symlinks. Supports `--sha256`, a SQLite file manifest and backup rollback. |
 | `copr` | Opt-in (`sources` / `--from`) | System (`pkexec`) | Shorthand & browser-URL normalization (`owner/project`), guided GUI repository trust flow. |
 | `obs` | Opt-in (`sources` / `--from`) | System (`pkexec`) | Project/subproject normalization (`project:sub`), guided GUI repository trust flow. |
 | `cargo-binstall` | Opt-in (`--from` or `sources.enabled`) | User (`$CARGO_HOME`) | Queries `crates.io`, inspects `.crates2.json`, installs/updates via `cargo-binstall`, removes via `cargo uninstall`. |
 | `github-releases` | Opt-in (`--from` or `sources.enabled`) | User (`~/.local`) | Strict `github.com` / `objects.githubusercontent.com` HTTPS allowlist, host-arch asset selection, `--sha256` verification. |
+
+**Removing applications** keeps user data by default. Select a provider with `--from` and use `--user` or `--system` to specify which installation to remove. On supported user installations, `--delete-data` (alias `--purge-data`) also removes the scoped data described in the [cleanup rules](docs/uninstall-and-elevation-spec.md#22-provider-support-matrix). Package rollback cannot recover deleted user data. Back up anything you need first.
+
+For tarball installs, `security.require_sha256 = true` requires a digest at apply time. Compare it with a checksum from a trusted source. System snapshots depend on your distribution. The legacy `rollback.auto_snapshot` setting does not create one.
 
 ## Download & Installation
 
@@ -215,9 +219,12 @@ rpmx search --provides /usr/bin/rg
 rpmx --output json install ripgrep
 rpmx --output json --yes install ripgrep
 
-# Remove package (opt-in --delete-data / --purge-data removes per-app XDG data/cache & ~/.var/app)
+# Remove a package, keeping user data
 rpmx --yes remove ripgrep
-rpmx --yes remove --from flatpak --delete-data org.gnome.Calculator
+
+# Preview removing a user Flatpak and its data, then confirm
+rpmx --user remove --from flatpak --delete-data org.gnome.Calculator
+rpmx --user --yes remove --from flatpak --delete-data org.gnome.Calculator
 
 # Update packages or run a full system upgrade (dnf upgrade / zypper dup|up / rpm-ostree upgrade)
 rpmx --yes update

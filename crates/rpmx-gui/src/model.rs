@@ -12,7 +12,7 @@ use rpmx_core::diagnostics::{
     build_github_issue_url, collect_diagnostics, export_report, redact_text,
 };
 use rpmx_core::distro::DistroInfo;
-use rpmx_core::events::{Event, EventEnvelope, unix_now_secs};
+use rpmx_core::events::{Event, read_v1_stdout, unix_now_secs};
 use rpmx_core::scheduler::{
     CommandInvocation, ConfirmOverrides, ConfirmPlan, PlanDelta, ResourceLock, SchedulerEvent,
     SchedulerSnapshot, ScopeChoice, TaskId, TaskState,
@@ -672,13 +672,13 @@ pub const PREFERENCE_DESCRIPTORS: &[PreferenceDescriptor] = &[
     PreferenceDescriptor {
         key: "rollback.auto_snapshot",
         title: "Automatic Snapshots",
-        subtitle: "Enable automatic pre-change snapshot/backup capture where supported",
+        subtitle: "Your distribution controls system snapshots",
         page: PreferencesPageId::Advanced,
     },
     PreferenceDescriptor {
         key: "rollback.backup_on_overwrite",
-        title: "Backup on Overwrite",
-        subtitle: "Preserve previous tarball/AppImage files before overwrite/remove",
+        title: "Back Up Before Removal or Replacement",
+        subtitle: "Keep user-installed AppImages, tarballs and GitHub releases for rollback",
         page: PreferencesPageId::Advanced,
     },
     PreferenceDescriptor {
@@ -809,27 +809,31 @@ pub fn merge_redacted_activity_logs(
 /// Extracts a [`DiagnosticReport`] from `rpmx --output json diagnostics` NDJSON stdout.
 ///
 /// # Errors
-/// Returns an error string if the output contains an error event, malformed JSON, or no diagnostics item.
+/// Returns an error unless one report arrived in a complete, successful query.
 pub fn parse_diagnostics_ndjson_output(stdout: &str) -> Result<DiagnosticReport, String> {
-    let mut last_error: Option<String> = None;
-    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let env: EventEnvelope = serde_json::from_str(line)
-            .map_err(|e| format!("invalid diagnostics NDJSON line: {e}"))?;
-        match env.payload {
-            Event::Item { kind, data } if kind == "diagnostics" => {
-                let report_val = data
-                    .get("report")
-                    .ok_or_else(|| "diagnostics item missing report field".to_owned())?;
-                return serde_json::from_value(report_val.clone())
-                    .map_err(|e| format!("invalid diagnostics report payload: {e}"));
+    let mut item = None;
+    let mut error = None;
+    let terminal = read_v1_stdout(stdout.as_bytes(), |env| match env.payload {
+        Event::Item { kind, data } if kind == "diagnostics" => {
+            if item.replace(data).is_some() {
+                error = Some("duplicate diagnostics report".to_owned());
             }
-            Event::Error { message, .. } => {
-                last_error = Some(message);
-            }
-            _ => {}
         }
+        Event::Error { message, .. } => error = Some(message),
+        _ => {}
+    });
+    if let Some(message) = error {
+        return Err(message);
     }
-    Err(last_error.unwrap_or_else(|| "no diagnostics item emitted by rpmx".to_owned()))
+    let mut data = item.ok_or_else(|| "no diagnostics item emitted by rpmx".to_owned())?;
+    if terminal != Some(0) {
+        return Err("incomplete or inconsistent diagnostics result".to_owned());
+    }
+    let report = data
+        .get_mut("report")
+        .ok_or_else(|| "diagnostics item missing report field".to_owned())?;
+    serde_json::from_value(report.take())
+        .map_err(|e| format!("invalid diagnostics report payload: {e}"))
 }
 
 /// Queries host `rpmx --output json diagnostics --tail N` via [`CliBridge`].
@@ -852,9 +856,10 @@ pub fn fetch_host_diagnostics_via_bridge(
     let out = cmd
         .output()
         .map_err(|e| format!("failed spawning {}: {e}", inv.program))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = std::str::from_utf8(&out.stdout)
+        .map_err(|_| "invalid UTF-8 in diagnostics output".to_owned())?;
     if !out.status.success() {
-        if let Err(parsed_err) = parse_diagnostics_ndjson_output(&stdout)
+        if let Err(parsed_err) = parse_diagnostics_ndjson_output(stdout)
             && !parsed_err.starts_with("no diagnostics item")
         {
             return Err(parsed_err);
@@ -866,7 +871,7 @@ pub fn fetch_host_diagnostics_via_bridge(
             stderr
         });
     }
-    parse_diagnostics_ndjson_output(&stdout)
+    parse_diagnostics_ndjson_output(stdout)
 }
 
 /// In-app support/feedback draft state with opt-in redacted diagnostics attachment.

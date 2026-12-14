@@ -1145,6 +1145,123 @@ fn scope_override_places_flag_after_flatpak_spawn_host_and_rpmx() {
 }
 
 #[test]
+fn a_successful_query_cannot_substitute_for_a_plan_or_revalidation() {
+    for revalidate in [false, true] {
+        let mut steps = Vec::new();
+        if revalidate {
+            steps.push(scripted_plan("remove", "Remove example", false, vec![]));
+        }
+        // The mock returns exit 0 with no plan once the scripted steps are exhausted.
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let exec = RecordingExecutor {
+            inner: MockExecutor::new(steps),
+            recorded: Arc::clone(&recorded),
+        };
+        let scheduler = ExecutionScheduler::new(Arc::new(exec), SchedulerConfig::default());
+        let rx = scheduler.subscribe();
+        let id = scheduler.submit(TaskRequest::two_phase(
+            "Remove example".into(),
+            flatpak_remove_inv(&[]),
+            flatpak_remove_inv(&["--yes"]),
+            vec![ResourceLock::FlatpakUser],
+            true,
+        ));
+        if revalidate {
+            wait_plan_ready(&rx, id, "initial plan");
+            scheduler.confirm(id, &ConfirmOverrides::default()).unwrap();
+        }
+        assert!(wait_until_terminal(&rx, 1).iter().any(|e| matches!(
+            e,
+            SchedulerEvent::Finished {
+                state: TaskState::Failed,
+                exit_code: 1,
+                ..
+            }
+        )));
+        assert!(
+            !recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .any(|arg| arg == "--yes")
+        );
+        assert!(scheduler.snapshot().held_locks.is_empty());
+    }
+}
+
+#[test]
+fn plan_revalidation_detects_source_and_action_changes_even_without_package_deltas() {
+    use rpmx_core::scheduler::{ConfirmPlan, PlanDelta};
+    let original = ConfirmPlan {
+        action: "remove".into(),
+        source: "appimage".into(),
+        requires_elevation: false,
+        reboot_required: false,
+        summary: "Remove demo".into(),
+        changes: vec![],
+    };
+    let mut updated = original.clone();
+    updated.source = "tarball".into();
+    assert!(PlanDelta::diff(&original, &updated).is_some());
+    let mut updated = original.clone();
+    updated.action = "install".into();
+    assert!(PlanDelta::diff(&original, &updated).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn subprocess_requires_a_complete_consistent_v1_stream_for_success_or_confirmation() {
+    let run = |lines: &[&str], code: i32| {
+        let invocation = CommandInvocation {
+            program: "sh".to_owned(),
+            args: vec![
+                "-c".into(),
+                r#"printf '%s\n' "$1"; exit "$2""#.into(),
+                "sh".into(),
+                lines.join("\n"),
+                code.to_string(),
+            ],
+            env: vec![],
+        };
+        SubprocessExecutor
+            .spawn(&invocation, Box::new(|_| {}))
+            .unwrap()
+            .wait()
+    };
+    let start = r#"{"event":"v1","ts":"2026-12-14T00:00:00Z","type":"start","command":"remove","dry_run":false,"elevated":false}"#;
+    let done = r#"{"event":"v1","ts":"2026-12-14T00:00:00Z","type":"done","ok":true,"exit_code":0,"staged":false,"reboot_required":false,"extra":42}"#;
+    let plan = r#"{"event":"v1","ts":"2026-12-14T00:00:00Z","type":"confirm-required","action":"remove","source":"native","requires_elevation":true,"reboot_required":false,"summary":"Remove demo","changes":[]}"#;
+    let planned = done.replace("code\":0", "code\":10");
+    let future = r#"{"event":"v1","ts":"2026-12-14T00:00:00Z","type":"future-event"}"#;
+    let error = r#"{"event":"v1","ts":"2026-12-14T00:00:00Z","type":"error","code":"problem","message":"failed"}"#;
+    let bad_item = r#"{"event":"v1","ts":"2026-12-14T00:00:00Z","type":"item"}"#;
+    assert_eq!(run(&[start, future, done], 0), Ok(0));
+    assert_eq!(run(&[start, plan, &planned], 10), Ok(10));
+    assert_eq!(run(&[], 12), Ok(12));
+    for lines in [
+        vec![],
+        vec![start],
+        vec![done],
+        vec![start, start, done],
+        vec![start, "garbage", done],
+        vec![start, bad_item, done],
+        vec![start, error, done],
+        vec![start, done, done],
+        vec![start, done, error],
+        vec![start, plan, done],
+    ] {
+        assert!(run(&lines, 0).is_err(), "unexpected success for {lines:?}");
+    }
+    assert!(run(&[start, &done.replace("v1", "v2")], 0).is_err());
+    assert!(run(&[start, &done.replace("true", "false")], 0).is_err());
+    assert!(run(&[start, plan, &planned], 0).is_err());
+    assert!(run(&[start, plan, plan, &planned], 10).is_err());
+    assert!(run(&[start, plan], 10).is_err());
+    assert!(run(&[start, &planned], 10).is_err());
+}
+
+#[test]
 fn subprocess_executor_forwards_stderr_lines_as_warnings() {
     let scheduler =
         ExecutionScheduler::new(Arc::new(SubprocessExecutor), SchedulerConfig::default());
@@ -1155,7 +1272,9 @@ fn subprocess_executor_forwards_stderr_lines_as_warnings() {
             program: "sh".to_owned(),
             args: vec![
                 "-c".to_owned(),
-                "echo '{\"event\":\"v1\",\"ts\":\"2026-12-02T00:00:00Z\",\"type\":\"done\",\"ok\":true,\"exit_code\":0,\"staged\":false,\"reboot_required\":false}'; echo 'cache warning line' >&2".to_owned(),
+                r#"echo '{"event":"v1","ts":"2026-12-02T00:00:00Z","type":"start","command":"list","dry_run":false,"elevated":false}'
+                   echo '{"event":"v1","ts":"2026-12-02T00:00:00Z","type":"done","ok":true,"exit_code":0,"staged":false,"reboot_required":false}'
+                   echo 'cache warning line' >&2"#.to_owned(),
             ],
             env: Vec::new(),
         },

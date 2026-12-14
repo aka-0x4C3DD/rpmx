@@ -93,30 +93,25 @@ fn run_check_updates(force_offline: bool) -> i32 {
     ));
     model.set_active_updates_task(Some(task_id));
 
-    let mut exit_code = 0;
     let mut events = Vec::new();
-    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(30)) {
-        let done = matches!(
-            ev,
-            SchedulerEvent::Finished {
-                task_id: id,
-                ..
-            } if id == task_id
-        );
+    let exit_code = loop {
+        let Ok(ev) = rx.recv_timeout(Duration::from_secs(30)) else {
+            let _ = scheduler.cancel(task_id);
+            eprintln!("Update check ended without a result.");
+            return 1;
+        };
         if let SchedulerEvent::Finished {
             task_id: id,
             exit_code: code,
             ..
-        } = &ev
-            && *id == task_id
+        } = ev
+            && id == task_id
         {
-            exit_code = *code;
+            events.push(ev);
+            break code;
         }
         events.push(ev);
-        if done {
-            break;
-        }
-    }
+    };
     model.ingest_events(&events);
     if exit_code != 0 {
         let err = events
@@ -152,6 +147,12 @@ fn run_check_updates(force_offline: bool) -> i32 {
 
 fn main() -> ExitCode {
     let args = GuiArgs::parse();
+    if rpmx_core::adapter::effective_uid().is_none_or(|uid| uid == 0) {
+        eprintln!(
+            "Run rpmx-gui as a regular desktop user. System operations request authorization separately."
+        );
+        return ExitCode::FAILURE;
+    }
     if args.reset_cache
         && let Err(err) = clear_local_caches()
     {
