@@ -363,3 +363,9 @@ Chronological record of every completed engineering run: **Before**, **During**,
 - **Before:** At `0e6249d`, Sources keyboard traversal failed under headless Wayland. The scheduler could accept an incomplete result. Removal scope, archive staging and backup integrity needed stricter checks.
 - **During:** Added a private Mutter seat and Wayland CI coverage, updated `serde_json`, tightened v1 validation and worker isolation, and added removal, rollback and Flatpak cleanup regressions. Protected AppImages against ambiguous selection, linked files and self-copy truncation. Clarified the limits of package backups in Preferences and in the removal dialog.
 - **End:** Verified the Wayland focus fix, X11, Flatpak stage and bundle launches, isolated user transactions and the worker in a private UID namespace. The stable and Rust 1.93.0 checks and 304 end-to-end cases passed. Added native-only workspace coverage after finding that the CLI and GUI pulled in all optional providers. Live Polkit authorization and the FUSE document-portal mount remain unverified. The checkout has read-only Git metadata, so the topic branch lives in a local clone.
+
+## Run — 2026-12-14 — Prepare the YAPA v0.1.3 pre-release (`chore/release-v0.1.3`)
+
+- **Before** — GitHub `main` and `v0.1.2` pointed to `0e6249d`. The local package safety and Wayland fixes ended at `a5e1774`.
+- **During** — Pulled `main`, integrated the five topic commits, included the shared Serena project settings, and updated the workspace, packages, documentation, issue templates and release workflow for `0.1.3`.
+- **End** — The cross-artifact test caught the previous version and passed with the new metadata. AppStream and desktop validation passed. The release uses a pull request followed by a tag on the merged commit. The interactive graphical Polkit prompt still needs a desktop check.

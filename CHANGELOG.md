@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-14
+
+### Fixed
+
+- Removal respects `--user` and `--system` when the same application is installed twice. Ordinary removal keeps user data. Explicit data deletion cannot be undone by package rollback.
+- YAPA checks for a complete v1 event stream and matching exit status before reporting success. It asks again if a confirmation plan changes. Interrupted update checks leave the cache out of date.
+- Native-only builds now exclude optional providers. GTK tests exercise keyboard navigation on a private Wayland session as well as X11.
+
+### Security
+
+- The GUI refuses to run as root. The elevated tarball worker uses fixed system paths and a restricted environment.
+- Installation verifies and copies the same staged files. Tarball installs enforce the configured SHA-256 requirement. New download metadata omits URL credentials, queries and fragments.
+- Removal checks for changed package files and verifies backups before deleting originals. Older AppImage backups without checksums require a fresh install from a trusted source.
+- Updated `serde_json` to 1.0.157.
+
 ## [0.1.2] - 2026-12-07
 
 Patch **`v0.1.2`** pre-release of **YAPA** (`yapa-gui` and `yapa-cli`) fixing Dashboard GPU stat-number glyph clipping, hardening Flatpak FUSE portal testing with a live `.flatpak` release gate, and syncing openSUSE Tumbleweed container snapshots.
@@ -54,7 +69,8 @@ Initial **`v0.1.0`** pre-release of **YAPA** (*Yet Another Package management Ap
 - Enforced workspace-wide `#![forbid(unsafe_code)]` and `cargo-deny` (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Unicode-3.0`; zero ignored advisories).
 - Restricted Polkit action `io.github.aka_0x4C3DD.rpmx.pkexec` to `/usr/bin/rpmx --elevated-worker` (`auth_admin_keep`/`no`/`no`), `FIXED_SYSTEM_DIRS` backend resolution, `/etc/passwd` `PKEXEC_UID` lookup with zero root-owned files in `$HOME`, `validate_non_flag` option-injection guards, tarball symlink/hardlink/ancestor-symlink rejection, and automatic `$USER`/`$HOME`/credential/token redaction (`SECURITY.md`).
 
-[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/aka-0x4C3DD/rpmx/releases/tag/v0.1.0
