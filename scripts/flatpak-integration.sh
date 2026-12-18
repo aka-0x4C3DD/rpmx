@@ -311,18 +311,39 @@ if [ "$MODE" = "stage" ] || [ -n "$HOST_RPMX" ]; then
 DIAG_CHECK
   )"
   printf '%s\n' "$ISSUE_JSON" | grep -q 'https://github.com/aka-0x4C3DD/rpmx/issues/new?'
-  if [ -n "${USER:-}" ] && [ "${#USER}" -ge 3 ]; then
-    if printf '%s\n' "$ISSUE_JSON" | grep -Fq "$USER"; then
-      echo "Unredacted USER leaked in Flatpak diagnostics issue URL" >&2
-      exit 1
-    fi
-  fi
-  if [ -n "${HOME:-}" ] && [ "${HOME#/tmp/}" = "$HOME" ]; then
-    if printf '%s\n' "$ISSUE_JSON" | grep -Fq "$HOME"; then
-      echo "Unredacted HOME leaked in Flatpak diagnostics issue URL" >&2
-      exit 1
-    fi
-  fi
+  ISSUE_JSON="$ISSUE_JSON" CHECK_USER="${USER:-}" CHECK_HOME="${HOME:-}" python3 - <<'PY'
+import os
+import re
+import sys
+import urllib.parse
+
+raw = os.environ.get("ISSUE_JSON", "")
+decoded = urllib.parse.unquote(raw)
+user = os.environ.get("CHECK_USER", "")
+home = os.environ.get("CHECK_HOME", "")
+
+if user:
+    path_re = re.compile(
+        r"(?:/home|/var/home|/Users)/" + re.escape(user) + r"(?:/|$|[^A-Za-z0-9._-])"
+    )
+    env_re = re.compile(
+        r"(?:^|[\s?&;,:\"'=])(?:USER|LOGNAME)=" + re.escape(user) + r"(?:$|[\s&;,:\"'/])"
+    )
+    for label, text in (("raw", raw), ("unquoted", decoded)):
+        if path_re.search(text) or env_re.search(text):
+            sys.stderr.write(
+                f"Unredacted USER leaked ({label}) in Flatpak diagnostics issue URL\n"
+            )
+            sys.exit(1)
+
+if home and not home.startswith("/tmp/"):
+    for label, text in (("raw", raw), ("unquoted", decoded)):
+        if home in text:
+            sys.stderr.write(
+                f"Unredacted HOME leaked ({label}) in Flatpak diagnostics issue URL\n"
+            )
+            sys.exit(1)
+PY
 fi
 
 if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then

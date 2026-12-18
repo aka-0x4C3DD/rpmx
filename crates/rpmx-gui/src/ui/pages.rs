@@ -701,11 +701,13 @@ pub fn populate_installed<C: PageCallbacks>(
             is_dup,
             true,
         );
-        set_button_a11y_label(
-            &btn,
-            &format!("Remove {display_name}"),
-            Some(row.upcast_ref()),
-        );
+        let remove_a11y_label = match pkg.scope.as_deref() {
+            Some(scope_label) if !scope_label.is_empty() => {
+                format!("Remove {display_name} ({scope_label})")
+            }
+            _ => format!("Remove {display_name}"),
+        };
+        set_button_a11y_label(&btn, &remove_a11y_label, Some(row.upcast_ref()));
         group.add(&row);
     }
     container.append(&group);

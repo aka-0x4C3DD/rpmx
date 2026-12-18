@@ -877,6 +877,157 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             self.assertIn("FLATPAK_INTEGRATION_OK", proc.stdout)
             self.assertEqual(list(tmp_root.iterdir()), [], "Expected isolated TMPDIR artifacts cleaned up")
 
+    def _validate_workflow_action_pins(self, workflow_texts: dict[str, str]) -> list[str]:
+        """Validate that every `uses:` action in every workflow uses a verified 40-char SHA,
+        and every `actions/*` or `github/codeql-action/*` uses the Node 24 allowlist.
+        """
+        allowed_action_shas = {
+            "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",  # v7.0.1
+            "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",  # v7.0.2
+            "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",  # v8.0.2
+            "actions/cache": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",  # v6.1.0
+            "github/codeql-action/init": "536ab0cf61cdc964bbc218ac93b5274e7c297b2c",  # v4.39.7
+            "github/codeql-action/analyze": "536ab0cf61cdc964bbc218ac93b5274e7c297b2c",  # v4.39.7
+        }
+        uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
+        sha_re = re.compile(r"^[0-9a-f]{40}$")
+        violations: list[str] = []
+
+        for wf, content in sorted(workflow_texts.items()):
+            for lineno, line in enumerate(content.splitlines(), start=1):
+                match = uses_re.match(line)
+                if not match:
+                    continue
+                target = match.group(1).strip("'\"")
+                if target.startswith("./") or target.startswith("docker://"):
+                    continue
+                if "@" not in target:
+                    violations.append(f"{wf}:{lineno}: action reference missing '@ref': {target}")
+                    continue
+                action, ref = target.rsplit("@", 1)
+                if not sha_re.match(ref):
+                    violations.append(
+                        f"{wf}:{lineno}: action {action} uses non-40-hex-SHA ref '{ref}'"
+                    )
+                    continue
+                if action.startswith("actions/") or action.startswith("github/codeql-action/"):
+                    expected_sha = allowed_action_shas.get(action)
+                    if expected_sha is None:
+                        violations.append(
+                            f"{wf}:{lineno}: unlisted action {action}@{ref} not in Node 24 allowlist"
+                        )
+                    elif ref != expected_sha:
+                        violations.append(
+                            f"{wf}:{lineno}: {action} pinned to {ref}, expected Node 24 SHA {expected_sha}"
+                        )
+        return violations
+
+    def test_r3_workflows_use_node24_actions_and_ci_runs_polkit_verification(self) -> None:
+        workflows_dir = PROJECT_ROOT / ".github" / "workflows"
+        expected_workflows = {"ci.yml", "gui-ci.yml", "vm-immutable.yml", "release.yml", "codeql.yml"}
+        texts = {
+            p.name: p.read_text(encoding="utf-8")
+            for p in sorted(workflows_dir.glob("*.yml"))
+        }
+        self.assertTrue(
+            expected_workflows <= set(texts.keys()),
+            f"Missing expected workflows: {sorted(expected_workflows - set(texts.keys()))}",
+        )
+        violations = self._validate_workflow_action_pins(texts)
+        self.assertEqual(violations, [], "\n".join(violations))
+
+        # Negative assertions: unpinned @v4 tags or unlisted 40-char SHAs must be caught
+        bad_tag_violations = self._validate_workflow_action_pins(
+            {"ci.yml": "      - uses: actions/checkout@v4\n"}
+        )
+        self.assertTrue(
+            any("non-40-hex-SHA" in v for v in bad_tag_violations),
+            f"Expected @v4 tag violation, got {bad_tag_violations}",
+        )
+        bad_sha_violations = self._validate_workflow_action_pins(
+            {
+                "gui-ci.yml": (
+                    "      - uses: actions/upload-artifact@"
+                    "ea165f8d65b6e75b540449e92b4886f43607fa02\n"
+                )
+            }
+        )
+        self.assertTrue(
+            any("expected Node 24 SHA" in v for v in bad_sha_violations),
+            f"Expected outdated upload-artifact SHA violation, got {bad_sha_violations}",
+        )
+        unlisted_action_violations = self._validate_workflow_action_pins(
+            {
+                "gui-ci.yml": (
+                    "      - uses: actions/setup-node@"
+                    "49933ea5288caeca8642d1e84afbd3f7d6820020\n"
+                )
+            }
+        )
+        self.assertTrue(
+            any("not in Node 24 allowlist" in v for v in unlisted_action_violations),
+            f"Expected unlisted actions/* violation, got {unlisted_action_violations}",
+        )
+
+        # Required workflows must still reference the core Node 24 actions
+        checkout_n24 = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+        upload_n24 = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+        download_n24 = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
+        cache_n24 = "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+        for wf in expected_workflows:
+            self.assertIn(checkout_n24, texts[wf], f"{wf} must use Node 24 actions/checkout SHA")
+        for wf in ("release.yml", "vm-immutable.yml"):
+            self.assertIn(upload_n24, texts[wf], f"{wf} must use Node 24 actions/upload-artifact SHA")
+            self.assertIn(download_n24, texts[wf], f"{wf} must use Node 24 actions/download-artifact SHA")
+        self.assertIn(cache_n24, texts["vm-immutable.yml"], "vm-immutable.yml must use Node 24 actions/cache SHA")
+
+        # CodeQL workflow must analyze actions, python, and rust with build-mode: none
+        codeql_text = texts["codeql.yml"]
+        self.assertIn("github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c", codeql_text)
+        self.assertIn("github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c", codeql_text)
+        for lang in ("actions", "python", "rust"):
+            self.assertIn(lang, codeql_text, f"codeql.yml missing language {lang!r}")
+        self.assertRegex(codeql_text, r"build-mode:\s*none")
+
+        polkit_job = re.search(
+            r"(?ms)^  pkexec-polkit-container:\s*(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)",
+            texts["ci.yml"],
+        )
+        self.assertIsNotNone(polkit_job, "ci.yml missing pkexec-polkit-container job")
+        assert polkit_job is not None
+        polkit_body = polkit_job.group(1)
+        self.assertIn("podman", polkit_body)
+        self.assertRegex(
+            polkit_body,
+            r"bash\s+scripts/verify-pkexec-container\.sh\b",
+            "ci.yml pkexec-polkit-container must execute verify-pkexec-container.sh",
+        )
+        self.assertRegex(
+            polkit_body,
+            r"bash\s+scripts/verify-polkit-interactive-container\.sh\b",
+            "ci.yml pkexec-polkit-container must execute verify-polkit-interactive-container.sh",
+        )
+
+        # Verification scripts hardening checks (PR #2 review threads)
+        script_text = (
+            PROJECT_ROOT / "scripts" / "verify-polkit-interactive-container.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn("AUTH_ADMIN_KEEP", script_text)
+        self.assertIn("io.github.aka_0x4C3DD.rpmx.pkexec", script_text)
+        self.assertIn("os.WNOHANG", script_text)
+        self.assertIn("signal.SIGTERM", script_text)
+        self.assertIn("signal.SIGKILL", script_text)
+
+        swap_script = (PROJECT_ROOT / "scripts" / "verify-rpm-upgrade-swap.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotRegex(swap_script, r"^\s*!\s*rpm\s+-q\b", "Use explicit if rpm -q failure")
+
+        fp_script = (PROJECT_ROOT / "scripts" / "flatpak-integration.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn('grep -Fq "$USER"', fp_script)
+
 
 if __name__ == "__main__":
     unittest.main()

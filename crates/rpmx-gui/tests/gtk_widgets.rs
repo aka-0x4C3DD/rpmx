@@ -9028,8 +9028,16 @@ fn verify_dual_scope_installed_and_reboot_warning(base_dir: &Path) {
     assert!(find_widget_by_name(&sys_row, "scope-pill:system").is_some());
     assert!(find_widget_by_name(&tb_row, "scope-pill:user").is_some());
 
-    // Click Remove on the System row -> must pass --system into Phase 1 plan args
+    // Click Remove on the System row -> must expose system-scoped a11y label & pass --system into Phase 1 plan args
     let sys_rm_btn = find_button_by_label(&sys_row, "Remove").expect("sys row Remove button");
+    assert!(
+        gtk::test_accessible_has_property(&sys_rm_btn, gtk::AccessibleProperty::Label),
+        "sys row Remove button must set AccessibleProperty::Label"
+    );
+    assert_eq!(
+        sys_rm_btn.tooltip_text().as_deref(),
+        Some("Remove org.example.SharedApp (system)")
+    );
     sys_rm_btn.emit_clicked();
     assert!(
         wait_for_condition(Duration::from_secs(3), || {
@@ -9051,8 +9059,17 @@ fn verify_dual_scope_installed_and_reboot_warning(base_dir: &Path) {
     }
     calls.lock().expect("calls lock").clear();
 
-    // Click Remove on the User row -> must pass --user into Phase 1 plan args
+    // Click Remove on the User row -> must expose user-scoped a11y label & pass --user into Phase 1 plan args
     let user_rm_btn = find_button_by_label(&user_row, "Remove").expect("user row Remove button");
+    assert!(
+        gtk::test_accessible_has_property(&user_rm_btn, gtk::AccessibleProperty::Label),
+        "user row Remove button must set AccessibleProperty::Label"
+    );
+    assert_eq!(
+        user_rm_btn.tooltip_text().as_deref(),
+        Some("Remove org.example.SharedApp (user)")
+    );
+    assert_ne!(sys_rm_btn.tooltip_text(), user_rm_btn.tooltip_text());
     user_rm_btn.emit_clicked();
     assert!(
         wait_for_condition(Duration::from_secs(3), || {
