@@ -205,6 +205,7 @@ fn backpressure_handles_10000_items_and_coalesces_progress_without_dropping_term
             installed: false,
             summary: Some(format!("Summary {i}")),
             verified: None,
+            scope: None,
         };
         batch.push(SchedulerEvent::Item {
             task_id: search_id,
@@ -925,6 +926,7 @@ fn model_tracks_per_query_loading_no_results_pagination_ignore_priority_and_plai
             installed: true,
             summary: None,
             verified: None,
+            scope: None,
         };
         upd_events.push(SchedulerEvent::Item {
             task_id: upd_id,
@@ -1327,6 +1329,7 @@ fn gui_model_filtering_sorting_and_ignored_count() {
                 installed: true,
                 summary: None,
                 verified: None,
+                scope: None,
             })
             .expect("pkg"),
         },
@@ -1340,6 +1343,7 @@ fn gui_model_filtering_sorting_and_ignored_count() {
                 installed: true,
                 summary: None,
                 verified: None,
+                scope: None,
             })
             .expect("pkg"),
         },
@@ -1363,6 +1367,7 @@ fn gui_model_filtering_sorting_and_ignored_count() {
                 installed: true,
                 summary: None,
                 verified: None,
+                scope: None,
             })
             .expect("pkg"),
         },
@@ -1376,6 +1381,7 @@ fn gui_model_filtering_sorting_and_ignored_count() {
                 installed: true,
                 summary: None,
                 verified: None,
+                scope: None,
             })
             .expect("pkg"),
         },
@@ -1547,6 +1553,7 @@ fn soak_25000_package_gui_model_pagination_and_filter_stays_responsive() {
                 installed: true,
                 summary: Some(format!("Tool {i}")),
                 verified: None,
+                scope: None,
             })
             .expect("pkg"),
         });
@@ -1684,6 +1691,7 @@ fn third_party_repo_id_extracts_copr_and_obs_ids_without_prose() {
         installed: false,
         summary: Some("Terminal UI for git commands".to_owned()),
         verified: None,
+        scope: None,
     };
     assert_eq!(
         third_party_repo_id(&copr_pkg).as_deref(),
@@ -1697,6 +1705,7 @@ fn third_party_repo_id_extracts_copr_and_obs_ids_without_prose() {
         installed: false,
         summary: None,
         verified: None,
+        scope: None,
     };
     assert_eq!(third_party_repo_id(&copr_bad), None);
 
@@ -1707,6 +1716,7 @@ fn third_party_repo_id_extracts_copr_and_obs_ids_without_prose() {
         installed: false,
         summary: Some("OBS project devel:tools".to_owned()),
         verified: None,
+        scope: None,
     };
     assert_eq!(
         third_party_repo_id(&obs_collection).as_deref(),
@@ -1720,6 +1730,7 @@ fn third_party_repo_id_extracts_copr_and_obs_ids_without_prose() {
         installed: false,
         summary: Some("A simple terminal UI for git commands".to_owned()),
         verified: None,
+        scope: None,
     };
     assert_eq!(third_party_repo_id(&obs_prose), None);
 
@@ -1730,6 +1741,7 @@ fn third_party_repo_id_extracts_copr_and_obs_ids_without_prose() {
         installed: false,
         summary: Some("Fast line-oriented search tool".to_owned()),
         verified: None,
+        scope: None,
     };
     assert_eq!(third_party_repo_id(&native_pkg), None);
 }
@@ -1954,6 +1966,7 @@ fn dashboard_queried_flags_distinguish_unqueried_from_zero() {
             installed: true,
             summary: None,
             verified: None,
+            scope: None,
         })
         .expect("pkg"),
     }]);
@@ -1994,6 +2007,7 @@ fn locks_for_updates_covers_exact_pending_sources() {
         installed: true,
         summary: None,
         verified: None,
+        scope: None,
     }];
     assert_eq!(
         locks_for_updates(&flatpak_only, &cfg),
@@ -2009,6 +2023,7 @@ fn locks_for_updates_covers_exact_pending_sources() {
             installed: true,
             summary: None,
             verified: None,
+            scope: None,
         },
         PackageSummary {
             name: "ripgrep".to_owned(),
@@ -2017,6 +2032,7 @@ fn locks_for_updates_covers_exact_pending_sources() {
             installed: true,
             summary: None,
             verified: None,
+            scope: None,
         },
     ];
     let mixed_locks = locks_for_updates(&mixed, &cfg);
@@ -2031,6 +2047,7 @@ fn locks_for_updates_covers_exact_pending_sources() {
         installed: true,
         summary: None,
         verified: None,
+        scope: None,
     }];
     assert_eq!(locks_for_updates(&tarball_only, &cfg), Vec::new());
 }
@@ -2067,6 +2084,7 @@ fn clear_browse_search_invalidates_active_task_and_ignores_stale_events() {
                 installed: false,
                 summary: Some("Stale result".to_owned()),
                 verified: None,
+                scope: None,
             })
             .expect("pkg"),
         },
@@ -4031,4 +4049,124 @@ fn merge_redacted_activity_logs_preserves_lines_after_cookie_newline() {
         "expected text after newline preserved in: {line}"
     );
     assert!(!line.contains("a=1"), "cookie value leaked in: {line}");
+}
+
+fn make_reboot_test_model(immutable: bool) -> GuiModel {
+    use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
+
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".into(),
+        },
+    );
+    let distro = DistroInfo {
+        id: if immutable {
+            "fedora-silverblue"
+        } else {
+            "fedora"
+        }
+        .to_owned(),
+        family: DistroFamily::Fedora,
+        variant: immutable.then(|| "silverblue".to_owned()),
+        version_id: Some("42".to_owned()),
+        pretty_name: "Fedora".to_owned(),
+        logo: None,
+        is_immutable: immutable,
+        package_manager: if immutable {
+            PackageManager::RpmOstree
+        } else {
+            PackageManager::Dnf5
+        },
+        upgrade_mode: UpgradeMode::Upgrade,
+        supports_rollback: true,
+    };
+    model.ingest_events(&[SchedulerEvent::Item {
+        task_id: TaskId(1),
+        kind: "distro".to_owned(),
+        data: serde_json::to_value(&distro).expect("distro json"),
+    }]);
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: TaskId(2),
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: immutable,
+        reboot_required: true,
+        summary: Some("Staged reboot".to_owned()),
+    }]);
+    assert!(matches!(model.banner(), UiBanner::RebootRequired { .. }));
+    model
+}
+
+#[test]
+fn stacked_immutable_reboot_warning_only_triggers_when_immutable_reboot_pending_and_system_op() {
+    let mut imm = make_reboot_test_model(true);
+    imm.ingest_events(&[
+        SchedulerEvent::PlanReady {
+            task_id: TaskId(10),
+            plan: ConfirmPlan {
+                action: "install".to_owned(),
+                source: "native".to_owned(),
+                requires_elevation: true,
+                reboot_required: true,
+                summary: "Install htop".to_owned(),
+                changes: vec![],
+            },
+            delta: None,
+        },
+        SchedulerEvent::PlanReady {
+            task_id: TaskId(11),
+            plan: ConfirmPlan {
+                action: "install".to_owned(),
+                source: "tarball".to_owned(),
+                requires_elevation: true,
+                reboot_required: false,
+                summary: "Install demo system".to_owned(),
+                changes: vec![],
+            },
+            delta: None,
+        },
+        SchedulerEvent::PlanReady {
+            task_id: TaskId(12),
+            plan: ConfirmPlan {
+                action: "remove".to_owned(),
+                source: "flatpak".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: "Remove user flatpak".to_owned(),
+                changes: vec![],
+            },
+            delta: None,
+        },
+    ]);
+    let native_draft = imm.take_pending_confirmation().expect("native draft");
+    assert!(
+        native_draft
+            .pending_reboot_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("reboot")),
+        "expected stacked reboot warning on immutable native draft: {native_draft:?}"
+    );
+    let tarball_sys_draft = imm.take_pending_confirmation().expect("tarball draft");
+    assert!(tarball_sys_draft.pending_reboot_warning.is_some());
+    let flatpak_user_draft = imm.take_pending_confirmation().expect("flatpak user draft");
+    assert_eq!(flatpak_user_draft.pending_reboot_warning, None);
+
+    let mut mut_model = make_reboot_test_model(false);
+    mut_model.ingest_events(&[SchedulerEvent::PlanReady {
+        task_id: TaskId(20),
+        plan: ConfirmPlan {
+            action: "install".to_owned(),
+            source: "native".to_owned(),
+            requires_elevation: true,
+            reboot_required: false,
+            summary: "Install ripgrep".to_owned(),
+            changes: vec![],
+        },
+        delta: None,
+    }]);
+    let mut_draft = mut_model
+        .take_pending_confirmation()
+        .expect("mutable draft");
+    assert_eq!(mut_draft.pending_reboot_warning, None);
 }

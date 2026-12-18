@@ -236,6 +236,7 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
                             installed: false,
                             summary: Some("Available rpm-ostree deployment upgrade".to_owned()),
                             verified: None,
+                            scope: None,
                         });
                     }
                 }
@@ -375,6 +376,7 @@ fn collect_deployment_packages(deployment: &Value) -> Vec<PackageSummary> {
                         installed: true,
                         summary: Some("Layered rpm-ostree package".to_owned()),
                         verified: None,
+                        scope: None,
                     });
                 }
             }

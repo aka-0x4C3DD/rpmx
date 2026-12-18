@@ -395,6 +395,7 @@ impl SourceProvider for GithubReleasesProvider<'_> {
                 installed: true,
                 summary: Some(format!("GitHub Release -> {}", r.prefix)),
                 verified: Some(false),
+                scope: Some("user".to_owned()),
             })
             .collect())
     }
@@ -819,6 +820,7 @@ fn parse_repo_search_json(
             installed: installed.contains(&name.to_ascii_lowercase()),
             summary,
             verified: Some(false),
+            scope: None,
         });
     }
     Ok(out)

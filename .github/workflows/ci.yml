@@ -91,7 +91,7 @@ jobs:
           - image: registry.fedoraproject.org/fedora:rawhide
             install_cmd: dnf install -y --setopt=install_weak_deps=False rust cargo gcc tar rpm-build flatpak ostree gzip util-linux
           - image: registry.opensuse.org/opensuse/tumbleweed:latest
-            install_cmd: zypper --non-interactive install --no-recommends rust cargo gcc tar rpm-build flatpak ostree gzip util-linux
+            install_cmd: zypper --non-interactive refresh && zypper --non-interactive dup --no-recommends && zypper --non-interactive install --no-recommends rust cargo gcc tar rpm-build flatpak ostree gzip util-linux
           - image: registry.opensuse.org/opensuse/leap:16.0
             install_cmd: zypper --non-interactive install --no-recommends rust cargo gcc tar rpm-build flatpak ostree gzip util-linux
     steps:
@@ -140,3 +140,42 @@ jobs:
           systemctl --user is-system-running --wait || systemctl --user status --no-pager -n 0
           RPMX_REAL_SYSTEMD_TEST=1 cargo test -p rpmx-gui --features gtk --test gui_model real_systemd_user_timer_and_dbus_integration -- --nocapture
           RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1440x900x24" cargo test -p rpmx-gui --features gtk --test gtk_widgets
+
+  pkexec-polkit-container:
+    name: Polkit pkexec & Interactive PAM Verification (Podman)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Podman on Ubuntu VM runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build rpmx CLI and run Polkit container suites
+        run: |
+          cargo build -p rpmx
+          bash scripts/verify-pkexec-container.sh target/debug/rpmx
+          bash scripts/verify-polkit-interactive-container.sh target/debug/rpmx
+
+  e2e-suite:
+    name: E2E Tiers 1-4 & Harness Self-Test (Ubuntu VM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install GTK4 / Libadwaita, Xvfb & desktop metadata validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev pkg-config xvfb dbus-x11 \
+            adwaita-icon-theme fonts-dejavu-core desktop-file-utils appstream
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build binaries and run E2E self-test + Tiers 1-4
+        run: |
+          cargo build -p rpmx --all-features
+          cargo build -p rpmx-gui --features gtk
+          ./scripts/run-e2e-suite.sh --self-test
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" ./scripts/run-e2e-suite.sh --tier all

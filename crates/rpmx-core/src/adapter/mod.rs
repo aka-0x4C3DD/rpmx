@@ -8,6 +8,7 @@ pub(crate) mod zypper;
 
 use std::collections::HashSet;
 use std::env;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{BufRead as _, BufReader, ErrorKind};
@@ -150,6 +151,20 @@ impl CommandRunner for SystemRunner {
                 .env_clear()
                 .env("PATH", FIXED_SYSTEM_DIRS.join(":"))
                 .env("LC_ALL", "C");
+        } else {
+            // Force English/C diagnostics without discarding UTF-8 filename/text handling
+            // (`LC_CTYPE`) or wrapping `pkexec` with `/usr/bin/env`.
+            if env::var_os("LC_CTYPE").is_none_or(|v| v.is_empty()) {
+                let ctype = env::var_os("LC_ALL")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| env::var_os("LANG").filter(|v| !v.is_empty()))
+                    .unwrap_or_else(|| OsString::from("C.UTF-8"));
+                command.env("LC_CTYPE", ctype);
+            }
+            command
+                .env_remove("LC_ALL")
+                .env("LC_MESSAGES", "C")
+                .env("LANGUAGE", "C");
         }
         let child = command
             .args(&exec_args)
@@ -401,6 +416,9 @@ pub struct PackageSummary {
     /// `Some(false)` = explicitly unverified/third-party, `None` = unknown/offline).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified: Option<bool>,
+    /// Install scope when applicable (`"user"`, `"system"`, or `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// Detailed package metadata returned by `info`.
@@ -942,6 +960,7 @@ fn parse_rpm_whatprovides(stdout: &str) -> Vec<PackageSummary> {
                 installed: true,
                 summary,
                 verified: None,
+                scope: None,
             });
         }
     }

@@ -1034,6 +1034,39 @@ where
     }
 }
 
+fn list_installed_packages(ctx: &DispatchCtx<'_>) -> Result<Vec<PackageSummary>, BackendError> {
+    if ctx.cli.user || ctx.cli.system {
+        return collect_from_providers(ctx.ordered, |p| p.list(ListFilter::Installed));
+    }
+
+    let mut results = Vec::with_capacity(ctx.ordered.len());
+    for provider in ctx.ordered {
+        let res = match provider.id() {
+            #[cfg(feature = "provider-flatpak")]
+            "flatpak" => {
+                let user_res = FlatpakProvider::new(FlatpakScope::User, ctx.runner)
+                    .with_offline(ctx.config.offline)
+                    .list(ListFilter::Installed);
+                let sys_res = FlatpakProvider::new(FlatpakScope::System, ctx.runner)
+                    .with_offline(ctx.config.offline)
+                    .list(ListFilter::Installed);
+                merge_provider_results(2, [user_res, sys_res])
+            }
+            #[cfg(feature = "provider-tarball")]
+            "tarball" => {
+                let user_res = TarballProvider::from_env(StateScope::User, None, ctx.runner)
+                    .list(ListFilter::Installed);
+                let sys_res = TarballProvider::from_env(StateScope::System, None, ctx.runner)
+                    .list(ListFilter::Installed);
+                merge_provider_results(2, [user_res, sys_res])
+            }
+            _ => provider.list(ListFilter::Installed),
+        };
+        results.push(res);
+    }
+    merge_provider_results(results.len(), results)
+}
+
 fn collect_from_providers<T, F>(
     providers: &[&dyn SourceProvider],
     mut fetch: F,
@@ -1386,17 +1419,12 @@ fn dispatch_provider_command(ctx: &DispatchCtx<'_>) -> ExitCode {
     match &cli.command {
         Command::Detect => unreachable!("handled prior to adapter dispatch"),
         Command::List { updates, .. } => {
-            let filter = if *updates {
-                ListFilter::Updates
+            let res = if *updates {
+                collect_from_providers(ctx.ordered, |p| p.list(ListFilter::Updates))
             } else {
-                ListFilter::Installed
+                list_installed_packages(ctx)
             };
-            emit_query_result(
-                cli.output,
-                "package",
-                collect_from_providers(ctx.ordered, |p| p.list(filter)),
-                "package(s)",
-            )
+            emit_query_result(cli.output, "package", res, "package(s)")
         }
         Command::Info { pkg, from } => {
             let targets =
@@ -2177,6 +2205,7 @@ mod tests {
                         installed: true,
                         summary: None,
                         verified: None,
+                        scope: None,
                     })
                     .collect())
             }

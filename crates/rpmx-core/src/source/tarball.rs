@@ -453,6 +453,7 @@ impl SourceProvider for TarballProvider<'_> {
                 installed: true,
                 summary: Some(format!("{} ({})", row.prefix, row.scope.as_str())),
                 verified: Some(false),
+                scope: Some(row.scope.as_str().to_owned()),
             })
             .collect())
     }

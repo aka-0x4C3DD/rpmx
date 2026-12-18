@@ -330,19 +330,26 @@ mod tests {
             installed: false,
             summary: Some("Search tool".to_owned()),
             verified: None,
+            scope: None,
         };
         let none_val = serde_json::to_value(&none_pkg).expect("serialize none");
         assert!(
             none_val.get("verified").is_none(),
             "verified: None must omit key: {none_val}"
         );
+        assert!(
+            none_val.get("scope").is_none(),
+            "scope: None must omit key: {none_val}"
+        );
 
         let true_pkg = PackageSummary {
             verified: Some(true),
+            scope: Some("user".to_owned()),
             ..none_pkg.clone()
         };
         let true_val = serde_json::to_value(&true_pkg).expect("serialize true");
         assert_eq!(true_val["verified"], Value::Bool(true));
+        assert_eq!(true_val["scope"], Value::String("user".to_owned()));
 
         let false_pkg = PackageSummary {
             verified: Some(false),
@@ -356,5 +363,6 @@ mod tests {
         let parsed: PackageSummary =
             serde_json::from_str(legacy_json).expect("legacy PackageSummary deserializes");
         assert_eq!(parsed.verified, None);
+        assert_eq!(parsed.scope, None);
     }
 }

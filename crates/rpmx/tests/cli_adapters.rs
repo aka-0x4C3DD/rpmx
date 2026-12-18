@@ -4337,3 +4337,209 @@ fn cli_help_documents_cargo_binstall_and_github_releases_on_info_rollback_and_sh
     let rollback_txt = String::from_utf8_lossy(&rollback_help.stdout);
     assert!(rollback_txt.contains("github-releases"), "{rollback_txt}");
 }
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn cli_list_installed_queries_both_flatpak_scopes_unless_flagged() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    mock.write_script(
+        "flatpak",
+        r#"
+if [ "$2" = "list" ]; then
+  if [ "$1" = "--system" ]; then
+    printf 'org.example.SysApp\tSys App\t2.0\tSystem Flatpak app\n'
+    printf 'org.example.SharedApp\tShared App\t1.0\tShared Flatpak app\n'
+  else
+    printf 'org.example.UserApp\tUser App\t1.0\tUser Flatpak app\n'
+    printf 'org.example.SharedApp\tShared App\t1.0\tShared Flatpak app\n'
+  fi
+fi
+exit 0
+"#,
+    );
+    let cfg_path = mock.dir.join("rpmx.toml");
+    fs::write(
+        &cfg_path,
+        "[sources]\nenabled = [\"flatpak\"]\npriority = [\"flatpak\"]\n[flatpak]\nscope = \"user\"\n",
+    )
+    .expect("write cfg");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+
+    let both = run_rpmx(
+        &mock.dir,
+        &[("RPMX_CONFIG", &cfg_s), ("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "list", "--installed"],
+    );
+    assert_eq!(both.status.code(), Some(0));
+    let items: Vec<(String, String)> = parse_ndjson(&both.stdout)
+        .into_iter()
+        .filter(|v| v["type"] == "item" && v["kind"] == "package")
+        .map(|v| {
+            (
+                v["data"]["name"].as_str().unwrap_or("").to_owned(),
+                v["data"]["scope"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        items.contains(&("org.example.UserApp".to_owned(), "user".to_owned()))
+            && items.contains(&("org.example.SysApp".to_owned(), "system".to_owned()))
+            && items.contains(&("org.example.SharedApp".to_owned(), "user".to_owned()))
+            && items.contains(&("org.example.SharedApp".to_owned(), "system".to_owned())),
+        "expected both user and system flatpak rows in unscoped list --installed, got {items:?}"
+    );
+
+    let only_user = run_rpmx(
+        &mock.dir,
+        &[("RPMX_CONFIG", &cfg_s), ("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "--user", "list", "--installed"],
+    );
+    assert_eq!(only_user.status.code(), Some(0));
+    let user_items: Vec<(String, String)> = parse_ndjson(&only_user.stdout)
+        .into_iter()
+        .filter(|v| v["type"] == "item" && v["kind"] == "package")
+        .map(|v| {
+            (
+                v["data"]["name"].as_str().unwrap_or("").to_owned(),
+                v["data"]["scope"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        user_items.iter().all(|(_, s)| s == "user"),
+        "{user_items:?}"
+    );
+    assert!(
+        !user_items.iter().any(|(n, _)| n == "org.example.SysApp"),
+        "{user_items:?}"
+    );
+
+    let only_sys = run_rpmx(
+        &mock.dir,
+        &[("RPMX_CONFIG", &cfg_s), ("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "--system", "list", "--installed"],
+    );
+    assert_eq!(only_sys.status.code(), Some(0));
+    let sys_items: Vec<(String, String)> = parse_ndjson(&only_sys.stdout)
+        .into_iter()
+        .filter(|v| v["type"] == "item" && v["kind"] == "package")
+        .map(|v| {
+            (
+                v["data"]["name"].as_str().unwrap_or("").to_owned(),
+                v["data"]["scope"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        sys_items.iter().all(|(_, s)| s == "system"),
+        "{sys_items:?}"
+    );
+    assert!(
+        !sys_items.iter().any(|(n, _)| n == "org.example.UserApp"),
+        "{sys_items:?}"
+    );
+}
+
+#[cfg(feature = "provider-tarball")]
+fn extract_name_scope_pairs(stdout: &[u8]) -> Vec<(String, String)> {
+    parse_ndjson(stdout)
+        .into_iter()
+        .filter(|v| v["type"] == "item" && v["kind"] == "package")
+        .map(|v| {
+            (
+                v["data"]["name"].as_str().unwrap_or("").to_owned(),
+                v["data"]["scope"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn cli_list_installed_queries_both_tarball_scopes_unless_flagged() {
+    use rpmx_core::state::{InstalledTarball, StateScope, StateStore};
+
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    let user_db = mock.dir.join("user-state.db");
+    let sys_db = mock.dir.join("system-state.db");
+    let store = StateStore::with_paths(user_db.clone(), sys_db.clone());
+    for (scope, name, prefix) in [
+        (StateScope::User, "user-tool", "/home/u/.local"),
+        (StateScope::User, "shared-tool", "/home/u/.local"),
+        (StateScope::System, "sys-tool", "/usr/local"),
+        (StateScope::System, "shared-tool", "/usr/local"),
+    ] {
+        store
+            .record_tarball(
+                &InstalledTarball {
+                    scope,
+                    source: "tarball".to_owned(),
+                    name: name.to_owned(),
+                    version: "1.0.0".to_owned(),
+                    prefix: prefix.to_owned(),
+                    sha256: None,
+                    uri: None,
+                    installed_at: 1_700_000_000,
+                },
+                &[],
+            )
+            .expect("record tarball");
+    }
+
+    let cfg_path = mock.dir.join("rpmx.toml");
+    fs::write(
+        &cfg_path,
+        "[sources]\nenabled = [\"tarball\"]\npriority = [\"tarball\"]\n[tarball]\nscope = \"user\"\n",
+    )
+    .expect("write cfg");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let udb_s = user_db.to_string_lossy().into_owned();
+    let sdb_s = sys_db.to_string_lossy().into_owned();
+    let env_vars = [
+        ("RPMX_CONFIG", cfg_s.as_str()),
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("RPMX_USER_STATE_DB", udb_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sdb_s.as_str()),
+    ];
+
+    let both = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "list", "--installed"],
+    );
+    assert_eq!(both.status.code(), Some(0));
+    let items = extract_name_scope_pairs(&both.stdout);
+    assert!(
+        items.contains(&("user-tool".to_owned(), "user".to_owned()))
+            && items.contains(&("sys-tool".to_owned(), "system".to_owned()))
+            && items.contains(&("shared-tool".to_owned(), "user".to_owned()))
+            && items.contains(&("shared-tool".to_owned(), "system".to_owned())),
+        "expected both user and system tarball rows in unscoped list --installed, got {items:?}"
+    );
+
+    let only_user = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "--user", "list", "--installed"],
+    );
+    let user_items = extract_name_scope_pairs(&only_user.stdout);
+    assert_eq!(user_items.len(), 2, "{user_items:?}");
+    assert!(
+        user_items.iter().all(|(_, s)| s == "user"),
+        "{user_items:?}"
+    );
+
+    let only_sys = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "--system", "list", "--installed"],
+    );
+    let sys_items = extract_name_scope_pairs(&only_sys.stdout);
+    assert_eq!(sys_items.len(), 2, "{sys_items:?}");
+    assert!(
+        sys_items.iter().all(|(_, s)| s == "system"),
+        "{sys_items:?}"
+    );
+}

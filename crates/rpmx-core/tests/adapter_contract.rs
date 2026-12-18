@@ -2608,3 +2608,133 @@ fn rpm_ostree_update_ostree_deployment_stages_upgrade_with_offline_flag() {
         .expect("apply ostree-deployment update");
     assert!(applied.staged && applied.reboot_required);
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "child helper for system_runner_forces_c_messages_while_preserving_utf8_ctype"]
+fn non_english_locale_child_probe() {
+    use rpmx_core::adapter::{CommandRunner, SystemRunner};
+
+    if std::env::var_os("RPMX_LOCALE_PROBE_ACTIVE").is_none() {
+        return;
+    }
+
+    let runner = SystemRunner::default();
+    let adapter = adapter_for(
+        &distro(PackageManager::Dnf5, UpgradeMode::Upgrade, false),
+        &runner,
+    );
+    let err = adapter
+        .plan(&MutatingOp::Remove {
+            pkg: "missing-pkg".to_owned(),
+            delete_data: false,
+        })
+        .expect_err("missing package must fail");
+    assert!(
+        matches!(err, BackendError::NotFound(_)),
+        "expected NotFound under non-English locale, got {err:?}"
+    );
+    let res = runner
+        .run(&CommandRequest {
+            program: "dnf5".to_owned(),
+            args: vec!["--version".to_owned()],
+            elevate: false,
+        })
+        .expect("run dnf5 --version");
+    assert_eq!(res.exit_code, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn system_runner_forces_c_messages_while_preserving_utf8_ctype() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!("rpmx-locale-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir");
+
+    let dnf5 = tmp.join("dnf5");
+    fs::write(
+        &dnf5,
+        r#"#!/bin/sh
+printf 'LC_ALL=%s\nLC_MESSAGES=%s\nLANGUAGE=%s\nLC_CTYPE=%s\n' \
+  "${LC_ALL:-}" "${LC_MESSAGES:-}" "${LANGUAGE:-}" "${LC_CTYPE:-}" >> "$(dirname "$0")/locale.env"
+if [ -n "${LC_ALL:-}" ] || [ "${LC_MESSAGES:-}" != "C" ] || [ "${LANGUAGE:-}" != "C" ]; then
+  echo "Fehler: Keine Pakete zum Entfernen für Argument missing-pkg." >&2
+  exit 1
+fi
+if [ "${1:-}" = "--version" ]; then
+  echo "dnf5 version 5.2"
+  exit 0
+fi
+echo "No packages to remove for argument: missing-pkg" >&2
+exit 1
+"#,
+    )
+    .expect("write mock dnf5");
+    fs::set_permissions(&dnf5, fs::Permissions::from_mode(0o755)).expect("chmod dnf5");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let out1 = Command::new(&exe)
+        .args([
+            "--exact",
+            "non_english_locale_child_probe",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("RPMX_LOCALE_PROBE_ACTIVE", "1")
+        .env("MOCK_BACKEND", &tmp)
+        .env("LC_ALL", "de_DE.UTF-8")
+        .env("LANG", "de_DE.UTF-8")
+        .env("LANGUAGE", "de")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LC_CTYPE")
+        .output()
+        .expect("run locale child probe 1");
+    assert!(
+        out1.status.success(),
+        "case 1 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let captured = fs::read_to_string(tmp.join("locale.env")).expect("read locale.env");
+    assert!(
+        captured.contains("LC_ALL=\n")
+            && captured.contains("LC_MESSAGES=C\n")
+            && captured.contains("LANGUAGE=C\n")
+            && captured.contains("LC_CTYPE=de_DE.UTF-8\n"),
+        "unexpected child locale env:\n{captured}"
+    );
+
+    let _ = fs::remove_file(tmp.join("locale.env"));
+    let out2 = Command::new(&exe)
+        .args([
+            "--exact",
+            "non_english_locale_child_probe",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("RPMX_LOCALE_PROBE_ACTIVE", "1")
+        .env("MOCK_BACKEND", &tmp)
+        .env("LC_ALL", "fr_FR.UTF-8")
+        .env("LC_CTYPE", "en_US.UTF-8")
+        .env("LANGUAGE", "fr")
+        .output()
+        .expect("run locale child probe 2");
+    assert!(
+        out2.status.success(),
+        "case 2 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let captured2 = fs::read_to_string(tmp.join("locale.env")).expect("read locale.env 2");
+    assert!(
+        captured2.contains("LC_CTYPE=en_US.UTF-8\n"),
+        "explicit LC_CTYPE should be preserved:\n{captured2}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -2044,3 +2044,317 @@ fn tarball_system_prefix_works_through_ostree_usr_local_symlink_and_blocks_inner
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_mid_flight_crash_recovery_and_missing_backup_error_cleanly() {
+    use rpmx_core::state::{NewJournalEntry, StateStore};
+
+    let base = temp_dir("rpmx-tar-crash-recovery");
+    let runner = SystemRunner::default();
+    let paths = TarballPaths {
+        prefix: base.join("prefix"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    fs::create_dir_all(&paths.prefix).expect("mkdir prefix");
+    let store = StateStore::with_paths(paths.state.user_db.clone(), paths.state.system_db.clone());
+
+    // Simulate a backup directory created on disk before crash (metadata missing) and a dangling tx_journal row
+    let orphan_backup = base.join("backups/incomplete");
+    fs::create_dir_all(&orphan_backup).expect("mkdir orphan backup");
+    store
+        .record_journal(
+            StateScope::User,
+            &NewJournalEntry {
+                source: "tarball",
+                op: "install",
+                target: "crashed-pkg-1.0",
+                previous_ref: None,
+                backup_dir: Some(orphan_backup.to_string_lossy().as_ref()),
+                metadata_json: None,
+                ts: 1_700_000_123,
+            },
+        )
+        .expect("record incomplete journal entry");
+
+    let provider = TarballProvider::with_paths(StateScope::User, paths.clone(), None, &runner);
+    assert_eq!(
+        provider
+            .list(ListFilter::Installed)
+            .expect("list after crash must succeed")
+            .len(),
+        0
+    );
+    assert!(
+        matches!(
+            provider.remove_err_probe_or_apply("crashed-pkg-1.0"),
+            Err(BackendError::NotFound(_))
+        ),
+        "removing uncommitted package must return clean NotFound"
+    );
+    let rb_err = provider
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect_err("rollback against incomplete/missing backup payload must error cleanly");
+    assert_ne!(
+        rb_err.to_string().trim(),
+        "",
+        "rollback error message must be non-empty"
+    );
+
+    // Verify SQLite state remains healthy and accepts subsequent transactions cleanly
+    let stage = base.join("stage/healthy-1.0");
+    fs::create_dir_all(stage.join("bin")).expect("mkdir bin");
+    let bin = stage.join("bin/healthy");
+    fs::write(&bin, "#!/bin/sh\necho ok\n").expect("write healthy");
+    #[cfg(unix)]
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod healthy");
+    let tar_path = base.join("healthy-1.0.tar.gz");
+    let _ = build_tar_gz(stage.parent().expect("parent"), &tar_path);
+
+    provider
+        .apply(&MutatingOp::Install {
+            target: tar_path.to_string_lossy().into_owned(),
+        })
+        .expect("healthy install must succeed after incomplete crash state");
+    assert_eq!(
+        provider
+            .list(ListFilter::Installed)
+            .expect("list healthy")
+            .len(),
+        1
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-tarball")]
+trait RemoveHelper {
+    fn remove_err_probe_or_apply(
+        &self,
+        pkg: &str,
+    ) -> Result<rpmx_core::adapter::ActionOutcome, BackendError>;
+}
+
+#[cfg(feature = "provider-tarball")]
+impl RemoveHelper for TarballProvider<'_> {
+    fn remove_err_probe_or_apply(
+        &self,
+        pkg: &str,
+    ) -> Result<rpmx_core::adapter::ActionOutcome, BackendError> {
+        self.apply(&MutatingOp::Remove {
+            pkg: pkg.to_owned(),
+            delete_data: false,
+        })
+    }
+}
+
+#[cfg(all(unix, feature = "provider-tarball"))]
+#[test]
+fn tarball_unwritable_prefix_refuses_atomically_preserving_existing_binary() {
+    use rpmx_core::adapter::is_effective_root;
+
+    struct PermsRestore(PathBuf);
+    impl Drop for PermsRestore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    if is_effective_root() {
+        return;
+    }
+
+    let base = temp_dir("rpmx-tar-0555");
+    let runner = SystemRunner::default();
+    let paths = TarballPaths {
+        prefix: base.join("prefix"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let provider = TarballProvider::with_paths(StateScope::User, paths.clone(), None, &runner);
+
+    let stage1 = base.join("stage1/permtool-1.0");
+    fs::create_dir_all(stage1.join("bin")).expect("mkdir s1 bin");
+    let bin1 = stage1.join("bin/permtool");
+    fs::write(&bin1, b"#!/bin/sh\necho v1-intact\n").expect("write v1");
+    fs::set_permissions(&bin1, fs::Permissions::from_mode(0o755)).expect("chmod v1");
+    let tar1 = base.join("permtool-1.0.tar.gz");
+    let _ = build_tar_gz(stage1.parent().expect("p1"), &tar1);
+
+    provider
+        .apply(&MutatingOp::Install {
+            target: tar1.to_string_lossy().into_owned(),
+        })
+        .expect("v1 install");
+
+    let stage2 = base.join("stage2/permtool-2.0");
+    fs::create_dir_all(stage2.join("bin")).expect("mkdir s2 bin");
+    let bin2 = stage2.join("bin/permtool");
+    fs::write(&bin2, b"#!/bin/sh\necho v2-should-not-write\n").expect("write v2");
+    fs::set_permissions(&bin2, fs::Permissions::from_mode(0o755)).expect("chmod v2");
+    let tar2 = base.join("permtool-2.0.tar.gz");
+    let _ = build_tar_gz(stage2.parent().expect("p2"), &tar2);
+
+    let bin_dir = paths.prefix.join("bin");
+    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o555)).expect("chmod 0o555 bin");
+    let restore = PermsRestore(bin_dir.clone());
+
+    let err = provider
+        .apply(&MutatingOp::Install {
+            target: tar2.to_string_lossy().into_owned(),
+        })
+        .expect_err("unwritable 0o555 bin dir must refuse write");
+    assert_ne!(
+        err.to_string().trim(),
+        "",
+        "unwritable prefix error must be non-empty"
+    );
+
+    let installed_bytes = fs::read(bin_dir.join("permtool")).expect("existing v1 binary intact");
+    assert_eq!(installed_bytes, b"#!/bin/sh\necho v1-intact\n");
+    let list = provider
+        .list(ListFilter::Installed)
+        .expect("list after fail");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name, "permtool-1.0");
+
+    drop(restore);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(all(unix, feature = "provider-appimage", feature = "provider-tarball"))]
+#[test]
+fn hostile_filenames_and_leading_dash_rejection() {
+    let base = temp_dir("rpmx-hostile-names");
+    let runner = SystemRunner::default();
+    let pwned_marker = PathBuf::from("shell-expanded-marker");
+    let _ = fs::remove_file(&pwned_marker);
+    let hostile_stem = "My Tool 's' \"d\" e\u{0301} $(id)-1.0";
+
+    // 1. Hostile local tarball filename + leading '-' rejection
+    let tb_paths = TarballPaths {
+        prefix: base.join("tb-prefix"),
+        state: StatePaths {
+            user_db: base.join("tb-user.db"),
+            system_db: base.join("tb-sys.db"),
+        },
+    };
+    let tb_provider =
+        TarballProvider::with_paths(StateScope::User, tb_paths.clone(), None, &runner);
+
+    let dash_tar = base.join("-evil-1.0.tar.gz");
+    fs::write(&dash_tar, b"dummy").expect("write dash tar");
+    assert!(
+        matches!(
+            tb_provider.plan(&MutatingOp::Install {
+                target: "-evil-1.0.tar.gz".to_owned(),
+            }),
+            Err(BackendError::UnsupportedOp(_))
+        ),
+        "leading dash target must be rejected"
+    );
+    assert!(
+        matches!(
+            tb_provider.apply(&MutatingOp::Install {
+                target: dash_tar.to_string_lossy().into_owned(),
+            }),
+            Err(BackendError::UnsupportedOp(_))
+        ),
+        "leading dash filename stem must be rejected"
+    );
+
+    let tb_stage = base.join("tb-stage/safecmd");
+    fs::create_dir_all(tb_stage.join("bin")).expect("mkdir tb bin");
+    let tb_bin = tb_stage.join("bin/safecmd");
+    fs::write(&tb_bin, "#!/bin/sh\necho safe\n").expect("write safecmd");
+    fs::set_permissions(&tb_bin, fs::Permissions::from_mode(0o755)).expect("chmod safecmd");
+    let hostile_tar = base.join(format!("{hostile_stem}.tar.gz"));
+    let _ = build_tar_gz(tb_stage.parent().expect("tb parent"), &hostile_tar);
+
+    let tar_op = MutatingOp::Install {
+        target: hostile_tar.to_string_lossy().into_owned(),
+    };
+    let plan = tb_provider
+        .plan(&tar_op)
+        .expect("plan hostile tar filename");
+    tb_provider
+        .apply(&tar_op)
+        .expect("apply hostile tar filename");
+    assert!(tb_paths.prefix.join("bin/safecmd").is_file());
+    assert!(
+        !pwned_marker.exists(),
+        "filename triggered shell expansion!"
+    );
+    let installed_name = plan.changes[0].name.clone();
+    tb_provider
+        .apply(&MutatingOp::Remove {
+            pkg: installed_name,
+            delete_data: false,
+        })
+        .expect("remove installed hostile tar");
+
+    verify_hostile_appimage_filenames(&base, &pwned_marker, hostile_stem);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(all(unix, feature = "provider-appimage"))]
+fn verify_hostile_appimage_filenames(base: &Path, pwned_marker: &Path, hostile_stem: &str) {
+    let ai_paths = AppImagePaths {
+        appimages_dir: base.join("ai-dir"),
+        applications_dir: base.join("ai-apps"),
+        state: StatePaths {
+            user_db: base.join("ai-user.db"),
+            system_db: base.join("ai-sys.db"),
+        },
+    };
+    let ai_runner = StubRunner::new(vec![]);
+    let ai_provider = AppImageProvider::with_paths(ai_paths, false, &ai_runner);
+
+    let dash_ai = base.join("-evil.AppImage");
+    fs::write(&dash_ai, b"#!/bin/sh\n").expect("write dash AppImage");
+    assert!(
+        matches!(
+            ai_provider.plan(&MutatingOp::Install {
+                target: "-evil.AppImage".to_owned(),
+            }),
+            Err(BackendError::UnsupportedOp(_))
+        ),
+        "leading dash AppImage target must be rejected"
+    );
+    assert!(
+        matches!(
+            ai_provider.apply(&MutatingOp::Install {
+                target: dash_ai.to_string_lossy().into_owned(),
+            }),
+            Err(BackendError::UnsupportedOp(_))
+        ),
+        "leading dash AppImage basename must be rejected"
+    );
+
+    let hostile_ai = base.join(format!("{hostile_stem}.AppImage"));
+    fs::write(&hostile_ai, b"#!/bin/sh\necho ai-ok\n").expect("write hostile AppImage");
+    let ai_op = MutatingOp::Install {
+        target: hostile_ai.to_string_lossy().into_owned(),
+    };
+    let ai_plan = ai_provider.plan(&ai_op).expect("plan hostile AppImage");
+    ai_provider.apply(&ai_op).expect("apply hostile AppImage");
+    assert!(
+        !pwned_marker.exists(),
+        "AppImage filename triggered shell expansion!"
+    );
+    let listed = ai_provider.list(ListFilter::Installed).expect("list ai");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, ai_plan.changes[0].name);
+    ai_provider
+        .apply(&MutatingOp::Remove {
+            pkg: listed[0].name.clone(),
+            delete_data: false,
+        })
+        .expect("remove hostile AppImage");
+}

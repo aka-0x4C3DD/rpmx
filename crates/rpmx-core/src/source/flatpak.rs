@@ -232,7 +232,13 @@ impl SourceProvider for FlatpakProvider<'_> {
                     "--columns=application:f,name:f,version:f,description:f",
                 ]);
                 let out = run_checked(self.runner, "flatpak", &args, false)?;
-                Ok(parse_flatpak_table(&out.stdout, true))
+                Ok(parse_flatpak_table(&out.stdout, true)
+                    .into_iter()
+                    .map(|mut item| {
+                        item.scope = Some(self.scope.as_str().to_owned());
+                        item
+                    })
+                    .collect())
             }
             ListFilter::Updates => {
                 let args = self.scoped_args(&[
@@ -242,7 +248,13 @@ impl SourceProvider for FlatpakProvider<'_> {
                     "--columns=application:f,name:f,version:f,description:f",
                 ]);
                 let out = run_checked(self.runner, "flatpak", &args, false)?;
-                Ok(parse_flatpak_table(&out.stdout, false))
+                Ok(parse_flatpak_table(&out.stdout, false)
+                    .into_iter()
+                    .map(|mut item| {
+                        item.scope = Some(self.scope.as_str().to_owned());
+                        item
+                    })
+                    .collect())
             }
         }
     }
@@ -972,6 +984,7 @@ fn parse_flatpak_search_table(
                 installed,
                 summary,
                 verified: None,
+                scope: None,
             },
             remotes,
         ));

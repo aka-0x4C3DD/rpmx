@@ -348,8 +348,10 @@ def handle_flatpak(argv, sc):
         return 0
     if "list" in argv:
         cols = extract_columns(argv)
+        target_scope = "system" if "--system" in argv else "user"
         for row in fp.get("installed_rows", []):
-            sys.stdout.write(format_flatpak_row(row, cols) + "\n")
+            if row.get("scope", "user") == target_scope:
+                sys.stdout.write(format_flatpak_row(row, cols) + "\n")
         return 0
     if "info" in argv:
         if "--show-commit" in argv:

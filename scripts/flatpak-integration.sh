@@ -253,6 +253,32 @@ CHECK_SANDBOX
 
 if [ "$EXPECT_DOC_PORTAL" -eq 1 ]; then
   has_fuse_doc_portal
+  PORTAL_DOC_SRC="$(mktemp "${TMPDIR:-/tmp}/rpmx-portal-doc.XXXXXX")"
+  printf 'host-initial-line\n' > "$PORTAL_DOC_SRC"
+  DOC_PORTAL_PATH=""
+  if command -v flatpak >/dev/null 2>&1; then
+    DOC_PORTAL_PATH="$(flatpak document-export -r -w -a "$APP_ID" "$PORTAL_DOC_SRC" 2>/dev/null || true)"
+  fi
+  if [ -n "$DOC_PORTAL_PATH" ]; then
+    flatpak run --command=sh "$APP_ID" -s -- "$DOC_PORTAL_PATH" "$HOST_UID" <<'DOC_CHECK'
+      set -eu
+      TARGET="$1"
+      if [ ! -e "$TARGET" ]; then
+        DOC_REL="${TARGET##*/doc/}"
+        TARGET="/run/user/$2/doc/$DOC_REL"
+      fi
+      test -r "$TARGET"
+      grep -q "^host-initial-line$" "$TARGET"
+      printf 'sandbox-appended-line\n' >> "$TARGET"
+DOC_CHECK
+    grep -q "^sandbox-appended-line$" "$PORTAL_DOC_SRC"
+    echo "Flatpak FUSE document portal read/write round-trip verified ($DOC_PORTAL_PATH)"
+  else
+    rm -f -- "$PORTAL_DOC_SRC"
+    echo "flatpak document-export returned empty path while EXPECT_DOC_PORTAL=1" >&2
+    exit 1
+  fi
+  rm -f -- "$PORTAL_DOC_SRC"
 fi
 
 MISSING_RC=0
@@ -277,6 +303,25 @@ if [ "$MODE" = "stage" ] || [ -n "$HOST_RPMX" ]; then
     HOST_BRIDGE_RC=0
     flatpak run "$APP_ID" --check-updates || HOST_BRIDGE_RC=$?
     [ "$HOST_BRIDGE_RC" -eq 0 ] || [ "$HOST_BRIDGE_RC" -eq 11 ]
+  fi
+
+  ISSUE_JSON="$(flatpak run --command=sh "$APP_ID" -s -- "$HOST_RPMX" <<'DIAG_CHECK'
+    set -eu
+    flatpak-spawn --host "$1" --output json diagnostics --template bug
+DIAG_CHECK
+  )"
+  printf '%s\n' "$ISSUE_JSON" | grep -q 'https://github.com/aka-0x4C3DD/rpmx/issues/new?'
+  if [ -n "${USER:-}" ] && [ "${#USER}" -ge 3 ]; then
+    if printf '%s\n' "$ISSUE_JSON" | grep -Fq "$USER"; then
+      echo "Unredacted USER leaked in Flatpak diagnostics issue URL" >&2
+      exit 1
+    fi
+  fi
+  if [ -n "${HOME:-}" ] && [ "${HOME#/tmp/}" = "$HOME" ]; then
+    if printf '%s\n' "$ISSUE_JSON" | grep -Fq "$HOME"; then
+      echo "Unredacted HOME leaked in Flatpak diagnostics issue URL" >&2
+      exit 1
+    fi
   fi
 fi
 

@@ -410,6 +410,7 @@ fn parse_copr_search_json(
             installed,
             summary,
             verified: Some(false),
+            scope: None,
         });
     }
     Ok(out)

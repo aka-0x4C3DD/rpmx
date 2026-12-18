@@ -366,6 +366,7 @@ fn parse_zypper_solvables_with_repos(xml: &str) -> Vec<(PackageSummary, Option<S
                     installed: status == "installed",
                     summary: xml_attr(tag, "summary"),
                     verified: None,
+                    scope: None,
                 },
                 repo,
             ))
@@ -445,6 +446,7 @@ fn parse_zypper_updates(xml: &str) -> Vec<PackageSummary> {
                 installed: false,
                 summary: xml_attr(tag, "summary"),
                 verified: None,
+                scope: None,
             })
         })
         .collect();
