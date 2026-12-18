@@ -472,6 +472,7 @@ fn parse_dnf_search(stdout: &str) -> Vec<PackageSummary> {
                     installed: false,
                     summary: Some(summary.trim().to_owned()),
                     verified: None,
+                    scope: None,
                 });
             }
         }
@@ -506,6 +507,7 @@ fn parse_dnf_provides(stdout: &str) -> Vec<PackageSummary> {
                 installed: false,
                 summary: Some(summary.trim().to_owned()),
                 verified: None,
+                scope: None,
             });
         }
     }
@@ -621,6 +623,7 @@ fn parse_dnf_package_table(stdout: &str, installed: bool) -> Vec<PackageSummary>
             installed,
             summary: None,
             verified: None,
+            scope: None,
         });
     }
     items

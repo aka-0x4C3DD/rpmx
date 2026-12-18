@@ -17,7 +17,7 @@ use relm4::gtk::{gdk, gio, glib};
 use relm4::{Component, ComponentParts, ComponentSender, RelmApp, Sender, gtk};
 use rpmx_core::APP_ID;
 use rpmx_core::adapter::MutatingOp;
-use rpmx_core::config::RpmxConfig;
+use rpmx_core::config::{RpmxConfig, ScopeSetting};
 use rpmx_core::scheduler::{
     ExecutionScheduler, ResourceLock, SchedulerConfig, SchedulerEvent, SubprocessExecutor, TaskId,
     TaskRequest, TaskState,
@@ -119,6 +119,7 @@ pub enum AppMsg {
     Remove {
         source: String,
         pkg: String,
+        scope: Option<String>,
     },
     UpdatePkg {
         source: String,
@@ -344,8 +345,8 @@ impl pages::PageCallbacks for UiCallbacks {
         let _ = self.0.send(AppMsg::Install { source, pkg, repo });
     }
 
-    fn on_remove(&self, source: String, pkg: String) {
-        let _ = self.0.send(AppMsg::Remove { source, pkg });
+    fn on_remove(&self, source: String, pkg: String, scope: Option<String>) {
+        let _ = self.0.send(AppMsg::Remove { source, pkg, scope });
     }
 
     fn on_update_pkg(&self, source: String, pkg: String) {
@@ -1631,31 +1632,45 @@ impl AppModel {
             AppMsg::Install { source, pkg, repo } => {
                 self.handle_install(source, pkg, repo.as_deref());
             }
-            AppMsg::Remove { source, pkg } => {
+            AppMsg::Remove { source, pkg, scope } => {
                 let cfg = self.model.config();
+                let explicit_scope = match scope.as_deref().map(str::trim) {
+                    Some(s) if s.eq_ignore_ascii_case("user") => Some(ScopeSetting::User),
+                    Some(s) if s.eq_ignore_ascii_case("system") => Some(ScopeSetting::System),
+                    _ => None,
+                };
                 let locks = infer_locks_for_action(
                     &source,
-                    cfg.flatpak_scope_setting,
-                    cfg.tarball_scope_setting,
+                    explicit_scope.unwrap_or(cfg.flatpak_scope_setting),
+                    explicit_scope.unwrap_or(cfg.tarball_scope_setting),
                     &pkg,
                 );
-                let _ = self.dispatch_two_phase(
-                    &format!("Remove {pkg}"),
-                    &[
-                        "remove".into(),
-                        "--from".into(),
-                        source.clone(),
-                        pkg.clone(),
-                    ],
-                    &[
-                        "--yes".into(),
-                        "remove".into(),
-                        "--from".into(),
-                        source,
-                        pkg,
-                    ],
-                    locks,
-                );
+                let label = format!("Remove {pkg}");
+                let mut plan_args: Vec<String> = Vec::with_capacity(5);
+                let mut apply_args: Vec<String> = Vec::with_capacity(6);
+                if let Some(sc) = explicit_scope {
+                    let flag = match sc {
+                        ScopeSetting::User => "--user",
+                        ScopeSetting::System => "--system",
+                        ScopeSetting::Ask => unreachable!("explicit_scope is User or System"),
+                    };
+                    plan_args.push(flag.into());
+                    apply_args.push(flag.into());
+                }
+                plan_args.extend([
+                    "remove".into(),
+                    "--from".into(),
+                    source.clone(),
+                    pkg.clone(),
+                ]);
+                apply_args.extend([
+                    "--yes".into(),
+                    "remove".into(),
+                    "--from".into(),
+                    source,
+                    pkg,
+                ]);
+                let _ = self.dispatch_two_phase(&label, &plan_args, &apply_args, locks);
             }
             AppMsg::UpdatePkg { source, pkg } => {
                 let cfg = self.model.config();

@@ -115,7 +115,7 @@ jobs:
   flatpak-integration:
     name: Flatpak Sandbox & Host-Bridge Integration (Ubuntu VM)
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Podman, Flatpak, OSTree, Xvfb & systemd tools

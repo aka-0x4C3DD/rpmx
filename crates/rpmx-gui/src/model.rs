@@ -206,6 +206,7 @@ pub struct ConfirmationDraft {
     pub requires_sha256: bool,
     pub sha256_hex: String,
     pub delete_data: bool,
+    pub pending_reboot_warning: Option<String>,
 }
 
 impl ConfirmationDraft {
@@ -271,7 +272,15 @@ impl ConfirmationDraft {
             requires_sha256,
             sha256_hex: String::new(),
             delete_data: false,
+            pending_reboot_warning: None,
         }
+    }
+
+    /// Attaches a stacked-transaction warning when an immutable reboot is already pending.
+    #[must_use]
+    pub fn with_pending_reboot_warning(mut self, warning: Option<String>) -> Self {
+        self.pending_reboot_warning = warning;
+        self
     }
 
     /// Returns whether this confirmation may show the opt-in data/cache removal switch.
@@ -1836,6 +1845,7 @@ impl GuiModel {
                     installed: is_inst,
                     summary: comp.summary.clone(),
                     verified: None,
+                    scope: None,
                 }
             })
             .collect();
@@ -2230,24 +2240,7 @@ impl GuiModel {
                 task_id,
                 plan,
                 delta,
-            } => {
-                self.push_log(format!("[task {}] plan ready: {}", task_id.0, plan.summary));
-                let draft = ConfirmationDraft::from_plan(
-                    *task_id,
-                    plan.clone(),
-                    delta.clone(),
-                    &self.config,
-                );
-                if let Some(existing) = self
-                    .pending_confirmations
-                    .iter_mut()
-                    .find(|d| d.task_id == *task_id)
-                {
-                    *existing = draft;
-                } else {
-                    self.pending_confirmations.push_back(draft);
-                }
-            }
+            } => self.handle_plan_ready_event(*task_id, plan, delta.as_ref()),
             SchedulerEvent::Progress {
                 task_id,
                 stage,
@@ -2306,6 +2299,35 @@ impl GuiModel {
                 *reboot_required,
                 summary.as_deref(),
             ),
+        }
+    }
+
+    fn handle_plan_ready_event(
+        &mut self,
+        task_id: TaskId,
+        plan: &ConfirmPlan,
+        delta: Option<&PlanDelta>,
+    ) {
+        self.push_log(format!("[task {}] plan ready: {}", task_id.0, plan.summary));
+        let mut draft =
+            ConfirmationDraft::from_plan(task_id, plan.clone(), delta.cloned(), &self.config);
+        if self.distro.as_ref().is_some_and(|d| d.is_immutable)
+            && matches!(self.banner, UiBanner::RebootRequired { .. })
+            && (plan.requires_elevation || plan.source.trim().eq_ignore_ascii_case("native"))
+        {
+            draft = draft.with_pending_reboot_warning(Some(
+                "A system reboot is already pending from a previous immutable transaction; reboot first to avoid discarding or stacking unbooted snapshots."
+                    .to_owned(),
+            ));
+        }
+        if let Some(existing) = self
+            .pending_confirmations
+            .iter_mut()
+            .find(|d| d.task_id == task_id)
+        {
+            *existing = draft;
+        } else {
+            self.pending_confirmations.push_back(draft);
         }
     }
 

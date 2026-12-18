@@ -374,6 +374,7 @@ fn parse_obs_collection_xml(xml: &str) -> Vec<PackageSummary> {
                 installed: false,
                 summary: project.map(|p| format!("OBS project {p}")),
                 verified: Some(false),
+                scope: None,
             })
         })
         .collect()

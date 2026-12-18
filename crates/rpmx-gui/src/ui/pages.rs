@@ -48,7 +48,7 @@ pub trait PageCallbacks: Clone + 'static {
     fn on_updates_filter(&self, query: String);
     fn on_updates_sort(&self, sort: PackageSortOrder);
     fn on_install(&self, source: String, pkg: String, repo: Option<String>);
-    fn on_remove(&self, source: String, pkg: String);
+    fn on_remove(&self, source: String, pkg: String, scope: Option<String>);
     fn on_update_pkg(&self, source: String, pkg: String);
     fn on_update_all(&self);
     fn on_ignore_update(&self, pkg: String);
@@ -596,7 +596,9 @@ pub fn populate_browse<C: PageCallbacks>(
             install_btn_a11y = Some((btn.clone(), a11y_label));
             btn.upcast()
         };
-        let row = build_package_expander_row(pkg, comp, icon_dirs, model, &suffix, &expanded);
+        let row = build_package_expander_row(
+            pkg, comp, icon_dirs, model, &suffix, &expanded, false, false,
+        );
         if let Some((btn, a11y_label)) = install_btn_a11y {
             set_button_a11y_label(&btn, &a11y_label, Some(row.upcast_ref()));
         }
@@ -664,14 +666,21 @@ pub fn populate_installed<C: PageCallbacks>(
     }
     group.set_header_suffix(Some(&refresh_btn));
 
+    let mut seen_row_pairs: HashSet<(&str, &str)> = HashSet::new();
     for pkg in model.installed_visible_page() {
         let comp = model.catalog().find_for_package(&pkg.name);
-        let locks = infer_locks_for_action(
-            &pkg.source,
-            model.config().flatpak_scope_setting,
-            model.config().tarball_scope_setting,
-            &pkg.name,
-        );
+        let explicit_fp_scope = match pkg.scope.as_deref() {
+            Some("user") => ScopeSetting::User,
+            Some("system") => ScopeSetting::System,
+            _ => model.config().flatpak_scope_setting,
+        };
+        let explicit_tb_scope = match pkg.scope.as_deref() {
+            Some("user") => ScopeSetting::User,
+            Some("system") => ScopeSetting::System,
+            _ => model.config().tarball_scope_setting,
+        };
+        let locks =
+            infer_locks_for_action(&pkg.source, explicit_fp_scope, explicit_tb_scope, &pkg.name);
         let display_name = comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
         let btn = styled_button("Remove");
         btn.set_valign(gtk::Align::Center);
@@ -679,9 +688,19 @@ pub fn populate_installed<C: PageCallbacks>(
         let c = cb.clone();
         let src = pkg.source.clone();
         let name = pkg.name.clone();
-        btn.connect_clicked(move |_| c.on_remove(src.clone(), name.clone()));
-        let row =
-            build_package_expander_row(pkg, comp, icon_dirs, model, btn.upcast_ref(), &expanded);
+        let scope = pkg.scope.clone();
+        btn.connect_clicked(move |_| c.on_remove(src.clone(), name.clone(), scope.clone()));
+        let is_dup = !seen_row_pairs.insert((pkg.source.as_str(), pkg.name.as_str()));
+        let row = build_package_expander_row(
+            pkg,
+            comp,
+            icon_dirs,
+            model,
+            btn.upcast_ref(),
+            &expanded,
+            is_dup,
+            true,
+        );
         set_button_a11y_label(
             &btn,
             &format!("Remove {display_name}"),
@@ -1154,8 +1173,16 @@ fn build_updates_group<C: PageCallbacks>(
         }
         btn_box.append(&ignore_btn);
         btn_box.append(&btn);
-        let row =
-            build_package_expander_row(pkg, comp, icon_dirs, model, btn_box.upcast_ref(), expanded);
+        let row = build_package_expander_row(
+            pkg,
+            comp,
+            icon_dirs,
+            model,
+            btn_box.upcast_ref(),
+            expanded,
+            false,
+            false,
+        );
         set_button_a11y_label(
             &ignore_btn,
             &format!("Ignore update for {display_name}"),
@@ -1950,6 +1977,7 @@ fn collect_expanded_rows(root: &gtk::Widget, out: &mut HashSet<String>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_package_expander_row(
     pkg: &rpmx_core::adapter::PackageSummary,
     comp: Option<&AppStreamComponent>,
@@ -1957,6 +1985,8 @@ fn build_package_expander_row(
     model: &GuiModel,
     suffix: &gtk::Widget,
     expanded: &HashSet<String>,
+    scoped_dup_key: bool,
+    show_scope_pill: bool,
 ) -> adw::ExpanderRow {
     let display_name = comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
     let desc_text = pkg
@@ -1976,7 +2006,12 @@ fn build_package_expander_row(
         .title_lines(2)
         .subtitle_lines(2)
         .build();
-    let key = format!("pkg-row::{}::{}", pkg.source, pkg.name);
+    let key = if scoped_dup_key {
+        let sc = pkg.scope.as_deref().unwrap_or("dup");
+        format!("pkg-row::{}::{}::{sc}", pkg.source, pkg.name)
+    } else {
+        format!("pkg-row::{}::{}", pkg.source, pkg.name)
+    };
     row.set_widget_name(&key);
     if expanded.contains(&key) {
         row.set_expanded(true);
@@ -1987,16 +2022,23 @@ fn build_package_expander_row(
     row.add_prefix(&icon_frame(&icon));
     row.add_suffix(suffix);
     if !compact {
+        if show_scope_pill
+            && matches!(pkg.source.as_str(), "flatpak" | "tarball")
+            && let Some(ref sc) = pkg.scope
+        {
+            row.add_suffix(&scope_pill(sc));
+        }
         row.add_suffix(&source_pill(&pkg.source));
     }
     if verification_badge_label(pkg.verified).is_some() {
         attach_expander_title_badge(&row, &verified_badge());
     }
 
-    let id_row = plain_row(
-        "Identifier & Source",
-        Some(&format!("{} ({})", pkg.name, pkg.source)),
+    let id_subtitle = pkg.scope.as_deref().map_or_else(
+        || format!("{} ({})", pkg.name, pkg.source),
+        |sc| format!("{} ({} • {sc})", pkg.name, pkg.source),
     );
+    let id_row = plain_row("Identifier & Source", Some(&id_subtitle));
     id_row.set_title_selectable(true);
     id_row.set_subtitle_selectable(true);
     row.add_row(&id_row);
@@ -2365,6 +2407,14 @@ pub(super) fn pill_tag(text: &str, css_class: &str) -> gtk::Label {
 
 pub(super) fn source_pill(source: &str) -> gtk::Label {
     pill_tag(source_badge_label(source), source_css_class(source))
+}
+
+fn scope_pill(scope: &str) -> gtk::Label {
+    let clean = scope.trim().to_ascii_lowercase();
+    let label = if clean == "system" { "System" } else { "User" };
+    let pill = pill_tag(label, "rpmx-scope-pill");
+    pill.set_widget_name(&format!("scope-pill:{clean}"));
+    pill
 }
 
 fn find_expander_header_title_box_and_label(

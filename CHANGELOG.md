@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-18
+
+### Fixed
+
+- **Non-English locale parsing safety (`rpmx-core`):** Updated `SystemRunner` to preserve a UTF-8 `LC_CTYPE` (`C.UTF-8` fallback when unset or empty), remove `LC_ALL`, and force `LC_MESSAGES=C` and `LANGUAGE=C` for backend subprocesses so localized error messages do not break parser contracts.
+- **Dual-scope `list --installed` & scoped GUI removal (`rpmx-core`, `rpmx`, `rpmx-gui`):** Added additive optional `scope` to `PackageSummary`, propagated `user`/`system` scopes across Flatpak, tarball, AppImage, and GitHub Releases listings, disambiguated duplicate `(source, name)` rows with `::<scope>` widget names and explicit `--user`/`--system` flags on `Remove`, and honored `scope` when listing installed packages via CLI.
+- **Stacked immutable-reboot warning (`rpmx-gui`):** Surfaced a non-blocking warning in confirmation dialogs on immutable systems (`UiBanner::RebootRequired`) when queuing additional native or elevated operations before rebooting.
+
+### Changed
+
+- **Automated edge-case & container verification:** Added real local-HTTP redirect/429/timeout/proxy-redaction integration tests, mid-flight `SIGKILL` recovery, unwritable `0o555` prefix refusal, hostile filename rejection, real GTK4 `DropTarget` drag-and-drop emission, interactive PTY Polkit PAM / `AUTH_ADMIN_KEEP` verification, Flatpak FUSE Document Portal read/append + redacted OpenURI checks, Wayland `GDK_SCALE=2` + custom `gtk.css` + FUSE unmount cleanup, and Fedora / openSUSE Tumbleweed RPM upgrade & `yapa-cli` <-> standalone `yapa-gui` swap tests across CI and release workflows.
+
 ## [0.1.3] - 2026-12-14
 
 ### Fixed
@@ -69,7 +81,8 @@ Initial **`v0.1.0`** pre-release of **YAPA** (*Yet Another Package management Ap
 - Enforced workspace-wide `#![forbid(unsafe_code)]` and `cargo-deny` (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Unicode-3.0`; zero ignored advisories).
 - Restricted Polkit action `io.github.aka_0x4C3DD.rpmx.pkexec` to `/usr/bin/rpmx --elevated-worker` (`auth_admin_keep`/`no`/`no`), `FIXED_SYSTEM_DIRS` backend resolution, `/etc/passwd` `PKEXEC_UID` lookup with zero root-owned files in `$HOME`, `validate_non_flag` option-injection guards, tarball symlink/hardlink/ancestor-symlink rejection, and automatic `$USER`/`$HOME`/credential/token redaction (`SECURITY.md`).
 
-[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.0...v0.1.1

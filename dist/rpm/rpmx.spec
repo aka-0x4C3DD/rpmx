@@ -2,7 +2,7 @@
 %{!?upstream_version:%global upstream_version %{version}}
 
 Name:           yapa
-Version:        0.1.3
+Version:        0.1.4
 Release:        1%{?dist}
 Summary:        YAPA (Yet Another Package management Application) for Fedora and openSUSE
 
@@ -118,6 +118,11 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.aka_0x4C3DD
 %{_userunitdir}/rpmx-update-check.timer
 
 %changelog
+* Fri Dec 18 2026 aka-0x4C3DD <noreply@github.com> - 0.1.4-1
+- Force C message locale while keeping UTF-8 character handling across backend subprocesses
+- Add PackageSummary.scope for dual-scope Flatpak removals and stacked immutable-reboot confirmation warnings
+- Expand automated HTTP, crash-recovery, interactive Polkit PTY, Flatpak FUSE portal, Wayland HiDPI/CSS, and RPM swap tests
+
 * Mon Dec 14 2026 aka-0x4C3DD <noreply@github.com> - 0.1.3-1
 - Verify removal scope, package backups and CLI results before reporting success
 - Harden archive handling and privileged workers, and update serde_json

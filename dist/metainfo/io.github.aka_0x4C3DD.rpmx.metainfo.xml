@@ -53,6 +53,15 @@
   </branding>
 
   <releases>
+    <release version="0.1.4" date="2026-12-18" type="development">
+      <description>
+        <p>
+          YAPA hardens non-English locale command parsing, distinguishes dual-scope user and system
+          Flatpak installations during removal, warns on immutable systems when native operations
+          stack onto a pending reboot, and expands automated Polkit, portal, HTTP and RPM packaging checks.
+        </p>
+      </description>
+    </release>
     <release version="0.1.3" date="2026-12-14" type="development">
       <description>
         <p>

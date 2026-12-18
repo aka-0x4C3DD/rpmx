@@ -276,6 +276,20 @@ pub fn present_confirmation_dialog<F>(
         .margin_end(16)
         .build();
 
+    if let Some(ref msg) = draft.pending_reboot_warning {
+        let warn_group = adw::PreferencesGroup::builder().build();
+        let warn_row = adw::ActionRow::builder()
+            .title("Reboot Already Pending")
+            .subtitle(msg)
+            .subtitle_lines(3)
+            .use_markup(false)
+            .build();
+        warn_row.set_widget_name("confirm-pending-reboot-warning");
+        warn_row.add_css_class("warning");
+        warn_row.add_prefix(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+        warn_group.add(&warn_row);
+        body.append(&warn_group);
+    }
     append_confirmation_changes(&body, draft);
     if let Some(ref delta) = draft.delta {
         append_delta_group(&body, delta);

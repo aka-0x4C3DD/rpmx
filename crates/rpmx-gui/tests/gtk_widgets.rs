@@ -322,6 +322,7 @@ fn seed_demo_browse_and_updates(model: &mut GuiModel) {
                 installed: i == 1,
                 summary: Some(format!("Package & summary <{i}>")),
                 verified: None,
+                scope: None,
             })
             .expect("browse item"),
         })
@@ -359,6 +360,7 @@ fn seed_demo_browse_and_updates(model: &mut GuiModel) {
             installed: true,
             summary: Some("Available update".to_owned()),
             verified: None,
+            scope: None,
         })
         .expect("upd"),
     })
@@ -384,6 +386,7 @@ fn seed_demo_installed_sources_history(model: &mut GuiModel) {
                 installed: true,
                 summary: None,
                 verified: None,
+                scope: None,
             })
             .expect("inst"),
         })
@@ -997,6 +1000,8 @@ fn run_widget_checks() {
     verify_f4_dashboard_os_logo(&dir);
     verify_f5_full_color_search_icons(&dir);
     verify_r2_r3_feedback_and_about_dialog(&dir);
+    verify_dual_scope_installed_and_reboot_warning(&dir);
+    verify_real_gtk_drop_target(&dir);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1233,6 +1238,7 @@ impl RunningCommand for DelayedHandle {
                 installed: false,
                 summary: Some("Fast line-oriented search tool".to_owned()),
                 verified: None,
+                scope: None,
             })
             .expect("pkg"),
         }));
@@ -4687,6 +4693,7 @@ fn verify_m4_slice3_slice5_ux_remediations(base_dir: &Path) {
                 installed: false,
                 summary: Some("Terminal UI for git commands".to_owned()),
                 verified: None,
+                scope: None,
             })
             .expect("copr pkg"),
         },
@@ -5324,6 +5331,7 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
                 installed: true,
                 summary: None,
                 verified: None,
+                scope: None,
             })
             .expect("inst pkg"),
         })
@@ -5342,6 +5350,7 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
                 installed: true,
                 summary: None,
                 verified: None,
+                scope: None,
             })
             .expect("upd pkg"),
         })
@@ -5396,6 +5405,7 @@ fn verify_m3_a11y_stat_strip_contrast_and_layout(base_dir: &Path) {
                 installed: false,
                 summary: Some("Demo browse package".to_owned()),
                 verified: None,
+                scope: None,
             })
             .expect("browse pkg"),
         },
@@ -6076,6 +6086,7 @@ fn verify_r3_gui_uninstall_delete_data(base_dir: &Path) {
         ctrl.emit(AppMsg::Remove {
             source: "appimage".to_owned(),
             pkg: "krita".to_owned(),
+            scope: None,
         });
         let dlg = wait_for_confirm_dialog(&win);
         let sw = find_switch_row_by_title(dlg.upcast_ref(), DELETE_SWITCH_TITLE)
@@ -6122,6 +6133,7 @@ fn verify_r3_gui_uninstall_delete_data(base_dir: &Path) {
         ctrl.emit(AppMsg::Remove {
             source: source.to_owned(),
             pkg: "obsidian".to_owned(),
+            scope: None,
         });
         let dlg = wait_for_confirm_dialog(&win);
         let sw = find_switch_row_by_title(dlg.upcast_ref(), DELETE_SWITCH_TITLE)
@@ -6170,6 +6182,7 @@ fn verify_r3_gui_uninstall_delete_data(base_dir: &Path) {
         ctrl.emit(AppMsg::Remove {
             source: "flatpak".to_owned(),
             pkg: "org.gimp.GIMP".to_owned(),
+            scope: None,
         });
         let dlg = wait_for_confirm_dialog(&win);
         let combo = find_combo_row_by_title(dlg.upcast_ref(), "Transaction Scope")
@@ -6229,6 +6242,7 @@ fn verify_r3_gui_uninstall_delete_data(base_dir: &Path) {
         ctrl2.emit(AppMsg::Remove {
             source: "flatpak".to_owned(),
             pkg: "org.gimp.GIMP".to_owned(),
+            scope: None,
         });
         let dlg2 = wait_for_confirm_dialog(&win2);
         let combo2 = find_combo_row_by_title(dlg2.upcast_ref(), "Transaction Scope")
@@ -6280,6 +6294,7 @@ fn verify_r3_gui_uninstall_delete_data(base_dir: &Path) {
         ctrl.emit(AppMsg::Remove {
             source: "tarball".to_owned(),
             pkg: "helix".to_owned(),
+            scope: None,
         });
         let dlg = wait_for_confirm_dialog(&win);
         let sw = find_switch_row_by_title(dlg.upcast_ref(), DELETE_SWITCH_TITLE)
@@ -6311,6 +6326,7 @@ fn verify_r3_gui_uninstall_delete_data(base_dir: &Path) {
         ctrl_sys.emit(AppMsg::Remove {
             source: "tarball".to_owned(),
             pkg: "helix".to_owned(),
+            scope: None,
         });
         let dlg_sys = wait_for_confirm_dialog(&win_sys);
         assert!(
@@ -7047,10 +7063,12 @@ fn verify_m5_remaining_pill_accent_and_scope_header(base_dir: &Path) {
     ctrl.emit(AppMsg::Remove {
         source: "appimage".to_owned(),
         pkg: "appimage-one".to_owned(),
+        scope: None,
     });
     ctrl.emit(AppMsg::Remove {
         source: "appimage".to_owned(),
         pkg: "appimage-two".to_owned(),
+        scope: None,
     });
     assert!(
         wait_for_condition(Duration::from_secs(3), || {
@@ -7228,6 +7246,7 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
                 installed: true,
                 summary: Some("Verified and installed".to_owned()),
                 verified: Some(true),
+                scope: None,
             },
             PackageSummary {
                 name: "verified-avail-pkg".to_owned(),
@@ -7236,6 +7255,7 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
                 installed: false,
                 summary: Some("Official distro package".to_owned()),
                 verified: Some(true),
+                scope: None,
             },
             PackageSummary {
                 name: "unverified-copr-pkg".to_owned(),
@@ -7244,6 +7264,7 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
                 installed: false,
                 summary: Some("Third-party COPR package".to_owned()),
                 verified: Some(false),
+                scope: None,
             },
             PackageSummary {
                 name: "unknown-meta-pkg".to_owned(),
@@ -7252,6 +7273,7 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
                 installed: false,
                 summary: Some("Offline unknown metadata".to_owned()),
                 verified: None,
+                scope: None,
             },
             PackageSummary {
                 name: "verified-longver-pkg".to_owned(),
@@ -7260,6 +7282,7 @@ fn verify_m3_f14_verified_search_badge(base_dir: &Path) {
                 installed: true,
                 summary: Some("Long version verified package".to_owned()),
                 verified: Some(true),
+                scope: None,
             },
         ];
         let mut events = Vec::new();
@@ -8499,6 +8522,7 @@ fn verify_f5_full_color_search_icons(base_dir: &Path) {
             installed: false,
             summary: Some("F5 test".to_owned()),
             verified: None,
+            scope: None,
         })
         .expect("pkg"),
     })
@@ -8897,6 +8921,265 @@ fn verify_r2_r3_feedback_and_about_dialog(base_dir: &Path) {
         early_dlg.close();
     }
     flush_events(6);
+
+    win.close();
+    ctrl.detach_runtime();
+    flush_events(6);
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_dual_scope_installed_and_reboot_warning(base_dir: &Path) {
+    let icon_dir = base_dir.join("icons-dual-scope");
+    let _ = fs::create_dir_all(&icon_dir);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(RecordingTwoPhaseExecutor {
+            calls: Arc::clone(&calls),
+            default_requires_elevation: false,
+        }),
+        SchedulerConfig::default(),
+    ));
+    let mut model = GuiModel::new(
+        RpmxConfig {
+            flatpak_scope_setting: ScopeSetting::Ask,
+            tarball_scope_setting: ScopeSetting::Ask,
+            ..Default::default()
+        },
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let inst_id = TaskId(901);
+    model.set_active_installed_task(Some(inst_id));
+    let mut events = Vec::new();
+    for pkg in [
+        PackageSummary {
+            name: "org.example.SharedApp".to_owned(),
+            version: Some("1.0".to_owned()),
+            source: "flatpak".to_owned(),
+            installed: true,
+            summary: Some("User Flatpak install".to_owned()),
+            verified: None,
+            scope: Some("user".to_owned()),
+        },
+        PackageSummary {
+            name: "org.example.SharedApp".to_owned(),
+            version: Some("1.0".to_owned()),
+            source: "flatpak".to_owned(),
+            installed: true,
+            summary: Some("System Flatpak install".to_owned()),
+            verified: None,
+            scope: Some("system".to_owned()),
+        },
+        PackageSummary {
+            name: "demo-tar".to_owned(),
+            version: Some("2.0".to_owned()),
+            source: "tarball".to_owned(),
+            installed: true,
+            summary: Some("User tarball install".to_owned()),
+            verified: Some(false),
+            scope: Some("user".to_owned()),
+        },
+    ] {
+        events.push(SchedulerEvent::Item {
+            task_id: inst_id,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(pkg).expect("serialize installed pkg"),
+        });
+    }
+    events.push(SchedulerEvent::Finished {
+        task_id: inst_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Listed 3 items".to_owned()),
+    });
+    model.ingest_events(&events);
+
+    let mut ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&sched)),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("dual-scope.toml")),
+            cache_dir: Some(base_dir.join("cache-dual-scope")),
+            ..Default::default()
+        })
+        .detach();
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1280, 800);
+    present_and_settle(&win);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Installed));
+    flush_events(12);
+
+    let user_row = find_widget_by_name(win.upcast_ref(), "pkg-row::flatpak::org.example.SharedApp")
+        .expect("first flatpak row keeps canonical pkg-row widget name");
+    let sys_row = find_widget_by_name(
+        win.upcast_ref(),
+        "pkg-row::flatpak::org.example.SharedApp::system",
+    )
+    .expect("duplicate second flatpak row uses ::system suffix");
+    let tb_row = find_widget_by_name(win.upcast_ref(), "pkg-row::tarball::demo-tar")
+        .expect("tarball installed row");
+    assert!(find_widget_by_name(&user_row, "scope-pill:user").is_some());
+    assert!(find_widget_by_name(&sys_row, "scope-pill:system").is_some());
+    assert!(find_widget_by_name(&tb_row, "scope-pill:user").is_some());
+
+    // Click Remove on the System row -> must pass --system into Phase 1 plan args
+    let sys_rm_btn = find_button_by_label(&sys_row, "Remove").expect("sys row Remove button");
+    sys_rm_btn.emit_clicked();
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || {
+            !calls.lock().expect("calls lock").is_empty() && win.visible_dialog().is_some()
+        }),
+        "timed out waiting for system scoped Remove plan dialog"
+    );
+    {
+        let recorded = calls.lock().expect("calls lock");
+        assert!(
+            recorded[0].args.iter().any(|a| a == "--system"),
+            "expected --system in scoped remove plan args: {:?}",
+            recorded[0].args
+        );
+    }
+    if let Some(dlg) = win.visible_dialog() {
+        dlg.close();
+        flush_events(6);
+    }
+    calls.lock().expect("calls lock").clear();
+
+    // Click Remove on the User row -> must pass --user into Phase 1 plan args
+    let user_rm_btn = find_button_by_label(&user_row, "Remove").expect("user row Remove button");
+    user_rm_btn.emit_clicked();
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || {
+            !calls.lock().expect("calls lock").is_empty() && win.visible_dialog().is_some()
+        }),
+        "timed out waiting for user scoped Remove plan dialog"
+    );
+    {
+        let recorded = calls.lock().expect("calls lock");
+        assert!(
+            recorded[0].args.iter().any(|a| a == "--user"),
+            "expected --user in scoped remove plan args: {:?}",
+            recorded[0].args
+        );
+    }
+    if let Some(dlg) = win.visible_dialog() {
+        dlg.close();
+        flush_events(6);
+    }
+
+    // Stacked immutable-reboot warning row in confirmation dialog
+    let warn_draft = ConfirmationDraft::from_plan(
+        TaskId(990),
+        ConfirmPlan {
+            action: "install".to_owned(),
+            source: "native".to_owned(),
+            requires_elevation: true,
+            reboot_required: true,
+            summary: "Stage another layered package".to_owned(),
+            changes: vec![],
+        },
+        None,
+        &RpmxConfig::default(),
+    )
+    .with_pending_reboot_warning(Some(
+        "A system reboot is already pending from a previous immutable transaction.".to_owned(),
+    ));
+    dialogs::present_confirmation_dialog(&win, &warn_draft, &sched, |_| {});
+    flush_events(10);
+    let warn_dlg = win.visible_dialog().expect("stacked reboot confirm dialog");
+    assert!(
+        find_widget_by_name(warn_dlg.upcast_ref(), "confirm-pending-reboot-warning").is_some(),
+        "expected confirm-pending-reboot-warning row when pending_reboot_warning is set"
+    );
+    warn_dlg.close();
+    flush_events(6);
+
+    win.close();
+    ctrl.detach_runtime();
+    flush_events(6);
+}
+
+fn verify_real_gtk_drop_target(base_dir: &Path) {
+    let drop_dir = base_dir.join("real-drop-files");
+    fs::create_dir_all(&drop_dir).expect("mkdir drop_dir");
+    let icon_dir = base_dir.join("icons-real-drop");
+    fs::create_dir_all(&icon_dir).expect("mkdir icon_dir");
+
+    let hostile_appimage = drop_dir.join("My App 's' \"d\" e\u{0301} $(id)-1.0.AppImage");
+    let hostile_tarball = drop_dir.join("my tar 'tool' e\u{0301} $(id)-1.0.tar.gz");
+    fs::write(&hostile_appimage, b"#!/bin/sh\necho ai\n").expect("write hostile AppImage");
+    fs::write(&hostile_tarball, b"dummy-tarball-bytes").expect("write hostile tarball");
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(RecordingTwoPhaseExecutor {
+            calls: Arc::clone(&calls),
+            default_requires_elevation: false,
+        }),
+        SchedulerConfig::default(),
+    ));
+    let model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let mut ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(Arc::clone(&sched)),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("drop-target.toml")),
+            cache_dir: Some(base_dir.join("cache-drop-target")),
+            ..Default::default()
+        })
+        .detach();
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1024, 720);
+    present_and_settle(&win);
+
+    let controllers = win.observe_controllers();
+    let drop_target = (0..controllers.n_items())
+        .filter_map(|idx| controllers.item(idx))
+        .find_map(|obj| obj.downcast::<gtk::DropTarget>().ok())
+        .expect("window must attach a gtk::DropTarget controller");
+
+    for dropped_path in [&hostile_appimage, &hostile_tarball] {
+        calls.lock().expect("calls lock").clear();
+        let file = gio::File::for_path(dropped_path);
+        let payload = glib::BoxedValue(glib::Value::from(&file));
+        let accepted = drop_target.emit_by_name::<bool>("drop", &[&payload, &16.0_f64, &16.0_f64]);
+        assert!(accepted, "gtk::DropTarget must accept local gio::File drop");
+
+        assert!(
+            wait_for_condition(Duration::from_secs(3), || {
+                !calls.lock().expect("calls lock").is_empty()
+            }),
+            "timed out waiting for queued install after real DropTarget delivery for {}",
+            dropped_path.display()
+        );
+        let expected_path = dropped_path.to_string_lossy().into_owned();
+        {
+            let recorded = calls.lock().expect("calls lock");
+            assert!(
+                recorded[0].args.iter().any(|a| a == &expected_path),
+                "DropTarget delivery altered literal path bytes: expected {expected_path:?}, got {:?}",
+                recorded[0].args
+            );
+        }
+        if let Some(dlg) = win.visible_dialog() {
+            dlg.close();
+            flush_events(6);
+        }
+    }
 
     win.close();
     ctrl.detach_runtime();

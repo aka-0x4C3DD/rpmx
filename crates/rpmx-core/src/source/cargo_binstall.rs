@@ -147,6 +147,7 @@ impl SourceProvider for CargoBinstallProvider<'_> {
                     installed: true,
                     summary: Some("Installed Cargo binary (~/.cargo/bin)".to_owned()),
                     verified: Some(false),
+                    scope: None,
                 })
                 .collect());
         }
@@ -229,6 +230,7 @@ impl SourceProvider for CargoBinstallProvider<'_> {
                 installed: true,
                 summary: Some("Installed Cargo binary (~/.cargo/bin)".to_owned()),
                 verified: Some(false),
+                scope: None,
             })
             .collect())
     }
@@ -422,6 +424,7 @@ fn parse_crates_search_json(
             installed: installed.contains(&name.to_ascii_lowercase()),
             summary,
             verified: Some(false),
+            scope: None,
         });
     }
     Ok(out)
