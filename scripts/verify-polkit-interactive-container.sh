@@ -107,16 +107,49 @@ import time
 
 sha = os.environ["DEMOTOOL_SHA"]
 
+def reap_pid(pid, timed_out):
+    def poll_wait(wait_secs):
+        end = time.time() + wait_secs
+        while True:
+            waited_pid, st = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                return st
+            if time.time() >= end:
+                return None
+            time.sleep(0.05)
+
+    if not timed_out:
+        st = poll_wait(2.0)
+        if st is not None:
+            return st
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+        if sig == signal.SIGTERM:
+            st = poll_wait(2.0)
+            if st is not None:
+                return st
+        else:
+            _, st = os.waitpid(pid, 0)
+            return st
+
 def run_pty(cmd, send_on_prompt=None, prompt_action=None):
     pid, fd = pty.fork()
     if pid == 0:
         os.execvp(cmd[0], cmd)
     buf = b""
     acted = False
+    timed_out = False
     deadline = time.time() + 15.0
     try:
-        while time.time() < deadline:
-            r, _, _ = select.select([fd], [], [], 0.2)
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                timed_out = True
+                break
+            r, _, _ = select.select([fd], [], [], min(0.2, remaining))
             if fd in r:
                 try:
                     chunk = os.read(fd, 4096)
@@ -135,7 +168,11 @@ def run_pty(cmd, send_on_prompt=None, prompt_action=None):
                         os.write(fd, send_on_prompt.encode())
     finally:
         os.close(fd)
-    _, st = os.waitpid(pid, 0)
+    st = reap_pid(pid, timed_out)
+    if timed_out:
+        raise TimeoutError(
+            f"run_pty timed out after 15s for {cmd!r}; output={buf.decode(errors='replace')!r}"
+        )
     if os.WIFSIGNALED(st):
         rc = 128 + os.WTERMSIG(st)
     else:

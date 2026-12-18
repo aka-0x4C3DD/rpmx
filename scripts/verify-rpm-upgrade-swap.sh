@@ -104,7 +104,10 @@ SPEC
   else
     zypper --non-interactive --no-gpg-checks install --no-recommends --force-resolution "$gui_rpm" >/dev/null
   fi
-  ! rpm -q yapa-cli >/dev/null 2>&1
+  if rpm -q yapa-cli >/dev/null 2>&1; then
+    echo "[$kind] ERROR: yapa-cli remained installed after swap to yapa-gui" >&2
+    exit 1
+  fi
   [ "$(rpm -q --queryformat '%{VERSION}' yapa-gui)" = "$pkg_ver" ]
   /usr/bin/rpmx --version | grep -q "$pkg_ver"
   /usr/bin/rpmx-gui --version | grep -q "$pkg_ver"
@@ -117,7 +120,10 @@ SPEC
   else
     zypper --non-interactive --no-gpg-checks install --no-recommends --force-resolution "$cli_rpm" >/dev/null
   fi
-  ! rpm -q yapa-gui >/dev/null 2>&1
+  if rpm -q yapa-gui >/dev/null 2>&1; then
+    echo "[$kind] ERROR: yapa-gui remained installed after swap to yapa-cli" >&2
+    exit 1
+  fi
   [ "$(rpm -q --queryformat '%{VERSION}' yapa-cli)" = "$pkg_ver" ]
   /usr/bin/rpmx --version | grep -q "$pkg_ver"
   [ ! -e /usr/bin/rpmx-gui ]

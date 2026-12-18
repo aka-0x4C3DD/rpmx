@@ -1034,6 +1034,44 @@ where
     }
 }
 
+#[cfg(any(feature = "provider-flatpak", feature = "provider-tarball"))]
+fn merge_scoped_list_results<T, const N: usize>(
+    output: OutputFormat,
+    source: &str,
+    scoped_results: [(&str, Result<Vec<T>, BackendError>); N],
+) -> Result<Vec<T>, BackendError> {
+    let mut all = Vec::new();
+    let mut any_ok = false;
+    let mut failures: Vec<(&str, BackendError)> = Vec::new();
+    for (scope, res) in scoped_results {
+        match res {
+            Ok(items) => {
+                any_ok = true;
+                all.extend(items);
+            }
+            Err(BackendError::UnsupportedOp(_)) => {}
+            Err(err) => failures.push((scope, err)),
+        }
+    }
+    if any_ok {
+        for (scope, err) in &failures {
+            let (_exit_code, err_code) = err.exit_info();
+            let _ = emit_event(
+                output,
+                Event::Warning {
+                    code: err_code.to_owned(),
+                    message: format!("{source} ({scope}) list failed: {err}"),
+                },
+            );
+        }
+        return Ok(all);
+    }
+    match failures.into_iter().next() {
+        Some((_, err)) => Err(err),
+        None => Ok(all),
+    }
+}
+
 fn list_installed_packages(ctx: &DispatchCtx<'_>) -> Result<Vec<PackageSummary>, BackendError> {
     if ctx.cli.user || ctx.cli.system {
         return collect_from_providers(ctx.ordered, |p| p.list(ListFilter::Installed));
@@ -1050,7 +1088,11 @@ fn list_installed_packages(ctx: &DispatchCtx<'_>) -> Result<Vec<PackageSummary>,
                 let sys_res = FlatpakProvider::new(FlatpakScope::System, ctx.runner)
                     .with_offline(ctx.config.offline)
                     .list(ListFilter::Installed);
-                merge_provider_results(2, [user_res, sys_res])
+                merge_scoped_list_results(
+                    ctx.cli.output,
+                    "flatpak",
+                    [("user", user_res), ("system", sys_res)],
+                )
             }
             #[cfg(feature = "provider-tarball")]
             "tarball" => {
@@ -1058,7 +1100,11 @@ fn list_installed_packages(ctx: &DispatchCtx<'_>) -> Result<Vec<PackageSummary>,
                     .list(ListFilter::Installed);
                 let sys_res = TarballProvider::from_env(StateScope::System, None, ctx.runner)
                     .list(ListFilter::Installed);
-                merge_provider_results(2, [user_res, sys_res])
+                merge_scoped_list_results(
+                    ctx.cli.output,
+                    "tarball",
+                    [("user", user_res), ("system", sys_res)],
+                )
             }
             _ => provider.list(ListFilter::Installed),
         };

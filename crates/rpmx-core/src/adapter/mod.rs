@@ -105,6 +105,10 @@ impl SystemRunner {
     }
 }
 
+fn is_usable_ctype_locale(val: &std::ffi::OsStr) -> bool {
+    !val.is_empty() && val != std::ffi::OsStr::new("C") && val != std::ffi::OsStr::new("POSIX")
+}
+
 impl CommandRunner for SystemRunner {
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
         if self.is_cancelled() {
@@ -154,10 +158,10 @@ impl CommandRunner for SystemRunner {
         } else {
             // Force English/C diagnostics without discarding UTF-8 filename/text handling
             // (`LC_CTYPE`) or wrapping `pkexec` with `/usr/bin/env`.
-            if env::var_os("LC_CTYPE").is_none_or(|v| v.is_empty()) {
+            if env::var_os("LC_CTYPE").is_none_or(|v| !is_usable_ctype_locale(&v)) {
                 let ctype = env::var_os("LC_ALL")
-                    .filter(|v| !v.is_empty())
-                    .or_else(|| env::var_os("LANG").filter(|v| !v.is_empty()))
+                    .filter(|v| is_usable_ctype_locale(v))
+                    .or_else(|| env::var_os("LANG").filter(|v| is_usable_ctype_locale(v)))
                     .unwrap_or_else(|| OsString::from("C.UTF-8"));
                 command.env("LC_CTYPE", ctype);
             }

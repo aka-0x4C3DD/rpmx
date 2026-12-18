@@ -2645,11 +2645,48 @@ fn non_english_locale_child_probe() {
 }
 
 #[cfg(unix)]
+fn run_locale_child_probe(
+    exe: &std::path::Path,
+    mock_dir: &std::path::Path,
+    envs: &[(&str, Option<&str>)],
+    label: &str,
+) -> String {
+    let env_log = mock_dir.join("locale.env");
+    let _ = std::fs::remove_file(&env_log);
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([
+        "--exact",
+        "non_english_locale_child_probe",
+        "--ignored",
+        "--nocapture",
+    ])
+    .env("RPMX_LOCALE_PROBE_ACTIVE", "1")
+    .env("MOCK_BACKEND", mock_dir);
+    for &(key, val) in envs {
+        match val {
+            Some(v) => {
+                cmd.env(key, v);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    let out = cmd.output().expect("run locale child probe");
+    assert!(
+        out.status.success(),
+        "{label} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read_to_string(&env_log).expect("read locale.env")
+}
+
+#[cfg(unix)]
 #[test]
 fn system_runner_forces_c_messages_while_preserving_utf8_ctype() {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
 
     let tmp = std::env::temp_dir().join(format!("rpmx-locale-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -2677,63 +2714,75 @@ exit 1
     fs::set_permissions(&dnf5, fs::Permissions::from_mode(0o755)).expect("chmod dnf5");
 
     let exe = std::env::current_exe().expect("current_exe");
-    let out1 = Command::new(&exe)
-        .args([
-            "--exact",
-            "non_english_locale_child_probe",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("RPMX_LOCALE_PROBE_ACTIVE", "1")
-        .env("MOCK_BACKEND", &tmp)
-        .env("LC_ALL", "de_DE.UTF-8")
-        .env("LANG", "de_DE.UTF-8")
-        .env("LANGUAGE", "de")
-        .env_remove("LC_MESSAGES")
-        .env_remove("LC_CTYPE")
-        .output()
-        .expect("run locale child probe 1");
+
+    let captured1 = run_locale_child_probe(
+        &exe,
+        &tmp,
+        &[
+            ("LC_ALL", Some("de_DE.UTF-8")),
+            ("LANG", Some("de_DE.UTF-8")),
+            ("LANGUAGE", Some("de")),
+            ("LC_MESSAGES", None),
+            ("LC_CTYPE", None),
+        ],
+        "case 1",
+    );
     assert!(
-        out1.status.success(),
-        "case 1 failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out1.stdout),
-        String::from_utf8_lossy(&out1.stderr)
+        captured1.contains("LC_ALL=\n")
+            && captured1.contains("LC_MESSAGES=C\n")
+            && captured1.contains("LANGUAGE=C\n")
+            && captured1.contains("LC_CTYPE=de_DE.UTF-8\n"),
+        "unexpected child locale env:\n{captured1}"
     );
 
-    let captured = fs::read_to_string(tmp.join("locale.env")).expect("read locale.env");
-    assert!(
-        captured.contains("LC_ALL=\n")
-            && captured.contains("LC_MESSAGES=C\n")
-            && captured.contains("LANGUAGE=C\n")
-            && captured.contains("LC_CTYPE=de_DE.UTF-8\n"),
-        "unexpected child locale env:\n{captured}"
+    let captured2 = run_locale_child_probe(
+        &exe,
+        &tmp,
+        &[
+            ("LC_ALL", Some("fr_FR.UTF-8")),
+            ("LC_CTYPE", Some("en_US.UTF-8")),
+            ("LANGUAGE", Some("fr")),
+        ],
+        "case 2",
     );
-
-    let _ = fs::remove_file(tmp.join("locale.env"));
-    let out2 = Command::new(&exe)
-        .args([
-            "--exact",
-            "non_english_locale_child_probe",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("RPMX_LOCALE_PROBE_ACTIVE", "1")
-        .env("MOCK_BACKEND", &tmp)
-        .env("LC_ALL", "fr_FR.UTF-8")
-        .env("LC_CTYPE", "en_US.UTF-8")
-        .env("LANGUAGE", "fr")
-        .output()
-        .expect("run locale child probe 2");
-    assert!(
-        out2.status.success(),
-        "case 2 failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out2.stdout),
-        String::from_utf8_lossy(&out2.stderr)
-    );
-    let captured2 = fs::read_to_string(tmp.join("locale.env")).expect("read locale.env 2");
     assert!(
         captured2.contains("LC_CTYPE=en_US.UTF-8\n"),
         "explicit LC_CTYPE should be preserved:\n{captured2}"
+    );
+
+    let captured3 = run_locale_child_probe(
+        &exe,
+        &tmp,
+        &[
+            ("LC_ALL", Some("C")),
+            ("LANG", Some("C")),
+            ("LANGUAGE", Some("C")),
+            ("LC_MESSAGES", None),
+            ("LC_CTYPE", None),
+        ],
+        "case 3",
+    );
+    assert!(
+        captured3.contains("LC_ALL=\n")
+            && captured3.contains("LC_MESSAGES=C\n")
+            && captured3.contains("LANGUAGE=C\n")
+            && captured3.contains("LC_CTYPE=C.UTF-8\n"),
+        "C/POSIX parent locale should upgrade LC_CTYPE to C.UTF-8:\n{captured3}"
+    );
+
+    let captured4 = run_locale_child_probe(
+        &exe,
+        &tmp,
+        &[
+            ("LC_ALL", Some("POSIX")),
+            ("LC_CTYPE", Some("POSIX")),
+            ("LANG", Some("POSIX")),
+        ],
+        "case 4",
+    );
+    assert!(
+        captured4.contains("LC_CTYPE=C.UTF-8\n"),
+        "explicit POSIX LC_CTYPE should upgrade to C.UTF-8:\n{captured4}"
     );
 
     let _ = fs::remove_dir_all(&tmp);
