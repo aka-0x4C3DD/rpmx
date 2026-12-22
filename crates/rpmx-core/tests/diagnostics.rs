@@ -1,7 +1,8 @@
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
+use rpmx_core::adapter::{CommandRequest, CommandRunner, SystemRunner};
 use rpmx_core::config::RpmxConfig;
 use rpmx_core::diagnostics::{
     DiagnosticLogger, DiagnosticReport, IssueTemplate, MAX_GITHUB_URL_LEN, RedactionContext,
@@ -354,20 +355,26 @@ fn github_issue_url_and_report_contain_zero_tokens_and_zero_telemetry() {
     ] {
         let url = build_github_issue_url(rpmx_core::diagnostics::DEFAULT_REPO_URL, tmpl, &report);
         assert!(url.starts_with("https://github.com/aka-0x4C3DD/rpmx/issues/new?"));
-        for forbidden in ["token=", "access_token=", "ghp_", "github_pat_", "secret99"] {
-            assert!(!url.contains(forbidden), "unexpected {forbidden} in {url}");
+        for (idx, forbidden) in ["token=", "access_token=", "ghp_", "github_pat_", "secret99"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(!url.contains(forbidden), "unexpected probe #{idx} in url");
         }
-        for forbidden_md in [
+        for (idx, forbidden_md) in [
             "ghp_0123456789abcdef0123",
             "ghp_",
             "github_pat_",
             "secret99",
             "token=ghp_",
             "access_token=secret99",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
                 !md.contains(forbidden_md),
-                "unexpected {forbidden_md} in {md}"
+                "unexpected markdown probe #{idx} in report"
             );
         }
     }
@@ -416,7 +423,7 @@ not_cookie: harmless_val \
 my_x-api-key: ok";
 
     let cleaned = redact_text(raw, &ctx);
-    for secret in [
+    for (idx, probe) in [
         "supersecret",
         "sid=xyz",
         "jwt_secret",
@@ -424,8 +431,14 @@ my_x-api-key: ok";
         "tok12345",
         "otheruser",
         "someone",
-    ] {
-        assert!(!cleaned.contains(secret), "leaked `{secret}` in: {cleaned}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            !cleaned.contains(probe),
+            "redaction probe #{idx} failed in: {cleaned}"
+        );
     }
     assert!(
         cleaned.contains("https://example.com/home/docs"),
@@ -526,13 +539,13 @@ fn redacts_secrets_following_non_matching_prefix_boundaries() {
         ),
     ];
 
-    for (raw, expected, forbidden) in cases {
+    for (idx, (raw, expected, forbidden)) in cases.into_iter().enumerate() {
         let cleaned = redact_text(raw, &ctx);
         assert!(
             !cleaned.contains(forbidden),
-            "leaked `{forbidden}` in `{cleaned}` for input `{raw}`"
+            "redaction probe failed for case #{idx} in: {cleaned}"
         );
-        assert_eq!(cleaned, expected, "unexpected output for `{raw}`");
+        assert_eq!(cleaned, expected, "unexpected output for case #{idx}");
     }
 }
 
@@ -670,12 +683,139 @@ fn redacts_json_and_single_quoted_auth_headers_preserving_delimiters() {
         ),
     ];
 
-    for (raw, expected, forbidden) in cases {
+    for (idx, (raw, expected, forbidden)) in cases.into_iter().enumerate() {
         let cleaned = redact_text(raw, &ctx);
         assert!(
             !cleaned.contains(forbidden),
-            "leaked `{forbidden}` in `{cleaned}`"
+            "redaction probe failed for case #{idx} in: {cleaned}"
         );
-        assert_eq!(cleaned, expected, "unexpected output for `{raw}`");
+        assert_eq!(cleaned, expected, "unexpected output for case #{idx}");
     }
+}
+
+#[test]
+fn redacts_presigned_cloud_urls_oauth_fragments_and_extended_kv_secrets() {
+    let ctx = RedactionContext::default();
+    let raw = "\
+https://bucket.s3.amazonaws.com/pkg.rpm?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20261222%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=s3sigvalue999&X-Amz-Security-Token=s3sectok888 \
+https://storage.googleapis.com/bucket/pkg.rpm?X-Goog-Credential=svc%40proj.iam.gserviceaccount.com&X-Goog-Signature=gcs_sig_777 \
+https://cdn.example.com/pkg.rpm?Policy=cfpolicy666&Signature=cfsig555&Key-Pair-Id=APKACF444 \
+https://acct.blob.core.windows.net/c/pkg.rpm?sv=2022-11-02&se=2026-12-23T00:00:00Z&sp=r&sr=b&st=2026-12-22T00:00:00Z&sig=azsig333&foo=keep_me \
+https://example.com/cb#access_token=oauthfrag222&id_token=idfrag111 \
+https://example.com/home/docs \
+refresh_token=rt_val001 session_token=st_val002 private_token=pt_val003 \
+auth_token=at_val004 id_token=it_val005 api-key=ak_val006 x-api-key=xak_val007 \
+jwt=jwt_val008 sas=sas_val009 x-amz-security-token=amzst_val010 \
+x-amz-signature=amzsig_val011 x-amz-credential=amzcred_val012 \
+x-goog-signature=googsig_val013 x-goog-credential=googcred_val014 \
+key-pair-id=kp_val015 signature=sig_val016";
+
+    let cleaned = redact_text(raw, &ctx);
+    for (idx, probe) in [
+        "AKIAEXAMPLE",
+        "s3sigvalue999",
+        "s3sectok888",
+        "svc%40proj",
+        "gcs_sig_777",
+        "cfpolicy666",
+        "cfsig555",
+        "APKACF444",
+        "2022-11-02",
+        "2026-12-23T00:00:00Z",
+        "2026-12-22T00:00:00Z",
+        "azsig333",
+        "oauthfrag222",
+        "idfrag111",
+        "rt_val001",
+        "st_val002",
+        "pt_val003",
+        "at_val004",
+        "it_val005",
+        "ak_val006",
+        "xak_val007",
+        "jwt_val008",
+        "sas_val009",
+        "amzst_val010",
+        "amzsig_val011",
+        "amzcred_val012",
+        "googsig_val013",
+        "googcred_val014",
+        "kp_val015",
+        "sig_val016",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            !cleaned.contains(probe),
+            "redaction probe #{idx} failed in: {cleaned}"
+        );
+    }
+    assert!(
+        cleaned.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"),
+        "expected non-secret AWS algorithm intact in: {cleaned}"
+    );
+    assert!(
+        cleaned.contains("foo=keep_me"),
+        "expected non-secret query param intact in: {cleaned}"
+    );
+    assert!(
+        cleaned.contains("https://example.com/home/docs"),
+        "expected plain https URL intact in: {cleaned}"
+    );
+    assert!(
+        cleaned.contains("https://example.com/cb#<REDACTED>"),
+        "expected redacted fragment in: {cleaned}"
+    );
+}
+
+#[test]
+fn system_runner_redacts_presigned_url_in_exec_log_sink() {
+    let logs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let captured = Arc::clone(&logs);
+    let runner = SystemRunner {
+        log_sink: Some(Arc::new(move |level, msg| {
+            captured
+                .lock()
+                .expect("lock log capture")
+                .push((level.to_owned(), msg.to_owned()));
+        })),
+        ..SystemRunner::default()
+    };
+    let program = if std::path::Path::new("/bin/echo").is_file() {
+        "/bin/echo"
+    } else {
+        "echo"
+    };
+    let req = CommandRequest {
+        program: program.to_owned(),
+        args: vec![
+            "https://user:pass@example.com/pkg.tar.gz?CustomPresignedParam=TopSecret123#fragSecret456"
+                .to_owned(),
+        ],
+        elevate: false,
+    };
+    let out = runner.run(&req).expect("echo executes successfully");
+    assert_eq!(out.exit_code, 0);
+
+    let entries = logs.lock().expect("lock log capture");
+    let exec_line = entries
+        .iter()
+        .find(|(level, msg)| level == "DEBUG" && msg.contains("exec:"))
+        .map(|(_, msg)| msg.as_str())
+        .expect("expected DEBUG exec: log line");
+    assert!(exec_line.contains("exec:"), "missing exec: prefix in log");
+    for (idx, probe) in ["pass", "TopSecret123", "fragSecret456"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            !exec_line.contains(probe),
+            "exec log redaction probe #{idx} failed in: {exec_line}"
+        );
+    }
+    assert!(
+        exec_line.contains("https://<REDACTED>@example.com/pkg.tar.gz?<REDACTED>#<REDACTED>"),
+        "unexpected sanitized URL in: {exec_line}"
+    );
 }

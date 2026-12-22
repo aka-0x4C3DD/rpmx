@@ -103,6 +103,7 @@ impl RedactionContext {
 #[must_use]
 pub fn redact_text(input: &str, ctx: &RedactionContext) -> String {
     let mut out = scrub_url_userinfo(input);
+    out = scrub_url_sensitive_params_and_fragments(&out);
     out = scrub_auth_headers(&out);
     out = scrub_key_value_secrets(&out);
     out = scrub_known_token_prefixes(&out);
@@ -151,6 +152,127 @@ fn scrub_url_userinfo(input: &str) -> String {
         rest = &after[auth_end..];
     }
     out.push_str(rest);
+    out
+}
+
+pub(crate) fn is_url_boundary(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | '<')
+}
+
+pub(crate) fn find_url_scheme_start(lower: &str, scheme_sep_pos: usize) -> Option<usize> {
+    let before = &lower[..scheme_sep_pos];
+    for scheme in ["https", "http", "ftp"] {
+        if before.ends_with(scheme) {
+            let start = scheme_sep_pos - scheme.len();
+            let left_ok = start == 0
+                || lower[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_ascii_alphanumeric());
+            if left_ok {
+                return Some(start);
+            }
+        }
+    }
+    None
+}
+
+fn is_sensitive_url_param(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "sig"
+            | "signature"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-goog-signature"
+            | "x-goog-credential"
+            | "policy"
+            | "key-pair-id"
+            | "sas"
+            | "sv"
+            | "se"
+            | "sp"
+            | "sr"
+            | "st"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "auth_token"
+            | "session_token"
+            | "private_token"
+            | "client_secret"
+            | "api_key"
+            | "apikey"
+            | "api-key"
+            | "x-api-key"
+            | "key"
+            | "auth"
+            | "jwt"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "code"
+    )
+}
+
+fn scrub_url_sensitive_params_and_fragments(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel) = lower[cursor..].find("://") {
+        let sep_pos = cursor + rel;
+        let scheme_end = sep_pos + 3;
+        if find_url_scheme_start(&lower, sep_pos).is_none() {
+            out.push_str(&input[cursor..scheme_end]);
+            cursor = scheme_end;
+            continue;
+        }
+
+        let after = &input[scheme_end..];
+        let url_end_rel = after.find(is_url_boundary).unwrap_or(after.len());
+        let url_tail = &after[..url_end_rel];
+        out.push_str(&input[cursor..scheme_end]);
+
+        let (before_frag, frag_opt) = match url_tail.split_once('#') {
+            Some((head, frag)) => (head, Some(frag)),
+            None => (url_tail, None),
+        };
+        let (path_part, query_opt) = match before_frag.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (before_frag, None),
+        };
+
+        out.push_str(path_part);
+        if let Some(query) = query_opt {
+            out.push('?');
+            for (idx, pair) in query.split('&').enumerate() {
+                if idx > 0 {
+                    out.push('&');
+                }
+                if let Some((key, val)) = pair.split_once('=') {
+                    if !val.is_empty() && is_sensitive_url_param(&key.to_ascii_lowercase()) {
+                        out.push_str(key);
+                        out.push_str("=<REDACTED>");
+                    } else {
+                        out.push_str(pair);
+                    }
+                } else {
+                    out.push_str(pair);
+                }
+            }
+        }
+        if let Some(frag) = frag_opt {
+            out.push('#');
+            if !frag.is_empty() {
+                out.push_str("<REDACTED>");
+            }
+        }
+        cursor = scheme_end + url_end_rel;
+    }
+    out.push_str(&input[cursor..]);
     out
 }
 
@@ -378,14 +500,30 @@ fn scrub_auth_headers(input: &str) -> String {
 
 fn scrub_key_value_secrets(input: &str) -> String {
     const KEYS: &[&str] = &[
+        "x-amz-security-token=",
+        "x-amz-signature=",
+        "x-amz-credential=",
+        "x-goog-signature=",
+        "x-goog-credential=",
+        "key-pair-id=",
+        "signature=",
         "access_token=",
+        "refresh_token=",
+        "session_token=",
+        "private_token=",
+        "auth_token=",
+        "id_token=",
         "client_secret=",
         "password=",
         "passwd=",
         "api_key=",
         "apikey=",
+        "api-key=",
+        "x-api-key=",
         "secret=",
         "token=",
+        "jwt=",
+        "sas=",
     ];
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
@@ -400,7 +538,8 @@ fn scrub_key_value_secrets(input: &str) -> String {
                         .chars()
                         .next_back()
                         .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
-            }) && next_match.is_none_or(|(best, _)| abs < best)
+            }) && next_match
+                .is_none_or(|(best, best_len)| abs < best || (abs == best && key.len() > best_len))
             {
                 next_match = Some((abs, key.len()));
             }

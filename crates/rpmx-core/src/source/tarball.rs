@@ -46,6 +46,15 @@ const SOURCE_BUILD_MARKERS: &[&str] = &[
     "go.mod",
 ];
 
+/// Maximum allowed compressed archive size (512 MiB) before invoking `tar`.
+pub const MAX_TARBALL_COMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum allowed number of entries inside a tarball archive.
+pub const MAX_TARBALL_ENTRIES: usize = 25_000;
+/// Maximum allowed uncompressed size of any single regular file (512 MiB).
+pub const MAX_TARBALL_SINGLE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum allowed cumulative uncompressed size of regular files (2 GiB).
+pub const MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Resolved installation prefix and split `SQLite` state DB paths for tarball installs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TarballPaths {
@@ -243,10 +252,24 @@ impl<'r> TarballProvider<'r> {
 
     fn inspect_archive(&self, stage: &ArchiveStage) -> Result<Vec<FileMapping>, BackendError> {
         let archive_path = stage.payload();
+        let archive_len = fs::symlink_metadata(&archive_path)
+            .map_err(|e| {
+                BackendError::Io(format!(
+                    "failed inspecting tarball `{}`: {e}",
+                    archive_path.display()
+                ))
+            })?
+            .len();
+        if archive_len > MAX_TARBALL_COMPRESSED_BYTES {
+            return Err(BackendError::UnsupportedOp(format!(
+                "tarball exceeds maximum compressed size limit ({archive_len} > {MAX_TARBALL_COMPRESSED_BYTES} bytes)"
+            )));
+        }
         let list_out = run_checked(
             self.runner,
             "tar",
             &[
+                "--numeric-owner".to_owned(),
                 "-tvf".to_owned(),
                 archive_path.to_string_lossy().into_owned(),
             ],
@@ -1229,16 +1252,23 @@ fn extract_version_hint(stem: &str) -> Option<String> {
 ///
 /// # Errors
 /// Returns [`BackendError::UnsupportedOp`] if any archive entry is a traversal path,
-/// hardlink, special file, or symlink.
+/// hardlink, special file, symlink, unparseable regular-file size, or exceeds archive
+/// entry-count or uncompressed-size limits.
 pub fn validate_tar_listing_text(stdout: &str) -> Result<(), BackendError> {
-    let mut non_empty = false;
+    let mut entry_count: usize = 0;
+    let mut total_uncompressed_bytes: u64 = 0;
     for raw_line in stdout.lines() {
         let line = raw_line.trim_end_matches('\r');
         if line.is_empty() {
             continue;
         }
-        non_empty = true;
-        if let Some((kind, payload)) = parse_tar_verbose_entry(line) {
+        entry_count += 1;
+        if entry_count > MAX_TARBALL_ENTRIES {
+            return Err(BackendError::UnsupportedOp(format!(
+                "tarball exceeds maximum entry count limit ({MAX_TARBALL_ENTRIES})"
+            )));
+        }
+        if let Some((kind, parsed_size, payload)) = parse_tar_verbose_entry(line) {
             if kind == 'h' {
                 return Err(BackendError::UnsupportedOp(format!(
                     "tarball contains disallowed hardlink entry `{line}`"
@@ -1254,12 +1284,37 @@ pub fn validate_tar_listing_text(stdout: &str) -> Result<(), BackendError> {
                     "tarball contains disallowed symlink entry `{line}`"
                 )));
             }
+            let size_opt = if kind == '-' {
+                let Some(size) = parsed_size else {
+                    return Err(BackendError::UnsupportedOp(format!(
+                        "tarball regular file entry has unparseable size `{line}`"
+                    )));
+                };
+                Some(size)
+            } else {
+                parsed_size
+            };
+            if let Some(size) = size_opt {
+                if size > MAX_TARBALL_SINGLE_FILE_BYTES {
+                    return Err(BackendError::UnsupportedOp(format!(
+                        "tarball entry exceeds maximum size limit ({size} > {MAX_TARBALL_SINGLE_FILE_BYTES} bytes): `{line}`"
+                    )));
+                }
+                total_uncompressed_bytes = total_uncompressed_bytes
+                    .checked_add(size)
+                    .filter(|&total| total <= MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES)
+                    .ok_or_else(|| {
+                        BackendError::UnsupportedOp(format!(
+                            "tarball exceeds maximum cumulative uncompressed size limit ({MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+                        ))
+                    })?;
+            }
             validate_archive_entry_path(payload, line)?;
         } else {
             validate_archive_entry_path(line, line)?;
         }
     }
-    if !non_empty {
+    if entry_count == 0 {
         return Err(BackendError::UnsupportedOp(
             "tarball archive is empty".to_owned(),
         ));
@@ -1267,11 +1322,55 @@ pub fn validate_tar_listing_text(stdout: &str) -> Result<(), BackendError> {
     Ok(())
 }
 
-fn parse_tar_verbose_entry(line: &str) -> Option<(char, &str)> {
+fn parse_ascii_u64(tok: &str) -> Option<u64> {
+    (!tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| tok.parse::<u64>().ok())
+        .flatten()
+}
+
+fn is_iso_date(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_tar_time(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    (b.len() == 5
+        && b[2] == b':'
+        && b[0..2].iter().all(u8::is_ascii_digit)
+        && b[3..5].iter().all(u8::is_ascii_digit))
+        || (b.len() == 8
+            && b[2] == b':'
+            && b[5] == b':'
+            && b[0..2].iter().all(u8::is_ascii_digit)
+            && b[3..5].iter().all(u8::is_ascii_digit)
+            && b[6..8].iter().all(u8::is_ascii_digit))
+}
+
+fn is_bsd_month(tok: &str) -> bool {
+    tok.len() == 3 && tok.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn is_bsd_day(tok: &str) -> bool {
+    (1..=2).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_ascii_year(tok: &str) -> bool {
+    tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_tar_verbose_entry(line: &str) -> Option<(char, Option<u64>, &str)> {
     let first_space = line.find(char::is_whitespace)?;
     let mode = &line[..first_space];
     let bytes = mode.as_bytes();
-    if bytes.len() < 10 {
+    let mode_ok =
+        bytes.len() == 10 || (bytes.len() == 11 && matches!(bytes[10], b'.' | b'+' | b'@'));
+    if !mode_ok {
         return None;
     }
     let kind = char::from(bytes[0]);
@@ -1284,10 +1383,10 @@ fn parse_tar_verbose_entry(line: &str) -> Option<(char, &str)> {
     {
         return None;
     }
+    let mut tokens: Vec<(usize, usize, &str)> = Vec::with_capacity(16);
     let mut idx = 0usize;
-    let mut col = 0usize;
     let raw = line.as_bytes();
-    while idx < raw.len() {
+    while idx < raw.len() && tokens.len() < 16 {
         while idx < raw.len() && raw[idx].is_ascii_whitespace() {
             idx += 1;
         }
@@ -1298,18 +1397,68 @@ fn parse_tar_verbose_entry(line: &str) -> Option<(char, &str)> {
         if start == idx {
             break;
         }
-        let tok = &line[start..idx];
-        let is_time = tok.len() == 5
-            && tok.as_bytes()[2] == b':'
-            && tok.as_bytes()[0].is_ascii_digit()
-            && tok.as_bytes()[4].is_ascii_digit();
-        if (col >= 4 && is_time) || col >= 5 {
-            let rest = line[idx..].trim_start();
-            return Some((kind, rest));
-        }
-        col += 1;
+        tokens.push((start, idx, &line[start..idx]));
     }
-    None
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if tokens.len() >= 6
+        && tokens[1]
+            .2
+            .split_once('/')
+            .is_some_and(|(u, g)| is_digits(u) && is_digits(g))
+    {
+        return if is_iso_date(tokens[3].2) && is_tar_time(tokens[4].2) {
+            Some((
+                kind,
+                parse_ascii_u64(tokens[2].2),
+                line[tokens[4].1..].trim_start(),
+            ))
+        } else {
+            Some((kind, None, ""))
+        };
+    }
+    if tokens.len() >= 9
+        && is_digits(tokens[1].2)
+        && is_digits(tokens[2].2)
+        && is_digits(tokens[3].2)
+        && is_bsd_month(tokens[5].2)
+        && is_bsd_day(tokens[6].2)
+        && (is_tar_time(tokens[7].2) || is_ascii_year(tokens[7].2))
+    {
+        return Some((
+            kind,
+            parse_ascii_u64(tokens[4].2),
+            line[tokens[7].1..].trim_start(),
+        ));
+    }
+    let mut matched: Option<(Option<u64>, &str)> = None;
+    for size_idx in 2..tokens.len() {
+        let Some(size) = parse_ascii_u64(tokens[size_idx].2) else {
+            continue;
+        };
+        let rest = if size_idx + 3 < tokens.len()
+            && is_iso_date(tokens[size_idx + 1].2)
+            && is_tar_time(tokens[size_idx + 2].2)
+        {
+            Some(line[tokens[size_idx + 2].1..].trim_start())
+        } else if size_idx >= 4
+            && size_idx + 4 < tokens.len()
+            && is_bsd_month(tokens[size_idx + 1].2)
+            && is_bsd_day(tokens[size_idx + 2].2)
+            && (is_tar_time(tokens[size_idx + 3].2) || is_ascii_year(tokens[size_idx + 3].2))
+        {
+            Some(line[tokens[size_idx + 3].1..].trim_start())
+        } else {
+            None
+        };
+        if let Some(rest) = rest {
+            if matched.is_some() {
+                return Some((kind, None, ""));
+            }
+            matched = Some((Some(size), rest));
+        }
+    }
+    let (size, rest) = matched.unwrap_or((None, ""));
+    Some((kind, size, rest))
 }
 
 fn validate_archive_entry_path(entry: &str, raw_line: &str) -> Result<(), BackendError> {
@@ -1359,12 +1508,28 @@ fn inspect_extracted_stage(stage: &Path) -> Result<Vec<FileMapping>, BackendErro
 }
 
 fn verify_extracted_tree(dir: &Path) -> Result<(), BackendError> {
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+    verify_extracted_tree_inner(dir, &mut entries, &mut total_bytes)
+}
+
+fn verify_extracted_tree_inner(
+    dir: &Path,
+    entries: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), BackendError> {
     let read_error = |e| BackendError::Io(format!("failed reading {}: {e}", dir.display()));
     for entry in fs::read_dir(dir).map_err(read_error)? {
         let path = entry.map_err(read_error)?.path();
+        *entries += 1;
+        if *entries > MAX_TARBALL_ENTRIES {
+            return Err(BackendError::UnsupportedOp(format!(
+                "extracted tarball exceeds maximum entry count limit ({MAX_TARBALL_ENTRIES})"
+            )));
+        }
         let meta = fs::symlink_metadata(&path).map_err(read_error)?;
         if meta.is_dir() {
-            verify_extracted_tree(&path)?;
+            verify_extracted_tree_inner(&path, entries, total_bytes)?;
         } else {
             if !meta.is_file() {
                 return Err(BackendError::UnsupportedOp(format!(
@@ -1379,6 +1544,21 @@ fn verify_extracted_tree(dir: &Path) -> Result<(), BackendError> {
                     path.display()
                 )));
             }
+            let len = meta.len();
+            if len > MAX_TARBALL_SINGLE_FILE_BYTES {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "extracted tarball file exceeds maximum size limit ({len} > {MAX_TARBALL_SINGLE_FILE_BYTES} bytes): `{}`",
+                    path.display()
+                )));
+            }
+            *total_bytes = total_bytes
+                .checked_add(len)
+                .filter(|&total| total <= MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES)
+                .ok_or_else(|| {
+                    BackendError::UnsupportedOp(format!(
+                        "extracted tarball exceeds maximum cumulative uncompressed size limit ({MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+                    ))
+                })?;
         }
     }
     Ok(())
