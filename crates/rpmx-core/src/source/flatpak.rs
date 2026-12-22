@@ -595,9 +595,9 @@ impl FlatpakProvider<'_> {
         }
 
         let repo_config_paths = self.repo_config_paths.clone().or_else(|| {
-            self.appstream_dirs
-                .is_none()
-                .then(|| default_flatpak_repo_config_paths(self.scope))
+            (self.appstream_dirs.is_none()
+                && env::var_os("MOCK_BACKEND").is_none_or(|v| v.is_empty()))
+            .then(|| default_flatpak_repo_config_paths(self.scope))
         });
         let flathub_remote_trusted = repo_config_paths
             .as_deref()
@@ -762,9 +762,13 @@ fn is_trusted_flathub_repo_url(url: &str) -> bool {
 }
 
 fn flathub_remote_url_is_trusted(paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let mut found_flathub_section = false;
     for path in paths {
         let Ok(contents) = fs::read_to_string(path) else {
-            continue;
+            return false;
         };
         let mut in_flathub_section = false;
         let mut section_has_trusted_endpoint = false;
@@ -778,6 +782,9 @@ fn flathub_remote_url_is_trusted(paths: &[PathBuf]) -> bool {
                     return false;
                 }
                 in_flathub_section = is_flathub_remote_section(section);
+                if in_flathub_section {
+                    found_flathub_section = true;
+                }
                 section_has_trusted_endpoint = false;
                 continue;
             }
@@ -795,7 +802,7 @@ fn flathub_remote_url_is_trusted(paths: &[PathBuf]) -> bool {
             return false;
         }
     }
-    true
+    found_flathub_section
 }
 
 fn is_safe_flathub_app_id(id: &str) -> bool {

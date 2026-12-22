@@ -1229,10 +1229,16 @@ org.gimp.GIMP\tGIMP\t2.10\tBeta\tflathub-beta
         output: ok(search_out),
     }]);
 
+    let repo_cfg = base.join("trusted.config");
+    fs::write(
+        &repo_cfg,
+        "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\n",
+    )
+    .expect("write trusted repo config");
     let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
         .with_offline(true)
         .with_appstream_dirs(vec![base.join("flathub")])
-        .with_repo_config_paths(vec![]);
+        .with_repo_config_paths(vec![repo_cfg]);
     let hits = provider.search("app").expect("search");
     let by_id: std::collections::HashMap<&str, Option<bool>> =
         hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
@@ -1416,5 +1422,51 @@ fn flatpak_search_accepts_trusted_flathub_repo_configs() {
         );
         assert_eq!(by_id["com.example.Mixed"], Some(false));
     }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_search_fails_closed_on_missing_unreadable_or_sectionless_repo_config() {
+    let base = setup_flathub_repo_config_fixture("fail-closed");
+    let search_out = "org.gimp.GIMP\tGIMP\t2.10\tImage editor\tflathub\n";
+
+    let missing_path = base.join("nonexistent.config");
+    let unreadable_path = base.join("unreadable-dir.config");
+    fs::create_dir_all(&unreadable_path).expect("mkdir unreadable config sentinel");
+    let sectionless_path = base.join("sectionless.config");
+    fs::write(
+        &sectionless_path,
+        "[core]\nrepo_version=1\n[remote \"fedora\"]\nurl=oci+https://registry.fedoraproject.org\n",
+    )
+    .expect("write sectionless config");
+
+    for (label, cfg_path) in [
+        ("missing", missing_path),
+        ("unreadable-dir", unreadable_path),
+        ("sectionless", sectionless_path),
+    ] {
+        let runner = StubRunner::new(vec![MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &[
+                "--user",
+                "search",
+                "--columns=application:f,name:f,version:f,description:f,remotes:f",
+                "gimp",
+            ],
+            expect_elevate: Some(false),
+            output: ok(search_out),
+        }]);
+        let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
+            .with_offline(true)
+            .with_appstream_dirs(vec![base.join("flathub")])
+            .with_repo_config_paths(vec![cfg_path]);
+        let hits = provider.search("gimp").expect("search");
+        assert_eq!(
+            hits[0].verified, None,
+            "expected None for {label} repo config"
+        );
+    }
+
     let _ = fs::remove_dir_all(&base);
 }

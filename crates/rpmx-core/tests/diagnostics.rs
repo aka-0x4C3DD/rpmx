@@ -720,9 +720,6 @@ key-pair-id=kp_val015 signature=sig_val016";
         "cfpolicy666",
         "cfsig555",
         "APKACF444",
-        "2022-11-02",
-        "2026-12-23T00:00:00Z",
-        "2026-12-22T00:00:00Z",
         "azsig333",
         "oauthfrag222",
         "idfrag111",
@@ -754,6 +751,10 @@ key-pair-id=kp_val015 signature=sig_val016";
     assert!(
         cleaned.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"),
         "expected non-secret AWS algorithm intact in: {cleaned}"
+    );
+    assert!(
+        cleaned.contains("sv=2022-11-02"),
+        "expected non-secret SAS metadata param intact in: {cleaned}"
     );
     assert!(
         cleaned.contains("foo=keep_me"),
@@ -817,5 +818,42 @@ fn system_runner_redacts_presigned_url_in_exec_log_sink() {
     assert!(
         exec_line.contains("https://<REDACTED>@example.com/pkg.tar.gz?<REDACTED>#<REDACTED>"),
         "unexpected sanitized URL in: {exec_line}"
+    );
+}
+
+#[test]
+fn redacts_non_http_url_schemes_encoded_param_keys_and_nested_query_urls() {
+    let ctx = RedactionContext::default();
+    let raw = "\
+wss://host.example/socket?sig=ws_sig_probe_101 \
+s3://my-bucket/pkg.rpm?X-Amz-Signature=s3_sig_probe_102 \
+oci+https://registry.example/repo?token=oci_tok_probe_103#frag_probe_104 \
+https://example.test/?%74oken=enc_tok_probe_105&%58-Amz-Signature=enc_amz_probe_106&%2573ig=dbl_sig_probe_107 \
+https://a.example/cb?next=http://b.example/x?token=nested_tok_probe_108&cb2=http://c.example/y?sig=nested_sig_probe_109&rel=/local/path?%73ig=nested_rel_probe_110&keep=ok_val";
+
+    let cleaned = redact_text(raw, &ctx);
+    for (idx, probe) in [
+        "ws_sig_probe_101",
+        "s3_sig_probe_102",
+        "oci_tok_probe_103",
+        "frag_probe_104",
+        "enc_tok_probe_105",
+        "enc_amz_probe_106",
+        "dbl_sig_probe_107",
+        "nested_tok_probe_108",
+        "nested_sig_probe_109",
+        "nested_rel_probe_110",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            !cleaned.contains(probe),
+            "url redaction probe #{idx} failed in: {cleaned}"
+        );
+    }
+    assert!(
+        cleaned.contains("keep=ok_val"),
+        "expected harmless nested sibling param intact in: {cleaned}"
     );
 }

@@ -160,21 +160,58 @@ pub(crate) fn is_url_boundary(c: char) -> bool {
 }
 
 pub(crate) fn find_url_scheme_start(lower: &str, scheme_sep_pos: usize) -> Option<usize> {
-    let before = &lower[..scheme_sep_pos];
-    for scheme in ["https", "http", "ftp"] {
-        if before.ends_with(scheme) {
-            let start = scheme_sep_pos - scheme.len();
-            let left_ok = start == 0
-                || lower[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| !c.is_ascii_alphanumeric());
-            if left_ok {
-                return Some(start);
-            }
+    let bytes = lower.as_bytes();
+    let mut start = scheme_sep_pos;
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.') {
+            start -= 1;
+        } else {
+            break;
         }
     }
-    None
+    if start == scheme_sep_pos || !bytes[start].is_ascii_lowercase() {
+        return None;
+    }
+    let left_ok = start == 0
+        || lower[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_');
+    left_ok.then_some(start)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_once(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        if input[i] == b'%'
+            && i + 2 < input.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(input[i + 1]), hex_nibble(input[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(if input[i] == b'+' { b' ' } else { input[i] });
+        i += 1;
+    }
+    out
+}
+
+fn decode_url_param_key_lower(raw_key: &str) -> String {
+    let once = decode_percent_once(raw_key.as_bytes());
+    let twice = decode_percent_once(&once);
+    String::from_utf8_lossy(&twice).trim().to_ascii_lowercase()
 }
 
 fn is_sensitive_url_param(key_lower: &str) -> bool {
@@ -190,11 +227,6 @@ fn is_sensitive_url_param(key_lower: &str) -> bool {
             | "policy"
             | "key-pair-id"
             | "sas"
-            | "sv"
-            | "se"
-            | "sp"
-            | "sr"
-            | "st"
             | "token"
             | "access_token"
             | "refresh_token"
@@ -217,7 +249,46 @@ fn is_sensitive_url_param(key_lower: &str) -> bool {
     )
 }
 
+fn scrub_url_query_pairs(query: &str, depth: usize) -> String {
+    let mut out = String::with_capacity(query.len());
+    for (idx, pair) in query.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        let Some((key, val)) = pair.split_once('=') else {
+            out.push_str(pair);
+            continue;
+        };
+        let decoded_key = decode_url_param_key_lower(key);
+        if !val.is_empty() && is_sensitive_url_param(&decoded_key) {
+            out.push_str(key);
+            out.push_str("=<REDACTED>");
+        } else if depth < 8 && val.contains("://") {
+            let scrubbed_val =
+                scrub_url_sensitive_params_and_fragments_inner(&scrub_url_userinfo(val), depth + 1);
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&scrubbed_val);
+        } else if depth < 8
+            && let Some((prefix, nested_q)) = val.split_once('?')
+        {
+            out.push_str(key);
+            out.push('=');
+            out.push_str(prefix);
+            out.push('?');
+            out.push_str(&scrub_url_query_pairs(nested_q, depth + 1));
+        } else {
+            out.push_str(pair);
+        }
+    }
+    out
+}
+
 fn scrub_url_sensitive_params_and_fragments(input: &str) -> String {
+    scrub_url_sensitive_params_and_fragments_inner(input, 0)
+}
+
+fn scrub_url_sensitive_params_and_fragments_inner(input: &str, depth: usize) -> String {
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
@@ -248,21 +319,7 @@ fn scrub_url_sensitive_params_and_fragments(input: &str) -> String {
         out.push_str(path_part);
         if let Some(query) = query_opt {
             out.push('?');
-            for (idx, pair) in query.split('&').enumerate() {
-                if idx > 0 {
-                    out.push('&');
-                }
-                if let Some((key, val)) = pair.split_once('=') {
-                    if !val.is_empty() && is_sensitive_url_param(&key.to_ascii_lowercase()) {
-                        out.push_str(key);
-                        out.push_str("=<REDACTED>");
-                    } else {
-                        out.push_str(pair);
-                    }
-                } else {
-                    out.push_str(pair);
-                }
-            }
+            out.push_str(&scrub_url_query_pairs(query, depth));
         }
         if let Some(frag) = frag_opt {
             out.push('#');
