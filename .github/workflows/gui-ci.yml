@@ -43,7 +43,7 @@ jobs:
     name: Headless GUI Model & Scheduler
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.93.0"
@@ -63,7 +63,7 @@ jobs:
       matrix:
         toolchain: ["1.93.0", "stable"]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install GTK4, Libadwaita, Mutter and Xvfb dependencies
         run: |
           sudo apt-get update
@@ -102,7 +102,7 @@ jobs:
             image: registry.opensuse.org/opensuse/leap:16.0
             kind: opensuse-leap
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Podman on Ubuntu VM runner
         run: |
           sudo apt-get update
@@ -117,7 +117,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Podman, Flatpak, OSTree, Xvfb & systemd tools
         run: |
           sudo apt-get update
@@ -160,7 +160,7 @@ jobs:
     runs-on: [self-hosted, linux, x64, rpmx-native]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run full workspace, Xvfb/Wayland GTK, and live systemd user timer tests
         run: |
           cargo test --workspace --all-features
