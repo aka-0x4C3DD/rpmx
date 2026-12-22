@@ -11,7 +11,8 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use crate::adapter::{BackendError, HistoryRecord, is_effective_root};
 use crate::events::format_unix_secs_rfc3339;
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+// Allow serialized DELETE-journal fsync bursts under concurrent multi-process/thread contention on slow disks.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS packages (\

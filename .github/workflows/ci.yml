@@ -82,6 +82,7 @@ jobs:
   distro-containers:
     name: Podman Distro Smoke (${{ matrix.image }})
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
