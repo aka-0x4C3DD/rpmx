@@ -923,9 +923,11 @@ org.beta.Only\tBetaOnly\t1.0\tBeta only\tflathub-beta
 "),
     }]);
 
+    let repo_cfg = write_trusted_flathub_repo_config(&base);
     let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
         .with_offline(true)
-        .with_appstream_dirs(vec![base.join("flathub")]);
+        .with_appstream_dirs(vec![base.join("flathub")])
+        .with_repo_config_paths(vec![repo_cfg]);
     let hits = provider.search("app").expect("search");
     let by_id: std::collections::HashMap<&str, Option<bool>> =
         hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
@@ -956,9 +958,15 @@ fn flatpak_search_verifies_via_api_fallback_only_when_online_and_appstream_missi
             output: ok(r#"{"verified":true}"#),
         },
     ]);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("rpmx-fp-api-{}-{nanos}", std::process::id()));
+    let repo_cfg = write_trusted_flathub_repo_config(&base);
     let online = FlatpakProvider::new(FlatpakScope::User, &online_runner)
         .with_offline(false)
-        .with_appstream_dirs(Vec::new());
+        .with_appstream_dirs(Vec::new())
+        .with_repo_config_paths(vec![repo_cfg.clone()]);
     let hits = online.search("signal").expect("online fallback");
     assert_eq!(hits[0].verified, Some(true));
 
@@ -970,10 +978,12 @@ fn flatpak_search_verifies_via_api_fallback_only_when_online_and_appstream_missi
     }]);
     let offline = FlatpakProvider::new(FlatpakScope::User, &offline_runner)
         .with_offline(true)
-        .with_appstream_dirs(Vec::new());
+        .with_appstream_dirs(Vec::new())
+        .with_repo_config_paths(vec![repo_cfg]);
     let offline_hits = offline.search("signal").expect("offline fallback");
     assert_eq!(offline_hits[0].verified, None);
     assert_eq!(offline_runner.calls().len(), 1);
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[cfg(feature = "provider-flatpak")]
@@ -1010,9 +1020,11 @@ fn flatpak_search_degrades_gracefully_on_corrupt_or_truncated_appstream_and_curl
             },
         },
     ]);
+    let repo_cfg = write_trusted_flathub_repo_config(&base);
     let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
         .with_offline(false)
-        .with_appstream_dirs(vec![flathub_dir]);
+        .with_appstream_dirs(vec![flathub_dir])
+        .with_repo_config_paths(vec![repo_cfg]);
     let hits = provider.search("firefox").expect("degrades cleanly");
     assert_eq!(hits[0].verified, None);
 
@@ -1085,9 +1097,11 @@ org.example.SelfClosingVerified\tSelfClosingVerified\t1.0\tSelf closing verified
 "),
     }]);
 
+    let repo_cfg = write_trusted_flathub_repo_config(&base);
     let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
         .with_offline(true)
-        .with_appstream_dirs(vec![base.join("flathub")]);
+        .with_appstream_dirs(vec![base.join("flathub")])
+        .with_repo_config_paths(vec![repo_cfg]);
     let hits = provider.search("kde").expect("search");
     let by_id: std::collections::HashMap<&str, Option<bool>> =
         hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
@@ -1158,9 +1172,11 @@ fn flatpak_search_gates_verification_on_flathub_remote_and_matches_desktop_bundl
 
     // Pass parent `base` containing both `flathub/` and `thirdparty-remote/` to ensure
     // non-flathub directories cannot poison Flathub verification maps either.
+    let repo_cfg = write_trusted_flathub_repo_config(&base);
     let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
         .with_offline(true)
-        .with_appstream_dirs(vec![base.clone()]);
+        .with_appstream_dirs(vec![base.clone()])
+        .with_repo_config_paths(vec![repo_cfg]);
     let hits = provider.search("app").expect("search");
     let by_id: std::collections::HashMap<&str, Option<bool>> =
         hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
@@ -1168,6 +1184,370 @@ fn flatpak_search_gates_verification_on_flathub_remote_and_matches_desktop_bundl
     assert_eq!(by_id["com.github.hluk.copyq"], Some(true));
     assert_eq!(by_id["com.bitwarden.desktop"], None);
     assert_eq!(by_id["org.spoof.Evil"], None);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_search_fails_closed_when_untrusted_co_remote_present() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("rpmx-fp-co-{}-{nanos}", std::process::id()));
+    let flathub_dir = base.join("flathub/x86_64/active");
+    fs::create_dir_all(&flathub_dir).expect("mkdir flathub");
+
+    let fh_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.8" origin="flathub">
+  <component type="desktop-application">
+    <id>com.example.DualA</id>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+  <component type="desktop-application">
+    <id>com.example.DualB</id>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+  <component type="desktop-application">
+    <id>com.example.Comma</id>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+  <component type="desktop-application">
+    <id>org.mozilla.firefox</id>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+  <component type="desktop-application">
+    <id>org.gimp.GIMP</id>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+</components>"#;
+    fs::write(flathub_dir.join("appstream.xml"), fh_xml).expect("write flathub xml");
+
+    let search_out = "\
+com.example.DualA\tDualA\t1.0\tThird-party first\tthirdparty-remote
+com.example.DualA\tDualA\t1.0\tFlathub second\tflathub
+com.example.DualB\tDualB\t1.0\tFlathub first\tflathub
+com.example.DualB\tDualB\t1.0\tThird-party second\tthirdparty-remote
+com.example.Comma\tComma\t1.0\tComma-joined\tthirdparty-remote,flathub
+org.mozilla.firefox\tFirefox\t132.0\tBrowser\tfedora,flathub
+org.gimp.GIMP\tGIMP\t2.10\tImage editor\tflathub
+org.gimp.GIMP\tGIMP\t2.10\tBeta\tflathub-beta
+";
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "flatpak",
+        expect_args_contain: &[
+            "--user",
+            "search",
+            "--columns=application:f,name:f,version:f,description:f,remotes:f",
+            "app",
+        ],
+        expect_elevate: Some(false),
+        output: ok(search_out),
+    }]);
+
+    let repo_cfg = base.join("trusted.config");
+    fs::write(
+        &repo_cfg,
+        "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\n",
+    )
+    .expect("write trusted repo config");
+    let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
+        .with_offline(true)
+        .with_appstream_dirs(vec![base.join("flathub")])
+        .with_repo_config_paths(vec![repo_cfg]);
+    let hits = provider.search("app").expect("search");
+    let by_id: std::collections::HashMap<&str, Option<bool>> =
+        hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
+    assert_eq!(by_id["com.example.DualA"], Some(false));
+    assert_eq!(by_id["com.example.DualB"], Some(false));
+    assert_eq!(by_id["com.example.Comma"], Some(false));
+    assert_eq!(by_id["org.mozilla.firefox"], Some(true));
+    assert_eq!(by_id["org.gimp.GIMP"], Some(true));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-flatpak")]
+fn write_trusted_flathub_repo_config(base: &std::path::Path) -> std::path::PathBuf {
+    fs::create_dir_all(base).expect("mkdir base");
+    let cfg = base.join("trusted-flathub.config");
+    fs::write(
+        &cfg,
+        "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\n",
+    )
+    .expect("write trusted flathub repo config");
+    cfg
+}
+
+#[cfg(feature = "provider-flatpak")]
+fn run_flathub_repo_config_probe(
+    base: &std::path::Path,
+    file_stem: &str,
+    contents: &str,
+) -> std::collections::HashMap<String, Option<bool>> {
+    let search_out = "\
+org.gimp.GIMP\tGIMP\t2.10\tImage editor\tflathub
+com.example.Mixed\tMixed\t1.0\tUntrusted co-remote\tthirdparty-remote,flathub
+";
+    let cfg_path = base.join(format!("{file_stem}.config"));
+    fs::write(&cfg_path, contents).expect("write repo config");
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "flatpak",
+        expect_args_contain: &[
+            "--user",
+            "search",
+            "--columns=application:f,name:f,version:f,description:f,remotes:f",
+            "gimp",
+        ],
+        expect_elevate: Some(false),
+        output: ok(search_out),
+    }]);
+    let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
+        .with_offline(true)
+        .with_appstream_dirs(vec![base.join("flathub")])
+        .with_repo_config_paths(vec![cfg_path]);
+    provider
+        .search("gimp")
+        .expect("search")
+        .into_iter()
+        .map(|p| (p.name, p.verified))
+        .collect()
+}
+
+#[cfg(feature = "provider-flatpak")]
+fn setup_flathub_repo_config_fixture(label: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!(
+        "rpmx-fp-cfg-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    let flathub_dir = base.join("flathub/x86_64/active");
+    fs::create_dir_all(&flathub_dir).expect("mkdir flathub");
+
+    let fh_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<components version="0.8" origin="flathub">
+  <component type="desktop-application">
+    <id>org.gimp.GIMP</id>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+  <component type="desktop-application">
+    <id>com.example.Mixed</id>
+    <custom><value key="flathub::verification::verified">true</value></custom>
+  </component>
+</components>"#;
+    fs::write(flathub_dir.join("appstream.xml"), fh_xml).expect("write flathub xml");
+    base
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_search_rejects_untrusted_flathub_repo_configs() {
+    let base = setup_flathub_repo_config_fixture("untrusted");
+    let untrusted_configs = [
+        (
+            "evil-host",
+            "[remote \"flathub\"]\nurl=https://evil.example/repo/\n",
+        ),
+        (
+            "subdomain-spoof",
+            "[remote \"flathub\"]\nurl=https://dl.flathub.org.evil.example/repo/\n",
+        ),
+        (
+            "userinfo",
+            "[remote \"flathub\"]\nurl=https://user@dl.flathub.org/repo/\n",
+        ),
+        (
+            "file-scheme",
+            "[remote \"flathub\"]\nurl=file:///tmp/spoof\n",
+        ),
+        (
+            "http-scheme",
+            "[remote \"flathub\"]\nurl=http://dl.flathub.org/repo/\n",
+        ),
+        (
+            "host-whitespace",
+            "[remote \"flathub\"]\nurl=https://evil.example .flathub.org/repo/\n",
+        ),
+        (
+            "trailing-url-whitespace",
+            "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/ https://evil.example/repo/\n",
+        ),
+        (
+            "percent-encoded-host",
+            "[remote \"flathub\"]\nurl=https://evil.example%2f.flathub.org/repo/\n",
+        ),
+        (
+            "metalink-only",
+            "[remote \"flathub\"]\nmetalink=https://evil.example/metalink.xml\n",
+        ),
+        (
+            "metalink-override",
+            "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\nmetalink=https://evil.example/metalink.xml\n",
+        ),
+        (
+            "missing-endpoint",
+            "[remote \"flathub\"]\ngpg-verify=true\n",
+        ),
+        (
+            "no-space-section",
+            "[remote\"flathub\"]\nurl=https://evil.example/repo/\n",
+        ),
+        (
+            "duplicate-url-keys",
+            "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\nurl=https://evil.example/repo/\n",
+        ),
+        (
+            "multiple-sections",
+            "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\n[remote \"flathub\"]\nurl=https://evil.example/repo/\n",
+        ),
+    ];
+    for (idx, (label, contents)) in untrusted_configs.iter().enumerate() {
+        let by_id = run_flathub_repo_config_probe(&base, &format!("untrusted-{idx}"), contents);
+        assert_eq!(by_id["org.gimp.GIMP"], None, "expected None for {label}");
+        assert_eq!(
+            by_id["com.example.Mixed"],
+            Some(false),
+            "untrusted co-remote must remain Some(false) for {label}"
+        );
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_search_accepts_trusted_flathub_repo_configs() {
+    let base = setup_flathub_repo_config_fixture("trusted");
+    let trusted_configs = [
+        (
+            "dl-flathub",
+            "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\n",
+        ),
+        (
+            "dl-flathub-port",
+            "[remote \"flathub\"]\nurl=https://dl.flathub.org:443/repo/\n",
+        ),
+        (
+            "flathub-root",
+            "[remote \"flathub\"]\nurl=https://flathub.org/repo\n",
+        ),
+        (
+            "oci-https",
+            "[remote \"flathub\"]\nurl=oci+https://dl.flathub.org/repo/\n",
+        ),
+        (
+            "trusted-url-and-metalink",
+            "[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\nmetalink=https://dl.flathub.org/summary.idx\n",
+        ),
+    ];
+    for (idx, (label, contents)) in trusted_configs.iter().enumerate() {
+        let by_id = run_flathub_repo_config_probe(&base, &format!("trusted-{idx}"), contents);
+        assert_eq!(
+            by_id["org.gimp.GIMP"],
+            Some(true),
+            "expected Some(true) for {label}"
+        );
+        assert_eq!(by_id["com.example.Mixed"], Some(false));
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_custom_appstream_dirs_enforces_default_xdg_repo_config() {
+    if let Some(base_os) = std::env::var_os("RPMX_FP_XDG_CHILD") {
+        let runner = StubRunner::new(vec![MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &[
+                "--user",
+                "search",
+                "--columns=application:f,name:f,version:f,description:f,remotes:f",
+                "gimp",
+            ],
+            expect_elevate: Some(false),
+            output: ok("org.gimp.GIMP\tGIMP\t2.10\tImage editor\tflathub\n"),
+        }]);
+        let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
+            .with_offline(true)
+            .with_appstream_dirs(vec![std::path::PathBuf::from(base_os).join("flathub")]);
+        let hits = provider.search("gimp").expect("search");
+        assert_eq!(hits[0].verified, None);
+        return;
+    }
+
+    let base = setup_flathub_repo_config_fixture("xdg-default");
+    let xdg_repo = base.join("xdg/flatpak/repo");
+    fs::create_dir_all(&xdg_repo).expect("mkdir xdg flatpak repo");
+    fs::write(
+        xdg_repo.join("config"),
+        "[remote \"flathub\"]\nurl=https://evil.example/repo/\n",
+    )
+    .expect("write untrusted default repo config");
+
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "flatpak_custom_appstream_dirs_enforces_default_xdg_repo_config",
+            "--nocapture",
+        ])
+        .env("RPMX_FP_XDG_CHILD", &base)
+        .env("XDG_DATA_HOME", base.join("xdg"))
+        .env_remove("MOCK_BACKEND")
+        .output()
+        .expect("run child test process");
+    let _ = fs::remove_dir_all(&base);
+    assert!(
+        output.status.success(),
+        "child failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_search_fails_closed_on_missing_unreadable_or_sectionless_repo_config() {
+    let base = setup_flathub_repo_config_fixture("fail-closed");
+    let search_out = "org.gimp.GIMP\tGIMP\t2.10\tImage editor\tflathub\n";
+
+    let missing_path = base.join("nonexistent.config");
+    let unreadable_path = base.join("unreadable-dir.config");
+    fs::create_dir_all(&unreadable_path).expect("mkdir unreadable config sentinel");
+    let sectionless_path = base.join("sectionless.config");
+    fs::write(
+        &sectionless_path,
+        "[core]\nrepo_version=1\n[remote \"fedora\"]\nurl=oci+https://registry.fedoraproject.org\n",
+    )
+    .expect("write sectionless config");
+
+    for (label, cfg_path) in [
+        ("missing", missing_path),
+        ("unreadable-dir", unreadable_path),
+        ("sectionless", sectionless_path),
+    ] {
+        let runner = StubRunner::new(vec![MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &[
+                "--user",
+                "search",
+                "--columns=application:f,name:f,version:f,description:f,remotes:f",
+                "gimp",
+            ],
+            expect_elevate: Some(false),
+            output: ok(search_out),
+        }]);
+        let provider = FlatpakProvider::new(FlatpakScope::User, &runner)
+            .with_offline(true)
+            .with_appstream_dirs(vec![base.join("flathub")])
+            .with_repo_config_paths(vec![cfg_path]);
+        let hits = provider.search("gimp").expect("search");
+        assert_eq!(
+            hits[0].verified, None,
+            "expected None for {label} repo config"
+        );
+    }
 
     let _ = fs::remove_dir_all(&base);
 }

@@ -238,11 +238,10 @@ fn classify_fedora_repoid(repoid: &str) -> Option<bool> {
     Some(is_official)
 }
 
-fn merge_verified_status(slot: &mut Option<bool>, candidate: Option<bool>) {
-    match (*slot, candidate) {
-        (Some(true), _) => {}
-        (_, Some(true)) => *slot = Some(true),
-        (None, Some(false)) => *slot = Some(false),
+fn merge_verified_status(slot: &mut Option<bool>, next: Option<bool>) {
+    match (*slot, next) {
+        (Some(false), _) | (_, Some(false)) => *slot = Some(false),
+        (None, Some(true)) => *slot = Some(true),
         _ => {}
     }
 }

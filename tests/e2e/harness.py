@@ -2037,6 +2037,44 @@ def _strip_mermaid_quoted(line: str) -> str:
     return re.sub(r'"[^"]*"', '""', line)
 
 
+def _strip_mermaid_arrows(line: str) -> str:
+    """Replace Mermaid arrow tokens with spaces without regex backtracking."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch in "-=.":
+            j = i
+            while j < n and line[j] in "-=.":
+                j += 1
+            if j < n and line[j] == ">":
+                k = j
+                while k < n and line[k] == ">":
+                    k += 1
+                out.append(" ")
+                i = k
+                continue
+            out.append(line[i:j])
+            i = j
+            continue
+        if (
+            ch == "<"
+            and i + 2 < n
+            and line[i + 1] == "-"
+            and line[i + 2] in "-=."
+        ):
+            k = i + 1
+            while k < n and line[k] in "-=.":
+                k += 1
+            out.append(" ")
+            i = k
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _validate_mermaid_block(block: str, index: int) -> None:
     lines = [ln.rstrip() for ln in block.splitlines()]
     non_empty = [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("%%")]
@@ -2099,7 +2137,7 @@ def _validate_mermaid_block(block: str, index: int) -> None:
                 block_stack.pop()
 
         cleaned = _strip_mermaid_quoted(stripped)
-        cleaned = re.sub(r"[-=.]+>+|<-+[-=.]+", " ", cleaned)
+        cleaned = _strip_mermaid_arrows(cleaned)
         for ch in cleaned:
             if ch == "(":
                 paren_depth += 1

@@ -519,6 +519,185 @@ fn tarball_rejects_hardlinks_special_files_and_symlink_parent_escapes() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_listing_enforces_entry_and_size_limits() {
+    use std::fmt::Write as _;
+
+    let mut too_many = String::with_capacity(25_001 * 48);
+    for i in 0..25_001 {
+        let _ = writeln!(too_many, "-rw-r--r-- root/root 1 2026-01-01 00:00 bin/f{i}");
+    }
+    assert!(matches!(
+        rpmx_core::source::validate_tar_listing_text(&too_many),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+
+    let single_too_large = format!(
+        "-rw-r--r-- root/root {} 2026-01-01 00:00 bin/huge\n",
+        512 * 1024 * 1024_u64 + 1
+    );
+    assert!(matches!(
+        rpmx_core::source::validate_tar_listing_text(&single_too_large),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+
+    let mut too_large_total = String::new();
+    for i in 0..5 {
+        let _ = writeln!(
+            too_large_total,
+            "-rw-r--r-- root/root {} 2026-01-01 00:00 lib/part{i}.bin",
+            500 * 1024 * 1024_u64
+        );
+    }
+    assert!(matches!(
+        rpmx_core::source::validate_tar_listing_text(&too_large_total),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+
+    assert!(matches!(
+        rpmx_core::source::validate_tar_listing_text(
+            "-rwxr-xr-x root/root nope 2026-01-01 00:00 bin/app\n"
+        ),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+
+    assert!(matches!(
+        rpmx_core::source::validate_tar_listing_text(
+            "-rwxr-xr-x  1 root root bogus Jan  1 00:00 bin/app\n"
+        ),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+
+    let bsd_too_large = format!(
+        "-rwxr-xr-x  1 root root {} Jan  1 00:00 bin/huge\n",
+        512 * 1024 * 1024_u64 + 1
+    );
+    assert!(matches!(
+        rpmx_core::source::validate_tar_listing_text(&bsd_too_large),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+
+    let mut five_thousand = String::with_capacity(5_000 * 48);
+    for i in 0..5_000 {
+        let _ = writeln!(
+            five_thousand,
+            "-rw-r--r-- root/root 128 2026-01-01 00:00 bin/f{i}"
+        );
+    }
+    assert!(rpmx_core::source::validate_tar_listing_text(&five_thousand).is_ok());
+
+    assert!(
+        rpmx_core::source::validate_tar_listing_text(
+            "-rwxr-xr-x  1 root root 4096 Jan  1 00:00 bin/app\n"
+        )
+        .is_ok()
+    );
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_listing_handles_owner_spaces_filename_dates_and_header_spoofs() {
+    assert!(
+        rpmx_core::source::validate_tar_listing_text(
+            "-rw-r--r-- root/domain users 4096 2026-01-01 00:00 bin/app\n"
+        )
+        .is_ok()
+    );
+    assert!(
+        rpmx_core::source::validate_tar_listing_text(
+            "-rwxr-xr-x 1 root domain users 4096 Jan 1 00:00 bin/app\n"
+        )
+        .is_ok()
+    );
+    assert!(
+        rpmx_core::source::validate_tar_listing_text(
+            "-rw-r--r-- 0/0 4096 2026-01-01 00:00 share/doc/part 1 2026-12-22 14:30 summary.txt\n"
+        )
+        .is_ok()
+    );
+    assert!(
+        rpmx_core::source::validate_tar_listing_text(
+            "-rw-r--r-- root/root 4096 2026-01-01 00:00 share/doc/Report Jan 15 2026 final.pdf\n"
+        )
+        .is_ok()
+    );
+    assert!(
+        rpmx_core::source::validate_tar_listing_text(
+            "-rw-r--r-- 0/0 4096 2026-01-01 00:00 share/doc/Notes 2026-12-22 14:30 summary.txt\n"
+        )
+        .is_ok()
+    );
+
+    assert!(matches!(
+        rpmx_core::source::validate_tar_listing_text(
+            "-rwxr-xr-x root/root 1 537919488 2026-01-01 00:00 bin/bomb\n"
+        ),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        rpmx_core::source::validate_tar_listing_text(
+            "-rwxr-xr-x root/root 1 2026-01-01 00:00 bin/ok 537919488 2026-01-01 00:00 /etc/cron.d/pwn\n"
+        ),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        rpmx_core::source::validate_tar_listing_text("-rwxr-xr-x garbage here\n"),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        rpmx_core::source::validate_tar_listing_text("drwxr-xr-x garbage here\n"),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_rejects_sparse_decompression_bomb_before_extracting() {
+    let base = temp_dir("rpmx-tar-bomb");
+    let stage_bin = base.join("stage/bomb-1.0/bin");
+    fs::create_dir_all(&stage_bin).expect("mkdir bomb bin");
+    let bomb_file = stage_bin.join("bomb");
+    let file = fs::File::create(&bomb_file).expect("create sparse bomb");
+    file.set_len(513 * 1024 * 1024).expect("set sparse len");
+    drop(file);
+    #[cfg(unix)]
+    fs::set_permissions(&bomb_file, fs::Permissions::from_mode(0o755)).expect("chmod bomb");
+
+    let archive = base.join("bomb-1.0.tar.gz");
+    let sha = build_tar_gz(&base.join("stage"), &archive);
+    assert!(
+        fs::metadata(&archive).expect("archive meta").len() < 2 * 1024 * 1024,
+        "sparse bomb archive should compress well below its 513 MiB payload"
+    );
+
+    let prefix = base.join("prefix");
+    fs::create_dir_all(&prefix).expect("mkdir prefix");
+    let paths = TarballPaths {
+        prefix: prefix.clone(),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = SystemRunner::default();
+    let provider = TarballProvider::with_paths(StateScope::User, paths, Some(sha), &runner);
+    let op = MutatingOp::Install {
+        target: archive.to_string_lossy().into_owned(),
+    };
+    assert!(matches!(
+        provider.plan(&op),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        provider.apply(&op),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(!prefix.join("bin/bomb").exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 #[cfg(feature = "provider-appimage")]
 #[test]
 fn appimage_download_credentials_stay_out_of_launcher_and_history() {

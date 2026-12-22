@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics::{RedactionContext, find_url_scheme_start, is_url_boundary, redact_text};
 use crate::distro::{DistroInfo, PackageManager, UpgradeMode, is_executable};
 use crate::events::{ExitCode, PlannedChange};
 
@@ -141,7 +142,7 @@ impl CommandRunner for SystemRunner {
             build_invocation(&target_program, &req.args, req.elevate, mock_dir.as_deref())
         };
 
-        let exec_summary = format!("exec: {} {}", exec_bin.display(), exec_args.join(" "));
+        let exec_summary = format_exec_summary(&exec_bin, &exec_args);
         if self.verbose {
             eprintln!("[rpmx] {exec_summary}");
         }
@@ -1194,6 +1195,71 @@ fn build_invocation(
     full.push(target_program.to_string_lossy().into_owned());
     full.extend(args.iter().cloned());
     (PathBuf::from("/usr/bin/pkexec"), full, true)
+}
+
+fn format_exec_summary(exec_bin: &Path, exec_args: &[String]) -> String {
+    let sanitized_args: Vec<String> = exec_args
+        .iter()
+        .map(|arg| sanitize_exec_arg_for_log(arg))
+        .collect();
+    let raw_exec_summary = format!("exec: {} {}", exec_bin.display(), sanitized_args.join(" "));
+    redact_text(&raw_exec_summary, &RedactionContext::from_env())
+}
+
+fn sanitize_exec_arg_for_log(arg: &str) -> String {
+    let lower = arg.to_ascii_lowercase();
+    let mut out = String::with_capacity(arg.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel) = lower[cursor..].find("://") {
+        let sep_pos = cursor + rel;
+        let scheme_end = sep_pos + 3;
+        if find_url_scheme_start(&lower, sep_pos).is_none() {
+            out.push_str(&arg[cursor..scheme_end]);
+            cursor = scheme_end;
+            continue;
+        }
+
+        let after = &arg[scheme_end..];
+        let url_end_rel = after.find(is_url_boundary).unwrap_or(after.len());
+        let url_tail = &after[..url_end_rel];
+        out.push_str(&arg[cursor..scheme_end]);
+
+        let (before_frag, frag_opt) = match url_tail.split_once('#') {
+            Some((head, frag)) => (head, Some(frag)),
+            None => (url_tail, None),
+        };
+        let (before_query, query_opt) = match before_frag.split_once('?') {
+            Some((head, query)) => (head, Some(query)),
+            None => (before_frag, None),
+        };
+        let authority_end = before_query.find('/').unwrap_or(before_query.len());
+        let authority = &before_query[..authority_end];
+        let path_part = &before_query[authority_end..];
+
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("<REDACTED>");
+            out.push_str(&authority[at_pos..]);
+        } else {
+            out.push_str(authority);
+        }
+        out.push_str(path_part);
+        if let Some(query) = query_opt {
+            out.push('?');
+            if !query.is_empty() {
+                out.push_str("<REDACTED>");
+            }
+        }
+        if let Some(frag) = frag_opt {
+            out.push('#');
+            if !frag.is_empty() {
+                out.push_str("<REDACTED>");
+            }
+        }
+        cursor = scheme_end + url_end_rel;
+    }
+    out.push_str(&arg[cursor..]);
+    out
 }
 
 /// Kernel-reported effective UID, independent of test overrides.

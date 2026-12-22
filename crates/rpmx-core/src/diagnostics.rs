@@ -103,6 +103,7 @@ impl RedactionContext {
 #[must_use]
 pub fn redact_text(input: &str, ctx: &RedactionContext) -> String {
     let mut out = scrub_url_userinfo(input);
+    out = scrub_url_sensitive_params_and_fragments(&out);
     out = scrub_auth_headers(&out);
     out = scrub_key_value_secrets(&out);
     out = scrub_known_token_prefixes(&out);
@@ -151,6 +152,184 @@ fn scrub_url_userinfo(input: &str) -> String {
         rest = &after[auth_end..];
     }
     out.push_str(rest);
+    out
+}
+
+pub(crate) fn is_url_boundary(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | '<')
+}
+
+pub(crate) fn find_url_scheme_start(lower: &str, scheme_sep_pos: usize) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let mut start = scheme_sep_pos;
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    if start == scheme_sep_pos || !bytes[start].is_ascii_lowercase() {
+        return None;
+    }
+    let left_ok = start == 0
+        || lower[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_');
+    left_ok.then_some(start)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_once(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        if input[i] == b'%'
+            && i + 2 < input.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(input[i + 1]), hex_nibble(input[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(if input[i] == b'+' { b' ' } else { input[i] });
+        i += 1;
+    }
+    out
+}
+
+fn decode_url_param_key_lower(raw_key: &str) -> String {
+    let once = decode_percent_once(raw_key.as_bytes());
+    let twice = decode_percent_once(&once);
+    String::from_utf8_lossy(&twice).trim().to_ascii_lowercase()
+}
+
+fn is_sensitive_url_param(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "sig"
+            | "signature"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-goog-signature"
+            | "x-goog-credential"
+            | "policy"
+            | "key-pair-id"
+            | "sas"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "auth_token"
+            | "session_token"
+            | "private_token"
+            | "client_secret"
+            | "api_key"
+            | "apikey"
+            | "api-key"
+            | "x-api-key"
+            | "key"
+            | "auth"
+            | "jwt"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "code"
+    )
+}
+
+fn scrub_url_query_pairs(query: &str, depth: usize) -> String {
+    let mut out = String::with_capacity(query.len());
+    for (idx, pair) in query.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        let Some((key, val)) = pair.split_once('=') else {
+            out.push_str(pair);
+            continue;
+        };
+        let decoded_key = decode_url_param_key_lower(key);
+        if !val.is_empty() && is_sensitive_url_param(&decoded_key) {
+            out.push_str(key);
+            out.push_str("=<REDACTED>");
+        } else if depth < 8 && val.contains("://") {
+            let scrubbed_val =
+                scrub_url_sensitive_params_and_fragments_inner(&scrub_url_userinfo(val), depth + 1);
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&scrubbed_val);
+        } else if depth < 8
+            && let Some((prefix, nested_q)) = val.split_once('?')
+        {
+            out.push_str(key);
+            out.push('=');
+            out.push_str(prefix);
+            out.push('?');
+            out.push_str(&scrub_url_query_pairs(nested_q, depth + 1));
+        } else {
+            out.push_str(pair);
+        }
+    }
+    out
+}
+
+fn scrub_url_sensitive_params_and_fragments(input: &str) -> String {
+    scrub_url_sensitive_params_and_fragments_inner(input, 0)
+}
+
+fn scrub_url_sensitive_params_and_fragments_inner(input: &str, depth: usize) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel) = lower[cursor..].find("://") {
+        let sep_pos = cursor + rel;
+        let scheme_end = sep_pos + 3;
+        if find_url_scheme_start(&lower, sep_pos).is_none() {
+            out.push_str(&input[cursor..scheme_end]);
+            cursor = scheme_end;
+            continue;
+        }
+
+        let after = &input[scheme_end..];
+        let url_end_rel = after.find(is_url_boundary).unwrap_or(after.len());
+        let url_tail = &after[..url_end_rel];
+        out.push_str(&input[cursor..scheme_end]);
+
+        let (before_frag, frag_opt) = match url_tail.split_once('#') {
+            Some((head, frag)) => (head, Some(frag)),
+            None => (url_tail, None),
+        };
+        let (path_part, query_opt) = match before_frag.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (before_frag, None),
+        };
+
+        out.push_str(path_part);
+        if let Some(query) = query_opt {
+            out.push('?');
+            out.push_str(&scrub_url_query_pairs(query, depth));
+        }
+        if let Some(frag) = frag_opt {
+            out.push('#');
+            if !frag.is_empty() {
+                out.push_str("<REDACTED>");
+            }
+        }
+        cursor = scheme_end + url_end_rel;
+    }
+    out.push_str(&input[cursor..]);
     out
 }
 
@@ -378,14 +557,30 @@ fn scrub_auth_headers(input: &str) -> String {
 
 fn scrub_key_value_secrets(input: &str) -> String {
     const KEYS: &[&str] = &[
+        "x-amz-security-token=",
+        "x-amz-signature=",
+        "x-amz-credential=",
+        "x-goog-signature=",
+        "x-goog-credential=",
+        "key-pair-id=",
+        "signature=",
         "access_token=",
+        "refresh_token=",
+        "session_token=",
+        "private_token=",
+        "auth_token=",
+        "id_token=",
         "client_secret=",
         "password=",
         "passwd=",
         "api_key=",
         "apikey=",
+        "api-key=",
+        "x-api-key=",
         "secret=",
         "token=",
+        "jwt=",
+        "sas=",
     ];
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
@@ -400,7 +595,8 @@ fn scrub_key_value_secrets(input: &str) -> String {
                         .chars()
                         .next_back()
                         .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
-            }) && next_match.is_none_or(|(best, _)| abs < best)
+            }) && next_match
+                .is_none_or(|(best, best_len)| abs < best || (abs == best && key.len() > best_len))
             {
                 next_match = Some((abs, key.len()));
             }

@@ -23,6 +23,8 @@ from tests.e2e.harness import (
     MockIconServer,
     _parse_issue_template_yaml,
     _strip_markdown_code,
+    _strip_mermaid_arrows,
+    _validate_mermaid_block,
     assert_gui_verified_symbol_contract,
     assert_text_verified_badge,
     assert_verified_field,
@@ -1314,6 +1316,57 @@ exit 2
             xdg_dirs = Path(overrides["XDG_DATA_DIRS"])
             self.assertTrue((xdg_dirs / "applications").is_dir())
             self.assertEqual(list((xdg_dirs / "applications").iterdir()), [])
+
+    def test_strip_mermaid_arrows_and_validate_mermaid_block(self) -> None:
+        cases = [
+            ("A-->B", "A B"),
+            ("A-.->B", "A B"),
+            ("A==>B", "A B"),
+            ("A-->>B", "A B"),
+            ("A->B", "A B"),
+            ("A<--B", "A B"),
+            ("A<---B", "A B"),
+            ("A<--.B", "A B"),
+            ("A<-=B", "A B"),
+            ("A<-B", "A<-B"),
+            ("A---B", "A---B"),
+            ('<div id="x">', '<div id="x">'),
+            ("A<-->B", "A >B"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(_strip_mermaid_arrows(raw), expected)
+
+        valid_flowchart = (
+            "flowchart LR\n"
+            "  A[Start] --> B(Middle)\n"
+            "  B -.-> C{Check}\n"
+            "  C ==> D[End]\n"
+            "  D <-- E\n"
+            "  E <--- F\n"
+            "  F <--. G\n"
+            '  G["text (with) [brackets]"] -> H\n'
+        )
+        _validate_mermaid_block(valid_flowchart, 1)
+
+        valid_seq = (
+            "sequenceDiagram\n"
+            "  Client->>Server: Request\n"
+            "  Server-->>Client: Response\n"
+        )
+        _validate_mermaid_block(valid_seq, 2)
+
+        invalid_blocks = [
+            "flowchart LR\n  A[unclosed --> B\n",
+            "flowchart LR\n  A(unclosed --> B\n",
+            "flowchart LR\n  A{unclosed --> B\n",
+            "flowchart LR\n  A) --> B\n",
+            'flowchart LR\n  A["unclosed --> B\n',
+        ]
+        for idx, block in enumerate(invalid_blocks, start=1):
+            with self.subTest(invalid_block=idx):
+                with self.assertRaises(AssertionError):
+                    _validate_mermaid_block(block, idx)
 
 
 if __name__ == "__main__":

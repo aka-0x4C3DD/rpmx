@@ -2115,6 +2115,59 @@ bash\tupdates
 }
 
 #[test]
+fn dnf_search_fails_closed_when_official_and_third_party_repos_share_package_name() {
+    let search_out = "\
+Matched fields: name
+dualpkg.x86_64 : Package in both official and COPR repos
+bash.x86_64 : Shell
+";
+    let orders = [
+        "\
+dualpkg\tfedora
+dualpkg\tcopr:copr.fedorainfracloud.org:someone:pkg
+bash\t@System
+bash\tupdates
+",
+        "\
+dualpkg\tcopr:copr.fedorainfracloud.org:someone:pkg
+dualpkg\tfedora
+bash\tupdates
+bash\t@System
+",
+    ];
+    for pm in [PackageManager::Dnf5, PackageManager::Dnf] {
+        let prog = if pm == PackageManager::Dnf5 {
+            "dnf5"
+        } else {
+            "dnf"
+        };
+        for repoquery_out in orders {
+            let runner = StubRunner::new(vec![
+                MockResponse {
+                    expect_program: prog,
+                    expect_args_contain: &["search", "-q", "dualpkg"],
+                    expect_elevate: Some(false),
+                    output: ok(search_out),
+                },
+                MockResponse {
+                    expect_program: prog,
+                    expect_args_contain: &["repoquery", "-q", "--qf", "--"],
+                    expect_elevate: Some(false),
+                    output: ok(repoquery_out),
+                },
+            ]);
+            let adapter = adapter_for(&distro(pm, UpgradeMode::Upgrade, false), &runner);
+            let hits = adapter.search("dualpkg").expect("search");
+            assert_eq!(hits.len(), 2);
+            let by_name: std::collections::HashMap<&str, Option<bool>> =
+                hits.iter().map(|p| (p.name.as_str(), p.verified)).collect();
+            assert_eq!(by_name["dualpkg"], Some(false));
+            assert_eq!(by_name["bash"], Some(true));
+        }
+    }
+}
+
+#[test]
 fn dnf_search_degrades_to_verified_none_when_repoquery_fails_or_offline_uncached() {
     let runner = StubRunner::new(vec![
         MockResponse {
