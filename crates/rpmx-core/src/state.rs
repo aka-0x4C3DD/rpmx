@@ -1,9 +1,11 @@
 //! Split user and system `SQLite` state storage (`/var/lib/rpmx/state.db` and `$XDG_DATA_HOME/rpmx/state.db`).
 
+use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
@@ -11,7 +13,39 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use crate::adapter::{BackendError, HistoryRecord, is_effective_root};
 use crate::events::format_unix_secs_rfc3339;
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+// Cross-process SQLite lock timeout; intra-process writers serialize via DB_WRITE_LOCKS first.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(15);
+
+const SCHEMA_VERSION: i64 = 1;
+
+static DB_WRITE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+
+fn normalize_lock_key(db: &Path) -> PathBuf {
+    let parent = db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let (Ok(canon_parent), Some(name)) = (fs::canonicalize(parent), db.file_name()) {
+        canon_parent.join(name)
+    } else {
+        db.to_path_buf()
+    }
+}
+
+fn acquire_in_process_write_lock(db: &Path) -> Arc<Mutex<()>> {
+    let registry = DB_WRITE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = normalize_lock_key(db);
+    let mut map = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS packages (\
@@ -658,6 +692,10 @@ impl StateStore {
             })?;
         }
         ensure_safe_db_path(db)?;
+        let path_lock = acquire_in_process_write_lock(db);
+        let _write_guard = path_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let db_existed = db.exists();
         let mut conn = Connection::open_with_flags(
             db,
@@ -677,10 +715,18 @@ impl StateStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| map_sqlite_err(db, &e))?;
-        tx.execute_batch(SCHEMA_SQL)
+        let user_version: i64 = tx
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|e| map_sqlite_err(db, &e))?;
+        if user_version < SCHEMA_VERSION {
+            tx.execute_batch(&format!(
+                "{SCHEMA_SQL}\nPRAGMA user_version = {SCHEMA_VERSION};"
+            ))
+            .map_err(|e| map_sqlite_err(db, &e))?;
+        }
         let out = f(&tx, db)?;
         tx.commit().map_err(|e| map_sqlite_err(db, &e))?;
+        drop(conn);
         Ok(out)
     }
 }

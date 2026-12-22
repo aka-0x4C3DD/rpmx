@@ -537,3 +537,114 @@ fn split_state_db_prunes_old_backup_dirs_within_scope() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn schema_user_version_gates_ddl_and_equivalent_paths_share_write_lock() {
+    let base = temp_dir("rpmx-state-user-version");
+
+    // 1. Fresh DB sets PRAGMA user_version = 1 on first write.
+    let fresh_db = base.join("fresh/state.db");
+    let fresh_sys = base.join("fresh/sys.db");
+    StateStore::with_paths(fresh_db.clone(), fresh_sys)
+        .record_history(StateScope::User, "tarball", 1, "init", None)
+        .expect("init fresh db");
+    let fresh_conn = rusqlite::Connection::open(&fresh_db).expect("open fresh db");
+    let fresh_ver: i64 = fresh_conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(fresh_ver, 1);
+    drop(fresh_conn);
+
+    // 2. Legacy DB (user_version = 0) with existing history row upgrades cleanly and preserves rows.
+    let legacy_dir = base.join("legacy");
+    fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+    let legacy_db = legacy_dir.join("state.db");
+    let legacy_sys = legacy_dir.join("sys.db");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).expect("create legacy db");
+        conn.execute_batch(
+            "CREATE TABLE history (\
+               id INTEGER PRIMARY KEY AUTOINCREMENT,\
+               scope TEXT NOT NULL,\
+               source TEXT NOT NULL,\
+               ts INTEGER NOT NULL,\
+               command TEXT NOT NULL,\
+               summary TEXT\
+             );\
+             INSERT INTO history (scope, source, ts, command, summary) \
+             VALUES ('user', 'tarball', 100, 'legacy-install', 'kept');\
+             PRAGMA user_version = 0;",
+        )
+        .expect("seed legacy schema");
+    }
+    let legacy_store = StateStore::with_paths(legacy_db.clone(), legacy_sys);
+    legacy_store
+        .record_history(StateScope::User, "tarball", 200, "new-install", None)
+        .expect("upgrade legacy db on write");
+    let legacy_conn = rusqlite::Connection::open(&legacy_db).expect("reopen legacy db");
+    let legacy_ver: i64 = legacy_conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read upgraded user_version");
+    assert_eq!(legacy_ver, 1);
+    drop(legacy_conn);
+    let legacy_rows = legacy_store
+        .read_merged_history()
+        .expect("read legacy rows");
+    assert_eq!(legacy_rows.len(), 2);
+    assert!(legacy_rows.iter().any(|r| r.command == "legacy-install"));
+    assert!(legacy_rows.iter().any(|r| r.command == "new-install"));
+
+    // 3. Equivalent paths (canonical vs ./nested/..) share one in-process writer lock.
+    let shared_dir = base.join("shared");
+    fs::create_dir_all(shared_dir.join("nested")).expect("create shared/nested");
+    let direct_db = shared_dir.join("state.db");
+    let alias_db = shared_dir
+        .join(".")
+        .join("nested")
+        .join("..")
+        .join("state.db");
+    let sys_db = shared_dir.join("sys.db");
+
+    let mut handles = Vec::new();
+    for worker in 0..8_u64 {
+        let udb = if worker % 2 == 0 {
+            direct_db.clone()
+        } else {
+            alias_db.clone()
+        };
+        let sdb = sys_db.clone();
+        handles.push(thread::spawn(move || {
+            let store = StateStore::with_paths(udb, sdb);
+            for step in 0..10_u64 {
+                let pkg = format!("pkg-{worker}-{step}");
+                let manifest = InstalledTarball {
+                    scope: StateScope::User,
+                    source: "tarball".to_owned(),
+                    name: pkg.clone(),
+                    version: "1.0".to_owned(),
+                    prefix: "/tmp".to_owned(),
+                    sha256: None,
+                    uri: None,
+                    installed_at: 1_700_000_000 + worker * 100 + step,
+                };
+                let files = [InstalledFileEntry {
+                    path: format!("/tmp/x/{pkg}"),
+                    sha256: "deadbeef".to_owned(),
+                }];
+                store
+                    .record_tarball(&manifest, &files)
+                    .expect("equivalent-path concurrent write should succeed");
+                let _ = store.list_tarballs(Some(StateScope::User)).expect("read");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker joined");
+    }
+    let persisted = StateStore::with_paths(direct_db, sys_db)
+        .list_tarballs(Some(StateScope::User))
+        .expect("list persisted");
+    assert_eq!(persisted.len(), 80);
+
+    let _ = fs::remove_dir_all(&base);
+}
