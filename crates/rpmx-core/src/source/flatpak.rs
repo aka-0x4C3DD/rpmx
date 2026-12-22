@@ -595,9 +595,9 @@ impl FlatpakProvider<'_> {
         }
 
         let repo_config_paths = self.repo_config_paths.clone().or_else(|| {
-            (self.appstream_dirs.is_none()
-                && env::var_os("MOCK_BACKEND").is_none_or(|v| v.is_empty()))
-            .then(|| default_flatpak_repo_config_paths(self.scope))
+            env::var_os("MOCK_BACKEND")
+                .is_none_or(|v| v.is_empty())
+                .then(|| default_flatpak_repo_config_paths(self.scope))
         });
         let flathub_remote_trusted = repo_config_paths
             .as_deref()
