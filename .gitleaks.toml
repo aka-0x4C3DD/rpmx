@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public SonarCloud projectKey identifier in sonar-project.properties"
+paths = ['''^sonar-project\.properties$''']
+regexTarget = "line"
+regexes = ['''^sonar\.projectKey=aka-0x4C3DD_rpmx$''']

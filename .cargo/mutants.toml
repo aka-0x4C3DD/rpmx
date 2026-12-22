@@ -1,0 +1,8 @@
+additional_cargo_test_args = ["--all-features"]
+exclude_globs = [
+    "crates/rpmx-gui/src/ui/**",
+    "crates/rpmx-gui/src/main.rs",
+    "tests/**",
+]
+timeout_multiplier = 3.0
+minimum_test_timeout = 30.0

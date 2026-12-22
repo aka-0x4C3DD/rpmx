@@ -1,0 +1,15 @@
+[default]
+extend-ignore-re = [
+    "rpmbuild -ba",
+    "\\b[0-9]+[0-9a-f]*[a-f][0-9a-f]*\\b",
+]
+
+[default.extend-identifiers]
+PNGs = "PNGs"
+optin_rm = "optin_rm"
+ue = "ue"
+
+[default.extend-words]
+Relm = "Relm"
+relm = "relm"
+unparseable = "unparseable"

@@ -1,0 +1,11 @@
+[hunspell]
+lang = "en_US"
+search_dirs = [".."]
+use_builtin = true
+tokenization_splitchars = """",;:.!?#(){}[]|/_-‒'`&@§¶…+=><~"""
+extra_dictionaries = [".config/spellcheck.dic"]
+
+[hunspell.quirks]
+allow_concatenation = true
+allow_dashes = true
+allow_emojis = true
