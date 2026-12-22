@@ -4441,6 +4441,73 @@ exit 0
     );
 }
 
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn cli_list_installed_warns_when_one_flatpak_scope_fails() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    mock.write_script(
+        "flatpak",
+        r#"
+if [ "$2" = "list" ]; then
+  if [ "$1" = "--system" ]; then
+    echo "system flatpak db unavailable" >&2
+    exit 1
+  fi
+  printf 'org.example.UserApp\tUser App\t1.0\tUser Flatpak app\n'
+  exit 0
+fi
+exit 0
+"#,
+    );
+    let cfg_path = mock.dir.join("rpmx.toml");
+    fs::write(
+        &cfg_path,
+        "[sources]\nenabled = [\"flatpak\"]\npriority = [\"flatpak\"]\n[flatpak]\nscope = \"user\"\n",
+    )
+    .expect("write cfg");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+
+    let json_res = run_rpmx(
+        &mock.dir,
+        &[("RPMX_CONFIG", &cfg_s), ("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "json", "list", "--installed"],
+    );
+    assert_eq!(json_res.status.code(), Some(0));
+    let events = parse_ndjson(&json_res.stdout);
+    assert!(
+        events.iter().any(|v| {
+            v["type"] == "item"
+                && v["kind"] == "package"
+                && v["data"]["name"].as_str() == Some("org.example.UserApp")
+        }),
+        "expected succeeding user item in output: {events:?}"
+    );
+    assert!(
+        events.iter().any(|v| {
+            v["type"] == "warning"
+                && v["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("flatpak (system)"))
+        }),
+        "expected v1 warning event for failing system scope: {events:?}"
+    );
+
+    let text_res = run_rpmx(
+        &mock.dir,
+        &[("RPMX_CONFIG", &cfg_s), ("RPMX_OSTREE_BOOTED", "0")],
+        &["--output", "text", "list", "--installed"],
+    );
+    assert_eq!(text_res.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&text_res.stdout);
+    let stderr = String::from_utf8_lossy(&text_res.stderr);
+    assert!(stdout.contains("org.example.UserApp"), "{stdout}");
+    assert!(
+        stderr.contains("warning:") && stderr.contains("flatpak (system)"),
+        "expected stderr warning for failing system scope: {stderr}"
+    );
+}
+
 #[cfg(feature = "provider-tarball")]
 fn extract_name_scope_pairs(stdout: &[u8]) -> Vec<(String, String)> {
     parse_ndjson(stdout)

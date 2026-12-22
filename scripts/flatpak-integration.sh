@@ -311,18 +311,78 @@ if [ "$MODE" = "stage" ] || [ -n "$HOST_RPMX" ]; then
 DIAG_CHECK
   )"
   printf '%s\n' "$ISSUE_JSON" | grep -q 'https://github.com/aka-0x4C3DD/rpmx/issues/new?'
-  if [ -n "${USER:-}" ] && [ "${#USER}" -ge 3 ]; then
-    if printf '%s\n' "$ISSUE_JSON" | grep -Fq "$USER"; then
-      echo "Unredacted USER leaked in Flatpak diagnostics issue URL" >&2
-      exit 1
-    fi
-  fi
-  if [ -n "${HOME:-}" ] && [ "${HOME#/tmp/}" = "$HOME" ]; then
-    if printf '%s\n' "$ISSUE_JSON" | grep -Fq "$HOME"; then
-      echo "Unredacted HOME leaked in Flatpak diagnostics issue URL" >&2
-      exit 1
-    fi
-  fi
+  ISSUE_JSON="$ISSUE_JSON" CHECK_USER="${USER:-}" CHECK_HOME="${HOME:-}" python3 - <<'PY'
+import json
+import os
+import re
+import sys
+import urllib.parse
+
+raw = os.environ.get("ISSUE_JSON", "")
+decoded = urllib.parse.unquote(raw)
+user = os.environ.get("CHECK_USER", "")
+home = os.environ.get("CHECK_HOME", "")
+
+entry = None
+for line in raw.splitlines():
+    if not line.strip():
+        continue
+    parsed = json.loads(line)
+    if (
+        isinstance(parsed, dict)
+        and parsed.get("type") == "item"
+        and parsed.get("kind") == "diagnostics"
+    ):
+        entry = parsed
+        break
+
+if entry is None:
+    sys.stderr.write(
+        "Missing diagnostics item entry in Flatpak diagnostics NDJSON output\n"
+    )
+    sys.exit(1)
+
+data = entry.get("data", {})
+report = data.get("report", {})
+issue_url = data.get("issue_url", "")
+qs = urllib.parse.parse_qs(urllib.parse.urlsplit(issue_url).query)
+
+diag_lines = []
+for chunk in qs.get("diagnostics", []):
+    lines = chunk.splitlines()
+    idx = 0
+    while idx < len(lines) and lines[idx].startswith(("backend=", "sources=")):
+        idx += 1
+    diag_lines.extend(lines[idx:])
+stripped_diagnostics = "\n".join(diag_lines)
+
+if len(user) >= 2 and user != "root":
+    user_re = re.compile(r"(?<![A-Za-z0-9])" + re.escape(user) + r"(?![A-Za-z0-9])")
+    surfaces = (
+        ("report.distro", report.get("distro", "")),
+        ("report.log_dir", report.get("log_dir", "")),
+        ("report.redacted_config", report.get("redacted_config", "")),
+        ("report.recent_logs", "\n".join(report.get("recent_logs", []))),
+        ("issue_url.distro", "\n".join(qs.get("distro", []))),
+        ("issue_url.diagnostics", stripped_diagnostics),
+    )
+    for surface, text in surfaces:
+        if user_re.search(text):
+            sys.stderr.write(
+                f"Unredacted USER leaked ({surface}) in Flatpak diagnostics\n"
+            )
+            sys.exit(1)
+
+if home and not home.startswith("/tmp/"):
+    trimmed_home = home.rstrip("/")
+    if len(trimmed_home) > 1:
+        for label, text in (("raw", raw), ("unquoted", decoded)):
+            if trimmed_home in text:
+                sys.stderr.write(
+                    f"Unredacted HOME leaked ({label}) in Flatpak diagnostics issue URL\n"
+                )
+                sys.exit(1)
+PY
 fi
 
 if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
