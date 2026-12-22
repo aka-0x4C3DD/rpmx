@@ -135,19 +135,24 @@ def reap_pid(pid, deadline, timed_out):
             _, st = os.waitpid(pid, 0)
             return st, timed_out
 
-def run_pty(cmd, send_on_prompt=None, prompt_action=None):
+def run_pty(cmd, send_on_prompt=None, prompt_action=None, timeout_sec=15.0):
     pid, fd = pty.fork()
     if pid == 0:
         os.execvp(cmd[0], cmd)
     buf = b""
     acted = False
     timed_out = False
-    deadline = time.time() + 15.0
+    pre_reaped = None
+    deadline = time.time() + timeout_sec
     try:
         while True:
             remaining = deadline - time.time()
             if remaining <= 0:
-                timed_out = True
+                waited_pid, waited_st = os.waitpid(pid, os.WNOHANG)
+                if waited_pid == pid:
+                    pre_reaped = waited_st
+                else:
+                    timed_out = True
                 break
             r, _, _ = select.select([fd], [], [], min(0.2, remaining))
             if fd in r:
@@ -168,11 +173,14 @@ def run_pty(cmd, send_on_prompt=None, prompt_action=None):
                         os.write(fd, send_on_prompt.encode())
     finally:
         os.close(fd)
-    st, timed_out = reap_pid(pid, deadline, timed_out)
+    if pre_reaped is not None:
+        st = pre_reaped
+    else:
+        st, timed_out = reap_pid(pid, deadline, timed_out)
     decoded = buf.decode(errors="replace")
     if timed_out:
         raise TimeoutError(
-            f"run_pty timed out after 15s for {cmd!r}; output={decoded!r}"
+            f"run_pty timed out after {timeout_sec}s for {cmd!r}; output={decoded!r}"
         )
     if os.WIFSIGNALED(st):
         rc = 128 + os.WTERMSIG(st)

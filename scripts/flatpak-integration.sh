@@ -376,8 +376,9 @@ if len(user) >= 2 and user != "root":
 if home and not home.startswith("/tmp/"):
     trimmed_home = home.rstrip("/")
     if len(trimmed_home) > 1:
+        home_re = re.compile(re.escape(trimmed_home) + r"(?![A-Za-z0-9._-])")
         for label, text in (("raw", raw), ("unquoted", decoded)):
-            if trimmed_home in text:
+            if home_re.search(text):
                 sys.stderr.write(
                     f"Unredacted HOME leaked ({label}) in Flatpak diagnostics issue URL\n"
                 )

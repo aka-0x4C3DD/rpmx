@@ -1020,6 +1020,57 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             script_text.index("signal.SIGKILL"),
             "reap_pid must escalate from SIGTERM to SIGKILL",
         )
+        polkit_py_match = re.search(
+            r'(?sm)DEMOTOOL_SHA="\$DEMOTOOL_SHA"\s+python3\s+-\s+<<"PY"\n(.*?)\n[ \t]*PY[ \t]*$',
+            script_text,
+        )
+        self.assertIsNotNone(
+            polkit_py_match,
+            "verify-polkit-interactive-container.sh missing embedded Python PTY heredoc",
+        )
+        assert polkit_py_match is not None
+        polkit_py = polkit_py_match.group(1)
+        self.assertNotIn(
+            "'",
+            polkit_py,
+            "Embedded Python heredoc inside single-quoted bash -c must contain zero single quotes",
+        )
+        pty_funcs_match = re.search(
+            r"(?s)(def reap_pid\(.*?return rc, decoded, acted)",
+            polkit_py,
+        )
+        self.assertIsNotNone(
+            pty_funcs_match,
+            "verify-polkit-interactive-container.sh missing reap_pid/run_pty definitions",
+        )
+        assert pty_funcs_match is not None
+        pty_harness = (
+            "import os, pty, select, signal, sys, time\n"
+            + pty_funcs_match.group(1)
+            + "\n"
+            + "rc, out, _ = run_pty(\n"
+            + "    [sys.executable, '-c', \"import os, time\\nif os.fork() == 0:\\n    time.sleep(0.6)\\n    os._exit(0)\\nprint('pty-child-ok', flush=True)\\n\"],\n"
+            + "    timeout_sec=0.3,\n"
+            + ")\n"
+            + "assert rc == 0 and 'pty-child-ok' in out, (rc, out)\n"
+            + "try:\n"
+            + "    run_pty([sys.executable, '-c', 'import time; time.sleep(5)'], timeout_sec=0.3)\n"
+            + "except TimeoutError:\n"
+            + "    pass\n"
+            + "else:\n"
+            + "    raise AssertionError('expected TimeoutError for hung PTY child')\n"
+        )
+        pty_proc = subprocess.run(
+            [sys.executable, "-c", pty_harness],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(
+            pty_proc.returncode,
+            0,
+            f"run_pty behavioral check failed: stdout={pty_proc.stdout!r} stderr={pty_proc.stderr!r}",
+        )
 
         swap_script = (PROJECT_ROOT / "scripts" / "verify-rpm-upgrade-swap.sh").read_text(
             encoding="utf-8"
@@ -1102,6 +1153,8 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             ("clean_root_home", clean_payload, "root", "/root", 0),
             ("leak_log_dir_alice", leak_log_dir_payload, "alice", "/home/other", 1),
             ("leak_issue_diag_alice", leak_issue_diag_payload, "alice", "/home/other", 1),
+            ("clean_home_prefix_no_false_positive", leak_log_dir_payload, "otheruser", "/srv/al", 0),
+            ("leak_home_boundary_hit", leak_log_dir_payload, "otheruser", "/srv/alice", 1),
         ]
         for case_name, payload, check_user, check_home, expected_rc in leak_cases:
             proc = subprocess.run(
