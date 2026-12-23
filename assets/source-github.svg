@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="GitHub Releases source logo">
+  <defs>
+    <linearGradient id="source-github-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3b4252"/>
+      <stop offset="100%" stop-color="#1b1f24"/>
+    </linearGradient>
+  </defs>
+  <circle cx="32" cy="32" r="26" fill="url(#source-github-bg)" stroke="#8b949e" stroke-width="1.8"/>
+  <path d="M19.5 19.5 V44.5" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>
+  <path d="M19.5 37 C19.5 30.5 30 30.5 30 22.5" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round"/>
+  <circle cx="19.5" cy="19.5" r="3.4" fill="#ffffff"/>
+  <circle cx="19.5" cy="44.5" r="3.4" fill="#ffffff"/>
+  <circle cx="30" cy="19.5" r="3.2" fill="#ffffff"/>
+  <polygon points="29,28.5 38,28.5 47.5,38 39.5,46 29,35.5" fill="#ffffff"/>
+  <circle cx="34.5" cy="34" r="2.2" fill="#1b1f24"/>
+</svg>

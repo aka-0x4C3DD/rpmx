@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Native RPM package source logo">
+  <defs>
+    <linearGradient id="source-native-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3584e4"/>
+      <stop offset="100%" stop-color="#1a5fb4"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="52" height="52" rx="14" fill="url(#source-native-bg)" stroke="#124280" stroke-width="1.6"/>
+  <rect x="7.5" y="7.5" width="49" height="49" rx="12.5" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1"/>
+  <polygon points="32,15 47,23 32,31 17,23" fill="#ffffff"/>
+  <polygon points="17,25.5 30.8,33 30.8,48.5 17,41" fill="#ffffff" fill-opacity="0.90"/>
+  <polygon points="47,25.5 33.2,33 33.2,48.5 47,41" fill="#ffffff" fill-opacity="0.72"/>
+  <polygon points="27,17.7 32,15 37,17.7 32,20.4" fill="#1a5fb4" fill-opacity="0.32"/>
+  <polygon points="36,34.5 43.5,30.5 43.5,35.5 36,39.5" fill="#1a5fb4" fill-opacity="0.45"/>
+</svg>
