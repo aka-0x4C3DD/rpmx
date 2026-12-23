@@ -1,17 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Cargo binstall source logo">
-  <defs>
-    <linearGradient id="source-cargo-bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#f6b042"/>
-      <stop offset="100%" stop-color="#b84a00"/>
-    </linearGradient>
-  </defs>
-  <rect x="6" y="6" width="52" height="52" rx="14" fill="url(#source-cargo-bg)" stroke="#8a3600" stroke-width="1.6"/>
-  <rect x="7.5" y="7.5" width="49" height="49" rx="12.5" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1"/>
-  <polygon points="28,20 39.5,26.2 28,32.4 16.5,26.2" fill="#ffffff"/>
-  <polygon points="16.5,28.2 27.1,34 27.1,47.5 16.5,41.7" fill="#ffffff" fill-opacity="0.90"/>
-  <polygon points="39.5,28.2 28.9,34 28.9,47.5 39.5,41.7" fill="#ffffff" fill-opacity="0.72"/>
-  <path d="M18.5 31.2 L25.2 43.2" fill="none" stroke="#b84a00" stroke-opacity="0.55" stroke-width="2" stroke-linecap="round"/>
-  <path d="M41.5 15 L44.5 15 L45.1 17.5 A6.2 6.2 0 0 1 47 18.3 L49.1 16.9 L51.2 19 L49.8 21.1 A6.2 6.2 0 0 1 50.6 23 L53 23.6 L53 26.6 L50.6 27.2 A6.2 6.2 0 0 1 49.8 29.1 L51.2 31.2 L49.1 33.3 L47 31.9 A6.2 6.2 0 0 1 45.1 32.7 L44.5 35 L41.5 35 L40.9 32.7 A6.2 6.2 0 0 1 39 31.9 L36.9 33.3 L34.8 31.2 L36.2 29.1 A6.2 6.2 0 0 1 35.4 27.2 L33 26.6 L33 23.6 L35.4 23 A6.2 6.2 0 0 1 36.2 21.1 L34.8 19 L36.9 16.9 L39 18.3 A6.2 6.2 0 0 1 40.9 17.5 Z"
-        fill="#ffffff" stroke="#b84a00" stroke-width="1.3" stroke-linejoin="round"/>
-  <circle cx="43" cy="25" r="2.7" fill="#b84a00"/>
+  <rect x="6" y="6" width="52" height="52" rx="13" fill="#222222" stroke="#8a8a8a" stroke-width="1.6"/>
+  <rect x="14" y="25.5" width="23" height="23" rx="2" fill="#222222"/>
+  <rect x="16" y="35.6" width="19" height="2.8" fill="#9e9e9e"/>
+  <path d="M16.5 28 L34.5 46" fill="none" stroke="#b0b0b0" stroke-width="3.2" stroke-linecap="square"/>
+  <rect x="14" y="25.5" width="23" height="23" rx="2.5" fill="none" stroke="#ffffff" stroke-width="3.2"/>
+  <circle cx="42.5" cy="23" r="10.4" fill="#222222"/>
+  <polygon points="41.23,16.32 41.49,13.86 43.51,13.86 43.77,16.32 46.32,17.38 48.25,15.82 49.68,17.25 48.12,19.18 49.18,21.73 51.64,21.99 51.64,24.01 49.18,24.27 48.12,26.82 49.68,28.75 48.25,30.18 46.32,28.62 43.77,29.68 43.51,32.14 41.49,32.14 41.23,29.68 38.68,28.62 36.75,30.18 35.32,28.75 36.88,26.82 35.82,24.27 33.36,24.01 33.36,21.99 35.82,21.73 36.88,19.18 35.32,17.25 36.75,15.82 38.68,17.38"
+           fill="#ffffff"/>
+  <circle cx="42.5" cy="23" r="3" fill="#222222"/>
 </svg>
