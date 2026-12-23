@@ -3,12 +3,12 @@
 use std::env;
 
 use crate::adapter::zypper::{
-    extract_xml_tags, find_xml_tag_start, parse_zypper_repos, parse_zypper_solvables, xml_attr,
+    extract_xml_tags, parse_zypper_repos, parse_zypper_solvables, run_zypper_command, xml_attr,
 };
 use crate::adapter::{
-    ActionOutcome, BackendError, CommandRequest, CommandRunner, HistoryRecord, ListFilter,
-    MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty, looks_like_not_found,
-    op_action_and_changes, run_checked, validate_non_flag, validate_query,
+    ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
+    PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
+    validate_non_flag, validate_query,
 };
 use crate::distro::{DistroInfo, UpgradeMode};
 use crate::source::{SourceProvider, encode_query_component};
@@ -39,6 +39,7 @@ pub struct ObsProvider<'r> {
 }
 
 impl<'r> ObsProvider<'r> {
+    /// Creates a new [`ObsProvider`] targeting the given openSUSE distribution directory.
     #[must_use]
     pub fn new(distro_target: impl Into<String>, runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -55,49 +56,24 @@ impl<'r> ObsProvider<'r> {
         self
     }
 
+    /// Executes `zypper` with this provider's `offline` setting and evaluates the exit code.
     fn run_zypper(&self, args: &[String], elevate: bool) -> Result<String, BackendError> {
-        let mut full = Vec::with_capacity(2 + args.len());
-        full.push("--non-interactive".to_owned());
-        if self.offline && !elevate && !args.iter().any(|a| a == "--no-refresh") {
-            full.push("--no-refresh".to_owned());
-        }
-        full.extend(args.iter().cloned());
-        let out = self.runner.run(&CommandRequest {
-            program: "zypper".to_owned(),
-            args: full,
-            elevate,
-        })?;
-        // zypper exit 100 = updates available / info; 106 = uncached repo skipped when cached solvables returned.
-        if out.exit_code == 0
-            || out.exit_code == 100
-            || (out.exit_code == 106 && find_xml_tag_start(&out.stdout, "solvable-list").is_some())
-        {
-            return Ok(out.stdout);
-        }
-        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
-        if out.exit_code == 104 || looks_like_not_found(&combined) {
-            return Err(BackendError::NotFound(first_non_empty(
-                &out.stderr,
-                &out.stdout,
-            )));
-        }
-        Err(BackendError::CommandFailed {
-            program: "zypper".to_owned(),
-            exit_code: out.exit_code,
-            stderr: first_non_empty(&out.stderr, &out.stdout),
-        })
+        run_zypper_command(self.runner, self.offline, args, elevate)
     }
 }
 
 impl SourceProvider for ObsProvider<'_> {
+    /// Returns `"obs"`.
     fn id(&self) -> &'static str {
         "obs"
     }
 
+    /// Returns `true` because OBS repository mutations require elevated privileges.
     fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
         true
     }
 
+    /// Searches enabled OBS repositories via `zypper` and optionally queries `RPMX_OBS_SEARCH_URL`.
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         validate_query(query)?;
         let mut results = Vec::new();
@@ -140,6 +116,7 @@ impl SourceProvider for ObsProvider<'_> {
         Ok(results)
     }
 
+    /// Returns details for a configured OBS repository matching `pkg`.
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         validate_non_flag(pkg, "OBS repository")?;
         if let Some(repo) = self
@@ -166,6 +143,7 @@ impl SourceProvider for ObsProvider<'_> {
         Err(BackendError::NotFound(pkg.to_owned()))
     }
 
+    /// Returns [`BackendError::UnsupportedOp`] because OBS exposes repositories rather than package lists.
     fn list(&self, _filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
         Err(BackendError::UnsupportedOp(
             "use `rpmx sources list --from obs` to list configured OBS repositories; OBS RPM packages appear in `native`"
@@ -173,6 +151,7 @@ impl SourceProvider for ObsProvider<'_> {
         ))
     }
 
+    /// Lists configured `zypper` repositories that belong to OBS.
     fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
         let stdout = self.run_zypper(&["--xmlout".to_owned(), "lr".to_owned()], false)?;
         Ok(parse_zypper_repos(&stdout)
@@ -185,12 +164,14 @@ impl SourceProvider for ObsProvider<'_> {
             .collect())
     }
 
+    /// Returns [`BackendError::UnsupportedOp`] because OBS transactions appear in `zypper` history.
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
         Err(BackendError::UnsupportedOp(
             "OBS repository transactions appear in native zypper history".to_owned(),
         ))
     }
 
+    /// Validates an OBS repository mutation and checks `zypper lr` connectivity without applying changes.
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_obs_mutating_op(op, &self.distro_target)?;
         let _ = self.run_zypper(&["--xmlout".to_owned(), "lr".to_owned()], false)?;
@@ -209,6 +190,7 @@ impl SourceProvider for ObsProvider<'_> {
         })
     }
 
+    /// Validates and applies an OBS repository add, disable, or remove operation via elevated `zypper`.
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         let zypper_args = validate_obs_mutating_op(op, &self.distro_target)?;
         let _ = self.run_zypper(&zypper_args, true)?;
@@ -228,6 +210,7 @@ impl SourceProvider for ObsProvider<'_> {
     }
 }
 
+/// Validates an OBS repository mutation and returns its `zypper` subcommand arguments.
 fn validate_obs_mutating_op(
     op: &MutatingOp,
     distro_target: &str,
@@ -261,6 +244,7 @@ fn validate_obs_mutating_op(
     }
 }
 
+/// Normalizes an OBS web `URL` or raw alias into a validated `zypper` repository alias.
 fn normalize_obs_alias(raw: &str) -> Result<String, BackendError> {
     if let Some(project) = parse_obs_web_project(raw) {
         return Ok(project);
@@ -269,6 +253,7 @@ fn normalize_obs_alias(raw: &str) -> Result<String, BackendError> {
     Ok(raw.to_owned())
 }
 
+/// Resolves an OBS add target into `(alias, repo_url)` from a `URI`, web `URL`, or project name.
 fn normalize_obs_add_target(
     name: &str,
     uri: Option<&str>,
@@ -299,6 +284,7 @@ fn normalize_obs_add_target(
     Ok((name.to_owned(), repo_url))
 }
 
+/// Extracts a validated OBS project name from `build.opensuse.org` or `software.opensuse.org` `URL`s.
 fn parse_obs_web_project(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let rest = trimmed
@@ -316,6 +302,7 @@ fn parse_obs_web_project(raw: &str) -> Option<String> {
     Some(project.to_owned())
 }
 
+/// Rejects empty, padded, flag-like, whitespace-containing, or `NUL`-containing OBS tokens.
 fn validate_obs_token(token: &str, label: &str) -> Result<(), BackendError> {
     let trimmed = token.trim();
     if trimmed.is_empty()
@@ -331,6 +318,7 @@ fn validate_obs_token(token: &str, label: &str) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// Builds the OBS `.repo` `URL` for `project` and `distro_target` using `RPMX_OBS_REPO_BASE` if set.
 fn derive_obs_repo_url(project: &str, distro_target: &str) -> Result<String, BackendError> {
     if project.starts_with("http://") || project.starts_with("https://") {
         return Ok(project.to_owned());
@@ -351,6 +339,7 @@ fn derive_obs_repo_url(project: &str, distro_target: &str) -> Result<String, Bac
     ))
 }
 
+/// Returns `true` when `repo` points to an OBS `URI` or carries an `obs:` prefix.
 fn is_obs_repo(repo: &RepoSource) -> bool {
     let uri_matches = repo.uri.as_deref().is_some_and(|u| {
         let lower = u.to_ascii_lowercase();
@@ -361,6 +350,7 @@ fn is_obs_repo(repo: &RepoSource) -> bool {
         || repo.name.to_ascii_lowercase().starts_with("obs:")
 }
 
+/// Parses OBS search collection `XML` `<package>` elements into [`PackageSummary`] items.
 fn parse_obs_collection_xml(xml: &str) -> Vec<PackageSummary> {
     extract_xml_tags(xml, "package")
         .into_iter()

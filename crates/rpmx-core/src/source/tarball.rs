@@ -62,6 +62,7 @@ pub struct TarballPaths {
     pub state: StatePaths,
 }
 
+/// Validates an optional prefix override as absolute and free of parent-traversal segments.
 pub(super) fn validate_prefix_override(raw: &std::ffi::OsStr) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
@@ -77,6 +78,7 @@ pub(super) fn validate_prefix_override(raw: &std::ffi::OsStr) -> Option<PathBuf>
     Some(path)
 }
 
+/// Resolves the system install prefix, honoring overrides only when unprivileged or under `MOCK_BACKEND`.
 fn resolve_system_prefix(
     is_root: bool,
     mock_backend: Option<&std::ffi::OsStr>,
@@ -248,6 +250,7 @@ impl<'r> TarballProvider<'r> {
         self
     }
 
+    /// Verifies `recorded_prefix` is absolute, traversal-free, and matches the configured or allowed prefix.
     pub(super) fn ensure_matching_scope_prefix(
         &self,
         recorded_prefix: &str,
@@ -272,6 +275,7 @@ impl<'r> TarballProvider<'r> {
         Ok(prefix)
     }
 
+    /// Rejects non-loopback `http://` tarball URLs unless an expected `SHA256` digest is provided.
     fn validate_remote_tarball_authenticity(&self, target: &str) -> Result<(), BackendError> {
         if target.starts_with("http://")
             && !is_loopback_http_url(target)
@@ -284,6 +288,7 @@ impl<'r> TarballProvider<'r> {
         Ok(())
     }
 
+    /// Constructs a [`StateStore`] backed by this provider's configured DB paths.
     fn state_store(&self) -> StateStore {
         StateStore::with_paths(
             self.paths.state.user_db.clone(),
@@ -291,6 +296,7 @@ impl<'r> TarballProvider<'r> {
         )
     }
 
+    /// Computes and verifies the staged archive's `SHA256` digest against `expected_sha256` if set.
     pub(super) fn verified_sha256(&self, stage: &ArchiveStage) -> Result<String, BackendError> {
         let path = stage.payload();
         regular_archive_metadata(&path)?;
@@ -305,6 +311,7 @@ impl<'r> TarballProvider<'r> {
         Ok(actual)
     }
 
+    /// Computes lowercase `SHA256` digests for `file_paths` in batches via `sha256sum`.
     fn compute_sha256_batch(&self, file_paths: &[PathBuf]) -> Result<Vec<String>, BackendError> {
         let mut digests = Vec::with_capacity(file_paths.len());
         for chunk in file_paths.chunks(256) {
@@ -333,6 +340,7 @@ impl<'r> TarballProvider<'r> {
         Ok(digests)
     }
 
+    /// Validates tarball size and listing entries, extracts into `stage`, and returns file mappings.
     fn inspect_archive(&self, stage: &ArchiveStage) -> Result<Vec<FileMapping>, BackendError> {
         let archive_path = stage.payload();
         let archive_len = fs::symlink_metadata(&archive_path)
@@ -380,6 +388,7 @@ impl<'r> TarballProvider<'r> {
         inspect_extracted_stage(&extracted)
     }
 
+    /// Finds an installed manifest by exact name, unambiguous stem, or matching `/bin/<pkg>` path.
     fn resolve_installed_manifest(
         &self,
         store: &StateStore,
@@ -464,6 +473,7 @@ impl<'r> TarballProvider<'r> {
         Ok((row, present))
     }
 
+    /// Collects candidate `XDG` directory names from the package name and installed `bin/` entries.
     fn tarball_xdg_candidates(&self, row_name: &str, files: &[InstalledFileEntry]) -> Vec<String> {
         let is_gh = self.source_id == "github-releases";
         let mut out = xdg_candidates_for_name(row_name, is_gh);
@@ -487,18 +497,22 @@ impl<'r> TarballProvider<'r> {
 }
 
 impl SourceProvider for TarballProvider<'_> {
+    /// Returns this provider's source identifier (`"tarball"` or override).
     fn id(&self) -> &'static str {
         self.source_id
     }
 
+    /// Returns `true` for system-scoped tarball mutations.
     fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
         self.scope == StateScope::System
     }
 
+    /// Returns `true` for user-scoped tarball providers supporting `--delete-data`.
     fn supports_delete_data(&self) -> bool {
         self.scope == StateScope::User
     }
 
+    /// Searches installed tarball manifests by case-insensitive name or summary substring.
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         validate_query(query)?;
         let needle = query.trim().to_ascii_lowercase();
@@ -516,6 +530,7 @@ impl SourceProvider for TarballProvider<'_> {
             .collect())
     }
 
+    /// Returns manifest details for an installed tarball matching `pkg`.
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         validate_non_flag(pkg, "tarball package name")?;
         let store = self.state_store();
@@ -543,6 +558,7 @@ impl SourceProvider for TarballProvider<'_> {
         })
     }
 
+    /// Lists installed tarball packages for this scope (returns empty for [`ListFilter::Updates`]).
     fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
         if filter == ListFilter::Updates {
             return Ok(Vec::new());
@@ -564,6 +580,7 @@ impl SourceProvider for TarballProvider<'_> {
             .collect())
     }
 
+    /// Returns the single configured tarball prefix source entry for this scope.
     fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
         Ok(vec![RepoSource {
             id: format!("{}-{}", self.source_id, self.scope.as_str()),
@@ -574,6 +591,7 @@ impl SourceProvider for TarballProvider<'_> {
         }])
     }
 
+    /// Returns merged journal and source history records for this provider.
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
         let store = self.state_store();
         let mut records = store.history_from_journal(Some(self.scope), Some(self.source_id))?;
@@ -581,6 +599,7 @@ impl SourceProvider for TarballProvider<'_> {
         Ok(records)
     }
 
+    /// Validates and plans a tarball install, remove, or rollback operation.
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         match op {
@@ -680,6 +699,7 @@ impl SourceProvider for TarballProvider<'_> {
         }
     }
 
+    /// Validates and executes a tarball install, remove, or rollback operation.
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         match op {
@@ -695,6 +715,7 @@ impl SourceProvider for TarballProvider<'_> {
 }
 
 impl TarballProvider<'_> {
+    /// Copies a local archive or downloads a remote `HTTP`/`HTTPS` tarball into a private stage directory.
     fn fetch_target_archive(&self, target: &str) -> Result<ArchiveStage, BackendError> {
         let stage = ArchiveStage::new(self.scope)?;
         if !is_http_url(target) {
@@ -752,6 +773,7 @@ impl TarballProvider<'_> {
         Ok(stage)
     }
 
+    /// Copies mapped files into `prefix`, applies Unix permissions, and computes installed `SHA256` entries.
     fn install_mapped_files(
         &self,
         mappings: &[FileMapping],
@@ -780,11 +802,12 @@ impl TarballProvider<'_> {
             }
             copied_paths.push(dest.clone());
 
+            // FHS system installs require executable (`0o755`) binaries and readable (`0o644`) assets.
             #[cfg(unix)]
             if mapping.executable {
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)); // NOSONAR
             } else if self.scope == StateScope::System {
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)); // NOSONAR
             }
         }
 
@@ -806,6 +829,7 @@ impl TarballProvider<'_> {
         Ok((copied_paths, manifest_entries))
     }
 
+    /// Validates `expected_sha256`, stages `target`, and commits the archive install.
     fn apply_install(&self, target: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         if let Some(ref hex) = self.expected_sha256 {
             validate_sha256_hex(hex)?;
@@ -815,6 +839,7 @@ impl TarballProvider<'_> {
         self.apply_staged_archive_install(&stage, &name, Some(&version), target, op)
     }
 
+    /// Installs a pre-staged archive, records its `SQLite` manifest, and cleans stale files on upgrade.
     pub(super) fn apply_staged_archive_install(
         &self,
         stage: &ArchiveStage,
@@ -914,6 +939,7 @@ impl TarballProvider<'_> {
         })
     }
 
+    /// Backs up and removes a managed tarball manifest, its files, and optional user data directories.
     fn apply_remove(
         &self,
         pkg: &str,
@@ -981,6 +1007,7 @@ impl TarballProvider<'_> {
         })
     }
 
+    /// Snapshots existing managed files and metadata into a verified backup directory before mutation.
     pub(crate) fn save_tarball_backup(
         &self,
         store: &StateStore,
@@ -1073,6 +1100,7 @@ impl TarballProvider<'_> {
             .map(|(_, _, meta, _)| meta.name)
     }
 
+    /// Looks up and validates the rollback journal entry, backup metadata, and blob specifications.
     fn resolve_rollback(
         &self,
         tx_id: Option<&str>,
@@ -1116,6 +1144,7 @@ impl TarballProvider<'_> {
         Ok((store, entry, meta, dir))
     }
 
+    /// Verifies that every backup blob is a regular non-symlink file matching its recorded `SHA256` digest.
     fn verify_backup_blobs(
         &self,
         dir: &Path,
@@ -1149,6 +1178,7 @@ impl TarballProvider<'_> {
         Ok(blob_paths)
     }
 
+    /// Restores files and manifest metadata from a verified tarball backup transaction.
     fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
         let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
         let restore_prefix = self.ensure_matching_scope_prefix(&meta.prefix)?;
@@ -1260,6 +1290,7 @@ struct TarballBackupFile {
     mode: u32,
 }
 
+/// Deletes managed files under `prefix` in deepest-first order and prunes empty parent directories.
 pub(crate) fn remove_managed_files(
     prefix: &Path,
     files: &[InstalledFileEntry],
@@ -1283,6 +1314,7 @@ pub(crate) fn remove_managed_files(
     Ok(())
 }
 
+/// Ensures `rel` is non-empty and consists strictly of normal path components.
 fn validate_relative_normal_path(rel: &Path) -> Result<(), BackendError> {
     if rel.as_os_str().is_empty()
         || !rel
@@ -1303,6 +1335,7 @@ struct FileMapping {
     executable: bool,
 }
 
+/// Returns `true` when `target` begins with `https://` or `http://`.
 fn is_http_url(target: &str) -> bool {
     target.starts_with("https://") || target.starts_with("http://")
 }
@@ -1342,6 +1375,7 @@ fn is_loopback_http_url(target: &str) -> bool {
     is_valid_optional_port(port_tail) && is_loopback_host
 }
 
+/// Derives a sanitized logical package name and version hint from a tarball path or `URL`.
 fn derive_tarball_name_version(target: &str) -> Result<(String, String), BackendError> {
     let public_target = metadata_uri(target);
     let raw_last = public_target.rsplit('/').next().unwrap_or("").trim();
@@ -1365,6 +1399,7 @@ fn derive_tarball_name_version(target: &str) -> Result<(String, String), Backend
     Ok((clean, version))
 }
 
+/// Strips a recognized `.tar*` or `.t*z`/`.tbz2` archive extension from `file`.
 fn strip_tar_extension(file: &str) -> &str {
     const EXTS: &[&str] = &[
         ".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tgz", ".txz", ".tzst", ".tbz2", ".tar",
@@ -1378,6 +1413,7 @@ fn strip_tar_extension(file: &str) -> &str {
     file
 }
 
+/// Extracts the first dash-delimited version-like token from an archive stem.
 fn extract_version_hint(stem: &str) -> Option<String> {
     for part in stem.split('-') {
         let trimmed = part.trim_start_matches('v');
@@ -1462,12 +1498,14 @@ pub fn validate_tar_listing_text(stdout: &str) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// Parses a non-empty `ASCII` digit token as `u64`.
 fn parse_ascii_u64(tok: &str) -> Option<u64> {
     (!tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()))
         .then(|| tok.parse::<u64>().ok())
         .flatten()
 }
 
+/// Returns `true` when `tok` matches `YYYY-MM-DD`.
 fn is_iso_date(tok: &str) -> bool {
     let b = tok.as_bytes();
     b.len() == 10
@@ -1478,6 +1516,7 @@ fn is_iso_date(tok: &str) -> bool {
         && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
+/// Returns `true` when `tok` matches `HH:MM` or `HH:MM:SS`.
 fn is_tar_time(tok: &str) -> bool {
     let b = tok.as_bytes();
     (b.len() == 5
@@ -1492,18 +1531,22 @@ fn is_tar_time(tok: &str) -> bool {
             && b[6..8].iter().all(u8::is_ascii_digit))
 }
 
+/// Returns `true` when `tok` is a three-letter `ASCII` month abbreviation.
 fn is_bsd_month(tok: &str) -> bool {
     tok.len() == 3 && tok.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
+/// Returns `true` when `tok` is a one- or two-digit `ASCII` day number.
 fn is_bsd_day(tok: &str) -> bool {
     (1..=2).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Returns `true` when `tok` is a four-digit `ASCII` year.
 fn is_ascii_year(tok: &str) -> bool {
     tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Parses a `tar -tvf` verbose listing line into `(entry_kind, byte_size, entry_path)`.
 fn parse_tar_verbose_entry(line: &str) -> Option<(char, Option<u64>, &str)> {
     let first_space = line.find(char::is_whitespace)?;
     let mode = &line[..first_space];
@@ -1601,6 +1644,7 @@ fn parse_tar_verbose_entry(line: &str) -> Option<(char, Option<u64>, &str)> {
     Some((kind, size, rest))
 }
 
+/// Rejects empty, absolute, backslash, `NUL`, or parent-traversal archive entry paths.
 fn validate_archive_entry_path(entry: &str, raw_line: &str) -> Result<(), BackendError> {
     if entry.is_empty() || entry.starts_with('/') || entry.contains('\\') || entry.contains('\0') {
         return Err(BackendError::UnsupportedOp(format!(
@@ -1620,6 +1664,7 @@ fn validate_archive_entry_path(entry: &str, raw_line: &str) -> Result<(), Backen
     Ok(())
 }
 
+/// Verifies an extracted staging tree and collects FHS or single-binary install mappings.
 fn inspect_extracted_stage(stage: &Path) -> Result<Vec<FileMapping>, BackendError> {
     verify_extracted_tree(stage)?;
     let root = unwrap_single_root(stage)?;
@@ -1647,12 +1692,14 @@ fn inspect_extracted_stage(stage: &Path) -> Result<Vec<FileMapping>, BackendErro
     Ok(mappings)
 }
 
+/// Walks an extracted directory enforcing file-type, hardlink, count, and size limits.
 fn verify_extracted_tree(dir: &Path) -> Result<(), BackendError> {
     let mut entries = 0usize;
     let mut total_bytes = 0u64;
     verify_extracted_tree_inner(dir, &mut entries, &mut total_bytes)
 }
 
+/// Recursive helper validating extracted entries against safety and size quotas.
 fn verify_extracted_tree_inner(
     dir: &Path,
     entries: &mut usize,
@@ -1704,6 +1751,7 @@ fn verify_extracted_tree_inner(
     Ok(())
 }
 
+/// Unwraps up to two levels of single-directory archive wrapper folders.
 fn unwrap_single_root(stage: &Path) -> Result<PathBuf, BackendError> {
     let mut current = stage.to_path_buf();
     for _ in 0..2 {
@@ -1720,6 +1768,7 @@ fn unwrap_single_root(stage: &Path) -> Result<PathBuf, BackendError> {
     Ok(current)
 }
 
+/// Rejects archives that contain source-build markers without a prebuilt `bin/` directory.
 fn reject_source_tree(root: &Path) -> Result<(), BackendError> {
     let has_bin = root.join("bin").is_dir();
     if has_bin {
@@ -1735,6 +1784,7 @@ fn reject_source_tree(root: &Path) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// Recursively collects regular files under `dir` as install [`FileMapping`] entries.
 fn collect_regular_files(
     dir: &Path,
     rel_base: &Path,
@@ -1765,6 +1815,7 @@ fn collect_regular_files(
     Ok(())
 }
 
+/// Maps a lone prebuilt executable in `root` into `bin/<name>` when no FHS layout is present.
 fn collect_single_executable_mapping(
     root: &Path,
     out: &mut Vec<FileMapping>,
@@ -1793,6 +1844,7 @@ fn collect_single_executable_mapping(
     Ok(())
 }
 
+/// Returns `true` when `path` has any Unix execute permission bit set.
 fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -1805,6 +1857,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Returns `true` when `path` is an executable or carries an `ELF`/shebang header (excluding docs).
 fn is_prebuilt_binary(path: &Path) -> bool {
     let name_lower = path
         .file_name()
@@ -1830,6 +1883,7 @@ fn is_prebuilt_binary(path: &Path) -> bool {
     magic.starts_with(b"\x7fELF") || magic.starts_with(b"#!")
 }
 
+/// Checks mapped destination paths for duplicates, unsafe ancestors, and collisions with files not owned by this package.
 fn check_destination_conflicts(
     store: &StateStore,
     scope: StateScope,
@@ -1863,6 +1917,7 @@ fn check_destination_conflicts(
     Ok(())
 }
 
+/// Ensures `prefix` exists as a directory (following up to 8 prefix symbolic links) or creates it for `scope`.
 pub(crate) fn ensure_prefix_dir_ready(
     prefix: &Path,
     scope: StateScope,
@@ -1911,6 +1966,7 @@ pub(crate) fn ensure_prefix_dir_ready(
     )))
 }
 
+/// Verifies that every existing path component between `prefix` and `dest` is non-symlink and stays inside `prefix`.
 pub(crate) fn ensure_safe_destination_ancestors(
     prefix: &Path,
     dest: &Path,
@@ -1960,6 +2016,7 @@ pub(crate) fn ensure_safe_destination_ancestors(
     Ok(())
 }
 
+/// Removes copied destination files in reverse order and prunes newly empty parent directories.
 fn cleanup_copied(paths: &[PathBuf], prefix: &Path) {
     for p in paths.iter().rev() {
         let _ = fs::remove_file(p);
@@ -1967,6 +2024,7 @@ fn cleanup_copied(paths: &[PathBuf], prefix: &Path) {
     }
 }
 
+/// Removes empty directories walking up to `prefix` while preserving top-level FHS directories.
 fn prune_empty_parents(mut current: Option<&Path>, prefix: &Path) {
     while let Some(dir) = current {
         if dir == prefix {
@@ -1996,11 +2054,13 @@ mod tests {
     struct NoopRunner;
 
     impl CommandRunner for NoopRunner {
+        /// Always fails because unit tests using `NoopRunner` do not expect subprocess calls.
         fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
             Err(BackendError::UnsupportedOp("unused".to_owned()))
         }
     }
 
+    /// Verifies prefix override validation rejects empty, relative, and traversal paths.
     #[test]
     fn validate_prefix_override_enforces_absolute_without_parent_dir() {
         assert_eq!(validate_prefix_override(OsStr::new("")), None);
@@ -2012,6 +2072,7 @@ mod tests {
         );
     }
 
+    /// Verifies root system-prefix overrides apply only when `MOCK_BACKEND` is non-empty.
     #[test]
     fn resolve_system_prefix_gates_root_overrides_behind_mock_backend() {
         let custom = Some(OsStr::new("/tmp/p"));
@@ -2037,6 +2098,7 @@ mod tests {
         );
     }
 
+    /// Verifies scope-prefix matching rejects relative, traversal, and mismatched prefixes.
     #[test]
     fn ensure_matching_scope_prefix_rejects_relative_parent_and_mismatched_prefixes() {
         let runner = NoopRunner;
@@ -2083,6 +2145,7 @@ mod tests {
         }
     }
 
+    /// Verifies alternate-prefix validation for `github-releases` installs.
     #[cfg(feature = "provider-github-releases")]
     #[test]
     fn ensure_matching_scope_prefix_validates_alt_prefix() {
@@ -2117,6 +2180,7 @@ mod tests {
         }
     }
 
+    /// Verifies loopback `HTTP` URL detection rejects spoofing, userinfo, and non-loopback hosts.
     #[test]
     fn is_loopback_http_url_matches_only_loopback_hosts() {
         for url in [
