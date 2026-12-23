@@ -1235,6 +1235,8 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
     ) -> subprocess.CompletedProcess[str]:
         """Run check-upstream-drift.sh using an absolute bash executable path."""
         bash_bin = shutil.which("bash") or "/usr/bin/bash"
+        # Fixed test script path and allowlisted CLI flags; never user-controlled input.
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         return subprocess.run(  # nosec B603
             [bash_bin, str(drift_script), *args],
             cwd=PROJECT_ROOT,
@@ -1285,8 +1287,42 @@ esac
         )
         fake_flatpak.chmod(0o755)
 
+    def _assert_yaml_integration_configs(self, codacy_text: str, dep_text: str, cc_text: str, al_text: str) -> None:
+        """Validate GitHub integration YAML configs structurally with PyYAML."""
+        import yaml  # type: ignore[import-not-found]
+
+        dep_data = yaml.safe_load(dep_text)
+        ecosystems = {
+            item.get("package-ecosystem"): item
+            for item in (dep_data or {}).get("updates", [])
+            if isinstance(item, dict)
+        }
+        for eco in ("cargo", "github-actions"):
+            self.assertIn(eco, ecosystems)
+            self.assertEqual((ecosystems[eco].get("schedule") or {}).get("interval"), "weekly")
+
+        cc_data = yaml.safe_load(cc_text)
+        self.assertIn("coverage", cc_data)
+        self.assertIn("component_management", cc_data)
+        self.assertIn("exclude_paths", yaml.safe_load(codacy_text))
+        labels = (yaml.safe_load(al_text).get("self-hosted-runner") or {}).get("labels") or []
+        self.assertIn("rpmx-native", labels)
+
+    def _assert_anchored_integration_configs(self, codacy_text: str, dep_text: str, cc_text: str, al_text: str) -> None:
+        """Validate GitHub integration YAML structure via anchored regex when PyYAML is absent."""
+        self.assertRegex(codacy_text, r"(?m)^exclude_paths:\s*$")
+        self.assertRegex(cc_text, r"(?m)^coverage:\s*$")
+        self.assertRegex(cc_text, r"(?m)^component_management:\s*$")
+        for eco in ("cargo", "github-actions"):
+            block_pat = rf'(?ms)^\s*-\s*package-ecosystem:\s*"{eco}"\s*\n.*?(?=^\s*-\s*package-ecosystem:|\Z)'
+            match = re.search(block_pat, dep_text)
+            self.assertIsNotNone(match, f"dependabot.yml missing {eco} block")
+            assert match is not None
+            self.assertRegex(match.group(0), r'(?m)^\s+interval:\s*"weekly"\s*$')
+        self.assertRegex(al_text, r'(?m)^\s*-\s*["\']?rpmx-native["\']?\s*$')
+
     def _assert_github_integration_configs(self) -> None:
-        """Verify required GitHub integration YAML configs exist with core keys."""
+        """Verify required GitHub integration YAML configs exist and pass structural checks."""
         required_configs = (
             ".github/dependabot.yml",
             "codecov.yml",
@@ -1299,19 +1335,13 @@ esac
 
         codacy_text = (PROJECT_ROOT / ".codacy.yml").read_text(encoding="utf-8")
         self.assertTrue(codacy_text.startswith("---\n"), ".codacy.yml must begin with '---'")
-        self.assertIn("exclude_paths:", codacy_text)
-
         dep_text = (PROJECT_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
-        self.assertIn('package-ecosystem: "cargo"', dep_text)
-        self.assertIn('package-ecosystem: "github-actions"', dep_text)
-        self.assertGreaterEqual(dep_text.count('interval: "weekly"'), 2)
-
         cc_text = (PROJECT_ROOT / "codecov.yml").read_text(encoding="utf-8")
-        self.assertIn("coverage:", cc_text)
-        self.assertIn("component_management:", cc_text)
-
         al_text = (PROJECT_ROOT / ".github" / "actionlint.yaml").read_text(encoding="utf-8")
-        self.assertIn("rpmx-native", al_text)
+        try:
+            self._assert_yaml_integration_configs(codacy_text, dep_text, cc_text, al_text)
+        except ImportError:
+            self._assert_anchored_integration_configs(codacy_text, dep_text, cc_text, al_text)
 
     def test_r3_github_integrations_dependabot_coverage_codacy_and_drift_watch(self) -> None:
         """Verify GitHub integration configs, workflows, and offline drift parity."""
