@@ -281,7 +281,7 @@ version = "0.2.191"
 criteria = "safe-to-deploy"
 
 [[exemptions.libsqlite3-sys]]
-version = "0.40.0"
+version = "0.41.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.lock_api]]
@@ -385,7 +385,7 @@ version = "0.11.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rusqlite]]
-version = "0.43.0"
+version = "0.44.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rustc_version]]
