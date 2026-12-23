@@ -5,18 +5,14 @@ use std::collections::HashMap;
 
 use relm4::gtk;
 use relm4::gtk::prelude::*;
-use rpmx_core::distro::DistroInfo;
+use rpmx_core::distro::{DistroFamily, DistroInfo};
 
 use crate::model::source_icon_name;
 
-use super::pages::{
-    BundledDistroSvg, DistroLogoResolution, resolve_distro_logo_with, theme_has_full_color_icon,
-};
-
-/// Embedded `Fedora` distribution `SVG` bytes.
-const DISTRO_FEDORA_SVG: &[u8] = include_bytes!("../../../../assets/distro-fedora.svg");
-/// Embedded `openSUSE` distribution `SVG` bytes.
-const DISTRO_OPENSUSE_SVG: &[u8] = include_bytes!("../../../../assets/distro-opensuse.svg");
+/// Embedded `Fedora` native source `SVG` bytes.
+const SOURCE_FEDORA_SVG: &[u8] = include_bytes!("../../../../assets/source-fedora.svg");
+/// Embedded `openSUSE` native source `SVG` bytes.
+const SOURCE_OPENSUSE_SVG: &[u8] = include_bytes!("../../../../assets/source-opensuse.svg");
 /// Embedded native `RPM` source `SVG` bytes.
 const SOURCE_NATIVE_SVG: &[u8] = include_bytes!("../../../../assets/source-native.svg");
 /// Embedded `Flatpak` source `SVG` bytes.
@@ -47,7 +43,8 @@ const NATIVE_SOURCE_ALIASES: [&str; 6] = [
 ];
 
 /// Mapping from static provider IDs to their bundled vector badge variants.
-const STATIC_SOURCE_BADGES: [(&str, BundledSourceSvg); 6] = [
+const STATIC_SOURCE_BADGES: [(&str, BundledSourceSvg); 7] = [
+    ("flatpak", BundledSourceSvg::Flatpak),
     ("copr", BundledSourceSvg::Copr),
     ("obs", BundledSourceSvg::Obs),
     ("cargo-binstall", BundledSourceSvg::Cargo),
@@ -58,8 +55,8 @@ const STATIC_SOURCE_BADGES: [(&str, BundledSourceSvg); 6] = [
 
 /// Lookup table pairing every [`BundledSourceSvg`] variant with its embedded `SVG` slice.
 const BUNDLED_SVG_BYTES: [(BundledSourceSvg, &[u8]); 11] = [
-    (BundledSourceSvg::Fedora, DISTRO_FEDORA_SVG),
-    (BundledSourceSvg::OpenSuse, DISTRO_OPENSUSE_SVG),
+    (BundledSourceSvg::Fedora, SOURCE_FEDORA_SVG),
+    (BundledSourceSvg::OpenSuse, SOURCE_OPENSUSE_SVG),
     (BundledSourceSvg::NativeRpm, SOURCE_NATIVE_SVG),
     (BundledSourceSvg::Flatpak, SOURCE_FLATPAK_SVG),
     (BundledSourceSvg::Copr, SOURCE_COPR_SVG),
@@ -77,30 +74,30 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// Bundled `SVG` badges for built-in package and repository source providers.
+/// Bundled monochrome `SVG` badges for built-in package and repository source providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BundledSourceSvg {
-    /// Host `Fedora` distribution logo for native `RPM` sources.
+    /// Monochrome `Fedora` badge for native `RPM` sources.
     Fedora,
-    /// Host `openSUSE` distribution logo for native `RPM` sources.
+    /// Monochrome `openSUSE` badge for native `RPM` sources.
     OpenSuse,
-    /// Cobalt `RPM` package badge used when no host distro icon is selected.
+    /// Monochrome `RPM` package badge used when no host distro variant applies.
     NativeRpm,
-    /// Cyan isometric cube badge for `Flatpak` remotes.
+    /// Monochrome isometric cube badge for `Flatpak` remotes.
     Flatpak,
-    /// Violet build-gear badge for `Fedora` `COPR` repositories.
+    /// Monochrome build-gear badge for `Fedora` `COPR` repositories.
     Copr,
-    /// Emerald interconnected-nodes badge for `openSUSE` `OBS` projects.
+    /// Monochrome interconnected-nodes badge for `openSUSE` `OBS` projects.
     Obs,
-    /// Amber crate-and-cog badge for `cargo-binstall` tools.
+    /// Monochrome crate-and-cog badge for `cargo-binstall` tools.
     Cargo,
-    /// Slate branch-and-tag badge for `GitHub` `Releases` sources.
+    /// Monochrome branch-and-tag badge for `GitHub` `Releases` sources.
     GitHub,
-    /// Orange disc-and-arrow badge for portable `AppImage` bundles.
+    /// Monochrome disc-and-arrow badge for portable `AppImage` bundles.
     AppImage,
-    /// Steel archive-and-zipper badge for prebuilt tarball sources.
+    /// Monochrome archive-and-zipper badge for prebuilt tarball sources.
     Tarball,
-    /// Teal-navy server-stack badge for custom or unrecognized sources.
+    /// Monochrome server-stack badge for custom or unrecognized sources.
     Generic,
 }
 
@@ -130,54 +127,38 @@ impl BundledSourceSvg {
     }
 }
 
-/// Prioritized resolution result for a package or repository source provider logo.
+/// Resolution result for a package or repository source provider logo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceLogoResolution {
-    /// Full-color icon resolved from the active host `GTK` icon theme.
+    /// Legacy host `GTK` icon theme variant retained for compatibility.
+    #[allow(dead_code)]
     ThemeIcon(String),
-    /// Embedded vector badge bundled with `rpmx-gui`.
+    /// Embedded monochrome vector badge bundled with `rpmx-gui`.
     BundledSvg(BundledSourceSvg),
 }
 
-/// Resolves native `RPM` source branding from `distro` and `theme_has_full_color`, defaulting to `NativeRpm`.
-fn resolve_native_source_logo(
-    distro: Option<&DistroInfo>,
-    theme_has_full_color: &impl Fn(&str) -> bool,
-) -> SourceLogoResolution {
+/// Resolves native `RPM` source branding from `distro`, defaulting to [`BundledSourceSvg::NativeRpm`].
+fn resolve_native_source_logo(distro: Option<&DistroInfo>) -> SourceLogoResolution {
     let Some(info) = distro.filter(|d| !d.id.eq_ignore_ascii_case("generic-linux")) else {
         return SourceLogoResolution::BundledSvg(BundledSourceSvg::NativeRpm);
     };
-    match resolve_distro_logo_with(Some(info), theme_has_full_color, |_| false) {
-        DistroLogoResolution::ThemeIcon(name) => SourceLogoResolution::ThemeIcon(name),
-        DistroLogoResolution::BundledSvg(BundledDistroSvg::Fedora) => {
-            SourceLogoResolution::BundledSvg(BundledSourceSvg::Fedora)
-        }
-        DistroLogoResolution::BundledSvg(BundledDistroSvg::OpenSuse) => {
-            SourceLogoResolution::BundledSvg(BundledSourceSvg::OpenSuse)
-        }
-        DistroLogoResolution::GenericFallback(_) => {
-            SourceLogoResolution::BundledSvg(BundledSourceSvg::NativeRpm)
-        }
-    }
+    let badge = match info.family {
+        DistroFamily::Fedora => BundledSourceSvg::Fedora,
+        DistroFamily::OpenSuse => BundledSourceSvg::OpenSuse,
+    };
+    SourceLogoResolution::BundledSvg(badge)
 }
 
-/// Resolves the preferred logo representation for a package or repository `source`.
+/// Resolves the bundled monochrome `SVG` badge for a package or repository `source`.
 #[must_use]
 pub fn resolve_source_logo_with(
     source: &str,
     distro: Option<&DistroInfo>,
-    theme_has_full_color: impl Fn(&str) -> bool,
+    _theme_has_full_color: impl Fn(&str) -> bool,
 ) -> SourceLogoResolution {
     let normalized = source.trim().to_ascii_lowercase();
     if NATIVE_SOURCE_ALIASES.contains(&normalized.as_str()) {
-        return resolve_native_source_logo(distro, &theme_has_full_color);
-    }
-    if normalized == "flatpak" {
-        return if theme_has_full_color("org.flatpak.Flatpak") {
-            SourceLogoResolution::ThemeIcon("org.flatpak.Flatpak".to_owned())
-        } else {
-            SourceLogoResolution::BundledSvg(BundledSourceSvg::Flatpak)
-        };
+        return resolve_native_source_logo(distro);
     }
     let svg = STATIC_SOURCE_BADGES
         .iter()
@@ -213,17 +194,15 @@ pub fn decode_bundled_source_texture(svg: BundledSourceSvg) -> Option<gtk::gdk::
     Some(decoded)
 }
 
-/// Builds a decorative source logo `gtk::Image` using `theme` with bundled `SVG` fallback.
+/// Builds a decorative source logo `gtk::Image` from bundled monochrome `SVG` assets.
 #[must_use]
 pub fn source_logo_image_with_theme(
     source: &str,
     distro: Option<&DistroInfo>,
-    theme: Option<&gtk::IconTheme>,
+    _theme: Option<&gtk::IconTheme>,
     pixel_size: i32,
 ) -> gtk::Image {
-    let resolved = resolve_source_logo_with(source, distro, |name| {
-        theme.is_some_and(|t| theme_has_full_color_icon(t, name, pixel_size))
-    });
+    let resolved = resolve_source_logo_with(source, distro, |_| false);
     let img = match resolved {
         SourceLogoResolution::ThemeIcon(name) => gtk::Image::from_icon_name(&name),
         SourceLogoResolution::BundledSvg(svg) => decode_bundled_source_texture(svg).map_or_else(
@@ -269,9 +248,9 @@ mod tests {
         }
     }
 
-    /// Verifies native aliases resolve to host theme icons or bundled distro and `RPM` badges.
+    /// Verifies native aliases always resolve to bundled monochrome distro or `RPM` `SVG` badges.
     #[test]
-    fn native_aliases_respect_distro_and_theme_priority() {
+    fn native_aliases_always_resolve_to_bundled_monochrome_svg() {
         let fedora = sample_distro("fedora", DistroFamily::Fedora, None);
         let opensuse = sample_distro("opensuse-tumbleweed", DistroFamily::OpenSuse, None);
         let generic = sample_distro("generic-linux", DistroFamily::Fedora, None);
@@ -284,39 +263,37 @@ mod tests {
             "zypper",
             "transactional-update",
         ] {
-            assert_eq!(
-                resolve_source_logo_with(alias, Some(&fedora), |n| n == "fedora-logo-icon"),
-                SourceLogoResolution::ThemeIcon("fedora-logo-icon".to_owned())
-            );
-            assert_eq!(
-                resolve_source_logo_with(alias, Some(&fedora), |_| false),
-                SourceLogoResolution::BundledSvg(BundledSourceSvg::Fedora)
-            );
-            assert_eq!(
-                resolve_source_logo_with(alias, Some(&opensuse), |n| n == "opensuse-logo"),
-                SourceLogoResolution::ThemeIcon("opensuse-logo".to_owned())
-            );
-            assert_eq!(
-                resolve_source_logo_with(alias, Some(&opensuse), |_| false),
-                SourceLogoResolution::BundledSvg(BundledSourceSvg::OpenSuse)
-            );
-            assert_eq!(
-                resolve_source_logo_with(alias, Some(&generic), |_| true),
-                SourceLogoResolution::BundledSvg(BundledSourceSvg::NativeRpm)
-            );
-            assert_eq!(
-                resolve_source_logo_with(alias, None, |_| true),
-                SourceLogoResolution::BundledSvg(BundledSourceSvg::NativeRpm)
-            );
+            for check_theme in [true, false] {
+                assert_eq!(
+                    resolve_source_logo_with(alias, Some(&fedora), |_| check_theme),
+                    SourceLogoResolution::BundledSvg(BundledSourceSvg::Fedora)
+                );
+                assert_eq!(
+                    resolve_source_logo_with(alias, Some(&opensuse), |_| check_theme),
+                    SourceLogoResolution::BundledSvg(BundledSourceSvg::OpenSuse)
+                );
+                assert_eq!(
+                    resolve_source_logo_with(alias, Some(&generic), |_| check_theme),
+                    SourceLogoResolution::BundledSvg(BundledSourceSvg::NativeRpm)
+                );
+                assert_eq!(
+                    resolve_source_logo_with(alias, None, |_| check_theme),
+                    SourceLogoResolution::BundledSvg(BundledSourceSvg::NativeRpm)
+                );
+            }
         }
     }
 
-    /// Verifies `Flatpak` prefers the host full-color icon and falls back to its bundled badge.
+    /// Verifies `Flatpak` always resolves to its bundled monochrome `SVG` badge.
     #[test]
-    fn flatpak_prefers_full_color_theme_icon_then_bundled() {
+    fn flatpak_always_resolves_to_bundled_svg() {
         assert_eq!(
             resolve_source_logo_with("flatpak", None, |n| n == "org.flatpak.Flatpak"),
-            SourceLogoResolution::ThemeIcon("org.flatpak.Flatpak".to_owned())
+            SourceLogoResolution::BundledSvg(BundledSourceSvg::Flatpak)
+        );
+        assert_eq!(
+            resolve_source_logo_with("flatpak", None, |_| true),
+            SourceLogoResolution::BundledSvg(BundledSourceSvg::Flatpak)
         );
         assert_eq!(
             resolve_source_logo_with(" FLATPAK ", None, |_| false),
@@ -366,6 +343,69 @@ mod tests {
             assert!(text.contains("</svg>"));
             assert!(!text.contains("<script"));
             assert!(!text.contains("onload="));
+        }
+    }
+
+    /// Returns `true` when `hex` encodes equal red, green, and blue channels.
+    fn is_achromatic_hex(hex: &str) -> bool {
+        let bytes = hex.as_bytes();
+        match bytes.len() {
+            3 | 4 => {
+                bytes[0].eq_ignore_ascii_case(&bytes[1]) && bytes[1].eq_ignore_ascii_case(&bytes[2])
+            }
+            6 | 8 => {
+                bytes[0..2].eq_ignore_ascii_case(&bytes[2..4])
+                    && bytes[2..4].eq_ignore_ascii_case(&bytes[4..6])
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when `svg` omits `<defs>`, gradients, and filters and uses neutral gray hexes.
+    fn is_flat_monochrome_svg(svg: &str) -> bool {
+        let lower = svg.to_ascii_lowercase();
+        let forbidden = ["<defs", "<lineargradient", "<radialgradient", "<filter"];
+        if forbidden.iter().any(|tag| lower.contains(tag)) {
+            return false;
+        }
+        svg.match_indices('#').all(|(idx, _)| {
+            if idx > 0 && svg.as_bytes()[idx - 1] == b'&' {
+                return true;
+            }
+            let hex: String = svg[idx + 1..]
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .collect();
+            hex.is_empty() || is_achromatic_hex(&hex)
+        })
+    }
+
+    /// Verifies `Fedora` and `openSUSE` source `SVG`s and sample fixtures pass flat monochrome checks.
+    #[test]
+    fn bundled_fedora_and_opensuse_svgs_are_flat_monochrome() {
+        for variant in [BundledSourceSvg::Fedora, BundledSourceSvg::OpenSuse] {
+            let text = std::str::from_utf8(variant.svg_bytes()).expect("valid UTF-8 SVG");
+            assert!(
+                is_flat_monochrome_svg(text),
+                "{variant:?} must be flat monochrome"
+            );
+        }
+
+        let positive = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect fill="#1a1a1a" stroke="#fff"/><circle fill="#d4d4d4"/></svg>"##;
+        assert!(is_flat_monochrome_svg(positive));
+
+        for negative in [
+            r##"<svg><defs><rect fill="#111111"/></defs></svg>"##,
+            r#"<svg><linearGradient id="g"/></svg>"#,
+            r#"<svg><radialGradient id="g"/></svg>"#,
+            r#"<svg><filter id="f"/></svg>"#,
+            r##"<svg><rect fill="#3584e4"/></svg>"##,
+            r##"<svg><rect fill="#f00"/></svg>"##,
+        ] {
+            assert!(
+                !is_flat_monochrome_svg(negative),
+                "expected failure for {negative}"
+            );
         }
     }
 }

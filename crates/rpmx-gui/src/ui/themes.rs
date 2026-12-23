@@ -365,37 +365,43 @@ fn append_accent_and_surface_tokens(
 fn append_semantic_tokens(css: &mut String, dark: bool) {
     use std::fmt::Write;
 
-    let tokens: [(&str, &str, &str); 11] = if dark {
+    const SRC_TOKENS: [&str; 8] = [
+        "rpmx_src_native",
+        "rpmx_src_flatpak",
+        "rpmx_src_copr",
+        "rpmx_src_obs",
+        "rpmx_src_appimage",
+        "rpmx_src_tarball",
+        "rpmx_src_cargo_binstall",
+        "rpmx_src_github_releases",
+    ];
+    let (src_hex, src_mix) = if dark {
+        ("#d4d4d8", "0.20")
+    } else {
+        ("#3a3a40", "0.35")
+    };
+    for name in SRC_TOKENS {
+        let _ = writeln!(
+            css,
+            "@define-color {name} mix({src_hex}, @window_fg_color, {src_mix});"
+        );
+    }
+
+    let status_tokens: [(&str, &str, &str); 3] = if dark {
         [
-            ("rpmx_src_native", "#85b6f2", "0.16"),
-            ("rpmx_src_flatpak", "#56d4f0", "0.15"),
-            ("rpmx_src_copr", "#b89aff", "0.15"),
-            ("rpmx_src_obs", "#57e389", "0.15"),
-            ("rpmx_src_appimage", "#ff9950", "0.15"),
-            ("rpmx_src_tarball", "#b5b4ba", "0.15"),
-            ("rpmx_src_cargo_binstall", "#f6b042", "0.15"),
-            ("rpmx_src_github_releases", "#adb5c2", "0.15"),
             ("rpmx_status_ok", "#57e389", "0.15"),
             ("rpmx_status_warn", "#f8c44f", "0.15"),
             ("rpmx_status_err", "#ff9096", "0.18"),
         ]
     } else {
         [
-            ("rpmx_src_native", "#1c71d8", "0.24"),
-            ("rpmx_src_flatpak", "#0b7a94", "0.24"),
-            ("rpmx_src_copr", "#6d3bd6", "0.24"),
-            ("rpmx_src_obs", "#1a7f4e", "0.24"),
-            ("rpmx_src_appimage", "#b84a00", "0.24"),
-            ("rpmx_src_tarball", "#57565b", "0.48"),
-            ("rpmx_src_cargo_binstall", "#9e5200", "0.26"),
-            ("rpmx_src_github_releases", "#4f5660", "0.48"),
             ("rpmx_status_ok", "#1a7f4e", "0.24"),
             ("rpmx_status_warn", "#8f5d00", "0.26"),
             ("rpmx_status_err", "#c01c28", "0.22"),
         ]
     };
 
-    for (name, hex, mix_pct) in tokens {
+    for (name, hex, mix_pct) in status_tokens {
         let _ = writeln!(
             css,
             "@define-color {name} mix({hex}, @window_fg_color, {mix_pct});"
@@ -1026,6 +1032,59 @@ mod tests {
                     cr >= 4.5,
                     "token {tok} dark={dark} contrast {cr:.2} < 4.5 (fg={fg_effective:?}, bg={pill_bg:?})"
                 );
+            }
+        }
+    }
+
+    fn parse_mix_token(css: &str, tok: &str) -> ((u8, u8, u8), f64) {
+        let prefix = format!("@define-color {tok} mix(");
+        let line = css
+            .lines()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing token {tok}"));
+        let inner = line
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(");"))
+            .expect("mix syntax");
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        assert_eq!(parts.len(), 3, "unexpected mix args for {tok}: {line}");
+        let base = super::parse_hex_rgb(parts[0]).expect("base hex");
+        let frac: f64 = parts[2].parse().expect("mix fraction");
+        (base, frac)
+    }
+
+    #[test]
+    fn source_tokens_are_uniform_monochrome_and_meet_wcag_aa() {
+        let src_tokens = [
+            "rpmx_src_native",
+            "rpmx_src_flatpak",
+            "rpmx_src_copr",
+            "rpmx_src_obs",
+            "rpmx_src_appimage",
+            "rpmx_src_tarball",
+            "rpmx_src_cargo_binstall",
+            "rpmx_src_github_releases",
+        ];
+        for (dark, card_bg, fg_rgb) in [
+            (false, (255, 255, 255), (36, 36, 40)),
+            (true, (52, 52, 56), (255, 255, 255)),
+        ] {
+            let css = render_token_css(&RpmxConfig::default(), None, dark);
+            let mut expected: Option<((u8, u8, u8), f64)> = None;
+            for tok in src_tokens {
+                let (base, frac) = parse_mix_token(&css, tok);
+                let first = *expected.get_or_insert((base, frac));
+                assert_eq!(base, first.0, "token {tok} base differs for dark={dark}");
+                assert!(
+                    (frac - first.1).abs() < 1e-9,
+                    "token {tok} mix differs for dark={dark}"
+                );
+                let eff = mix_rgb(base, fg_rgb, frac);
+                let spread = eff.0.max(eff.1).max(eff.2) - eff.0.min(eff.1).min(eff.2);
+                assert!(spread <= 6, "token {tok} not neutral: {eff:?}");
+                let bg = mix_rgb(card_bg, eff, 0.13);
+                let cr = test_contrast_ratio(eff, bg);
+                assert!(cr >= 4.5, "token {tok} dark={dark} contrast {cr:.2} < 4.5");
             }
         }
     }
