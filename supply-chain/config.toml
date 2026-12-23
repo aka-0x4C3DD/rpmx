@@ -97,7 +97,7 @@ version = "0.3.2"
 criteria = "safe-to-run"
 
 [[exemptions.ctrlc]]
-version = "3.5.3"
+version = "3.5.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.dispatch2]]
