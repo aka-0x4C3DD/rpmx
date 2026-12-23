@@ -957,4 +957,49 @@ root,7,pre,0,2026-11-29 04:00:00,number,zypper in tree
         assert_eq!(legacy_records[0].id, "7");
         assert_eq!(legacy_records[0].command, "zypper in tree");
     }
+
+    /// Verifies `eval_zypper_output` maps exit `0`, `100`, `106`, `104`, and error fallbacks.
+    #[test]
+    fn eval_zypper_output_maps_success_106_104_and_errors() {
+        let mk = |exit_code: i32, stdout: &str, stderr: &str| CommandOutput {
+            exit_code,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        };
+        assert_eq!(
+            eval_zypper_output(mk(0, "ok", "")).ok().as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            eval_zypper_output(mk(100, "updates", "")).ok().as_deref(),
+            Some("updates")
+        );
+        assert_eq!(
+            eval_zypper_output(mk(106, "<stream><solvable-list/></stream>", ""))
+                .ok()
+                .as_deref(),
+            Some("<stream><solvable-list/></stream>")
+        );
+
+        assert!(matches!(
+            eval_zypper_output(mk(
+                106,
+                "<stream><error>repo failed</error></stream>",
+                "Repository failure"
+            )),
+            Err(BackendError::CommandFailed { exit_code: 106, .. })
+        ));
+        assert!(matches!(
+            eval_zypper_output(mk(104, "", "zypper aborted")),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            eval_zypper_output(mk(1, "", "Package 'foo' not found.")),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            eval_zypper_output(mk(1, "", "zypper unexpected internal failure")),
+            Err(BackendError::CommandFailed { exit_code: 1, .. })
+        ));
+    }
 }

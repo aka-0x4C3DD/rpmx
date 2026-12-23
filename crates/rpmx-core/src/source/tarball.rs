@@ -2060,6 +2060,27 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    struct Sha256StubRunner;
+
+    #[cfg(unix)]
+    impl CommandRunner for Sha256StubRunner {
+        /// Returns deterministic `SHA256` digest lines for each input path passed to `sha256sum`.
+        fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            use std::fmt::Write as _;
+
+            let mut stdout = String::new();
+            for path in req.args.iter().skip(1) {
+                let _ = writeln!(stdout, "{:064x}  {path}", 1);
+            }
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+    }
+
     /// Verifies prefix override validation rejects empty, relative, and traversal paths.
     #[test]
     fn validate_prefix_override_enforces_absolute_without_parent_dir() {
@@ -2215,5 +2236,41 @@ mod tests {
                 "expected non-loopback for {url}"
             );
         }
+    }
+
+    /// Verifies `install_mapped_files` applies mode `0o644` to non-executable files only under `StateScope::System`.
+    #[cfg(unix)]
+    #[test]
+    fn install_mapped_files_sets_system_file_mode_0644_and_preserves_user() {
+        let stage = ArchiveStage::new(StateScope::User).expect("temp stage");
+        let src = stage.path.join("asset.txt");
+        fs::write(&src, "readme\n").expect("write source");
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+        let runner = Sha256StubRunner;
+        let run_case = |scope: StateScope, tag: &str| -> u32 {
+            let base = stage.path.join(tag);
+            let paths = TarballPaths {
+                prefix: base.join("prefix"),
+                state: StatePaths {
+                    user_db: base.join("user.db"),
+                    system_db: base.join("system.db"),
+                },
+            };
+            let provider = TarballProvider::with_paths(scope, paths.clone(), None, &runner);
+            let mapping = FileMapping {
+                src: src.clone(),
+                rel_dest: PathBuf::from("share/doc/asset.txt"),
+                executable: false,
+            };
+            let _ = provider.install_mapped_files(&[mapping]).expect("install");
+            fs::metadata(paths.prefix.join("share/doc/asset.txt"))
+                .expect("dest metadata")
+                .mode()
+                & 0o777
+        };
+
+        assert_eq!(run_case(StateScope::System, "sys"), 0o644);
+        assert_eq!(run_case(StateScope::User, "usr"), 0o600);
     }
 }
