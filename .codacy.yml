@@ -1,0 +1,12 @@
+---
+exclude_paths:
+  - "target/**"
+  - "assets/**"
+  - "graphify-out/**"
+  - ".qlty/**"
+  - "mutants.out*/**"
+  - "supply-chain/**"
+duplication:
+  exclude_paths:
+    - "crates/**/tests/**"
+    - "tests/**"

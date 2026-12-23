@@ -276,7 +276,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             flatpak ostree podman dbus-x11 xdg-desktop-portal fuse3 xvfb xauth
           sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          sudo flatpak install -y flathub org.gnome.Platform//49
+          RUNTIME_VER="$(sed -n "s/^runtime-version:[[:space:]]*['\"]\{0,1\}\([0-9][0-9.]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml | head -n 1)"
+          [ -n "$RUNTIME_VER" ]
+          sudo flatpak install -y flathub "org.gnome.Platform//${RUNTIME_VER}"
 
       - name: Build Leap 16.0 glibc-compatible binary & export Flatpak bundle
         env:
@@ -310,11 +312,14 @@ jobs:
           cp dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml "$APP_DIR/files/share/metainfo/"
           cp assets/icon.svg "$APP_DIR/files/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg"
           cp LICENSE-MIT LICENSE-APACHE "$APP_DIR/files/share/licenses/io.github.aka_0x4C3DD.rpmx/"
-          cat <<'EOF' > "$APP_DIR/metadata"
+          RUNTIME_VER="$(sed -n "s/^runtime-version:[[:space:]]*['\"]\{0,1\}\([0-9][0-9.]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml | head -n 1)"
+          SDK_ID="$(sed -n "s/^sdk:[[:space:]]*['\"]\{0,1\}\([A-Za-z0-9._-]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml | head -n 1)"
+          [ -n "$RUNTIME_VER" ] && [ -n "$SDK_ID" ]
+          cat <<EOF > "$APP_DIR/metadata"
           [Application]
           name=io.github.aka_0x4C3DD.rpmx
-          runtime=org.gnome.Platform/x86_64/49
-          sdk=org.freedesktop.Sdk/x86_64/25.08
+          runtime=org.gnome.Platform/x86_64/${RUNTIME_VER}
+          sdk=${SDK_ID}/x86_64/${RUNTIME_VER}
           command=rpmx-gui
           EOF
           ostree --repo="$REPO_DIR" init --mode=archive-z2

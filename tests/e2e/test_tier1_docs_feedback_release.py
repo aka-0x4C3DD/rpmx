@@ -690,9 +690,22 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
                 self.assertIn("MIT OR Apache-2.0", all_text)
 
     @staticmethod
-    def _flatpak_runtime_available() -> bool:
+    def _manifest_flatpak_runtime_info() -> tuple[str, str, str]:
+        fp_text = (
+            PROJECT_ROOT / "dist" / "flatpak" / "io.github.aka_0x4C3DD.rpmx.yml"
+        ).read_text(encoding="utf-8")
+        rt_m = re.search(r"(?m)^runtime:\s*['\"]?([A-Za-z0-9._-]+)['\"]?\s*$", fp_text)
+        ver_m = re.search(r"(?m)^runtime-version:\s*['\"]?([0-9][0-9.]*)['\"]?\s*$", fp_text)
+        sdk_m = re.search(r"(?m)^sdk:\s*['\"]?([A-Za-z0-9._-]+)['\"]?\s*$", fp_text)
+        if not (rt_m and ver_m and sdk_m):
+            raise AssertionError("Flatpak manifest missing runtime, runtime-version, or sdk")
+        return rt_m.group(1), ver_m.group(1), sdk_m.group(1)
+
+    @classmethod
+    def _flatpak_runtime_available(cls) -> bool:
         if not (shutil.which("flatpak") and shutil.which("ostree") and shutil.which("dbus-run-session")):
             return False
+        runtime, runtime_version, _ = cls._manifest_flatpak_runtime_info()
         proc = subprocess.run(
             ["flatpak", "list", "--runtime", "--columns=application,branch"],
             capture_output=True,
@@ -700,7 +713,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             timeout=15,
         )
         return proc.returncode == 0 and any(
-            ln.strip().startswith("org.gnome.Platform") and "49" in ln.split()
+            ln.strip().startswith(runtime) and runtime_version in ln.split()
             for ln in proc.stdout.splitlines()
         )
 
@@ -818,11 +831,12 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             )
             for lic in ("LICENSE-MIT", "LICENSE-APACHE"):
                 shutil.copy2(PROJECT_ROOT / lic, app_dir / "files/share/licenses/io.github.aka_0x4C3DD.rpmx/")
+            runtime, runtime_version, sdk = self._manifest_flatpak_runtime_info()
             (app_dir / "metadata").write_text(
                 "[Application]\n"
                 "name=io.github.aka_0x4C3DD.rpmx\n"
-                "runtime=org.gnome.Platform/x86_64/49\n"
-                "sdk=org.freedesktop.Sdk/x86_64/25.08\n"
+                f"runtime={runtime}/x86_64/{runtime_version}\n"
+                f"sdk={sdk}/x86_64/{runtime_version}\n"
                 "command=rpmx-gui\n",
                 encoding="utf-8",
             )
@@ -886,6 +900,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",  # v7.0.2
             "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",  # v8.0.2
             "actions/cache": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",  # v6.1.0
+            "actions/dependency-review-action": "bbc44d14a204704ccc493733616cd1e93a0321ec",  # v5.0.1
         }
         uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
         sha_re = re.compile(r"^[0-9a-f]{40}$")
@@ -922,7 +937,15 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
 
     def test_r3_workflows_use_node24_actions_and_ci_runs_polkit_verification(self) -> None:
         workflows_dir = PROJECT_ROOT / ".github" / "workflows"
-        expected_workflows = {"ci.yml", "gui-ci.yml", "vm-immutable.yml", "release.yml"}
+        expected_workflows = {
+            "ci.yml",
+            "gui-ci.yml",
+            "vm-immutable.yml",
+            "release.yml",
+            "coverage.yml",
+            "dependency-review.yml",
+            "upstream-watch.yml",
+        }
         texts = {
             p.name: p.read_text(encoding="utf-8")
             for p in sorted(workflows_dir.glob("*.yml"))
@@ -1175,6 +1198,160 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
                 f"flatpak leak checker case {case_name!r} returned {proc.returncode}, "
                 f"expected {expected_rc}: stdout={proc.stdout!r} stderr={proc.stderr!r}",
             )
+
+    def test_r3_github_integrations_dependabot_coverage_codacy_and_drift_watch(self) -> None:
+        runtime, runtime_version, _ = self._manifest_flatpak_runtime_info()
+
+        required_configs = (
+            ".github/dependabot.yml",
+            "codecov.yml",
+            ".codacy.yml",
+            ".github/actionlint.yaml",
+            ".github/copilot-instructions.md",
+        )
+        for rel in required_configs:
+            self.assertTrue((PROJECT_ROOT / rel).is_file(), f"Missing {rel}")
+
+        codacy_text = (PROJECT_ROOT / ".codacy.yml").read_text(encoding="utf-8")
+        self.assertTrue(codacy_text.startswith("---\n"), ".codacy.yml must begin with '---'")
+
+        try:
+            import yaml  # type: ignore[import-not-found]
+
+            dep_data = yaml.safe_load((PROJECT_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+            ecosystems = {
+                u.get("package-ecosystem"): u
+                for u in (dep_data or {}).get("updates", [])
+                if isinstance(u, dict)
+            }
+            self.assertIn("cargo", ecosystems)
+            self.assertIn("github-actions", ecosystems)
+            for eco in ("cargo", "github-actions"):
+                self.assertEqual((ecosystems[eco].get("schedule") or {}).get("interval"), "weekly")
+
+            cc_data = yaml.safe_load((PROJECT_ROOT / "codecov.yml").read_text(encoding="utf-8"))
+            self.assertIn("coverage", cc_data)
+            self.assertIn("component_management", cc_data)
+
+            codacy_data = yaml.safe_load(codacy_text)
+            self.assertIn("exclude_paths", codacy_data)
+
+            al_data = yaml.safe_load((PROJECT_ROOT / ".github" / "actionlint.yaml").read_text(encoding="utf-8"))
+            self.assertIn("rpmx-native", (al_data.get("self-hosted-runner") or {}).get("labels") or [])
+        except ImportError:
+            dep_text = (PROJECT_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+            self.assertIn('package-ecosystem: "cargo"', dep_text)
+            self.assertIn('package-ecosystem: "github-actions"', dep_text)
+            self.assertIn('interval: "weekly"', dep_text)
+
+        workflows_dir = PROJECT_ROOT / ".github" / "workflows"
+        for wf in ("ci.yml", "gui-ci.yml", "coverage.yml", "upstream-watch.yml"):
+            content = (workflows_dir / wf).read_text(encoding="utf-8")
+            self.assertRegex(content, r"(?m)^\s+schedule:\s*$", f"{wf} missing weekly schedule trigger")
+
+        cov_text = (workflows_dir / "coverage.yml").read_text(encoding="utf-8")
+        self.assertIn("use_oidc: true", cov_text)
+        self.assertIn("id-token: write", cov_text)
+        self.assertIn("codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5", cov_text)
+
+        dep_rev_text = (workflows_dir / "dependency-review.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
+            dep_rev_text,
+        )
+
+        ci_text = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
+        self.assertRegex(ci_text, r"bash\s+scripts/check-upstream-drift\.sh\s+--offline\b")
+
+        readme_text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"{runtime}//{runtime_version}", readme_text)
+        self.assertNotIn(f"{runtime}//49", readme_text)
+
+        drift_script = PROJECT_ROOT / "scripts" / "check-upstream-drift.sh"
+        self.assertTrue(drift_script.is_file(), "Missing scripts/check-upstream-drift.sh")
+
+        off_proc = subprocess.run(
+            ["bash", str(drift_script), "--offline"],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(off_proc.returncode, 0, off_proc.stdout + off_proc.stderr)
+        self.assertIn("UPSTREAM_DRIFT_OK", off_proc.stdout)
+
+        with tempfile.TemporaryDirectory(prefix="drift-tdd-") as td:
+            root = Path(td)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_flatpak = fake_bin / "flatpak"
+            fake_flatpak.write_text(
+                f"""#!/bin/sh
+cmd=""
+for arg in "$@"; do
+  case "$arg" in
+    remote-add|remote-info|remote-ls) cmd="$arg"; break ;;
+  esac
+done
+case "$cmd" in
+  remote-add) exit 0 ;;
+  remote-info)
+    if [ "${{FAKE_FLATPAK_MODE:-}}" = "eol" ]; then
+      echo "            ID: {runtime}"
+      echo "        Branch: 49"
+      echo "   End-of-life: The GNOME 49 runtime is no longer supported as of October 18, 2026"
+    else
+      echo "            ID: {runtime}"
+      echo "        Branch: {runtime_version}"
+    fi
+    exit 0
+    ;;
+  remote-ls)
+    printf '%s\\t{runtime_version}\\n' "{runtime}"
+    printf '%s\\t99\\n' "{runtime}"
+    exit 0
+    ;;
+  *) exit 2 ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            fake_flatpak.chmod(0o755)
+
+            env_base = os.environ.copy()
+            env_base["PATH"] = f"{fake_bin}:{env_base.get('PATH', '')}"
+
+            eol_proc = subprocess.run(
+                ["bash", str(drift_script), "--online"],
+                cwd=PROJECT_ROOT,
+                env={**env_base, "FAKE_FLATPAK_MODE": "eol"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(eol_proc.returncode, 0, eol_proc.stdout + eol_proc.stderr)
+            self.assertIn("EOL", eol_proc.stderr)
+
+            newer_proc = subprocess.run(
+                ["bash", str(drift_script), "--online"],
+                cwd=PROJECT_ROOT,
+                env={**env_base, "FAKE_FLATPAK_MODE": "ok"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(newer_proc.returncode, 0, newer_proc.stdout + newer_proc.stderr)
+            self.assertIn("DRIFT_ADVISORY", newer_proc.stdout)
+
+            fail_newer_proc = subprocess.run(
+                ["bash", str(drift_script), "--online", "--fail-on-newer"],
+                cwd=PROJECT_ROOT,
+                env={**env_base, "FAKE_FLATPAK_MODE": "ok"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(fail_newer_proc.returncode, 0, fail_newer_proc.stdout + fail_newer_proc.stderr)
 
 
 if __name__ == "__main__":

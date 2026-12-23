@@ -132,8 +132,13 @@ if [ "${RPMX_REAL_FLATPAK_SYSTEMD_TEST:-}" != "1" ] && [ "${RPMX_FLATPAK_ISOLATE
   fi
 fi
 
-RUNTIME_VER="${RPMX_FLATPAK_RUNTIME:-49}"
-SDK_VER="${RPMX_FLATPAK_SDK:-25.08}"
+SCRIPT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FP_MANIFEST="$SCRIPT_ROOT/dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml"
+MANIFEST_RT_VER="$(sed -n "s/^runtime-version:[[:space:]]*['\"]\{0,1\}\([0-9][0-9.]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" "$FP_MANIFEST" | head -n 1)"
+MANIFEST_SDK_ID="$(sed -n "s/^sdk:[[:space:]]*['\"]\{0,1\}\([A-Za-z0-9._-]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" "$FP_MANIFEST" | head -n 1)"
+RUNTIME_VER="${RPMX_FLATPAK_RUNTIME:-${MANIFEST_RT_VER:-51}}"
+SDK_ID="${RPMX_FLATPAK_SDK_ID:-${MANIFEST_SDK_ID:-org.gnome.Sdk}}"
+SDK_VER="${RPMX_FLATPAK_SDK:-$RUNTIME_VER}"
 ARCH="$(uname -m)"
 
 FP_USER=""
@@ -206,7 +211,7 @@ EOF
 [Application]
 name=$APP_ID
 runtime=org.gnome.Platform/x86_64/$RUNTIME_VER
-sdk=org.freedesktop.Sdk/x86_64/$SDK_VER
+sdk=$SDK_ID/x86_64/$SDK_VER
 command=rpmx-gui
 EOF
 
