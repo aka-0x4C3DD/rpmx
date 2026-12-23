@@ -30,6 +30,11 @@ engines:
     exclude_paths:
       - "tests/**"
       - "crates/**/tests/**"
+  opengrep:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+      - "crates/**/tests/**"
 metric:
   exclude_paths:
     - "crates/**/tests/**"

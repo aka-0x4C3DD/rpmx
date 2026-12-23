@@ -44,8 +44,14 @@ verify_installed_rpms_in_guest() {
   local cli_rpm gui_rpm
   cli_rpm="$(find "$rpm_dir" -maxdepth 2 -type f -name 'yapa-cli-*.rpm' | head -n 1)"
   gui_rpm="$(find "$rpm_dir" -maxdepth 2 -type f -name 'yapa-gui-*.rpm' | head -n 1)"
-  [[ -n "$cli_rpm" ]] && [[ -f "$cli_rpm" ]] || { echo "Missing yapa-cli RPM in $rpm_dir" >&2; exit 1; }
-  [[ -n "$gui_rpm" ]] && [[ -f "$gui_rpm" ]] || { echo "Missing yapa-gui RPM in $rpm_dir" >&2; exit 1; }
+  if [[ -z "$cli_rpm" || ! -f "$cli_rpm" ]]; then
+    echo "Missing yapa-cli RPM in $rpm_dir" >&2
+    exit 1
+  fi
+  if [[ -z "$gui_rpm" || ! -f "$gui_rpm" ]]; then
+    echo "Missing yapa-gui RPM in $rpm_dir" >&2
+    exit 1
+  fi
 
   local pkg_ver pkg_arch
   pkg_ver="$(rpm -qp --queryformat '%{VERSION}' "$cli_rpm")"

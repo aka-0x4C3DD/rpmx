@@ -133,7 +133,7 @@ def _list_scope_actions(mcp: GtkMcpSession, scope: str) -> list[dict[str, object
     """Return available GTK actions for the requested scope, or an empty list on error."""
     try:
         actions = mcp.call("list_actions", {"scope": scope})
-    except (RuntimeError, OSError, KeyError, ValueError, TypeError):
+    except (AssertionError, RuntimeError, OSError, KeyError, ValueError, TypeError):
         return []
     if not isinstance(actions, dict):
         return []
@@ -145,7 +145,7 @@ def _try_activate_about(mcp: GtkMcpSession, aname: str, scope: str) -> bool:
     """Attempt to activate a discovered about action; return False if activation fails."""
     try:
         mcp.call("activate_action", {"name": aname, "scope": scope})
-    except (RuntimeError, OSError, KeyError, ValueError, TypeError):
+    except (AssertionError, RuntimeError, OSError, KeyError, ValueError, TypeError):
         return False
     return True
 

@@ -74,12 +74,12 @@ static void init_gtk_mcp_locked(void) {
         return;
     }
 
-    void *sym = dlsym(handle, "gtk_mcp_agent_attach");
-    if (sym != NULL) {
-        union {
-            void *obj;
-            gtk_mcp_attach_fn fn;
-        } conv = { sym };
+    union {
+        void *obj;
+        gtk_mcp_attach_fn fn;
+    } conv;
+    conv.obj = dlsym(handle, "gtk_mcp_agent_attach");
+    if (conv.obj != NULL) {
         g_mcp_attach = conv.fn;
     }
 }
@@ -99,63 +99,59 @@ static void maybe_attach_app(void *app) {
         return;
     }
 
-    void *sym_get_type = dlsym(RTLD_DEFAULT, "gtk_application_get_type");
-    void *sym_is_a = dlsym(RTLD_DEFAULT, "g_type_check_instance_is_a");
-    if (sym_get_type != NULL && sym_is_a != NULL) {
-        union {
-            void *obj;
-            gtk_app_get_type_fn fn;
-        } get_type_conv = { sym_get_type };
-        union {
-            void *obj;
-            g_type_is_a_fn fn;
-        } is_a_conv = { sym_is_a };
-        if (!is_a_conv.fn(app, get_type_conv.fn())) {
-            return;
-        }
+    union {
+        void *obj;
+        gtk_app_get_type_fn fn;
+    } get_type_conv;
+    union {
+        void *obj;
+        g_type_is_a_fn fn;
+    } is_a_conv;
+    get_type_conv.obj = dlsym(RTLD_DEFAULT, "gtk_application_get_type");
+    is_a_conv.obj = dlsym(RTLD_DEFAULT, "g_type_check_instance_is_a");
+    if (get_type_conv.obj != NULL && is_a_conv.obj != NULL && !is_a_conv.fn(app, get_type_conv.fn())) {
+        return;
     }
 
     attach_fn(app);
 }
 
 int g_application_run(void *application, int argc, char **argv) {
-    void *sym = dlsym(RTLD_NEXT, "g_application_run");
-    if (sym == NULL) {
-        fprintf(stderr, "gtk_mcp_preload: failed to resolve g_application_run\n");
-        return 1;
-    }
     union {
         void *obj;
         orig_g_application_run_fn fn;
-    } run_conv = { sym };
-    orig_g_application_run_fn real_run = run_conv.fn;
+    } run_conv;
+    run_conv.obj = dlsym(RTLD_NEXT, "g_application_run");
+    if (run_conv.obj == NULL) {
+        fprintf(stderr, "gtk_mcp_preload: failed to resolve g_application_run\n");
+        return 1;
+    }
 
     maybe_attach_app(application);
-    return real_run(application, argc, argv);
+    return run_conv.fn(application, argc, argv);
 }
 
 void gtk_window_present(void *window) {
-    void *sym = dlsym(RTLD_NEXT, "gtk_window_present");
-    if (sym == NULL) {
-        fprintf(stderr, "gtk_mcp_preload: failed to resolve gtk_window_present\n");
-        return;
-    }
     union {
         void *obj;
         orig_gtk_window_present_fn fn;
-    } present_conv = { sym };
-    orig_gtk_window_present_fn real_present = present_conv.fn;
+    } present_conv;
+    present_conv.obj = dlsym(RTLD_NEXT, "gtk_window_present");
+    if (present_conv.obj == NULL) {
+        fprintf(stderr, "gtk_mcp_preload: failed to resolve gtk_window_present\n");
+        return;
+    }
 
     if (window != NULL) {
-        void *sym_get_app = dlsym(RTLD_DEFAULT, "gtk_window_get_application");
-        if (sym_get_app != NULL) {
-            union {
-                void *obj;
-                gtk_window_get_app_fn fn;
-            } get_app_conv = { sym_get_app };
+        union {
+            void *obj;
+            gtk_window_get_app_fn fn;
+        } get_app_conv;
+        get_app_conv.obj = dlsym(RTLD_DEFAULT, "gtk_window_get_application");
+        if (get_app_conv.obj != NULL) {
             maybe_attach_app(get_app_conv.fn(window));
         }
     }
 
-    real_present(window);
+    present_conv.fn(window);
 }
