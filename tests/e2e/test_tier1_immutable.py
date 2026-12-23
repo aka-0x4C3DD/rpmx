@@ -18,6 +18,7 @@ def _silverblue_status(
     rollback_id: str = "fedora-41-prev-deploy-000",
     with_rollback: bool = True,
 ) -> dict:
+    """Build a mock rpm-ostree status payload for Fedora Silverblue deployments."""
     deployments = [
         {
             "id": booted_id,
@@ -48,6 +49,7 @@ class TestFeature1RpmOstreeNotFound(unittest.TestCase):
     """F1: rpm-ostree 'is not currently requested' maps to exit 15 (NotFound)."""
 
     def test_f1_uninstall_not_requested_json_returns_exit_15(self) -> None:
+        """Verify JSON remove returns exit 15 not_found when rpm-ostree reports not requested."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -69,6 +71,7 @@ class TestFeature1RpmOstreeNotFound(unittest.TestCase):
             self.assertEqual(errs[-1]["code"], "not_found")
 
     def test_f1_uninstall_not_requested_text_returns_exit_15(self) -> None:
+        """Verify text remove returns exit 15 when rpm-ostree reports not requested."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -88,6 +91,7 @@ class TestFeature1RpmOstreeNotFound(unittest.TestCase):
             self.assertIn("not currently requested", res.stderr.lower())
 
     def test_f1_uninstall_not_requested_case_insensitive_variant(self) -> None:
+        """Verify not-requested error detection is case-insensitive."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -107,6 +111,7 @@ class TestFeature1RpmOstreeNotFound(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "not_found")
 
     def test_f1_uninstall_not_requested_stdout_only_returns_exit_15(self) -> None:
+        """Verify not-requested message on stdout alone maps to exit 15."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -127,6 +132,7 @@ class TestFeature1RpmOstreeNotFound(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "not_found")
 
     def test_f1_uninstall_generic_backend_failure_remains_exit_13(self) -> None:
+        """Verify unrelated rpm-ostree uninstall failures keep exit code 13."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -150,6 +156,7 @@ class TestFeature2RpmOstreeOfflinePropagation(unittest.TestCase):
     """F2: rpm-ostree offline propagation (-C / --cache-only)."""
 
     def _enable_offline(self, env: IsolatedEnv, offline: bool = True) -> None:
+        """Write isolated rpmx config enabling only native source with offline toggle."""
         env.write_config(
             "[sources]\n"
             'enabled = ["native"]\n\n'
@@ -158,6 +165,7 @@ class TestFeature2RpmOstreeOfflinePropagation(unittest.TestCase):
         )
 
     def test_f2_list_updates_offline_passes_cache_flag(self) -> None:
+        """Verify list --updates passes cache-only flag to rpm-ostree when offline."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             self._enable_offline(env, True)
             env.install_standard_mocks(
@@ -178,6 +186,7 @@ class TestFeature2RpmOstreeOfflinePropagation(unittest.TestCase):
             )
 
     def test_f2_plan_upgrade_offline_passes_cache_flag(self) -> None:
+        """Verify upgrade plan passes cache-only flag to rpm-ostree when offline."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             self._enable_offline(env, True)
             env.install_standard_mocks(
@@ -198,6 +207,7 @@ class TestFeature2RpmOstreeOfflinePropagation(unittest.TestCase):
             )
 
     def test_f2_apply_upgrade_offline_passes_cache_flag_and_staged(self) -> None:
+        """Verify offline upgrade apply passes cache-only flag and reports staged reboot."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             self._enable_offline(env, True)
             env.install_standard_mocks(
@@ -220,6 +230,7 @@ class TestFeature2RpmOstreeOfflinePropagation(unittest.TestCase):
             )
 
     def test_f2_apply_install_offline_propagates_cache_flag(self) -> None:
+        """Verify offline install apply propagates cache-only flag to rpm-ostree."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             self._enable_offline(env, True)
             env.install_standard_mocks(["rpm-ostree"], {"rpm_ostree": {"install_exit": 0}})
@@ -240,6 +251,7 @@ class TestFeature2RpmOstreeOfflinePropagation(unittest.TestCase):
             )
 
     def test_f2_online_mode_omits_cache_flag(self) -> None:
+        """Verify online rpm-ostree update check omits cache-only flags."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             self._enable_offline(env, False)
             env.install_standard_mocks(
@@ -264,6 +276,7 @@ class TestFeature3RpmOstreePlanRemoveHistoryRollbackInfo(unittest.TestCase):
     """F3: rpm-ostree plan(Remove), history().rollback_id, Rollback tx_id, info()."""
 
     def test_f3_plan_remove_unlayered_package_exits_15(self) -> None:
+        """Verify planning removal of an unlayered package exits 15 not_found."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -277,6 +290,7 @@ class TestFeature3RpmOstreePlanRemoveHistoryRollbackInfo(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "not_found")
 
     def test_f3_plan_remove_layered_package_exits_10(self) -> None:
+        """Verify planning removal of a layered package exits 10 requiring elevation and reboot."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -293,6 +307,7 @@ class TestFeature3RpmOstreePlanRemoveHistoryRollbackInfo(unittest.TestCase):
             self.assertTrue(confirm["requires_elevation"])
 
     def test_f3_history_populates_rollback_id(self) -> None:
+        """Verify rpm-ostree history entries expose rollback_id values."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -320,6 +335,7 @@ class TestFeature3RpmOstreePlanRemoveHistoryRollbackInfo(unittest.TestCase):
             )
 
     def test_f3_rollback_valid_tx_id_plans_10_and_applies_0(self) -> None:
+        """Verify valid deployment tx_id plans exit 10 and applies as staged exit 0."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -350,6 +366,7 @@ class TestFeature3RpmOstreePlanRemoveHistoryRollbackInfo(unittest.TestCase):
             self.assertTrue(done["reboot_required"])
 
     def test_f3_rollback_invalid_tx_id_returns_exit_15(self) -> None:
+        """Verify nonexistent rpm-ostree deployment ID exits 15 not_found."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -363,6 +380,7 @@ class TestFeature3RpmOstreePlanRemoveHistoryRollbackInfo(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "not_found")
 
     def test_f3_info_layered_package_succeeds_and_missing_exits_15(self) -> None:
+        """Verify info succeeds for layered packages and exits 15 for missing ones."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -389,6 +407,7 @@ class TestFeature4CoprGatingOnAtomic(unittest.TestCase):
     """F4: CoprProvider gated when dnf/dnf5 absent on Fedora Atomic (rpm-ostree)."""
 
     def test_f4_silverblue_sources_list_does_not_expose_copr_as_usable(self) -> None:
+        """Verify Silverblue sources list omits COPR when dnf/dnf5 are unavailable."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config(
                 "[sources]\n"
@@ -411,6 +430,7 @@ class TestFeature4CoprGatingOnAtomic(unittest.TestCase):
             )
 
     def test_f4_silverblue_multi_search_with_copr_enabled_succeeds(self) -> None:
+        """Verify Silverblue multi-source search still returns Flatpak when COPR is gated."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config(
                 "[sources]\n"
@@ -442,6 +462,7 @@ class TestFeature4CoprGatingOnAtomic(unittest.TestCase):
             self.assertTrue(any(p["name"] == "org.mozilla.firefox" for p in pkgs))
 
     def test_f4_workstation_with_dnf5_keeps_copr_auto_usable(self) -> None:
+        """Verify Fedora Workstation with dnf5 keeps COPR active in multi-source search."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config(
                 "[sources]\n"
@@ -474,6 +495,7 @@ class TestFeature4CoprGatingOnAtomic(unittest.TestCase):
             self.assertIn("copr", sources)
 
     def test_f4_silverblue_explicit_from_copr_search_does_not_crash(self) -> None:
+        """Verify explicit --from copr search on Silverblue returns a structured error."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(["rpm-ostree", "curl"])
             res = env.run_rpmx(
@@ -484,6 +506,7 @@ class TestFeature4CoprGatingOnAtomic(unittest.TestCase):
             self.assertTrue(res.error_events())
 
     def test_f4_silverblue_explicit_from_copr_install_never_spawns_pkexec(self) -> None:
+        """Verify explicit --from copr install on Silverblue fails without invoking pkexec."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(["rpm-ostree", "pkexec"])
             res = env.run_rpmx(
@@ -498,6 +521,7 @@ class TestFeature5TransactionalUpdatePlanParity(unittest.TestCase):
     """F5: transactional-update plan() rejects SourceAdd/Disable/Remove with UnsupportedOp (exit 1)."""
 
     def test_f5_plan_source_add_exits_1_unsupported(self) -> None:
+        """Verify transactional-update rejects sources add planning with exit 1."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(["transactional-update", "zypper"])
             res = env.run_rpmx(
@@ -507,6 +531,7 @@ class TestFeature5TransactionalUpdatePlanParity(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "unsupported_operation")
 
     def test_f5_plan_source_disable_exits_1_unsupported(self) -> None:
+        """Verify transactional-update rejects sources disable planning with exit 1."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(["transactional-update", "zypper"])
             res = env.run_rpmx(["--output", "json", "sources", "disable", "myrepo"])
@@ -514,6 +539,7 @@ class TestFeature5TransactionalUpdatePlanParity(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "unsupported_operation")
 
     def test_f5_plan_source_remove_exits_1_unsupported(self) -> None:
+        """Verify transactional-update rejects sources remove planning with exit 1."""
         with IsolatedEnv("opensuse-microos") as env:
             env.install_standard_mocks(["transactional-update", "zypper"])
             res = env.run_rpmx(["--output", "json", "sources", "remove", "myrepo"])
@@ -521,6 +547,7 @@ class TestFeature5TransactionalUpdatePlanParity(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "unsupported_operation")
 
     def test_f5_apply_source_add_matches_plan_unsupported_without_pkexec(self) -> None:
+        """Verify applying sources add fails unsupported without invoking pkexec or tu."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(["transactional-update", "zypper", "pkexec"])
             res = env.run_rpmx(
@@ -532,6 +559,7 @@ class TestFeature5TransactionalUpdatePlanParity(unittest.TestCase):
             self.assertEqual(env.read_invocations("transactional-update"), [])
 
     def test_f5_sources_list_remains_supported_via_zypper(self) -> None:
+        """Verify sources list continues working via zypper on transactional-update hosts."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(
                 ["transactional-update", "zypper"],
@@ -557,6 +585,7 @@ class TestFeature6ZypperPlanOfflineNoRefresh(unittest.TestCase):
     """F6: ZypperAdapter::plan() propagates --no-refresh when offline = true."""
 
     def _set_offline(self, env: IsolatedEnv, offline: bool) -> None:
+        """Write isolated rpmx config enabling only native source with offline mode."""
         env.write_config(
             "[sources]\n"
             'enabled = ["native"]\n\n'
@@ -565,6 +594,7 @@ class TestFeature6ZypperPlanOfflineNoRefresh(unittest.TestCase):
         )
 
     def test_f6_zypper_plan_install_offline_passes_no_refresh(self) -> None:
+        """Verify offline zypper install planning passes --no-refresh."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             self._set_offline(env, True)
             env.install_standard_mocks(["zypper"])
@@ -575,6 +605,7 @@ class TestFeature6ZypperPlanOfflineNoRefresh(unittest.TestCase):
             self.assertIn("--no-refresh", inv[-1]["argv"])
 
     def test_f6_zypper_plan_remove_offline_passes_no_refresh(self) -> None:
+        """Verify offline zypper remove planning passes --no-refresh."""
         with IsolatedEnv("opensuse-leap-15.6") as env:
             self._set_offline(env, True)
             env.install_standard_mocks(["zypper"])
@@ -585,6 +616,7 @@ class TestFeature6ZypperPlanOfflineNoRefresh(unittest.TestCase):
             self.assertIn("--no-refresh", inv[-1]["argv"])
 
     def test_f6_zypper_plan_upgrade_offline_passes_no_refresh(self) -> None:
+        """Verify offline zypper upgrade planning passes --no-refresh."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             self._set_offline(env, True)
             env.install_standard_mocks(["zypper"])
@@ -595,6 +627,7 @@ class TestFeature6ZypperPlanOfflineNoRefresh(unittest.TestCase):
             self.assertIn("--no-refresh", inv[-1]["argv"])
 
     def test_f6_transactional_update_plan_install_offline_passes_no_refresh(self) -> None:
+        """Verify offline transactional-update install planning passes --no-refresh to zypper."""
         with IsolatedEnv("opensuse-aeon") as env:
             self._set_offline(env, True)
             env.install_standard_mocks(["transactional-update", "zypper"])
@@ -606,6 +639,7 @@ class TestFeature6ZypperPlanOfflineNoRefresh(unittest.TestCase):
             self.assertIn("--no-refresh", inv[-1]["argv"])
 
     def test_f6_zypper_plan_online_omits_no_refresh(self) -> None:
+        """Verify online zypper install planning omits --no-refresh."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             self._set_offline(env, False)
             env.install_standard_mocks(["zypper"])
@@ -620,6 +654,7 @@ class TestFeature7TransactionalUpdateRollbackAndDocs(unittest.TestCase):
     """F7: transactional-update single snapshot IDs, snapper validation, rollback apply."""
 
     def _snapper_rows(self) -> list[dict]:
+        """Return sample snapper pre/post rows for transactional-update rollback tests."""
         return [
             {"id": "0", "type": "single", "pre": "", "description": "current"},
             {"id": "11", "type": "pre", "pre": "", "description": "zypp(transactional-update)"},
@@ -627,6 +662,7 @@ class TestFeature7TransactionalUpdateRollbackAndDocs(unittest.TestCase):
         ]
 
     def test_f7_history_emits_single_snapshot_id_in_rollback_id(self) -> None:
+        """Verify transactional-update history emits a single snapshot ID in rollback_id."""
         with IsolatedEnv("opensuse-microos") as env:
             env.install_standard_mocks(
                 ["transactional-update", "zypper", "snapper"],
@@ -644,6 +680,7 @@ class TestFeature7TransactionalUpdateRollbackAndDocs(unittest.TestCase):
             )
 
     def test_f7_plan_rollback_valid_snapshot_exits_10(self) -> None:
+        """Verify rollback planning for a valid snapper snapshot exits 10 with reboot_required."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(
                 ["transactional-update", "zypper", "snapper"],
@@ -656,6 +693,7 @@ class TestFeature7TransactionalUpdateRollbackAndDocs(unittest.TestCase):
             self.assertTrue(confirm["reboot_required"])
 
     def test_f7_plan_rollback_nonexistent_snapshot_exits_15(self) -> None:
+        """Verify rollback planning for a missing snapper snapshot exits 15 not_found."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(
                 ["transactional-update", "zypper", "snapper"],
@@ -666,6 +704,7 @@ class TestFeature7TransactionalUpdateRollbackAndDocs(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "not_found")
 
     def test_f7_apply_rollback_passes_single_id_to_transactional_update(self) -> None:
+        """Verify applying rollback forwards the single snapshot ID to transactional-update."""
         with IsolatedEnv("opensuse-microos") as env:
             env.install_standard_mocks(
                 ["transactional-update", "zypper", "snapper"],
@@ -681,6 +720,7 @@ class TestFeature7TransactionalUpdateRollbackAndDocs(unittest.TestCase):
             self.assertEqual(tu_inv[-1]["argv"], ["--non-interactive", "rollback", "12"])
 
     def test_f7_apply_rollback_default_passes_last(self) -> None:
+        """Verify applying rollback without an ID forwards 'last' to transactional-update."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(
                 ["transactional-update", "zypper", "snapper"],
@@ -693,6 +733,7 @@ class TestFeature7TransactionalUpdateRollbackAndDocs(unittest.TestCase):
             self.assertEqual(tu_inv[-1]["argv"], ["--non-interactive", "rollback", "last"])
 
     def test_f7_plan_rollback_empty_snapper_returns_15(self) -> None:
+        """Verify rollback planning exits 15 when snapper returns no snapshots."""
         with IsolatedEnv("opensuse-microos") as env:
             env.install_standard_mocks(
                 ["transactional-update", "zypper", "snapper"],
@@ -703,6 +744,7 @@ class TestFeature7TransactionalUpdateRollbackAndDocs(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "not_found")
 
     def test_f7_apply_install_and_upgrade_omit_continue_flag(self) -> None:
+        """Verify transactional-update install and upgrade omit the --continue flag."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(["transactional-update", "zypper", "pkexec"])
             res_in = env.run_rpmx(["--output", "json", "--yes", "install", "ripgrep"])
@@ -723,6 +765,7 @@ class TestFeature8SplitStateElevationAndDeleteData(unittest.TestCase):
     """F8: Split-state 0o555, umask 0077, tarball --system pkexec, PKEXEC_UID, --delete-data."""
 
     def test_f8_readonly_0555_system_db_queries_succeed_without_sidecars(self) -> None:
+        """Verify read-only queries succeed against a 0555 system DB dir with no WAL/SHM files."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(["rpm-ostree", "pkexec"])
             tb, digest = env.make_fhs_tarball("demotool-1.0.0.tar.gz", bin_name="demotool")
@@ -745,7 +788,7 @@ class TestFeature8SplitStateElevationAndDeleteData(unittest.TestCase):
 
             sys_db_dir = env.system_db.parent
             os.chmod(env.system_db, 0o444)
-            os.chmod(sys_db_dir, 0o555)
+            os.chmod(sys_db_dir, 0o555)  # nosec B103
             try:
                 for cmd in (
                     ["--output", "json", "--system", "list", "--installed"],
@@ -757,10 +800,11 @@ class TestFeature8SplitStateElevationAndDeleteData(unittest.TestCase):
                 self.assertFalse(Path(f"{env.system_db}-wal").exists())
                 self.assertFalse(Path(f"{env.system_db}-shm").exists())
             finally:
-                os.chmod(sys_db_dir, 0o755)
+                os.chmod(sys_db_dir, 0o755)  # nosec B103
                 os.chmod(env.system_db, 0o644)
 
     def test_f8_umask_0077_normalizes_system_db_and_binary_modes(self) -> None:
+        """Verify system tarball installs normalize dir, DB, and binary modes under umask 0077."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(["rpm-ostree", "pkexec"])
             tb, digest = env.make_fhs_tarball("demotool-1.0.0.tar.gz", bin_name="demotool")
@@ -788,6 +832,7 @@ class TestFeature8SplitStateElevationAndDeleteData(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(installed_bin.stat().st_mode), 0o755)
 
     def test_f8_tarball_system_uses_pkexec_elevated_worker_with_single_start(self) -> None:
+        """Verify system tarball install invokes pkexec --elevated-worker with one start event."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(["transactional-update", "zypper", "pkexec"])
             tb, _ = env.make_fhs_tarball("demotool-1.0.0.tar.gz", bin_name="demotool")
@@ -802,6 +847,7 @@ class TestFeature8SplitStateElevationAndDeleteData(unittest.TestCase):
             self.assertEqual(len(starts), 1)
 
     def test_f8_pkexec_uid_guard_blocks_user_db_write_under_root(self) -> None:
+        """Verify PKEXEC_UID root guard blocks writing the user state DB."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             tb, _ = env.make_fhs_tarball("my-cli-tool-1.0.0.tar.gz", bin_name="my-cli-tool")
@@ -819,6 +865,7 @@ class TestFeature8SplitStateElevationAndDeleteData(unittest.TestCase):
             self.assertFalse(default_user_db.exists())
 
     def test_f8_delete_data_refused_on_immutable_native_and_system_scopes(self) -> None:
+        """Verify --delete-data is rejected on immutable native and system-scoped removals."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree", "flatpak", "pkexec"],
@@ -852,6 +899,7 @@ class TestFeature8SplitStateElevationAndDeleteData(unittest.TestCase):
             self.assertEqual(r_tu.error_events()[-1]["code"], "unsupported_operation")
 
     def test_f8_delete_data_accepted_on_user_flatpak_and_tarball_preserving_dotdirs(self) -> None:
+        """Verify user tarball and Flatpak --delete-data preserve config, state, and dotfiles."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(["rpm-ostree", "flatpak"])
             # 1) User tarball install & remove --delete-data
@@ -896,6 +944,7 @@ class TestFeature8SplitStateElevationAndDeleteData(unittest.TestCase):
             self.assertIn("--delete-data", fp_inv[-1]["argv"])
 
     def test_f8_delete_data_accepted_on_appimage_and_github_releases(self) -> None:
+        """Verify AppImage --delete-data clears data/cache while preserving user dotfiles."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5", "curl"])
             ai_src = env.make_appimage("AcmeNotes-1.0.AppImage")

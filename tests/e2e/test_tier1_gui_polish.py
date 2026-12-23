@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import unittest
 import xml.etree.ElementTree as ET
@@ -41,6 +40,7 @@ def _write_gui_mock_cli(
     distro_logo: str | None = "fedora-logo-icon",
     packages: list[dict] | None = None,
 ) -> Path:
+    """Create a mock rpmx CLI emitting configurable distro and package NDJSON payloads."""
     distro_obj: dict = {
         "id": distro_id,
         "name": distro_name,
@@ -114,6 +114,7 @@ emit({{"event": "v1", "ts": "2026-12-05T12:00:01Z", "type": "done", "ok": True, 
 
 
 def _trigger_browse_search(mcp: GtkMcpSession, query_text: str) -> None:
+    """Wait for the Browse GtkSearchEntry, fill it with query_text, and activate search."""
     wf = mcp.wait_for(
         {
             "target": {"type_name": "GtkSearchEntry", "state": {"visible": True}},
@@ -142,6 +143,7 @@ class TestTier1Feature1VerifiedSymbol(unittest.TestCase):
     """F1: Compact verified symbol beside package name in GUI + CLI [verified] preservation."""
 
     def test_f1_cli_text_search_keeps_verified_bracket_tag(self) -> None:
+        """Verify CLI text search retains [verified] only for verified official packages."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native", "copr"]\n')
             env.install_standard_mocks(
@@ -167,6 +169,7 @@ class TestTier1Feature1VerifiedSymbol(unittest.TestCase):
             assert_text_verified_badge(res.stdout, "atim/ripgrep-copr", False)
 
     def test_f1_cli_json_search_preserves_verified_boolean(self) -> None:
+        """Verify CLI JSON search emits boolean verified values and omits key offline."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native", "copr"]\n[behavior]\noffline = false\n')
             env.install_standard_mocks(
@@ -200,6 +203,7 @@ class TestTier1Feature1VerifiedSymbol(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Compact verified symbol in rpmx-gui pending M1")
     def test_f1_gui_desktop_shows_compact_verified_symbol_without_pill(self) -> None:
+        """Verify desktop Browse view renders a compact verified symbol without a pill."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -217,6 +221,7 @@ class TestTier1Feature1VerifiedSymbol(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Compact verified symbol without Verified • prefix pending M1")
     def test_f1_gui_compact_density_no_verified_bullet_prefix(self) -> None:
+        """Verify compact density omits legacy 'Verified •' prefixes on verified rows."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -234,6 +239,7 @@ class TestTier1Feature1VerifiedSymbol(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Unverified/unknown row verified symbol absence pending M1")
     def test_f1_gui_unverified_and_unknown_rows_omit_verified_symbol(self) -> None:
+        """Verify unverified and unknown-status rows omit the verified symbol."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -256,6 +262,7 @@ class TestTier1Feature2ButtonsAndCopy(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Single-line desktop buttons pending M1")
     def test_f2_dashboard_desktop_buttons_single_line_no_wrap(self) -> None:
+        """Verify primary dashboard buttons remain single-line at 1280x800."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -275,6 +282,7 @@ class TestTier1Feature2ButtonsAndCopy(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Single-line desktop buttons on Updates & Sources pending M1")
     def test_f2_updates_and_sources_desktop_buttons_single_line(self) -> None:
+        """Verify Sources tab action buttons remain single-line at 1280px width."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -291,6 +299,7 @@ class TestTier1Feature2ButtonsAndCopy(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Diagnostics & Feedback copy cleanup pending M1")
     def test_f2_activity_diagnostics_feedback_exact_copy_no_ellipsis(self) -> None:
+        """Verify Activity tab uses exact 'Diagnostics & Feedback' copy without ellipsis."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -308,6 +317,7 @@ class TestTier1Feature2ButtonsAndCopy(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Narrow viewport reflow pending M1")
     def test_f2_narrow_viewport_360_reflows_without_overflow(self) -> None:
+        """Verify dashboard reflows cleanly at narrow viewport width <= 360px."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -322,6 +332,7 @@ class TestTier1Feature2ButtonsAndCopy(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Desktop layout audit without ellipsized buttons pending M1")
     def test_f2_desktop_layout_audit_zero_ellipsized_or_clipped_buttons(self) -> None:
+        """Verify desktop dashboard layout audit reports zero clipped or ellipsized widgets."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -341,6 +352,7 @@ class TestTier1Feature3SystemThemeAdherence(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "UiTheme::System default pending M1")
     def test_f3_default_config_ui_theme_is_system(self) -> None:
+        """Verify default ui.theme configuration resolves to system."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.remove_config()
             (env.config_path).write_text("", encoding="utf-8")
@@ -351,6 +363,7 @@ class TestTier1Feature3SystemThemeAdherence(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "System icon theme preservation pending M1")
     def test_f3_system_mode_preserves_custom_icon_theme_without_addon_symbolic(self) -> None:
+        """Verify system theme mode honors the host icon theme instead of forcing Adwaita."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -381,6 +394,7 @@ class TestTier1Feature3SystemThemeAdherence(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "System mode css_classes & accent adherence pending M1")
     def test_f3_system_mode_omits_rpmx_custom_accent_class_and_honors_css(self) -> None:
+        """Verify system theme mode omits rpmx-custom-accent on the main window."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -403,6 +417,7 @@ class TestTier1Feature3SystemThemeAdherence(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Preferences theme preset list order pending M1")
     def test_f3_preferences_lists_system_first_and_retains_all_8_presets(self) -> None:
+        """Verify Preferences theme picker lists System first across all 8 presets."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -431,6 +446,7 @@ class TestTier1Feature3SystemThemeAdherence(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Explicit preset vs System class toggle pending M1")
     def test_f3_explicit_preset_applies_custom_accent_then_system_clears_it(self) -> None:
+        """Verify explicit presets apply rpmx-custom-accent and reverting to system removes it."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -455,6 +471,7 @@ class TestTier1Feature4DashboardOsLogo(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "DistroInfo::logo field pending M2")
     def test_f4_detect_json_emits_logo_from_os_release(self) -> None:
+        """Verify detect JSON includes the LOGO field read from os-release."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_os_release(
                 'NAME="Fedora Linux"\nID=fedora\nVERSION_ID=42\nPRETTY_NAME="Fedora Linux 42"\nLOGO=fedora-logo-icon\n'
@@ -467,6 +484,7 @@ class TestTier1Feature4DashboardOsLogo(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "Dashboard host icon theme OS logo pending M2")
     def test_f4_dashboard_prefers_host_icon_theme_distro_logo(self) -> None:
+        """Verify dashboard hero image prefers the host icon theme's distro logo."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -494,6 +512,7 @@ class TestTier1Feature4DashboardOsLogo(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "Bundled Fedora SVG fallback pending M2")
     def test_f4_dashboard_falls_back_to_bundled_fedora_svg(self) -> None:
+        """Verify dashboard falls back to bundled Fedora artwork when theme logo is missing."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -517,6 +536,7 @@ class TestTier1Feature4DashboardOsLogo(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "Bundled openSUSE SVG fallback pending M2")
     def test_f4_dashboard_falls_back_to_bundled_opensuse_svg(self) -> None:
+        """Verify dashboard falls back to bundled openSUSE artwork when theme logo is missing."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -547,6 +567,7 @@ class TestTier1Feature4DashboardOsLogo(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "Dashboard non-emblem-system generic fallback pending M2")
     def test_f4_dashboard_other_distro_or_generic_never_emblem_system(self) -> None:
+        """Verify generic distros never fall back to emblem-system-symbolic on dashboard."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -572,6 +593,7 @@ class TestTier1Feature5FullColorAppIcons(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "Full-color AppStream PNG search icon pending M2")
     def test_f5_appstream_cached_png_resolves_full_color_icon(self) -> None:
+        """Verify cached AppStream PNG icons render as full-color paintable/file images."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -612,6 +634,7 @@ class TestTier1Feature5FullColorAppIcons(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "Full-color AppStream SVG & JXL icon resolution pending M2")
     def test_f5_appstream_cached_svg_and_jxl_resolve_full_color_icons(self) -> None:
+        """Verify cached AppStream SVG and JXL icons resolve as full-color images."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -649,6 +672,7 @@ class TestTier1Feature5FullColorAppIcons(unittest.TestCase):
 
     @skip_if_pending_impl("M2", ".desktop Icon= full-color resolution pending M2")
     def test_f5_desktop_entry_icon_resolves_full_color_over_symbolic(self) -> None:
+        """Verify .desktop Icon= entries resolve full-color icons instead of symbolic ones."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -682,6 +706,7 @@ class TestTier1Feature5FullColorAppIcons(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "Remote HTTPS icon fetch & cache pending M2")
     def test_f5_remote_https_icon_downloads_and_caches_under_xdg_cache(self) -> None:
+        """Verify remote HTTPS AppStream icons are fetched and cached under XDG_CACHE_HOME."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -734,6 +759,7 @@ class TestTier1Feature5FullColorAppIcons(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "CLI headless package generic fallback pending M2")
     def test_f5_headless_cli_package_falls_back_to_generic_symbolic(self) -> None:
+        """Verify headless CLI packages without metadata fall back to a symbolic icon."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -765,20 +791,23 @@ class TestTier1Feature6ReadmeAndDynamicSvgs(unittest.TestCase):
     """F6: Dynamic README overhaul, animated GitHub-safe SVGs & live CLI/config parity."""
 
     def test_f6_assets_svgs_valid_xml_xmllint_and_github_safe(self) -> None:
+        """Verify repository SVG assets pass XML, xmllint, and GitHub safety checks."""
         validate_readme_and_svgs(PROJECT_ROOT, check_live_binaries=False)
 
     def test_f6_banner_and_architecture_svgs_have_animations_and_reduced_motion(self) -> None:
+        """Verify branding SVGs include animations and prefers-reduced-motion handling."""
         for name in ("banner.svg", "architecture.svg", "icon.svg", "source-pipeline.svg"):
             svg_path = PROJECT_ROOT / "assets" / name
             self.assertTrue(svg_path.is_file(), f"Missing {svg_path}")
             txt = svg_path.read_text(encoding="utf-8")
-            root = ET.fromstring(txt)
+            root = ET.fromstring(txt)  # nosec B314
             self.assertTrue(root.attrib.get("viewBox"))
             self.assertIn("prefers-reduced-motion", txt, f"{name} should respect reduced motion")
             has_anim = "@keyframes" in txt or "<animate" in txt
             self.assertTrue(has_anim, f"{name} must include CSS @keyframes or SMIL animation")
 
     def test_f6_readme_links_anchors_and_branding_valid(self) -> None:
+        """Verify README links, anchors, and branding strings pass validation."""
         res = validate_readme_and_svgs(PROJECT_ROOT, check_live_binaries=False)
         self.assertGreaterEqual(res["checked_links"], 10)
         readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
@@ -787,11 +816,13 @@ class TestTier1Feature6ReadmeAndDynamicSvgs(unittest.TestCase):
         self.assertIn("Diagnostics & Feedback", readme)
 
     def test_f6_readme_mermaid_diagrams_valid(self) -> None:
+        """Verify README contains at least three valid Mermaid diagrams."""
         res = validate_readme_and_svgs(PROJECT_ROOT, check_live_binaries=False)
         self.assertGreaterEqual(res["mermaid_count"], 3)
 
     @skip_if_pending_impl("M1", "Live config ui.theme == 'system' parity pending M1")
     def test_f6_readme_matches_live_rpmx_config_cli_and_exit_codes(self) -> None:
+        """Verify README config, CLI flags, and exit codes match live rpmx binaries."""
         res = validate_readme_and_svgs(PROJECT_ROOT, check_live_binaries=True)
         self.assertEqual(res["live_config"].get("ui.theme"), "system")
 

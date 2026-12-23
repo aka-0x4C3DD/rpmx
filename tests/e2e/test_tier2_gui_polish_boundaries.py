@@ -24,12 +24,12 @@ from tests.e2e.harness import (
     validate_readme_and_svgs,
     write_cached_icon,
     write_custom_gtk4_theme,
-    write_desktop_entry,
 )
 from tests.e2e.test_tier1_gui_polish import _write_gui_mock_cli
 
 
 def _copy_doc_repo(env: IsolatedEnv, dest: Path) -> Path:
+    """Copy project docs, assets, and metadata into a temporary directory and validate baseline."""
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copytree(PROJECT_ROOT / "assets", dest / "assets")
     shutil.copy2(PROJECT_ROOT / "README.md", dest / "README.md")
@@ -59,10 +59,13 @@ def _copy_doc_repo(env: IsolatedEnv, dest: Path) -> Path:
 
 
 class TestTier2GuiPolishBoundaries(unittest.TestCase):
+    """Boundary tests for GUI polish, themes, OS logos, icons, and README/SVG validation."""
+
     # --- F1 boundaries (5) ---
 
     @skip_if_pending_impl("M1", "Markup escaping next to verified symbol pending M1")
     def test_b_f1_markup_special_chars_next_to_verified_symbol(self) -> None:
+        """Verify XML-special characters in version and summary render safely beside verified symbol."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -89,6 +92,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Mixed verified true/false/omitted rendering pending M1")
     def test_b_f1_verified_true_vs_false_vs_omitted_mixed_list(self) -> None:
+        """Verify mixed installed rows render verified symbol only for verified=true."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -111,6 +115,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Verified symbol tooltip & accessible metadata pending M1")
     def test_b_f1_verified_tooltip_and_a11y_description_nonempty_and_no_pill(self) -> None:
+        """Verify verified symbol exposes nonempty tooltip and accessibility metadata without a pill."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -128,6 +133,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
                 )
 
     def test_b_f1_cli_text_verified_false_and_omitted_never_emit_bracket_tag(self) -> None:
+        """Verify CLI text search omits [verified] when verification metadata is unavailable."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native", "copr"]\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -146,6 +152,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Updates tab verified symbol contract pending M1")
     def test_b_f1_verified_badge_works_on_updates_tab_too(self) -> None:
+        """Verify verified symbol renders accurately on the Updates tab."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -162,6 +169,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "320px narrow viewport reflow pending M1")
     def test_b_f2_width_320_reflow_zero_overflow(self) -> None:
+        """Verify dashboard reflows at 320px width with no real layout overflows."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -175,6 +183,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "360px narrow viewport reflow pending M1")
     def test_b_f2_width_360_reflow_zero_overflow(self) -> None:
+        """Verify dashboard reflows at 360px width with no real layout overflows."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -189,6 +198,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "719 vs 720 breakpoint reflow pending M1")
     def test_b_f2_width_719_collapsed_vs_720_desktop_breakpoint(self) -> None:
+        """Verify layout remains clean across the 719px/720px responsive breakpoint."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -203,6 +213,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "1280px single-line buttons & zero ellipsized labels pending M1")
     def test_b_f2_width_1280_desktop_buttons_single_line_no_ellipsized_labels(self) -> None:
+        """Verify dashboard buttons stay single-line without ellipsized labels at 1280px."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -221,6 +232,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Activity Diagnostics & Feedback boundary layout pending M1")
     def test_b_f2_activity_diagnostics_feedback_button_never_clips_at_360_or_1280(self) -> None:
+        """Verify the Activity Diagnostics & Feedback button never clips at 360px or 1280px."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -239,6 +251,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "System + accent override & reset pending M1")
     def test_b_f3_system_plus_custom_accent_hex_adds_then_reset_removes_class(self) -> None:
+        """Verify custom accent hex toggles rpmx-custom-accent on system theme and clears on reset."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -260,6 +273,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Preset to System revert boundary pending M1")
     def test_b_f3_switching_catppuccin_to_system_restores_host_theme(self) -> None:
+        """Verify switching ui.theme from catppuccin back to system removes rpmx-custom-accent."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -282,6 +296,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
                 )
 
     def test_b_f3_invalid_ui_theme_or_invalid_accent_color_rejected_exit_1(self) -> None:
+        """Verify invalid ui.theme and ui.accent_color values are rejected by config set."""
         with IsolatedEnv("fedora-41-workstation") as env:
             bad_theme = env.run_rpmx(["--output", "json", "config", "set", "ui.theme", "invalid-preset"])
             self.assertNotEqual(bad_theme.returncode, 0)
@@ -290,6 +305,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "System mode light/dark icon theme preservation pending M1")
     def test_b_f3_system_mode_with_light_vs_dark_color_scheme_preserves_icon_theme(self) -> None:
+        """Verify system mode preserves custom icon theme across light and dark color schemes."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -316,6 +332,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "System mode + vivid surface omits custom accent pending M1")
     def test_b_f3_system_mode_omits_custom_accent_even_with_vivid_surface(self) -> None:
+        """Verify system mode with vivid surface sets rpmx-vivid without rpmx-custom-accent."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -332,6 +349,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "Dashboard missing logo field backwards-compat pending M2")
     def test_b_f4_detect_json_without_logo_field_backwards_compatible(self) -> None:
+        """Verify dashboard handles detect JSON without logo without showing emblem-system-symbolic."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -344,6 +362,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "os-release LOGO= parsing variants pending M2")
     def test_b_f4_os_release_quoted_vs_unquoted_vs_missing_logo(self) -> None:
+        """Verify os-release LOGO= parsing handles quoted, unquoted, and missing values."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             env.write_os_release('NAME="Fedora"\nID=fedora\nLOGO="fedora-logo-icon"\n')
@@ -360,6 +379,7 @@ class TestTier2GuiPolishBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "Dashboard initial/error logo never emblem-system pending M2")
     def test_b_f4_detect_pending_or_error_state_never_shows_emblem_system(self) -> None:
+        """Verify dashboard detect failure never falls back to emblem-system-symbolic."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -380,6 +400,7 @@ exit 1
 
     @skip_if_pending_impl("M2", "openSUSE MicroOS logo fallback pending M2")
     def test_b_f4_opensuse_leap_and_microos_logo_fallback(self) -> None:
+        """Verify openSUSE MicroOS dashboard logo avoids emblem-system-symbolic fallback."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -399,6 +420,7 @@ exit 1
 
     @skip_if_pending_impl("M2", "Fedora Silverblue logo fallback pending M2")
     def test_b_f4_fedora_silverblue_logo_fallback(self) -> None:
+        """Verify Fedora Silverblue dashboard logo avoids emblem-system-symbolic fallback."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -420,6 +442,7 @@ exit 1
 
     @skip_if_pending_impl("M2", "Corrupt PNG/JXL graceful fallback pending M2")
     def test_b_f5_corrupt_png_and_corrupt_jxl_gracefully_fallback(self) -> None:
+        """Verify corrupt PNG and JXL AppStream icons fall back gracefully without crashing."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -450,6 +473,7 @@ exit 1
 
     @skip_if_pending_impl("M2", "128x128 fallback when 64x64 missing pending M2")
     def test_b_f5_missing_64x64_falls_back_to_128x128_or_48x48(self) -> None:
+        """Verify icon lookup falls back to 128x128 when 64x64 cached icon is absent."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -476,6 +500,7 @@ exit 1
                 self.assertIn(row["package_icon"].get("storage-type"), ("paintable", "file"), row)
 
     def test_b_f5_offline_flag_and_downloads_icons_false_block_remote_fetch(self) -> None:
+        """Verify --offline and downloads.icons=false prevent remote icon downloads."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -513,6 +538,7 @@ exit 1
                 self.assertEqual(srv.requests, [])
 
     def test_b_f5_http_non_https_remote_icon_rejected(self) -> None:
+        """Verify plain HTTP remote AppStream icon URLs are rejected without calling curl."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -541,6 +567,7 @@ exit 1
                     self.assertNotIn("insecure.png", curl_calls, f"Insecure remote icon passed to curl: {curl_calls!r}")
 
     def test_b_f5_reset_cache_clears_downloaded_icon_cache(self) -> None:
+        """Verify --reset-cache removes downloaded icons under XDG_CACHE_HOME/rpmx/icons."""
         with IsolatedEnv() as env:
             icon_cache = env.xdg_cache / "rpmx" / "icons"
             cached = write_cached_icon(icon_cache, "icon-1234abcd.png", fmt="png")
@@ -556,6 +583,7 @@ exit 1
     # --- F6 boundaries (5) ---
 
     def test_b_f6_validator_rejects_broken_relative_asset_link(self) -> None:
+        """Verify README validator catches broken relative asset links."""
         with IsolatedEnv() as env:
             repo = _copy_doc_repo(env, env.root / "repo1")
             readme = repo / "README.md"
@@ -564,6 +592,7 @@ exit 1
                 validate_readme_and_svgs(repo, check_live_binaries=False)
 
     def test_b_f6_validator_rejects_broken_heading_anchor(self) -> None:
+        """Verify README validator catches broken markdown heading anchors."""
         with IsolatedEnv() as env:
             repo = _copy_doc_repo(env, env.root / "repo2")
             readme = repo / "README.md"
@@ -572,6 +601,7 @@ exit 1
                 validate_readme_and_svgs(repo, check_live_binaries=False)
 
     def test_b_f6_validator_rejects_script_and_malformed_svg(self) -> None:
+        """Verify README validator rejects SVGs containing script tags or malformed XML."""
         with IsolatedEnv() as env:
             repo = _copy_doc_repo(env, env.root / "repo3")
             banner = repo / "assets" / "banner.svg"
@@ -587,6 +617,7 @@ exit 1
                 validate_readme_and_svgs(repo, check_live_binaries=False)
 
     def test_b_f6_validator_rejects_unclosed_mermaid_fence_and_bad_diagram(self) -> None:
+        """Verify README validator rejects unclosed Mermaid fences and invalid diagram headers."""
         with IsolatedEnv() as env:
             repo = _copy_doc_repo(env, env.root / "repo4")
             readme = repo / "README.md"
@@ -601,6 +632,7 @@ exit 1
                 validate_readme_and_svgs(repo, check_live_binaries=False)
 
     def test_b_f6_validator_rejects_wrong_ui_theme_default_in_readme(self) -> None:
+        """Verify README validator rejects non-system default ui.theme in README TOML blocks."""
         with IsolatedEnv() as env:
             repo = _copy_doc_repo(env, env.root / "repo5")
             readme = repo / "README.md"
