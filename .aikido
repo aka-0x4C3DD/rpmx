@@ -1,0 +1,22 @@
+# Aikido Security repository scan & AutoFix configuration
+# Note: exclude.paths uses simple string inclusion (wildcards are not supported).
+exclude:
+  paths:
+    - target/
+    - assets/
+    - graphify-out/
+    - .qlty/
+    - mutants.out
+    - supply-chain/
+
+autofix:
+  fix_context:
+    - path: AGENTS.md
+      language: rust
+  pr_config:
+    branch_prefix: "fix/aikido-"
+    title_prefix: "fix(security): "
+    commit_prefix: "fix(security): "
+    labels: "security"
+    draft_pr: false
+    auto_merge: false

@@ -10,6 +10,7 @@ on:
       - ".github/workflows/**"
       - "Cargo.toml"
       - "README.md"
+      - ".aikido"
       - "codecov.yml"
       - ".codacy.yml"
       - "dist/flatpak/**"

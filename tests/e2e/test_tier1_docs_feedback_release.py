@@ -1321,9 +1321,25 @@ esac
             self.assertRegex(match.group(0), r'(?m)^\s+interval:\s*"weekly"\s*$')
         self.assertRegex(al_text, r'(?m)^\s*-\s*["\']?rpmx-native["\']?\s*$')
 
+    def _assert_aikido_config(self, aikido_text: str) -> None:
+        """Validate .aikido YAML structure and non-wildcard exclude.paths."""
+        self.assertNotIn("*", aikido_text, ".aikido exclude.paths does not support wildcards")
+        try:
+            import yaml  # type: ignore[import-not-found]
+
+            data = yaml.safe_load(aikido_text) or {}
+            paths = (data.get("exclude") or {}).get("paths") or []
+            self.assertIn("target/", paths)
+            self.assertIn("AGENTS.md", str((data.get("autofix") or {}).get("fix_context")))
+        except ImportError:
+            self.assertRegex(aikido_text, r"(?m)^exclude:\s*$")
+            self.assertRegex(aikido_text, r"(?m)^\s*-\s*target/\s*$")
+            self.assertRegex(aikido_text, r"(?m)^\s*-\s*path:\s*AGENTS\.md\s*$")
+
     def _assert_github_integration_configs(self) -> None:
         """Verify required GitHub integration YAML configs exist and pass structural checks."""
         required_configs = (
+            ".aikido",
             ".github/dependabot.yml",
             "codecov.yml",
             ".codacy.yml",
@@ -1333,6 +1349,7 @@ esac
         for rel in required_configs:
             self.assertTrue((PROJECT_ROOT / rel).is_file(), f"Missing {rel}")
 
+        self._assert_aikido_config((PROJECT_ROOT / ".aikido").read_text(encoding="utf-8"))
         codacy_text = (PROJECT_ROOT / ".codacy.yml").read_text(encoding="utf-8")
         self.assertTrue(codacy_text.startswith("---\n"), ".codacy.yml must begin with '---'")
         dep_text = (PROJECT_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")

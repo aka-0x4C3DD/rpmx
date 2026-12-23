@@ -68,7 +68,7 @@ def check_static_parity(repo_root: Path) -> tuple[str, str, str, str, list[str]]
         ):
             errors.append(".github/dependabot.yml missing github-actions ecosystem")
 
-    for req_cfg in ("codecov.yml", ".codacy.yml"):
+    for req_cfg in (".aikido", "codecov.yml", ".codacy.yml"):
         if not (repo_root / req_cfg).is_file():
             errors.append(f"Missing GitHub integration config: {req_cfg}")
 
