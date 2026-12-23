@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Upgraded all GitHub Actions workflows (`ci.yml`, `gui-ci.yml`, `vm-immutable.yml`, `release.yml`) to 40-char SHA-pinned Node 24 actions, bounded `distro-containers` timeout (`25m`), and aligned with GitHub Default CodeQL Setup.
 - Added repository quality & review configurations (`cargo-spellcheck`, `cargo-mutants`, `typos`, `cargo-vet` `supply-chain/`, Qlty `.qlty/qlty.toml` scanning `dist/polkit`, SonarQube Cloud `sonar-project.properties` + `.sonar-config.json` including `dist`, Gitar `.gitar/`, local Graphify `.agents/rules/graphify.md`, and scoped `AND` `.gitleaks.toml` allowlists).
-- Hardened `.github/workflows/release.yml` with `env:`-bound workflow expressions, `lookup-only: true` on `Swatinem/rust-cache`, `persist-credentials: false` on all checkouts, and `pipefail`-safe `grep` / `find` checks.
+- Hardened `.github/workflows/release.yml` with `env:`-bound workflow expressions, removal of the unused `Swatinem/rust-cache` step from `verify-and-source`, `persist-credentials: false` on all checkouts, and `pipefail`-safe `grep` / `find` checks.
 
 ## [0.1.4] - 2026-12-18
 
