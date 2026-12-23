@@ -222,7 +222,7 @@ fn build_hero_status_badges(
         .line_spacing(6)
         .build();
     badges.append(&pill_tag(immutable_text, immutable_cls));
-    badges.append(&pill_tag("System Mirrors", "rpmx-status-ok"));
+    badges.append(&pill_tag("System Mirrors", "rpmx-status-muted"));
     let upd_count = model.updates_items().len();
     let (upd_badge_txt, upd_badge_cls) =
         if model.is_updates_loading() && !model.has_queried_updates() {
@@ -1645,7 +1645,7 @@ fn build_configured_source_actions<C: PageCallbacks>(
     act_box
 }
 
-/// Builds a `Configured Repositories` row with its provider logo, status pills, and action buttons.
+/// Builds a `Configured Repositories` row with its provider logo, status pill, and action buttons.
 fn build_configured_source_row<C: PageCallbacks>(
     src: &rpmx_core::adapter::RepoSource,
     compact: bool,
@@ -1657,8 +1657,7 @@ fn build_configured_source_row<C: PageCallbacks>(
     let raw_sub = src.uri.as_deref().unwrap_or(&src.id);
     let sub = if compact {
         format!(
-            "{raw_sub} • {} • {}",
-            source_badge_label(provider),
+            "{raw_sub} • {}",
             if src.enabled { "Enabled" } else { "Disabled" }
         )
     } else {
@@ -1667,9 +1666,9 @@ fn build_configured_source_row<C: PageCallbacks>(
     let row = plain_row(&src.name, Some(&sub));
     row.set_subtitle_lines(2);
     let logo = source_logo_image(provider, model.distro(), compact);
+    logo.set_tooltip_text(Some(source_badge_label(provider)));
     row.add_prefix(&icon_frame(&logo));
     if !compact {
-        row.add_suffix(&source_pill(provider));
         let status_pill = if src.enabled {
             pill_tag("Enabled", "rpmx-status-ok")
         } else {

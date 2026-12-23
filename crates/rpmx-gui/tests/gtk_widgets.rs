@@ -4266,12 +4266,23 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
     );
     let src_enable_btn =
         find_button_by_label(copr_row.upcast_ref(), "Enable").expect("Sources Enable");
-    let copr_pill = find_all_matching(copr_row.upcast_ref(), |w| w.has_css_class("rpmx-src-copr"))
-        .into_iter()
-        .next()
-        .expect("COPR source pill");
+    let copr_src_pills = find_all_matching(copr_row.upcast_ref(), |w| {
+        w.css_classes()
+            .iter()
+            .any(|c| c.as_str().starts_with("rpmx-src-"))
+    });
+    assert!(
+        copr_src_pills.is_empty(),
+        "Configured Repositories row must have zero .rpmx-src-* provider pills"
+    );
+    let icon_frame = find_all_matching(copr_row.upcast_ref(), |w| {
+        w.has_css_class("rpmx-icon-frame")
+    })
+    .into_iter()
+    .next()
+    .expect("COPR logo icon frame");
     for _ in 0..25 {
-        if copr_pill.width() > 0 && src_rm_btn.width() > 0 {
+        if icon_frame.width() > 0 && src_rm_btn.width() > 0 {
             break;
         }
         flush_events(2);
@@ -4282,7 +4293,10 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
     .into_iter()
     .next()
     .expect("Disabled status pill");
-    let x_src = copr_pill.compute_bounds(&copr_row).expect("src bounds").x();
+    let x_icon = icon_frame
+        .compute_bounds(&copr_row)
+        .expect("icon bounds")
+        .x();
     let x_st = status_pill
         .compute_bounds(&copr_row)
         .expect("status bounds")
@@ -4296,8 +4310,8 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
         .expect("remove bounds")
         .x();
     assert!(
-        x_src < x_st && x_st < x_en && x_en < x_rm,
-        "Gap 2: Sources suffix order must be [Source] [Status] [Enable] [Remove] (got {x_src} < {x_st} < {x_en} < {x_rm})"
+        x_icon < x_st && x_st < x_en && x_en < x_rm,
+        "Sources row order must be [Icon] [Status] [Enable] [Remove] (got {x_icon} < {x_st} < {x_en} < {x_rm})"
     );
 
     // Gap 2: Activity row suffix order [Source] [Rollback ready] [Roll Back]
@@ -9262,15 +9276,19 @@ fn verify_bundled_source_svg_decoding() {
     }
 }
 
-/// Asserts `native` tracks host distro logos while `COPR` and `OBS` remain distinct badges.
+/// Asserts `native` and `flatpak` resolve to monochrome bundled `SVG`s while `COPR` and `OBS` remain distinct.
 fn assert_distinct_copr_obs_and_distro_resolution(fedora: &DistroInfo, suse: &DistroInfo) {
     assert_eq!(
-        source_logos::resolve_source_logo_with("native", Some(suse), |_| false),
+        source_logos::resolve_source_logo_with("native", Some(suse), |_| true),
         source_logos::SourceLogoResolution::BundledSvg(source_logos::BundledSourceSvg::OpenSuse)
     );
     assert_eq!(
-        source_logos::resolve_source_logo_with("native", Some(fedora), |_| false),
+        source_logos::resolve_source_logo_with("native", Some(fedora), |_| true),
         source_logos::SourceLogoResolution::BundledSvg(source_logos::BundledSourceSvg::Fedora)
+    );
+    assert_eq!(
+        source_logos::resolve_source_logo_with("flatpak", Some(fedora), |_| true),
+        source_logos::SourceLogoResolution::BundledSvg(source_logos::BundledSourceSvg::Flatpak)
     );
     assert_eq!(
         source_logos::resolve_source_logo_with("copr", Some(fedora), |_| true),
@@ -9284,7 +9302,7 @@ fn assert_distinct_copr_obs_and_distro_resolution(fedora: &DistroInfo, suse: &Di
         std::str::from_utf8(source_logos::BundledSourceSvg::Copr.svg_bytes()).expect("copr utf8");
     let obs_svg =
         std::str::from_utf8(source_logos::BundledSourceSvg::Obs.svg_bytes()).expect("obs utf8");
-    assert!(copr_svg.contains("#8b5cf6") && obs_svg.contains("#57e389"));
+    assert_ne!(copr_svg, obs_svg);
 }
 
 /// Verifies bundled `SVG` decoding, empty-theme fallbacks, and distro branding variants.
@@ -9442,8 +9460,8 @@ fn assert_priority_slot_logos_and_reorder(prio_root: &gtk::Widget) {
     )));
     let frames = find_all_matching(prio_root, |w| w.has_css_class("rpmx-icon-frame"));
     assert_eq!(frames.len(), 9);
-    for (idx, frame) in frames.iter().enumerate() {
-        let img = assert_source_icon_frame(frame, 24, idx >= 2);
+    for frame in &frames {
+        let img = assert_source_icon_frame(frame, 24, true);
         assert!(img.widget_name().starts_with("prio-logo:"));
     }
     let custom_logo = find_widget_by_name(prio_root, "prio-logo:custom-mirror")
@@ -9499,9 +9517,15 @@ fn verify_sources_tab_logos_and_reorder(base_dir: &Path) {
         .upcast();
     let cfg_frames = find_all_matching(&cfg_root, |w| w.has_css_class("rpmx-icon-frame"));
     assert_eq!(cfg_frames.len(), 9);
-    for (idx, frame) in cfg_frames.iter().enumerate() {
-        let _ = assert_source_icon_frame(frame, 24, idx >= 2);
+    for frame in &cfg_frames {
+        let _ = assert_source_icon_frame(frame, 24, true);
     }
+    let cfg_src_pills = find_all_matching(&cfg_root, |w| {
+        w.css_classes()
+            .iter()
+            .any(|c| c.as_str().starts_with("rpmx-src-"))
+    });
+    assert_eq!(cfg_src_pills, [] as [gtk::Widget; 0]);
 
     win.close();
     ctrl.detach_runtime();
@@ -9530,8 +9554,8 @@ fn assert_preferences_sources_groups(prefs: &adw::PreferencesDialog) {
         w.has_css_class("rpmx-icon-frame")
     });
     assert_eq!(switch_frames.len(), 8);
-    for (idx, frame) in switch_frames.iter().enumerate() {
-        let _ = assert_source_icon_frame(frame, 24, idx >= 2);
+    for frame in &switch_frames {
+        let _ = assert_source_icon_frame(frame, 24, true);
     }
 
     let prio_grp = find_preferences_group_by_title(prefs.upcast_ref(), "Source Priority Order")
@@ -9544,8 +9568,8 @@ fn assert_preferences_sources_groups(prefs: &adw::PreferencesDialog) {
         w.has_css_class("rpmx-icon-frame")
     });
     assert_eq!(prio_frames.len(), 9);
-    for (idx, frame) in prio_frames.iter().enumerate() {
-        let _ = assert_source_icon_frame(frame, 24, idx >= 2);
+    for frame in &prio_frames {
+        let _ = assert_source_icon_frame(frame, 24, true);
     }
     let dn0 = find_widget_by_name(prio_grp.upcast_ref(), "prio-dn:0")
         .and_downcast::<gtk::Button>()
