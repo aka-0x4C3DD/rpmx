@@ -401,7 +401,7 @@ class TestTier1R2GuiFeedbackDialog(unittest.TestCase):
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
-            secret_tok = "_".join(("ghp", "Tier1FeedbackSecretToken999"))
+            secret_tok = "ghp" + chr(95) + "Tier1FeedbackSecretToken999"
             (env.log_dir / "rpmx.log").write_text(
                 f"2026-12-06T12:00:00Z ERROR user=tier1_secret_user home={env.home_dir}/work token={secret_tok}\n",
                 encoding="utf-8",
@@ -1321,28 +1321,37 @@ esac
             self.assertRegex(match.group(0), r'(?m)^\s+interval:\s*"weekly"\s*$')
         self.assertRegex(al_text, r'(?m)^\s*-\s*["\']?rpmx-native["\']?\s*$')
 
+    def _assert_aikido_yaml(self, data: dict[str, object]) -> None:
+        """Validate parsed .aikido YAML exclude paths and AGENTS.md context."""
+        exclude = data.get("exclude") if isinstance(data.get("exclude"), dict) else {}
+        paths = exclude.get("paths") if isinstance(exclude.get("paths"), list) else []
+        self.assertIn("target/", paths)
+        self.assertFalse(
+            any("*" in str(p) for p in paths),
+            ".aikido exclude.paths does not support wildcards",
+        )
+        autofix = data.get("autofix") if isinstance(data.get("autofix"), dict) else {}
+        ctx = autofix.get("fix_context") if isinstance(autofix.get("fix_context"), list) else []
+        self.assertTrue(any(isinstance(e, dict) and e.get("path") == "AGENTS.md" for e in ctx))
+
+    def _assert_aikido_regex_fallback(self, aikido_text: str) -> None:
+        """Validate .aikido structure via anchored regex when PyYAML is unavailable."""
+        self.assertRegex(aikido_text, r"(?m)^exclude:\s*$")
+        self.assertRegex(aikido_text, r"(?m)^\s*-\s*target/\s*$")
+        self.assertRegex(aikido_text, r"(?m)^\s*-\s*path:\s*AGENTS\.md\s*$")
+        paths_block = re.search(r"(?ms)^exclude:\s*\n\s*paths:\s*\n((?:\s*-\s*.*\n?)+)", aikido_text)
+        self.assertIsNotNone(paths_block, ".aikido missing exclude.paths block")
+        assert paths_block is not None
+        self.assertNotIn("*", paths_block.group(1), ".aikido exclude.paths does not support wildcards")
+
     def _assert_aikido_config(self, aikido_text: str) -> None:
         """Validate .aikido YAML structure and non-wildcard exclude.paths."""
         try:
             import yaml  # type: ignore[import-not-found]
-
-            data = yaml.safe_load(aikido_text) or {}
-            paths = (data.get("exclude") or {}).get("paths") or []
-            self.assertIn("target/", paths)
-            self.assertFalse(
-                any("*" in str(p) for p in paths),
-                ".aikido exclude.paths does not support wildcards",
-            )
-            ctx = (data.get("autofix") or {}).get("fix_context") or []
-            self.assertTrue(any(isinstance(e, dict) and e.get("path") == "AGENTS.md" for e in ctx))
         except ImportError:
-            self.assertRegex(aikido_text, r"(?m)^exclude:\s*$")
-            self.assertRegex(aikido_text, r"(?m)^\s*-\s*target/\s*$")
-            self.assertRegex(aikido_text, r"(?m)^\s*-\s*path:\s*AGENTS\.md\s*$")
-            paths_block = re.search(r"(?ms)^exclude:\s*\n\s*paths:\s*\n((?:\s*-\s*.*\n?)+)", aikido_text)
-            self.assertIsNotNone(paths_block, ".aikido missing exclude.paths block")
-            assert paths_block is not None
-            self.assertNotIn("*", paths_block.group(1), ".aikido exclude.paths does not support wildcards")
+            self._assert_aikido_regex_fallback(aikido_text)
+            return
+        self._assert_aikido_yaml(yaml.safe_load(aikido_text) or {})
 
     def _assert_github_integration_configs(self) -> None:
         """Verify required GitHub integration YAML configs exist and pass structural checks."""

@@ -871,12 +871,9 @@ https://a.example/cb?next=http://b.example/x?token=nested_tok_probe_108&cb2=http
 }
 
 #[cfg(unix)]
-#[test]
-fn diagnostics_redacts_proxy_password_and_refuses_symlinks() {
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
-
-    let base = std::env::temp_dir().join(format!(
-        "rpmx-diag-sec-{}-{}",
+fn diag_security_tmp_dir(tag: &str) -> std::path::PathBuf {
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "rpmx-diag-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -884,7 +881,15 @@ fn diagnostics_redacts_proxy_password_and_refuses_symlinks() {
     ));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).expect("mkdir base");
+    base
+}
 
+#[cfg(unix)]
+#[test]
+fn diagnostics_redacts_proxy_password_and_sets_private_log_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let base = diag_security_tmp_dir("mode");
     let proxy_probe = ["Proxy", "Pass999"].concat();
     let scrubbed = redact_text(
         &format!("proxy_password={proxy_probe} proxy-password={proxy_probe}"),
@@ -901,7 +906,15 @@ fn diagnostics_redacts_proxy_password_and_refuses_symlinks() {
         .mode()
         & 0o777;
     assert_eq!(log_mode, 0o600);
+    let _ = fs::remove_dir_all(&base);
+}
 
+#[cfg(unix)]
+#[test]
+fn diagnostics_refuses_symlink_log_and_export_targets() {
+    use std::os::unix::fs::symlink;
+
+    let base = diag_security_tmp_dir("sym");
     let decoy = base.join("decoy.txt");
     fs::write(&decoy, "keep").expect("write decoy");
     let sym_log_dir = base.join("sym-logs");

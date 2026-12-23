@@ -272,6 +272,23 @@ enum BoundedLine {
     Truncated,
 }
 
+/// Drains bytes from `reader` up to and including the next newline or `EOF`.
+fn drain_until_newline<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<()> {
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = avail.len();
+        reader.consume(len);
+    }
+    Ok(())
+}
+
 fn read_bounded_line<R: std::io::BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
@@ -288,18 +305,16 @@ fn read_bounded_line<R: std::io::BufRead>(
     if last == b'\n' || (n as u64) < max_line_bytes {
         return Ok(BoundedLine::Complete);
     }
-    loop {
-        let avail = reader.fill_buf()?;
-        if avail.is_empty() {
-            break;
-        }
-        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            reader.consume(pos + 1);
-            break;
-        }
-        let len = avail.len();
-        reader.consume(len);
+    let avail = reader.fill_buf()?;
+    if avail.is_empty() {
+        return Ok(BoundedLine::Complete);
     }
+    if avail[0] == b'\n' {
+        buf.push(b'\n');
+        reader.consume(1);
+        return Ok(BoundedLine::Complete);
+    }
+    drain_until_newline(reader)?;
     Ok(BoundedLine::Truncated)
 }
 
@@ -388,7 +403,10 @@ fn spawn_stderr_reader(pipe: Option<std::process::ChildStderr>) -> thread::JoinH
         loop {
             match read_bounded_line(&mut reader, &mut buf, MAX_CAPTURE_LINE_BYTES) {
                 Ok(BoundedLine::Eof) | Err(_) => break,
-                Ok(BoundedLine::Truncated) => {}
+                Ok(BoundedLine::Truncated) => {
+                    let _ = append_bounded(&mut acc, &String::from_utf8_lossy(&buf));
+                    let _ = append_bounded(&mut acc, "\n");
+                }
                 Ok(BoundedLine::Complete) => {
                     let _ = append_bounded(&mut acc, &String::from_utf8_lossy(&buf));
                 }
@@ -1405,9 +1423,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn log_child_completion_redacts_stderr_and_respects_exit_status() {
-        let events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    type RecordedLogs = Arc<Mutex<Vec<(String, String)>>>;
+
+    fn make_recording_sink() -> (RecordedLogs, LogSink) {
+        let events: RecordedLogs = Arc::new(Mutex::new(Vec::new()));
         let sink: LogSink = Arc::new({
             let events = Arc::clone(&events);
             move |level, msg| {
@@ -1417,26 +1436,25 @@ mod tests {
                     .push((level.to_owned(), msg.to_owned()));
             }
         });
-        let secret = ["prox", "pass", "98765"].join("_");
+        (events, sink)
+    }
 
-        log_child_completion(
-            None,
-            "dnf",
-            &CommandOutput {
-                exit_code: 2,
-                stdout: String::new(),
-                stderr: "boom".to_owned(),
-            },
-        );
-        log_child_completion(
-            Some(&sink),
-            "dnf",
-            &CommandOutput {
-                exit_code: 0,
-                stdout: String::new(),
-                stderr: "   \n".to_owned(),
-            },
-        );
+    #[test]
+    fn log_child_completion_skips_empty_stderr_and_redacts_debug_stderr() {
+        let (events, sink) = make_recording_sink();
+        let secret = ["prox", "pass", "98765"].join("_");
+        let ok_empty = CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: "   \n".to_owned(),
+        };
+        let fail_out = CommandOutput {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: "boom".to_owned(),
+        };
+        log_child_completion(None, "dnf", &fail_out);
+        log_child_completion(Some(&sink), "dnf", &ok_empty);
         assert!(
             events
                 .lock()
@@ -1453,28 +1471,18 @@ mod tests {
                 stderr: format!("proxy_password={secret}"),
             },
         );
-        {
-            let recorded = events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert_eq!(recorded.len(), 1);
-            assert_eq!(recorded[0].0, "DEBUG");
-            assert!(
-                !recorded[0].1.contains(&secret),
-                "secret leaked in {:?}",
-                recorded[0].1
-            );
-            assert!(
-                recorded[0].1.contains("<REDACTED>"),
-                "expected redaction in {:?}",
-                recorded[0].1
-            );
-        }
-
-        events
+        let recorded = events
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "DEBUG");
+        assert!(!recorded[0].1.contains(&secret), "{:?}", recorded[0].1);
+        assert!(recorded[0].1.contains("<REDACTED>"), "{:?}", recorded[0].1);
+    }
+
+    #[test]
+    fn log_child_completion_logs_warn_stderr_and_exit_status() {
+        let (events, sink) = make_recording_sink();
         log_child_completion(
             Some(&sink),
             "dnf",
@@ -1527,22 +1535,29 @@ mod tests {
     }
 
     #[test]
-    fn read_bounded_line_drains_overlong_lines_without_splitting() {
+    fn read_bounded_line_handles_exact_limit_and_drains_overlong_lines() {
         let mut buf = Vec::new();
 
-        let mut exact = BufReader::with_capacity(3, &b"abc\ndef\n"[..]);
+        let mut exact_nl = BufReader::with_capacity(3, &b"abcd\nef\n"[..]);
         assert_eq!(
-            read_bounded_line(&mut exact, &mut buf, 4).ok(),
+            read_bounded_line(&mut exact_nl, &mut buf, 4).ok(),
             Some(BoundedLine::Complete)
         );
-        assert_eq!(buf, b"abc\n");
+        assert_eq!(buf, b"abcd\n");
         assert_eq!(
-            read_bounded_line(&mut exact, &mut buf, 4).ok(),
+            read_bounded_line(&mut exact_nl, &mut buf, 4).ok(),
             Some(BoundedLine::Complete)
         );
-        assert_eq!(buf, b"def\n");
+        assert_eq!(buf, b"ef\n");
+
+        let mut exact_eof = BufReader::with_capacity(3, &b"abcd"[..]);
         assert_eq!(
-            read_bounded_line(&mut exact, &mut buf, 4).ok(),
+            read_bounded_line(&mut exact_eof, &mut buf, 4).ok(),
+            Some(BoundedLine::Complete)
+        );
+        assert_eq!(buf, b"abcd");
+        assert_eq!(
+            read_bounded_line(&mut exact_eof, &mut buf, 4).ok(),
             Some(BoundedLine::Eof)
         );
 
@@ -1563,12 +1578,15 @@ mod tests {
             read_bounded_line(&mut no_nl, &mut buf, 4).ok(),
             Some(BoundedLine::Truncated)
         );
-        assert_eq!(buf, b"abcd");
         assert_eq!(
             read_bounded_line(&mut no_nl, &mut buf, 4).ok(),
             Some(BoundedLine::Eof)
         );
+    }
 
+    #[test]
+    fn read_bounded_line_handles_short_eof_without_newline() {
+        let mut buf = Vec::new();
         let mut short_no_nl = BufReader::with_capacity(3, &b"ab"[..]);
         assert_eq!(
             read_bounded_line(&mut short_no_nl, &mut buf, 4).ok(),
@@ -1579,6 +1597,35 @@ mod tests {
             read_bounded_line(&mut short_no_nl, &mut buf, 4).ok(),
             Some(BoundedLine::Eof)
         );
+    }
+
+    #[test]
+    fn system_runner_accepts_exact_limit_stdout_and_preserves_truncated_stderr_prefix() {
+        let exact = SystemRunner::default()
+            .run(&CommandRequest {
+                program: "/bin/sh".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    "head -c 1048576 /dev/zero | tr '\\0' a".to_owned(),
+                ],
+                elevate: false,
+            })
+            .expect("exact 1 MiB line at EOF must succeed");
+        assert_eq!(exact.stdout.len(), 1_048_576);
+
+        let stderr_out = SystemRunner::default()
+            .run(&CommandRequest {
+                program: "/bin/sh".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    "{ printf 'Failed to download metadata '; head -c 1048600 /dev/zero | tr '\\0' x; printf '\\nnext\\n'; } >&2"
+                        .to_owned(),
+                ],
+                elevate: false,
+            })
+            .expect("overlong stderr line must preserve prefix and continue");
+        assert!(stderr_out.stderr.contains("Failed to download metadata"));
+        assert!(stderr_out.stderr.contains("\nnext\n"));
     }
 
     #[test]

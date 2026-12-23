@@ -2540,20 +2540,22 @@ fn verify_hostile_appimage_filenames(base: &Path, pwned_marker: &Path, hostile_s
 
 #[cfg(feature = "provider-tarball")]
 #[test]
-fn tarball_rejects_remote_http_without_sha256_and_tampered_prefix() {
-    let base = temp_dir("rpmx-tar-sec");
-    let prefix = base.join("prefix");
+fn tarball_rejects_remote_http_without_sha256() {
+    let base = temp_dir("rpmx-tar-http");
     let state = StatePaths {
         user_db: base.join("user.db"),
         system_db: base.join("sys.db"),
     };
-    let paths = TarballPaths {
-        prefix: prefix.clone(),
-        state: state.clone(),
-    };
     let runner = SystemRunner::default();
-    let provider = TarballProvider::with_paths(StateScope::User, paths, None, &runner);
-
+    let provider = TarballProvider::with_paths(
+        StateScope::User,
+        TarballPaths {
+            prefix: base.join("prefix"),
+            state,
+        },
+        None,
+        &runner,
+    );
     let http_err = provider
         .plan(&MutatingOp::Install {
             target: "http://example.invalid/demo-1.0.tar.gz".to_owned(),
@@ -2563,29 +2565,69 @@ fn tarball_rejects_remote_http_without_sha256_and_tampered_prefix() {
         matches!(http_err, BackendError::UnsupportedOp(_)),
         "{http_err:?}"
     );
+    let _ = fs::remove_dir_all(&base);
+}
 
-    let store = rpmx_core::state::StateStore::with_paths(state.user_db, state.system_db);
-    let decoy = base.join("decoy-prefix");
-    fs::create_dir_all(decoy.join("bin")).expect("mkdir decoy");
-    let decoy_file = decoy.join("bin/keep");
-    fs::write(&decoy_file, "keep").expect("write decoy");
+#[cfg(feature = "provider-tarball")]
+fn seed_tarball_manifest(
+    store: &rpmx_core::state::StateStore,
+    dir: &Path,
+    name: &str,
+    version: &str,
+    rel_file: &str,
+) -> PathBuf {
+    let file_path = dir.join(rel_file);
+    if let Some(parent) = file_path.parent() {
+        fs::create_dir_all(parent).expect("mkdir seeded prefix");
+    }
+    fs::write(&file_path, "keep").expect("write seeded file");
     let row = rpmx_core::state::InstalledTarball {
         scope: StateScope::User,
         source: "tarball".to_owned(),
-        name: "tampered".to_owned(),
-        version: "1.0".to_owned(),
-        prefix: decoy.to_string_lossy().into_owned(),
+        name: name.to_owned(),
+        version: version.to_owned(),
+        prefix: dir.to_string_lossy().into_owned(),
         sha256: None,
         uri: None,
         installed_at: 1,
     };
     let entry = rpmx_core::state::InstalledFileEntry {
-        path: decoy_file.to_string_lossy().into_owned(),
+        path: file_path.to_string_lossy().into_owned(),
         sha256: "0".repeat(64),
     };
     store
         .record_tarball(&row, &[entry])
-        .expect("seed tampered row");
+        .expect("seed manifest row");
+    file_path
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_rejects_tampered_prefix_on_remove() {
+    let base = temp_dir("rpmx-tar-tampered");
+    let state = StatePaths {
+        user_db: base.join("user.db"),
+        system_db: base.join("sys.db"),
+    };
+    let store =
+        rpmx_core::state::StateStore::with_paths(state.user_db.clone(), state.system_db.clone());
+    let decoy_file = seed_tarball_manifest(
+        &store,
+        &base.join("decoy-prefix"),
+        "tampered",
+        "1.0",
+        "bin/keep",
+    );
+    let runner = SystemRunner::default();
+    let provider = TarballProvider::with_paths(
+        StateScope::User,
+        TarballPaths {
+            prefix: base.join("prefix"),
+            state,
+        },
+        None,
+        &runner,
+    );
     let rm_err = provider
         .plan(&MutatingOp::Remove {
             pkg: "tampered".to_owned(),
@@ -2612,26 +2654,7 @@ fn tarball_reinstall_without_backups_rejects_mismatched_previous_prefix_before_c
     };
     let store =
         rpmx_core::state::StateStore::with_paths(state.user_db.clone(), state.system_db.clone());
-    fs::create_dir_all(old_prefix.join("bin")).expect("mkdir old prefix");
-    let old_bin = old_prefix.join("bin/demo");
-    fs::write(&old_bin, "old").expect("write old bin");
-    let old_row = rpmx_core::state::InstalledTarball {
-        scope: StateScope::User,
-        source: "tarball".to_owned(),
-        name: "demo-1.0".to_owned(),
-        version: "0.9".to_owned(),
-        prefix: old_prefix.to_string_lossy().into_owned(),
-        sha256: None,
-        uri: None,
-        installed_at: 1,
-    };
-    let old_entry = rpmx_core::state::InstalledFileEntry {
-        path: old_bin.to_string_lossy().into_owned(),
-        sha256: "0".repeat(64),
-    };
-    store
-        .record_tarball(&old_row, &[old_entry])
-        .expect("seed old manifest");
+    let old_bin = seed_tarball_manifest(&store, &old_prefix, "demo-1.0", "0.9", "bin/demo");
 
     let src_dir = base.join("src");
     fs::create_dir_all(src_dir.join("bin")).expect("mkdir src bin");
@@ -2660,10 +2683,7 @@ fn tarball_reinstall_without_backups_rejects_mismatched_previous_prefix_before_c
         })
         .expect_err("mismatched previous prefix must fail before committing");
     assert!(matches!(err, BackendError::UnsupportedOp(_)), "{err:?}");
-    assert!(
-        !prefix.join("bin/demo").exists(),
-        "new files must not be copied when previous prefix validation fails"
-    );
+    assert!(!prefix.join("bin/demo").exists());
     let (after_row, _) = store
         .find_manifest_for_source(StateScope::User, "tarball", "demo-1.0")
         .expect("read manifest")

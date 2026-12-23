@@ -283,12 +283,17 @@ def main() -> int:
 
     try:
         runtime, runtime_version, sdk, msrv, errors = check_static_parity(repo_root)
-        if args.online:
+        if args.online and "unknown" not in (runtime, sdk, runtime_version):
             latest_stable, eol_detected, eol_reason, online_errors = check_flathub_online(
                 runtime, sdk, runtime_version
             )
             errors.extend(online_errors)
-            if latest_stable is not None and runtime_version.isdigit() and int(latest_stable) > int(runtime_version):
+            if (
+                not errors
+                and latest_stable is not None
+                and runtime_version.isdigit()
+                and int(latest_stable) > int(runtime_version)
+            ):
                 newer_available = True
     except Exception as exc:  # noqa: BLE001 - ensure JSON report is emitted on unexpected failures
         errors.append(f"Unexpected drift checker error: {exc}")

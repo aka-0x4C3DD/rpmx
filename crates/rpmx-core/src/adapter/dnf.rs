@@ -856,7 +856,13 @@ mod tests {
                 "expected exit 1 with {phrase:?} to be treated as expected abort"
             );
         }
+    }
 
+    #[test]
+    fn plan_rejects_exit_2_abort_and_unrelated_exit_1_failures() {
+        let install_op = MutatingOp::Install {
+            target: "demo".to_owned(),
+        };
         let exit2 = StubRunner {
             output: CommandOutput {
                 exit_code: 2,
@@ -868,7 +874,6 @@ mod tests {
             DnfAdapter::new(true, &exit2).plan(&install_op),
             Err(BackendError::CommandFailed { exit_code: 2, .. })
         ));
-
         let other = StubRunner {
             output: CommandOutput {
                 exit_code: 1,

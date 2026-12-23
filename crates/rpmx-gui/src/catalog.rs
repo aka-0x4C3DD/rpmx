@@ -1990,22 +1990,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn curl_program_validation_blocks_invalid_and_allows_valid_fetches() {
-        assert!(!is_valid_curl_program(""));
-        assert!(!is_valid_curl_program("   "));
-        assert!(!is_valid_curl_program("-s"));
-        assert!(!is_valid_curl_program("/usr/bin/curl\n"));
-        assert!(!is_valid_curl_program("/usr/bin/curl\0"));
-        assert!(is_valid_curl_program("/usr/bin/curl"));
-
-        let dir = env::temp_dir().join(format!("rpmx-curl-val-{}", process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let cache_ok = dir.join("cache-ok");
-        let cache_bad = dir.join("cache-bad");
-        fs::create_dir_all(&cache_ok).expect("create cache-ok");
-        fs::create_dir_all(&cache_bad).expect("create cache-bad");
-
+    fn write_fake_curl_pair(dir: &Path) -> (String, String) {
         let fake_curl = dir.join("fake-curl.sh");
         let script = r#"#!/bin/sh
 out=""
@@ -2032,13 +2017,39 @@ fi
             fs::set_permissions(&fake_curl, perms.clone()).expect("chmod fake curl");
             fs::set_permissions(&bad_tab_curl, perms).expect("chmod bad tab curl");
         }
+        (
+            fake_curl.to_string_lossy().into_owned(),
+            bad_tab_curl.to_string_lossy().into_owned(),
+        )
+    }
 
-        let fake_curl_str = fake_curl.to_string_lossy().into_owned();
-        let bad_tab_curl_str = bad_tab_curl.to_string_lossy().into_owned();
+    fn catalog_test_dir(tag: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("rpmx-curl-{tag}-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create catalog test dir");
+        dir
+    }
 
+    #[test]
+    fn curl_program_validation_checks_and_blocks_flathub_fetch() {
+        assert!(!is_valid_curl_program(""));
+        assert!(!is_valid_curl_program("   "));
+        assert!(!is_valid_curl_program("-s"));
+        assert!(!is_valid_curl_program("/usr/bin/curl\n"));
+        assert!(!is_valid_curl_program("/usr/bin/curl\0"));
+        assert!(is_valid_curl_program("/usr/bin/curl"));
+
+        let dir = catalog_test_dir("flathub");
+        let (fake_curl, bad_tab_curl) = write_fake_curl_pair(&dir);
+        let cache_ok = dir.join("cache-ok");
+        let cache_bad = dir.join("cache-bad");
+        fs::create_dir_all(&cache_ok).expect("create cache-ok");
+        fs::create_dir_all(&cache_bad).expect("create cache-bad");
         assert!(
             fetch_flathub_appstream_icon_with_program(
-                &fake_curl_str,
+                &fake_curl,
                 "https://flathub.org/api/v2/appstream",
                 "org.example.Demo",
                 &cache_ok,
@@ -2047,7 +2058,7 @@ fi
         );
         assert!(
             fetch_flathub_appstream_icon_with_program(
-                &fake_curl_str,
+                &fake_curl,
                 "https://flathub.org/api/v2/appstream",
                 "invalid_id",
                 &cache_bad,
@@ -2056,16 +2067,23 @@ fi
         );
         assert!(
             fetch_flathub_appstream_icon_with_program(
-                &bad_tab_curl_str,
+                &bad_tab_curl,
                 "https://flathub.org/api/v2/appstream",
                 "org.example.Demo",
                 &cache_bad,
             )
             .is_none()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curl_program_validation_blocks_invalid_atomic_fetch() {
+        let dir = catalog_test_dir("atomic");
+        let (fake_curl, bad_tab_curl) = write_fake_curl_pair(&dir);
         assert!(
             fetch_https_to_atomic_path(
-                &bad_tab_curl_str,
+                &bad_tab_curl,
                 "https://dl.flathub.org/media/icon.svg",
                 &dir.join("tmp.svg"),
                 &dir.join("dest.svg"),
@@ -2074,14 +2092,13 @@ fi
         );
         assert!(
             fetch_https_to_atomic_path(
-                &fake_curl_str,
+                &fake_curl,
                 "https://dl.flathub.org/media/icon.svg",
                 &dir.join("tmp2.svg"),
                 &dir.join("dest2.svg"),
             )
             .is_some()
         );
-
         let _ = fs::remove_dir_all(&dir);
     }
 }

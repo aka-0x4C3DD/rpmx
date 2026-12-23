@@ -108,7 +108,7 @@ jobs:
           list_proc = subprocess.run(
               [
                   "gh", "issue", "list", "--repo", repo, "--state", "open",
-                  "--search", "[Upstream Drift] Flatpak runtime in:title",
+                  "--search", "[Upstream Drift] in:title",
                   "--json", "number,title",
               ],
               check=True,
@@ -116,9 +116,37 @@ jobs:
               text=True,
           )
           open_issues = json.loads(list_proc.stdout or "[]")
-          matching = [i for i in open_issues if str(i.get("title", "")).startswith("[Upstream Drift] Flatpak runtime")]
+          drift_issues = [i for i in open_issues if str(i.get("title", "")).startswith("[Upstream Drift] Flatpak runtime ")]
+          error_issues = [i for i in open_issues if str(i.get("title", "")) == "[Upstream Drift] Check execution failed"]
 
-          if r.get("eol_detected") or r.get("newer_runtime_available"):
+          def upsert_issue(issues, title, body):
+              if issues:
+                  subprocess.run(
+                      ["gh", "issue", "edit", str(issues[0]["number"]), "--repo", repo, "--title", title, "--body", body],
+                      check=True,
+                  )
+              else:
+                  subprocess.run(
+                      ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
+                      check=True,
+                  )
+
+          def close_issues(issues, comment):
+              for issue in issues:
+                  subprocess.run(
+                      ["gh", "issue", "close", str(issue["number"]), "--repo", repo, "--comment", comment],
+                      check=True,
+                  )
+
+          if r.get("status") == "error" or r.get("static_errors"):
+              errs = r.get("static_errors") or [f"Drift check returned status={r.get('status')} (exit {drift_rc})"]
+              body = "\n".join([
+                  "Automated weekly upstream drift check failed to complete cleanly:",
+                  "",
+                  *[f"- {err}" for err in errs],
+              ])
+              upsert_issue(error_issues, "[Upstream Drift] Check execution failed", body)
+          elif r.get("eol_detected") or r.get("newer_runtime_available"):
               ver = r.get("current_version")
               latest = r.get("latest_stable_version")
               if r.get("eol_detected"):
@@ -137,51 +165,14 @@ jobs:
                   "2. Update `README.md` Flatpak section to match the new `runtime//runtime-version`.",
                   "3. Run `bash scripts/check-upstream-drift.sh --online` and the Flatpak integration suite before merging.",
               ])
-              if matching:
-                  num = str(matching[0]["number"])
-                  subprocess.run(
-                      ["gh", "issue", "edit", num, "--repo", repo, "--title", title, "--body", body],
-                      check=True,
-                  )
-              else:
-                  subprocess.run(
-                      ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
-                      check=True,
-                  )
-          elif r.get("status") == "error" or r.get("static_errors"):
-              title = "[Upstream Drift] Flatpak runtime check failed"
-              errs = r.get("static_errors") or [f"Drift check returned status={r.get('status')} (exit {drift_rc})"]
-              body = "\n".join([
-                  "Automated weekly upstream drift check failed to complete cleanly:",
-                  "",
-                  *[f"- {err}" for err in errs],
-              ])
-              if matching:
-                  num = str(matching[0]["number"])
-                  subprocess.run(
-                      ["gh", "issue", "edit", num, "--repo", repo, "--title", title, "--body", body],
-                      check=True,
-                  )
-              else:
-                  subprocess.run(
-                      ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
-                      check=True,
-                  )
-          elif (
-              r.get("status") == "ok"
-              and not r.get("static_errors")
-              and r.get("latest_stable_version")
-              and matching
-          ):
-              num = str(matching[0]["number"])
+              upsert_issue(drift_issues, title, body)
+              close_issues(error_issues, "Closing automatically: weekly upstream drift check completed cleanly.")
+          elif r.get("status") == "ok" and r.get("latest_stable_version"):
               ver = r.get("current_version")
-              subprocess.run(
-                  [
-                      "gh", "issue", "close", num, "--repo", repo,
-                      "--comment",
-                      f"Closing automatically: `{r.get('runtime')}//{ver}` is current and supported on Flathub.",
-                  ],
-                  check=True,
+              close_issues(error_issues, "Closing automatically: weekly upstream drift check completed cleanly.")
+              close_issues(
+                  drift_issues,
+                  f"Closing automatically: `{r.get('runtime')}//{ver}` is current and supported on Flathub.",
               )
           PY
 

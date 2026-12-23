@@ -62,7 +62,7 @@ pub struct TarballPaths {
     pub state: StatePaths,
 }
 
-fn validate_prefix_override(raw: &std::ffi::OsStr) -> Option<PathBuf> {
+pub(super) fn validate_prefix_override(raw: &std::ffi::OsStr) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
     }
@@ -248,14 +248,17 @@ impl<'r> TarballProvider<'r> {
         self
     }
 
-    fn ensure_matching_scope_prefix(&self, recorded_prefix: &str) -> Result<PathBuf, BackendError> {
+    pub(super) fn ensure_matching_scope_prefix(
+        &self,
+        recorded_prefix: &str,
+    ) -> Result<PathBuf, BackendError> {
         let prefix = PathBuf::from(recorded_prefix);
         let matches_primary = prefix == self.paths.prefix;
         #[cfg(feature = "provider-github-releases")]
         let matches_alt = self.allowed_alt_prefix.as_deref() == Some(prefix.as_path());
         #[cfg(not(feature = "provider-github-releases"))]
         let matches_alt = false;
-        if (!prefix.is_absolute() && !matches_alt)
+        if !prefix.is_absolute()
             || prefix
                 .components()
                 .any(|comp| matches!(comp, Component::ParentDir))
@@ -1304,31 +1307,39 @@ fn is_http_url(target: &str) -> bool {
     target.starts_with("https://") || target.starts_with("http://")
 }
 
+/// Splits an HTTP authority into `(host, optional_port_tail)` while preserving `:port`.
+fn split_http_host_and_port(authority: &str) -> Option<(&str, &str)> {
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split_once(']')
+    } else if let Some((host, _)) = authority.split_once(':') {
+        Some((host, &authority[host.len()..]))
+    } else {
+        Some((authority, ""))
+    }
+}
+
+/// Returns `true` when `port_tail` is empty or `:` followed by one or more ASCII digits.
+fn is_valid_optional_port(port_tail: &str) -> bool {
+    port_tail.is_empty()
+        || port_tail
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Returns `true` when `target` is an `http://` URL pointing to a loopback host without userinfo.
 fn is_loopback_http_url(target: &str) -> bool {
     let Some(rest) = target.strip_prefix("http://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // Userinfo (`@`) lands in `host` or `port_tail`, both of which reject `@`.
-    let (host, port_tail) = if let Some(after_bracket) = authority.strip_prefix('[') {
-        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
-            return false;
-        };
-        (ipv6, tail)
-    } else if let Some((h, _)) = authority.split_once(':') {
-        (h, &authority[h.len()..])
-    } else {
-        (authority, "")
+    let Some((host, port_tail)) = split_http_host_and_port(authority) else {
+        return false;
     };
-    let valid_port = port_tail.is_empty()
-        || port_tail
-            .strip_prefix(':')
-            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
     let is_loopback_host = host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
-    valid_port && is_loopback_host
+    is_valid_optional_port(port_tail) && is_loopback_host
 }
 
 fn derive_tarball_name_version(target: &str) -> Result<(String, String), BackendError> {
@@ -2070,30 +2081,39 @@ mod tests {
                 "expected refusal even when matching invalid primary prefix {invalid_primary}"
             );
         }
+    }
 
-        #[cfg(feature = "provider-github-releases")]
-        {
-            let alt_paths = TarballPaths {
-                prefix: PathBuf::from("/tmp/p"),
-                state: StatePaths {
-                    user_db: PathBuf::from("/tmp/u.db"),
-                    system_db: PathBuf::from("/tmp/s.db"),
-                },
-            };
-            let alt_ok =
+    #[cfg(feature = "provider-github-releases")]
+    #[test]
+    fn ensure_matching_scope_prefix_validates_alt_prefix() {
+        let runner = NoopRunner;
+        let alt_paths = TarballPaths {
+            prefix: PathBuf::from("/tmp/p"),
+            state: StatePaths {
+                user_db: PathBuf::from("/tmp/u.db"),
+                system_db: PathBuf::from("/tmp/s.db"),
+            },
+        };
+        let alt_ok =
+            TarballProvider::with_paths(StateScope::User, alt_paths.clone(), None, &runner)
+                .with_alt_prefix(PathBuf::from("/tmp/alt-appimages"));
+        assert_eq!(
+            alt_ok
+                .ensure_matching_scope_prefix("/tmp/alt-appimages")
+                .ok(),
+            Some(PathBuf::from("/tmp/alt-appimages"))
+        );
+        for bad_alt in ["rel/appimages", "/tmp/../appimages"] {
+            let alt_bad =
                 TarballProvider::with_paths(StateScope::User, alt_paths.clone(), None, &runner)
-                    .with_alt_prefix(PathBuf::from("rel/appimages"));
-            assert_eq!(
-                alt_ok.ensure_matching_scope_prefix("rel/appimages").ok(),
-                Some(PathBuf::from("rel/appimages"))
+                    .with_alt_prefix(PathBuf::from(bad_alt));
+            assert!(
+                matches!(
+                    alt_bad.ensure_matching_scope_prefix(bad_alt),
+                    Err(BackendError::UnsupportedOp(_))
+                ),
+                "expected refusal for invalid alt prefix {bad_alt}"
             );
-            let alt_parent =
-                TarballProvider::with_paths(StateScope::User, alt_paths, None, &runner)
-                    .with_alt_prefix(PathBuf::from("rel/../appimages"));
-            assert!(matches!(
-                alt_parent.ensure_matching_scope_prefix("rel/../appimages"),
-                Err(BackendError::UnsupportedOp(_))
-            ));
         }
     }
 
