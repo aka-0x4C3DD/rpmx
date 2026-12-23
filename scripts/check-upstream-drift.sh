@@ -42,46 +42,76 @@ def parse_manifest(repo_root: Path) -> tuple[str, str, str]:
     return rt_m.group(1), ver_m.group(1), sdk_m.group(1)
 
 
+def parse_remote_branches(stdout: str, runtime: str) -> list[int]:
+    branches: list[int] = []
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[0] != runtime or not parts[1].isdigit():
+            continue
+        branches.append(int(parts[1]))
+    return branches
+
+
 def check_static_parity(repo_root: Path) -> tuple[str, str, str, str, list[str]]:
     errors: list[str] = []
-    runtime, runtime_version, sdk = parse_manifest(repo_root)
-    if runtime != "org.gnome.Platform":
-        errors.append(f"Expected Flatpak runtime org.gnome.Platform, got {runtime!r}")
-    if sdk != "org.gnome.Sdk":
-        errors.append(f"Expected Flatpak sdk org.gnome.Sdk, got {sdk!r}")
-    if not runtime_version.isdigit() or int(runtime_version) < 51:
-        errors.append(f"Expected Flatpak runtime-version >= 51, got {runtime_version!r}")
+    runtime = "unknown"
+    runtime_version = "unknown"
+    sdk = "unknown"
+    msrv = "unknown"
 
-    cargo = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
-    msrv = str(cargo["workspace"]["package"]["rust-version"])
+    try:
+        runtime, runtime_version, sdk = parse_manifest(repo_root)
+    except (RuntimeError, OSError, ValueError) as exc:
+        errors.append(str(exc))
+    else:
+        if runtime != "org.gnome.Platform":
+            errors.append(f"Expected Flatpak runtime org.gnome.Platform, got {runtime!r}")
+        if sdk != "org.gnome.Sdk":
+            errors.append(f"Expected Flatpak sdk org.gnome.Sdk, got {sdk!r}")
+        if not runtime_version.isdigit() or int(runtime_version) < 51:
+            errors.append(f"Expected Flatpak runtime-version >= 51, got {runtime_version!r}")
+
+    try:
+        cargo = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
+        msrv = str(cargo["workspace"]["package"]["rust-version"])
+    except (OSError, tomllib.TOMLDecodeError, KeyError, ValueError) as exc:
+        errors.append(f"Failed reading Cargo.toml MSRV: {exc}")
 
     dep_path = repo_root / ".github" / "dependabot.yml"
     if not dep_path.is_file():
         errors.append("Missing .github/dependabot.yml")
     else:
-        dep_text = dep_path.read_text(encoding="utf-8")
-        if 'package-ecosystem: "cargo"' not in dep_text and "package-ecosystem: cargo" not in dep_text:
-            errors.append(".github/dependabot.yml missing cargo ecosystem")
-        if (
-            'package-ecosystem: "github-actions"' not in dep_text
-            and "package-ecosystem: github-actions" not in dep_text
-        ):
-            errors.append(".github/dependabot.yml missing github-actions ecosystem")
+        try:
+            dep_text = dep_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"Failed reading .github/dependabot.yml: {exc}")
+        else:
+            if 'package-ecosystem: "cargo"' not in dep_text and "package-ecosystem: cargo" not in dep_text:
+                errors.append(".github/dependabot.yml missing cargo ecosystem")
+            if (
+                'package-ecosystem: "github-actions"' not in dep_text
+                and "package-ecosystem: github-actions" not in dep_text
+            ):
+                errors.append(".github/dependabot.yml missing github-actions ecosystem")
 
     for req_cfg in (".aikido", "codecov.yml", ".codacy.yml"):
         if not (repo_root / req_cfg).is_file():
             errors.append(f"Missing GitHub integration config: {req_cfg}")
 
-    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
-    expected_ref = f"{runtime}//{runtime_version}"
-    if expected_ref not in readme_text:
-        errors.append(f"README.md missing expected runtime reference {expected_ref!r}")
-    found_rt_refs = re.findall(rf"{re.escape(runtime)}//([0-9][0-9.]*)", readme_text)
-    stale_refs = [v for v in found_rt_refs if v != runtime_version]
-    if stale_refs:
-        errors.append(f"README.md contains stale {runtime} runtime version(s): {stale_refs}")
-    if not re.search(rf"Rust-{re.escape(msrv)}(?:%2B|\+)", readme_text):
-        errors.append(f"README.md Rust badge missing MSRV {msrv}")
+    try:
+        readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"Failed reading README.md: {exc}")
+    else:
+        expected_ref = f"{runtime}//{runtime_version}"
+        if expected_ref not in readme_text:
+            errors.append(f"README.md missing expected runtime reference {expected_ref!r}")
+        found_rt_refs = re.findall(rf"{re.escape(runtime)}//([0-9][0-9.]*)", readme_text)
+        stale_refs = [v for v in found_rt_refs if v != runtime_version]
+        if stale_refs:
+            errors.append(f"README.md contains stale {runtime} runtime version(s): {stale_refs}")
+        if not re.search(rf"Rust-{re.escape(msrv)}(?:%2B|\+)", readme_text):
+            errors.append(f"README.md Rust badge missing MSRV {msrv}")
 
     ssot_consumers = (
         repo_root / "scripts" / "flatpak-integration.sh",
@@ -90,7 +120,11 @@ def check_static_parity(repo_root: Path) -> tuple[str, str, str, str, list[str]]
     )
     for consumer in ssot_consumers:
         rel = consumer.relative_to(repo_root)
-        text = consumer.read_text(encoding="utf-8")
+        try:
+            text = consumer.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"Failed reading {rel}: {exc}")
+            continue
         if "dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml" not in text:
             errors.append(f"{rel} must read runtime-version from dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml")
         for forbidden in (
@@ -106,7 +140,11 @@ def check_static_parity(repo_root: Path) -> tuple[str, str, str, str, list[str]]
     if not wf_paths:
         errors.append("No workflow files found under .github/workflows")
     for wf_path in wf_paths:
-        content = wf_path.read_text(encoding="utf-8")
+        try:
+            content = wf_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"Failed reading {wf_path.name}: {exc}")
+            continue
         for sha in LEGACY_NODE20_SHAS:
             if sha in content:
                 errors.append(f"{wf_path.name} references legacy Node 20 action SHA {sha}")
@@ -114,12 +152,18 @@ def check_static_parity(repo_root: Path) -> tuple[str, str, str, str, list[str]]
             if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$", uses_ref):
                 errors.append(f"{wf_path.name} uses unpinned action reference: {uses_ref}")
 
-    ci_text = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
-    gui_ci_text = (workflows_dir / "gui-ci.yml").read_text(encoding="utf-8")
-    if not re.search(rf'(?m)^\s*RUSTUP_TOOLCHAIN:\s*"{re.escape(msrv)}(?:\.\d+)?"\s*$', ci_text):
-        errors.append(f"ci.yml MSRV RUSTUP_TOOLCHAIN does not match Cargo.toml rust-version {msrv}")
-    if f'"{msrv}' not in gui_ci_text:
-        errors.append(f"gui-ci.yml does not reference MSRV {msrv}")
+    for wf_name, check in (
+        ("ci.yml", lambda t: re.search(rf'(?m)^\s*RUSTUP_TOOLCHAIN:\s*"{re.escape(msrv)}(?:\.\d+)?"\s*$', t) is not None),
+        ("gui-ci.yml", lambda t: f'"{msrv}' in t),
+    ):
+        wf_file = workflows_dir / wf_name
+        try:
+            wf_text = wf_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"Failed reading {wf_name}: {exc}")
+            continue
+        if not check(wf_text):
+            errors.append(f"{wf_name} MSRV reference does not match Cargo.toml rust-version {msrv}")
 
     return runtime, runtime_version, sdk, msrv, errors
 
@@ -138,32 +182,40 @@ def check_flathub_online(runtime: str, sdk: str, runtime_version: str) -> tuple[
         env = os.environ.copy()
         env["FLATPAK_USER_DIR"] = str(Path(tmp_dir) / "flatpak")
 
-        add_proc = subprocess.run(
-            [
-                "flatpak",
-                "--user",
-                "remote-add",
-                "--if-not-exists",
-                "flathub",
-                "https://dl.flathub.org/repo/flathub.flatpakrepo",
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if add_proc.returncode != 0:
-            online_errors.append(f"flatpak remote-add flathub failed: {add_proc.stderr.strip() or add_proc.stdout.strip()}")
-            return None, False, None, online_errors
-
-        for ref_id in (runtime, sdk):
-            info_proc = subprocess.run(
-                ["flatpak", "--user", "remote-info", "flathub", f"runtime/{ref_id}/x86_64/{runtime_version}"],
+        try:
+            add_proc = subprocess.run(
+                [
+                    "flatpak",
+                    "--user",
+                    "remote-add",
+                    "--if-not-exists",
+                    "flathub",
+                    "https://dl.flathub.org/repo/flathub.flatpakrepo",
+                ],
                 env=env,
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            online_errors.append(f"flatpak remote-add flathub failed: {exc}")
+            return None, False, None, online_errors
+        if add_proc.returncode != 0:
+            online_errors.append(f"flatpak remote-add flathub failed: {add_proc.stderr.strip() or add_proc.stdout.strip()}")
+            return None, False, None, online_errors
+
+        for ref_id in (runtime, sdk):
+            try:
+                info_proc = subprocess.run(
+                    ["flatpak", "--user", "remote-info", "flathub", f"runtime/{ref_id}/x86_64/{runtime_version}"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                online_errors.append(f"{ref_id}//{runtime_version} remote-info failed: {exc}")
+                continue
             combined = "\n".join(part for part in (info_proc.stdout, info_proc.stderr) if part)
             eol_m = re.search(r"(?im)^\s*End-of-life(?:-rebase)?\s*:\s*(.+)$", combined)
             if eol_m:
@@ -175,30 +227,38 @@ def check_flathub_online(runtime: str, sdk: str, runtime_version: str) -> tuple[
                     f"{(info_proc.stderr or info_proc.stdout).strip()}"
                 )
 
-        ls_proc = subprocess.run(
-            ["flatpak", "--user", "remote-ls", "--runtime", "flathub", "--columns=application,branch"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        try:
+            ls_proc = subprocess.run(
+                ["flatpak", "--user", "remote-ls", "--runtime", "flathub", "--columns=application,branch"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            online_errors.append(f"flatpak remote-ls flathub failed: {exc}")
+            return latest_stable, eol_detected, ("; ".join(eol_reasons) if eol_reasons else None), online_errors
         if ls_proc.returncode != 0:
             online_errors.append(f"flatpak remote-ls flathub failed: {ls_proc.stderr.strip() or ls_proc.stdout.strip()}")
+            return latest_stable, eol_detected, ("; ".join(eol_reasons) if eol_reasons else None), online_errors
+        branches = parse_remote_branches(ls_proc.stdout, runtime)
+        if not branches:
+            online_errors.append(f"No numeric {runtime} branches found in Flathub remote-ls output")
         else:
-            branches: list[int] = []
-            for line in ls_proc.stdout.splitlines():
-                parts = line.split()
-                if len(parts) >= 2 and parts[0] == runtime and parts[1].isdigit():
-                    branches.append(int(parts[1]))
-            if not branches:
-                online_errors.append(f"No numeric {runtime} branches found in Flathub remote-ls output")
-            else:
-                latest_stable = str(max(branches))
+            latest_stable = str(max(branches))
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     eol_reason = "; ".join(eol_reasons) if eol_reasons else None
     return latest_stable, eol_detected, eol_reason, online_errors
+
+
+def write_report(report_json: str | None, report: dict[str, object]) -> None:
+    if not report_json:
+        return
+    out_path = Path(report_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
 def main() -> int:
@@ -211,26 +271,38 @@ def main() -> int:
     parser.add_argument("--fail-on-newer", action="store_true", help="Exit non-zero if a newer stable runtime exists")
     args = parser.parse_args(sys.argv[2:])
 
-    runtime, runtime_version, sdk, msrv, errors = check_static_parity(repo_root)
+    runtime = "unknown"
+    runtime_version = "unknown"
+    sdk = "unknown"
+    msrv = "unknown"
     latest_stable: str | None = None
     eol_detected = False
     eol_reason: str | None = None
     newer_available = False
+    errors: list[str] = []
 
-    if args.online:
-        latest_stable, eol_detected, eol_reason, online_errors = check_flathub_online(
-            runtime, sdk, runtime_version
-        )
-        errors.extend(online_errors)
-        if latest_stable is not None and runtime_version.isdigit() and int(latest_stable) > int(runtime_version):
-            newer_available = True
+    try:
+        runtime, runtime_version, sdk, msrv, errors = check_static_parity(repo_root)
+        if args.online:
+            latest_stable, eol_detected, eol_reason, online_errors = check_flathub_online(
+                runtime, sdk, runtime_version
+            )
+            errors.extend(online_errors)
+            if latest_stable is not None and runtime_version.isdigit() and int(latest_stable) > int(runtime_version):
+                newer_available = True
+    except Exception as exc:  # noqa: BLE001 - ensure JSON report is emitted on unexpected failures
+        errors.append(f"Unexpected drift checker error: {exc}")
 
-    status = (
-        "eol"
-        if eol_detected
-        else ("error" if errors else ("newer_available" if newer_available else "ok"))
-    )
-    report = {
+    if eol_detected:
+        status = "eol"
+    elif errors:
+        status = "error"
+    elif newer_available:
+        status = "newer_available"
+    else:
+        status = "ok"
+
+    report: dict[str, object] = {
         "runtime": runtime,
         "sdk": sdk,
         "current_version": runtime_version,
@@ -242,10 +314,7 @@ def main() -> int:
         "static_errors": errors,
         "status": status,
     }
-    if args.report_json:
-        out_path = Path(args.report_json)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    write_report(args.report_json, report)
 
     if errors:
         for err in errors:

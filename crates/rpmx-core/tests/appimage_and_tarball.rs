@@ -2599,3 +2599,77 @@ fn tarball_rejects_remote_http_without_sha256_and_tampered_prefix() {
     assert!(decoy_file.exists());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_reinstall_without_backups_rejects_mismatched_previous_prefix_before_commit() {
+    let base = temp_dir("rpmx-tar-prev-prefix");
+    let prefix = base.join("prefix");
+    let old_prefix = base.join("old-prefix");
+    let state = StatePaths {
+        user_db: base.join("user.db"),
+        system_db: base.join("sys.db"),
+    };
+    let store =
+        rpmx_core::state::StateStore::with_paths(state.user_db.clone(), state.system_db.clone());
+    fs::create_dir_all(old_prefix.join("bin")).expect("mkdir old prefix");
+    let old_bin = old_prefix.join("bin/demo");
+    fs::write(&old_bin, "old").expect("write old bin");
+    let old_row = rpmx_core::state::InstalledTarball {
+        scope: StateScope::User,
+        source: "tarball".to_owned(),
+        name: "demo-1.0".to_owned(),
+        version: "0.9".to_owned(),
+        prefix: old_prefix.to_string_lossy().into_owned(),
+        sha256: None,
+        uri: None,
+        installed_at: 1,
+    };
+    let old_entry = rpmx_core::state::InstalledFileEntry {
+        path: old_bin.to_string_lossy().into_owned(),
+        sha256: "0".repeat(64),
+    };
+    store
+        .record_tarball(&old_row, &[old_entry])
+        .expect("seed old manifest");
+
+    let src_dir = base.join("src");
+    fs::create_dir_all(src_dir.join("bin")).expect("mkdir src bin");
+    let new_src_bin = src_dir.join("bin/demo");
+    fs::write(&new_src_bin, "#!/bin/sh\necho new\n").expect("write new bin");
+    #[cfg(unix)]
+    fs::set_permissions(&new_src_bin, fs::Permissions::from_mode(0o755)).expect("chmod new bin");
+    let archive = base.join("demo-1.0.tar.gz");
+    let sha = build_tar_gz(&src_dir, &archive);
+
+    let runner = SystemRunner::default();
+    let provider = TarballProvider::with_paths(
+        StateScope::User,
+        TarballPaths {
+            prefix: prefix.clone(),
+            state,
+        },
+        Some(sha),
+        &runner,
+    )
+    .with_backup_policy(false, 0);
+
+    let err = provider
+        .apply(&MutatingOp::Install {
+            target: archive.to_string_lossy().into_owned(),
+        })
+        .expect_err("mismatched previous prefix must fail before committing");
+    assert!(matches!(err, BackendError::UnsupportedOp(_)), "{err:?}");
+    assert!(
+        !prefix.join("bin/demo").exists(),
+        "new files must not be copied when previous prefix validation fails"
+    );
+    let (after_row, _) = store
+        .find_manifest_for_source(StateScope::User, "tarball", "demo-1.0")
+        .expect("read manifest")
+        .expect("manifest must still exist");
+    assert_eq!(after_row.version, "0.9");
+    assert_eq!(after_row.prefix, old_prefix.to_string_lossy());
+    assert!(old_bin.exists());
+    let _ = fs::remove_dir_all(&base);
+}

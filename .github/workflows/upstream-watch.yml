@@ -84,15 +84,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           REPORT_PATH: ${{ runner.temp }}/drift-report.json
+          DRIFT_RC: ${{ steps.drift.outputs.drift_rc }}
         run: |
           python3 - <<'PY'
           import json, os, subprocess
           from pathlib import Path
 
           p = Path(os.environ["REPORT_PATH"])
-          if not p.is_file():
+          drift_rc = os.environ.get("DRIFT_RC", "1")
+          if p.is_file():
+              r = json.loads(p.read_text(encoding="utf-8"))
+          elif drift_rc != "0":
+              r = {
+                  "runtime": "unknown",
+                  "sdk": "unknown",
+                  "current_version": "unknown",
+                  "status": "error",
+                  "static_errors": [f"Drift check exited {drift_rc} without writing a JSON report."],
+              }
+          else:
               raise SystemExit(0)
-          r = json.loads(p.read_text(encoding="utf-8"))
           repo = os.environ["GH_REPO"]
           list_proc = subprocess.run(
               [
@@ -125,6 +136,25 @@ jobs:
                   "1. Update `runtime-version` (and `sdk` if needed) in `dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`.",
                   "2. Update `README.md` Flatpak section to match the new `runtime//runtime-version`.",
                   "3. Run `bash scripts/check-upstream-drift.sh --online` and the Flatpak integration suite before merging.",
+              ])
+              if matching:
+                  num = str(matching[0]["number"])
+                  subprocess.run(
+                      ["gh", "issue", "edit", num, "--repo", repo, "--title", title, "--body", body],
+                      check=True,
+                  )
+              else:
+                  subprocess.run(
+                      ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
+                      check=True,
+                  )
+          elif r.get("status") == "error" or r.get("static_errors"):
+              title = "[Upstream Drift] Flatpak runtime check failed"
+              errs = r.get("static_errors") or [f"Drift check returned status={r.get('status')} (exit {drift_rc})"]
+              body = "\n".join([
+                  "Automated weekly upstream drift check failed to complete cleanly:",
+                  "",
+                  *[f"- {err}" for err in errs],
               ])
               if matching:
                   num = str(matching[0]["number"])

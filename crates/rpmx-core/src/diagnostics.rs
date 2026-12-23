@@ -813,6 +813,7 @@ impl DiagnosticLogger {
         )
     }
 
+    /// Returns the directory containing rotated `rpmx.log` diagnostic files.
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -1018,6 +1019,7 @@ impl IssueTemplate {
         }
     }
 
+    /// Returns the GitHub issue template filename for this template variant.
     #[must_use]
     pub const fn filename(self) -> &'static str {
         match self {
@@ -1027,6 +1029,7 @@ impl IssueTemplate {
         }
     }
 
+    /// Returns the GitHub issue label associated with this template variant.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {

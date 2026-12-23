@@ -108,6 +108,7 @@ pub struct GithubReleasesProvider<'r> {
 }
 
 impl<'r> GithubReleasesProvider<'r> {
+    /// Creates a GitHub Releases provider resolving paths from the current environment.
     #[must_use]
     pub fn from_env(expected_sha256: Option<String>, runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -124,6 +125,7 @@ impl<'r> GithubReleasesProvider<'r> {
         }
     }
 
+    /// Creates a GitHub Releases provider using explicit resolved `paths`.
     #[must_use]
     pub const fn with_paths(
         paths: GithubReleasePaths,

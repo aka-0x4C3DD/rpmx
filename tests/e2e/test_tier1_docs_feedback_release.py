@@ -1323,18 +1323,26 @@ esac
 
     def _assert_aikido_config(self, aikido_text: str) -> None:
         """Validate .aikido YAML structure and non-wildcard exclude.paths."""
-        self.assertNotIn("*", aikido_text, ".aikido exclude.paths does not support wildcards")
         try:
             import yaml  # type: ignore[import-not-found]
 
             data = yaml.safe_load(aikido_text) or {}
             paths = (data.get("exclude") or {}).get("paths") or []
             self.assertIn("target/", paths)
-            self.assertIn("AGENTS.md", str((data.get("autofix") or {}).get("fix_context")))
+            self.assertFalse(
+                any("*" in str(p) for p in paths),
+                ".aikido exclude.paths does not support wildcards",
+            )
+            ctx = (data.get("autofix") or {}).get("fix_context") or []
+            self.assertTrue(any(isinstance(e, dict) and e.get("path") == "AGENTS.md" for e in ctx))
         except ImportError:
             self.assertRegex(aikido_text, r"(?m)^exclude:\s*$")
             self.assertRegex(aikido_text, r"(?m)^\s*-\s*target/\s*$")
             self.assertRegex(aikido_text, r"(?m)^\s*-\s*path:\s*AGENTS\.md\s*$")
+            paths_block = re.search(r"(?ms)^exclude:\s*\n\s*paths:\s*\n((?:\s*-\s*.*\n?)+)", aikido_text)
+            self.assertIsNotNone(paths_block, ".aikido missing exclude.paths block")
+            assert paths_block is not None
+            self.assertNotIn("*", paths_block.group(1), ".aikido exclude.paths does not support wildcards")
 
     def _assert_github_integration_configs(self) -> None:
         """Verify required GitHub integration YAML configs exist and pass structural checks."""
@@ -1432,6 +1440,33 @@ esac
             self.assertIs(err_report["eol_detected"], False, err_report)
             self.assertEqual(err_report["status"], "error", err_report)
             self.assertIn("remote-info failed", "\n".join(err_report["static_errors"]))
+
+    def test_r3_upstream_drift_script_emits_error_report_on_missing_manifest(self) -> None:
+        """Verify offline drift check writes a JSON error report when manifest files are missing."""
+        drift_script = PROJECT_ROOT / "scripts" / "check-upstream-drift.sh"
+        with tempfile.TemporaryDirectory(prefix="drift-missing-") as td:
+            empty_root = Path(td)
+            report_path = empty_root / "error-report.json"
+            proc = self._run_drift_script(
+                drift_script, "--offline", "--report-json", str(report_path)
+            )
+            # Run directly with python3 against empty_root to exercise missing manifest handling.
+            py_exe = shutil.which("python3") or "/usr/bin/python3"
+            script_text = drift_script.read_text(encoding="utf-8")
+            py_body = script_text.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+            missing_proc = subprocess.run(  # nosec B603 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+                [py_exe, "-", str(empty_root), "--offline", "--report-json", str(report_path)],
+                input=py_body,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertNotEqual(missing_proc.returncode, 0)
+            self.assertTrue(report_path.is_file(), "expected JSON report on missing manifest")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "error", report)
+            self.assertTrue(report["static_errors"], report)
 
 
 if __name__ == "__main__":

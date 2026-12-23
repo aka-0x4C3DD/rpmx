@@ -133,6 +133,7 @@ pub struct TarballProvider<'r> {
 }
 
 impl<'r> TarballProvider<'r> {
+    /// Creates a tarball provider resolving prefix and state DB paths from the environment.
     #[must_use]
     pub fn from_env(
         scope: StateScope,
@@ -160,6 +161,7 @@ impl<'r> TarballProvider<'r> {
         }
     }
 
+    /// Creates a tarball provider using explicit resolved `paths`.
     #[must_use]
     pub const fn with_paths(
         scope: StateScope,
@@ -186,6 +188,7 @@ impl<'r> TarballProvider<'r> {
         }
     }
 
+    /// Overrides the owning source identifier (used by `github-releases`).
     #[cfg(feature = "provider-github-releases")]
     #[must_use]
     pub(crate) const fn with_source_id(mut self, source_id: &'static str) -> Self {
@@ -193,6 +196,7 @@ impl<'r> TarballProvider<'r> {
         self
     }
 
+    /// Permits an alternate install prefix (used for GitHub Releases `AppImage` assets).
     #[cfg(feature = "provider-github-releases")]
     #[must_use]
     pub(crate) fn with_alt_prefix(mut self, prefix: PathBuf) -> Self {
@@ -251,7 +255,7 @@ impl<'r> TarballProvider<'r> {
         let matches_alt = self.allowed_alt_prefix.as_deref() == Some(prefix.as_path());
         #[cfg(not(feature = "provider-github-releases"))]
         let matches_alt = false;
-        if !prefix.is_absolute()
+        if (!prefix.is_absolute() && !matches_alt)
             || prefix
                 .components()
                 .any(|comp| matches!(comp, Component::ParentDir))
@@ -825,6 +829,13 @@ impl TarballProvider<'_> {
 
         let store = self.state_store();
         let previous = store.find_manifest_for_source(self.scope, self.source_id, logical_name)?;
+        let prev_cleanup = match previous {
+            Some((ref prev_row, ref prev_files)) => {
+                let prev_prefix = self.ensure_matching_scope_prefix(&prev_row.prefix)?;
+                Some((prev_prefix, prev_files))
+            }
+            None => None,
+        };
         check_destination_conflicts(
             &store,
             self.scope,
@@ -858,8 +869,7 @@ impl TarballProvider<'_> {
             cleanup_copied(&copied_paths, &self.paths.prefix);
             return Err(err);
         }
-        if let Some((ref prev_row, ref prev_files)) = previous {
-            let prev_prefix = self.ensure_matching_scope_prefix(&prev_row.prefix)?;
+        if let Some((prev_prefix, prev_files)) = prev_cleanup {
             let new_paths: HashSet<&str> = manifest_entries
                 .iter()
                 .map(|entry| entry.path.as_str())
@@ -1050,6 +1060,7 @@ impl TarballProvider<'_> {
         Ok(())
     }
 
+    /// Resolves the logical package name targeted by a rollback transaction.
     #[cfg(feature = "provider-github-releases")]
     pub(crate) fn resolve_rollback_target(
         &self,
@@ -1294,12 +1305,30 @@ fn is_http_url(target: &str) -> bool {
 }
 
 fn is_loopback_http_url(target: &str) -> bool {
-    target.starts_with("http://127.0.0.1:")
-        || target.starts_with("http://127.0.0.1/")
-        || target.starts_with("http://localhost:")
-        || target.starts_with("http://localhost/")
-        || target.starts_with("http://[::1]:")
-        || target.starts_with("http://[::1]/")
+    let Some(rest) = target.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Userinfo (`@`) lands in `host` or `port_tail`, both of which reject `@`.
+    let (host, port_tail) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        (ipv6, tail)
+    } else if let Some((h, _)) = authority.split_once(':') {
+        (h, &authority[h.len()..])
+    } else {
+        (authority, "")
+    };
+    let valid_port = port_tail.is_empty()
+        || port_tail
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let is_loopback_host = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    valid_port && is_loopback_host
 }
 
 fn derive_tarball_name_version(target: &str) -> Result<(String, String), BackendError> {
@@ -2041,6 +2070,31 @@ mod tests {
                 "expected refusal even when matching invalid primary prefix {invalid_primary}"
             );
         }
+
+        #[cfg(feature = "provider-github-releases")]
+        {
+            let alt_paths = TarballPaths {
+                prefix: PathBuf::from("/tmp/p"),
+                state: StatePaths {
+                    user_db: PathBuf::from("/tmp/u.db"),
+                    system_db: PathBuf::from("/tmp/s.db"),
+                },
+            };
+            let alt_ok =
+                TarballProvider::with_paths(StateScope::User, alt_paths.clone(), None, &runner)
+                    .with_alt_prefix(PathBuf::from("rel/appimages"));
+            assert_eq!(
+                alt_ok.ensure_matching_scope_prefix("rel/appimages").ok(),
+                Some(PathBuf::from("rel/appimages"))
+            );
+            let alt_parent =
+                TarballProvider::with_paths(StateScope::User, alt_paths, None, &runner)
+                    .with_alt_prefix(PathBuf::from("rel/../appimages"));
+            assert!(matches!(
+                alt_parent.ensure_matching_scope_prefix("rel/../appimages"),
+                Err(BackendError::UnsupportedOp(_))
+            ));
+        }
     }
 
     #[test]
@@ -2050,6 +2104,9 @@ mod tests {
             "http://127.0.0.1/pkg.tar.gz",
             "http://localhost:8080/pkg.tar.gz",
             "http://localhost/pkg.tar.gz",
+            "http://LOCALHOST/pkg.tar.gz",
+            "http://127.0.0.1?dl=1",
+            "http://127.0.0.1#v1",
             "http://[::1]:8080/pkg.tar.gz",
             "http://[::1]/pkg.tar.gz",
         ] {
@@ -2059,6 +2116,14 @@ mod tests {
             "http://127.0.0.1.evil.test/pkg.tar.gz",
             "http://localhost.evil.test/pkg.tar.gz",
             "http://[::1].evil.test/pkg.tar.gz",
+            "http://localhost:x@evil.test/pkg.tar.gz",
+            "http://127.0.0.1:80@attacker.example/pkg.tar.gz",
+            "http://user@127.0.0.1/pkg.tar.gz",
+            "http://[::1/pkg.tar.gz",
+            "http://[::1]extra/pkg.tar.gz",
+            "http://localhost:/pkg.tar.gz",
+            "http://localhost:80a/pkg.tar.gz",
+            "http://192.0.2.1:8080/pkg.tar.gz",
             "https://127.0.0.1/pkg.tar.gz",
         ] {
             assert!(

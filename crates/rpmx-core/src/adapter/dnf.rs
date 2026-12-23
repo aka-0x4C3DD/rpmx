@@ -20,6 +20,7 @@ pub struct DnfAdapter<'r> {
 }
 
 impl<'r> DnfAdapter<'r> {
+    /// Creates a Fedora DNF (`dnf4` or `dnf5`) adapter backed by `runner`.
     #[must_use]
     pub const fn new(use_dnf5: bool, runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -227,7 +228,7 @@ fn validate_dnf_repo_id(name: &str) -> Result<(), BackendError> {
         || name.starts_with('.')
         || !name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
     {
         return Err(BackendError::UnsupportedOp(format!(
             "invalid Fedora repository ID `{name}`"
@@ -808,6 +809,7 @@ mod tests {
         assert!(validate_dnf_repo_id("-repo").is_err());
         assert!(validate_dnf_repo_id(".repo").is_err());
         assert!(validate_dnf_repo_id("fedora_41-updates.1").is_ok());
+        assert!(validate_dnf_repo_id("copr:copr.fedorainfracloud.org:atim:lazygit").is_ok());
         assert!(validate_dnf_repo_id("bad/id").is_err());
         assert!(validate_dnf_repo_id("bad=1").is_err());
     }
