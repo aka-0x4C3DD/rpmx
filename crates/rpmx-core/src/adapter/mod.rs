@@ -289,6 +289,24 @@ fn drain_until_newline<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<(
     Ok(())
 }
 
+/// Distinguishes an exact-limit line (at `EOF` or followed by `\n`) from an overlong line.
+fn finish_boundary_check<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<BoundedLine> {
+    let avail = reader.fill_buf()?;
+    if avail.is_empty() {
+        return Ok(BoundedLine::Complete);
+    }
+    if avail[0] == b'\n' {
+        buf.push(b'\n');
+        reader.consume(1);
+        return Ok(BoundedLine::Complete);
+    }
+    drain_until_newline(reader)?;
+    Ok(BoundedLine::Truncated)
+}
+
 fn read_bounded_line<R: std::io::BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
@@ -305,17 +323,7 @@ fn read_bounded_line<R: std::io::BufRead>(
     if last == b'\n' || (n as u64) < max_line_bytes {
         return Ok(BoundedLine::Complete);
     }
-    let avail = reader.fill_buf()?;
-    if avail.is_empty() {
-        return Ok(BoundedLine::Complete);
-    }
-    if avail[0] == b'\n' {
-        buf.push(b'\n');
-        reader.consume(1);
-        return Ok(BoundedLine::Complete);
-    }
-    drain_until_newline(reader)?;
-    Ok(BoundedLine::Truncated)
+    finish_boundary_check(reader, buf)
 }
 
 fn spawn_stdout_reader(

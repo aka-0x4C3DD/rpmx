@@ -1992,22 +1992,20 @@ mod tests {
 
     fn write_fake_curl_pair(dir: &Path) -> (String, String) {
         let fake_curl = dir.join("fake-curl.sh");
-        let script = r#"#!/bin/sh
-out=""
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = "--output" ]; then
-    shift
-    out="$1"
-  fi
-  shift
-done
-if [ -n "$out" ]; then
-  printf '%s' '<svg xmlns="http://www.w3.org/2000/svg"></svg>' > "$out"
-else
-  printf '%s' '{"icon":"https://dl.flathub.org/media/icon.svg"}'
-fi
-"#;
-        fs::write(&fake_curl, script).expect("write fake curl");
+        let lines = [
+            "#!/bin/sh",
+            "out=\"\"",
+            "while [ \"$#\" -gt 0 ]; do",
+            "  if [ \"$1\" = \"--output\" ]; then shift; out=\"$1\"; fi",
+            "  shift",
+            "done",
+            "if [ -n \"$out\" ]; then",
+            "  printf '%s' '<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>' > \"$out\"",
+            "else",
+            "  printf '%s' '{\"icon\":\"https://dl.flathub.org/media/icon.svg\"}'",
+            "fi",
+        ];
+        fs::write(&fake_curl, format!("{}\n", lines.join("\n"))).expect("write fake curl");
         let bad_tab_curl = dir.join("curl\tbad");
         fs::copy(&fake_curl, &bad_tab_curl).expect("copy bad tab curl");
         #[cfg(unix)]

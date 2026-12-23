@@ -138,7 +138,35 @@ jobs:
                       check=True,
                   )
 
-          if r.get("status") == "error" or r.get("static_errors"):
+          if r.get("eol_detected"):
+              ver = r.get("current_version")
+              latest = r.get("latest_stable_version")
+              title = f"[Upstream Drift] Flatpak runtime {r.get('runtime')}//{ver} is EOL"
+              body_lines = [
+                  "Automated weekly check detected Flatpak runtime drift:",
+                  "",
+                  f"- Current runtime/SDK: `{r.get('runtime')}//{ver}` / `{r.get('sdk')}//{ver}`",
+                  f"- Latest Flathub stable branch: `{latest}`",
+                  f"- EOL detected: `True` (`{r.get('eol_reason') or 'none'}`)",
+                  "",
+                  "### Remediation",
+                  "1. Update `runtime-version` (and `sdk` if needed) in `dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`.",
+                  "2. Update `README.md` Flatpak section to match the new `runtime//runtime-version`.",
+                  "3. Run `bash scripts/check-upstream-drift.sh --online` and the Flatpak integration suite before merging.",
+              ]
+              if r.get("static_errors"):
+                  body_lines.extend(["", "### Additional Check Errors", *[f"- {err}" for err in r["static_errors"]]])
+              upsert_issue(drift_issues, title, "\n".join(body_lines))
+              if r.get("static_errors"):
+                  err_body = "\n".join([
+                      "Automated weekly upstream drift check also encountered errors while EOL was confirmed:",
+                      "",
+                      *[f"- {err}" for err in r["static_errors"]],
+                  ])
+                  upsert_issue(error_issues, "[Upstream Drift] Check execution failed", err_body)
+              else:
+                  close_issues(error_issues, "Closing automatically: weekly upstream drift check completed cleanly.")
+          elif r.get("status") == "error" or r.get("static_errors"):
               errs = r.get("static_errors") or [f"Drift check returned status={r.get('status')} (exit {drift_rc})"]
               body = "\n".join([
                   "Automated weekly upstream drift check failed to complete cleanly:",
@@ -146,19 +174,16 @@ jobs:
                   *[f"- {err}" for err in errs],
               ])
               upsert_issue(error_issues, "[Upstream Drift] Check execution failed", body)
-          elif r.get("eol_detected") or r.get("newer_runtime_available"):
+          elif r.get("newer_runtime_available"):
               ver = r.get("current_version")
               latest = r.get("latest_stable_version")
-              if r.get("eol_detected"):
-                  title = f"[Upstream Drift] Flatpak runtime {r.get('runtime')}//{ver} is EOL"
-              else:
-                  title = f"[Upstream Drift] Flatpak runtime {r.get('runtime')}//{ver} -> {latest} available"
+              title = f"[Upstream Drift] Flatpak runtime {r.get('runtime')}//{ver} -> {latest} available"
               body = "\n".join([
                   "Automated weekly check detected Flatpak runtime drift:",
                   "",
                   f"- Current runtime/SDK: `{r.get('runtime')}//{ver}` / `{r.get('sdk')}//{ver}`",
                   f"- Latest Flathub stable branch: `{latest}`",
-                  f"- EOL detected: `{r.get('eol_detected')}` (`{r.get('eol_reason') or 'none'}`)",
+                  "- EOL detected: `False` (`none`)",
                   "",
                   "### Remediation",
                   "1. Update `runtime-version` (and `sdk` if needed) in `dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`.",
