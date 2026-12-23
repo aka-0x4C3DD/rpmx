@@ -10,7 +10,7 @@ RPM_DIR=""
 DISTRO="all"
 IN_CONTAINER=0
 
-while [ "$#" -gt 0 ]; do
+while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --rpm-dir)
       RPM_DIR="${2:?missing path after --rpm-dir}"
@@ -44,8 +44,8 @@ verify_installed_rpms_in_guest() {
   local cli_rpm gui_rpm
   cli_rpm="$(find "$rpm_dir" -maxdepth 2 -type f -name 'yapa-cli-*.rpm' | head -n 1)"
   gui_rpm="$(find "$rpm_dir" -maxdepth 2 -type f -name 'yapa-gui-*.rpm' | head -n 1)"
-  [ -n "$cli_rpm" ] && [ -f "$cli_rpm" ] || { echo "Missing yapa-cli RPM in $rpm_dir" >&2; exit 1; }
-  [ -n "$gui_rpm" ] && [ -f "$gui_rpm" ] || { echo "Missing yapa-gui RPM in $rpm_dir" >&2; exit 1; }
+  [[ -n "$cli_rpm" ]] && [[ -f "$cli_rpm" ]] || { echo "Missing yapa-cli RPM in $rpm_dir" >&2; exit 1; }
+  [[ -n "$gui_rpm" ]] && [[ -f "$gui_rpm" ]] || { echo "Missing yapa-gui RPM in $rpm_dir" >&2; exit 1; }
 
   local pkg_ver pkg_arch
   pkg_ver="$(rpm -qp --queryformat '%{VERSION}' "$cli_rpm")"
@@ -80,26 +80,26 @@ install -Dm644 $base_tmp/extract/usr/share/polkit-1/actions/io.github.aka_0x4C3D
 SPEC
   rpmbuild --define "_topdir $base_top" --target "$pkg_arch" -bb "$base_top/SPECS/yapa-baseline.spec" >/dev/null
   old_cli_rpm="$(find "$base_top/RPMS" -name 'yapa-cli-*.rpm' ! -name '*-debuginfo-*' ! -name '*-debugsource-*' | head -n 1)"
-  [ -n "$old_cli_rpm" ]
+  [[ -n "$old_cli_rpm" ]]
 
   echo "=== [$kind] 1. Install baseline yapa-cli 0.1.0 -> upgrade to yapa-cli ${pkg_ver} ==="
-  if [ "$kind" = "fedora" ]; then
+  if [[ "$kind" == "fedora" ]]; then
     dnf install -y --setopt=install_weak_deps=False --setopt=timeout=15 --setopt=minrate=50000 \
       "$old_cli_rpm" >/dev/null
-    rpm -q yapa-cli | grep -q "0.1.0"
+    [[ "$(rpm -q yapa-cli)" == *"0.1.0"* ]]
     dnf upgrade -y --setopt=install_weak_deps=False --setopt=timeout=15 --setopt=minrate=50000 \
       "$cli_rpm" >/dev/null
   else
     zypper --non-interactive --no-gpg-checks install --no-recommends "$old_cli_rpm" >/dev/null
-    rpm -q yapa-cli | grep -q "0.1.0"
+    [[ "$(rpm -q yapa-cli)" == *"0.1.0"* ]]
     zypper --non-interactive --no-gpg-checks install --no-recommends --force-resolution "$cli_rpm" >/dev/null
   fi
-  [ "$(rpm -q --queryformat '%{VERSION}' yapa-cli)" = "$pkg_ver" ]
-  /usr/bin/rpmx --version | grep -q "$pkg_ver"
-  [ -f /usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy ]
+  [[ "$(rpm -q --queryformat '%{VERSION}' yapa-cli)" == "$pkg_ver" ]]
+  [[ "$(/usr/bin/rpmx --version)" == *"$pkg_ver"* ]]
+  [[ -f /usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy ]]
 
   echo "=== [$kind] 2. Swap yapa-cli -> standalone yapa-gui ==="
-  if [ "$kind" = "fedora" ]; then
+  if [[ "$kind" == "fedora" ]]; then
     dnf swap -y --setopt=install_weak_deps=False yapa-cli "$gui_rpm" >/dev/null
   else
     zypper --non-interactive --no-gpg-checks install --no-recommends --force-resolution "$gui_rpm" >/dev/null
@@ -108,14 +108,14 @@ SPEC
     echo "[$kind] ERROR: yapa-cli remained installed after swap to yapa-gui" >&2
     exit 1
   fi
-  [ "$(rpm -q --queryformat '%{VERSION}' yapa-gui)" = "$pkg_ver" ]
-  /usr/bin/rpmx --version | grep -q "$pkg_ver"
-  /usr/bin/rpmx-gui --version | grep -q "$pkg_ver"
-  [ -f /usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy ]
-  [ -f /usr/share/applications/io.github.aka_0x4C3DD.rpmx.desktop ]
+  [[ "$(rpm -q --queryformat '%{VERSION}' yapa-gui)" == "$pkg_ver" ]]
+  [[ "$(/usr/bin/rpmx --version)" == *"$pkg_ver"* ]]
+  [[ "$(/usr/bin/rpmx-gui --version)" == *"$pkg_ver"* ]]
+  [[ -f /usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy ]]
+  [[ -f /usr/share/applications/io.github.aka_0x4C3DD.rpmx.desktop ]]
 
   echo "=== [$kind] 3. Swap yapa-gui -> yapa-cli ==="
-  if [ "$kind" = "fedora" ]; then
+  if [[ "$kind" == "fedora" ]]; then
     dnf swap -y --setopt=install_weak_deps=False yapa-gui "$cli_rpm" >/dev/null
   else
     zypper --non-interactive --no-gpg-checks install --no-recommends --force-resolution "$cli_rpm" >/dev/null
@@ -124,23 +124,23 @@ SPEC
     echo "[$kind] ERROR: yapa-gui remained installed after swap to yapa-cli" >&2
     exit 1
   fi
-  [ "$(rpm -q --queryformat '%{VERSION}' yapa-cli)" = "$pkg_ver" ]
-  /usr/bin/rpmx --version | grep -q "$pkg_ver"
-  [ ! -e /usr/bin/rpmx-gui ]
+  [[ "$(rpm -q --queryformat '%{VERSION}' yapa-cli)" == "$pkg_ver" ]]
+  [[ "$(/usr/bin/rpmx --version)" == *"$pkg_ver"* ]]
+  [[ ! -e /usr/bin/rpmx-gui ]]
 
   rm -rf "$base_tmp"
   echo "[$kind] RPM_UPGRADE_SWAP_CASE_OK"
 }
 
-if [ "$IN_CONTAINER" -eq 1 ]; then
-  [ "$DISTRO" = "fedora" ] || [ "$DISTRO" = "opensuse" ] || { echo "Use --distro fedora|opensuse with --in-container" >&2; exit 2; }
-  [ -n "$RPM_DIR" ] || { echo "--rpm-dir required with --in-container" >&2; exit 2; }
+if [[ "$IN_CONTAINER" -eq 1 ]]; then
+  [[ "$DISTRO" == "fedora" ]] || [[ "$DISTRO" == "opensuse" ]] || { echo "Use --distro fedora|opensuse with --in-container" >&2; exit 2; }
+  [[ -n "$RPM_DIR" ]] || { echo "--rpm-dir required with --in-container" >&2; exit 2; }
   verify_installed_rpms_in_guest "$DISTRO" "$RPM_DIR"
   exit 0
 fi
 
 WORK_TMP=""
-if [ -z "$RPM_DIR" ]; then
+if [[ -z "$RPM_DIR" ]]; then
   WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/rpmx-rpm-swap.XXXXXX")"
   trap 'rm -rf -- "$WORK_TMP"' EXIT
   sh "$REPO_ROOT/dist/rpm/build-vendor-tarball.sh" "" "$WORK_TMP/sources"
@@ -149,18 +149,18 @@ fi
 run_container_distro() {
   local kind="$1"
   local image
-  if [ "$kind" = "fedora" ]; then
+  if [[ "$kind" == "fedora" ]]; then
     image="registry.fedoraproject.org/fedora:latest"
   else
     image="registry.opensuse.org/opensuse/tumbleweed:latest"
   fi
 
-  if [ -n "$RPM_DIR" ]; then
+  if [[ -n "$RPM_DIR" ]]; then
     podman run --rm --security-opt label=disable \
       -v "$REPO_ROOT/scripts/verify-rpm-upgrade-swap.sh:/mnt/verify.sh:ro" \
       -v "$(readlink -f "$RPM_DIR"):/rpms:ro" \
       "$image" bash -euo pipefail -c "
-        if [ '$kind' = 'fedora' ]; then
+        if [[ '$kind' == 'fedora' ]]; then
           dnf install -y --setopt=install_weak_deps=False --setopt=timeout=15 --setopt=minrate=50000 rpm-build cpio >/dev/null
         else
           zypper --non-interactive refresh
@@ -176,7 +176,7 @@ run_container_distro() {
       -v "$WORK_TMP/sources:/sources:ro" \
       -v "$WORK_TMP/rpms-$kind:/out" \
       "$image" bash -euo pipefail -c "
-        if [ '$kind' = 'fedora' ]; then
+        if [[ '$kind' == 'fedora' ]]; then
           dnf install -y --setopt=install_weak_deps=False --setopt=timeout=15 --setopt=minrate=50000 \
             rpm-build rpmdevtools cargo rust gcc gtk4-devel libadwaita-devel desktop-file-utils systemd-rpm-macros tar gzip xz findutils cpio >/dev/null
         else

@@ -33,14 +33,15 @@ if [ "${RPMX_IN_QEMU_CONTAINER:-0}" != "1" ] \
   mkdir -p "$CACHE_DIR" "$WORK_PARENT"
   HOST_WORK="$(mktemp -d "$WORK_PARENT/podman-vm-$KIND.XXXXXX")"
   trap 'rm -rf "$HOST_WORK"' EXIT
-  KVM_FLAG=""
+  KVM_DESC="tcg"
+  set -- --rm
   if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-    KVM_FLAG="--device /dev/kvm"
+    set -- "$@" --device /dev/kvm
+    KVM_DESC="/dev/kvm"
   fi
-  echo "=== Running QEMU harness via Fedora Podman ($KIND, ${KVM_FLAG:-tcg}) ==="
+  echo "=== Running QEMU harness via Fedora Podman ($KIND, $KVM_DESC) ==="
   exec_rc=0
-  podman run --rm \
-    $KVM_FLAG \
+  podman run "$@" \
     -e RPMX_IN_QEMU_CONTAINER=1 \
     -e RPMX_VM_CACHE_DIR=/vm-cache \
     -e RPMX_VM_WORK_DIR=/vm-work \
@@ -85,17 +86,22 @@ fetch_base_image() {
       echo "=== Reusing cached Fedora CoreOS QCOW2 ($BASE_QCOW2) ==="
       return 0
     fi
-    INFO="$(curl -fsSL https://builds.coreos.fedoraproject.org/streams/stable.json | python3 -c '
+    STREAM_JSON="$WORK_DIR/coreos-stable.json"
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$STREAM_JSON" https://builds.coreos.fedoraproject.org/streams/stable.json
+    INFO="$(python3 - "$STREAM_JSON" <<'PY'
 import json, sys
-d = json.load(sys.stdin)["architectures"]["x86_64"]["artifacts"]["qemu"]["formats"]["qcow2.xz"]["disk"]
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)["architectures"]["x86_64"]["artifacts"]["qemu"]["formats"]["qcow2.xz"]["disk"]
 print(d["location"], d["sha256"])
-')"
+PY
+)"
+    rm -f "$STREAM_JSON"
     URL="${INFO% *}"
     SHA="${INFO#* }"
     if [ ! -f "$BASE_QCOW2" ] || [ "$(cat "$CACHE_DIR/fcos.sha256" 2>/dev/null || true)" != "$SHA" ]; then
       echo "=== Downloading Fedora CoreOS QCOW2 ($SHA) ==="
       rm -f "$CACHE_DIR/fcos.qcow2.xz.part" "$CACHE_DIR/fcos.qcow2.part"
-      curl -fL --retry 3 -o "$CACHE_DIR/fcos.qcow2.xz.part" "$URL"
+      curl --proto '=https' --tlsv1.2 -fL --retry 3 -o "$CACHE_DIR/fcos.qcow2.xz.part" "$URL"
       GOT_SHA="$(sha256sum "$CACHE_DIR/fcos.qcow2.xz.part" | awk '{print $1}')"
       [ "$GOT_SHA" = "$SHA" ] || { echo "CoreOS SHA256 mismatch: $GOT_SHA != $SHA" >&2; exit 1; }
       xz -dc "$CACHE_DIR/fcos.qcow2.xz.part" > "$CACHE_DIR/fcos.qcow2.part"
@@ -110,11 +116,14 @@ print(d["location"], d["sha256"])
       return 0
     fi
     BASE_URL="https://download.opensuse.org/tumbleweed/appliances/openSUSE-MicroOS.x86_64-kvm-and-xen.qcow2"
-    SHA="$(curl -fsSL "${BASE_URL}.sha256" | awk '{print $1}')"
+    SHA_FILE="$WORK_DIR/microos.sha256"
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$SHA_FILE" "${BASE_URL}.sha256"
+    SHA="$(awk '{print $1}' "$SHA_FILE")"
+    rm -f "$SHA_FILE"
     if [ ! -f "$BASE_QCOW2" ] || [ "$(cat "$CACHE_DIR/microos.sha256" 2>/dev/null || true)" != "$SHA" ]; then
       echo "=== Downloading openSUSE MicroOS KVM QCOW2 ($SHA) ==="
       rm -f "$CACHE_DIR/microos.qcow2.part"
-      curl -fL --retry 3 -o "$CACHE_DIR/microos.qcow2.part" "$BASE_URL"
+      curl --proto '=https' --tlsv1.2 -fL --retry 3 -o "$CACHE_DIR/microos.qcow2.part" "$BASE_URL"
       GOT_SHA="$(sha256sum "$CACHE_DIR/microos.qcow2.part" | awk '{print $1}')"
       [ "$GOT_SHA" = "$SHA" ] || { echo "MicroOS SHA256 mismatch: $GOT_SHA != $SHA" >&2; exit 1; }
       mv "$CACHE_DIR/microos.qcow2.part" "$BASE_QCOW2"

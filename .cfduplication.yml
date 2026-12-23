@@ -1,0 +1,13 @@
+MinLineCount: 20
+IgnorePatterns:
+  - "**/test/**"
+  - "**/tests/**"
+  - "crates/**/tests/**"
+  - "**/*tests.*"
+  - "**/*test.*"
+  - "**/dist/**"
+  - "**/assets/**"
+  - "**/supply-chain/**"
+  - "**/target/**"
+  - "**/examples/**"
+  - "**/generated/**"

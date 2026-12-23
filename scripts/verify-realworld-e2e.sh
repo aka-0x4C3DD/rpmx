@@ -43,7 +43,7 @@ Options:
 EOF
 }
 
-while [ $# -gt 0 ]; do
+while [[ $# -gt 0 ]]; do
     case "$1" in
         --host-cli) RUN_HOST_CLI=1; shift ;;
         --user-tx) RUN_USER_TX=1; shift ;;
@@ -55,7 +55,7 @@ while [ $# -gt 0 ]; do
         --offline) OFFLINE=1; shift ;;
         --skip-pending) SKIP_PENDING=1; shift ;;
         --artifacts-dir)
-            if [ $# -lt 2 ]; then
+            if [[ $# -lt 2 ]]; then
                 echo "error: --artifacts-dir requires an argument" >&2
                 exit 2
             fi
@@ -63,7 +63,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --rpmx-bin)
-            if [ $# -lt 2 ]; then
+            if [[ $# -lt 2 ]]; then
                 echo "error: --rpmx-bin requires an argument" >&2
                 exit 2
             fi
@@ -71,7 +71,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --rpmx-gui-bin)
-            if [ $# -lt 2 ]; then
+            if [[ $# -lt 2 ]]; then
                 echo "error: --rpmx-gui-bin requires an argument" >&2
                 exit 2
             fi
@@ -90,15 +90,15 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if [ "$RUN_ALL" -eq 1 ]; then
+if [[ "$RUN_ALL" -eq 1 ]]; then
     RUN_HOST_CLI=1
     RUN_USER_TX=1
     RUN_CONTAINER=1
     RUN_GUI_MCP=1
 fi
 
-if [ "$RUN_HOST_CLI" -eq 0 ] && [ "$RUN_USER_TX" -eq 0 ] && [ "$RUN_CONTAINER" -eq 0 ] \
-   && [ "$RUN_GUI_MCP" -eq 0 ] && [ "$RUN_E2E_TIERS" -eq 0 ]; then
+if [[ "$RUN_HOST_CLI" -eq 0 ]] && [[ "$RUN_USER_TX" -eq 0 ]] && [[ "$RUN_CONTAINER" -eq 0 ]] \
+   && [[ "$RUN_GUI_MCP" -eq 0 ]] && [[ "$RUN_E2E_TIERS" -eq 0 ]]; then
     echo "error: specify at least one mode (--host-cli, --user-tx, --container, --gui-mcp, --e2e-tiers, or --all)" >&2
     usage >&2
     exit 2
@@ -107,14 +107,14 @@ fi
 RPMX_BIN="$(readlink -f "$RPMX_BIN")"
 RPMX_GUI_BIN="$(readlink -f "$RPMX_GUI_BIN")"
 
-if [ "$RUN_HOST_CLI" -eq 1 ] || [ "$RUN_USER_TX" -eq 1 ] || [ "$RUN_CONTAINER" -eq 1 ]; then
-    if [ ! -x "$RPMX_BIN" ]; then
+if [[ "$RUN_HOST_CLI" -eq 1 ]] || [[ "$RUN_USER_TX" -eq 1 ]] || [[ "$RUN_CONTAINER" -eq 1 ]]; then
+    if [[ ! -x "$RPMX_BIN" ]]; then
         echo "error: rpmx binary not found or not executable at: $RPMX_BIN" >&2
         exit 2
     fi
 fi
-if [ "$RUN_GUI_MCP" -eq 1 ]; then
-    if [ ! -x "$RPMX_GUI_BIN" ] || [ ! -x "$RPMX_BIN" ]; then
+if [[ "$RUN_GUI_MCP" -eq 1 ]]; then
+    if [[ ! -x "$RPMX_GUI_BIN" ]] || [[ ! -x "$RPMX_BIN" ]]; then
         echo "error: rpmx or rpmx-gui binary not executable (rpmx=$RPMX_BIN, gui=$RPMX_GUI_BIN)" >&2
         exit 2
     fi
@@ -123,7 +123,7 @@ fi
 mkdir -p "${REPO_ROOT}/target"
 WORK_DIR="$(mktemp -d "${REPO_ROOT}/target/realworld-e2e-XXXXXX")"
 USER_ARTIFACTS=0
-if [ -n "$ARTIFACTS_DIR" ]; then
+if [[ -n "$ARTIFACTS_DIR" ]]; then
     mkdir -p "$ARTIFACTS_DIR"
     ARTIFACTS_DIR="$(readlink -f "$ARTIFACTS_DIR")"
     USER_ARTIFACTS=1
@@ -136,15 +136,15 @@ GUI_PID=""
 BW_PID=""
 
 cleanup() {
-    if [ -n "$GUI_PID" ] && kill -0 "$GUI_PID" 2>/dev/null; then
+    if [[ -n "$GUI_PID" ]] && kill -0 "$GUI_PID" 2>/dev/null; then
         kill "$GUI_PID" 2>/dev/null || true
         wait "$GUI_PID" 2>/dev/null || true
     fi
-    if [ -n "$BW_PID" ] && kill -0 "$BW_PID" 2>/dev/null; then
+    if [[ -n "$BW_PID" ]] && kill -0 "$BW_PID" 2>/dev/null; then
         kill "$BW_PID" 2>/dev/null || true
         wait "$BW_PID" 2>/dev/null || true
     fi
-    if [ "$KEEP_ARTIFACTS" -eq 0 ]; then
+    if [[ "$KEEP_ARTIFACTS" -eq 0 ]]; then
         rm -rf "$WORK_DIR"
     else
         echo "[realworld] Kept workspace artifacts at: $WORK_DIR"
@@ -184,7 +184,7 @@ run_host_cli() {
     mkdir -p "$iso/logs" "$iso/state"
     local cfg="$iso/config.toml"
     local offline_val="false"
-    [ "$OFFLINE" -eq 1 ] && offline_val="true"
+    [[ "$OFFLINE" -eq 1 ]] && offline_val="true"
     cat > "$cfg" <<EOF
 [sources]
 enabled = ["flatpak", "appimage", "tarball", "cargo-binstall"]
@@ -240,7 +240,7 @@ PY
     validate_ndjson 0 "$iso/installed.json"
 
     # search --from cargo-binstall ripgrep (online only)
-    if [ "$OFFLINE" -eq 0 ]; then
+    if [[ "$OFFLINE" -eq 0 ]]; then
         timeout 45 "${host_env[@]}" "$RPMX_BIN" --output json search --from cargo-binstall ripgrep > "$iso/search-cargo.json"
         validate_ndjson 0 "$iso/search-cargo.json"
         grep -q 'ripgrep' "$iso/search-cargo.json"
@@ -325,34 +325,34 @@ EOF
 
     local rc=0
     "${tx_env[@]}" "$RPMX_BIN" --output json --user install --from tarball --sha256 "$sha1" "$iso/tar-pkgs/v1/demotool.tar.gz" > "$iso/tb-plan.json" || rc=$?
-    [ "$rc" -eq 10 ]
+    [[ "$rc" -eq 10 ]]
     validate_ndjson 10 "$iso/tb-plan.json"
 
     "${tx_env[@]}" "$RPMX_BIN" --output json --user --yes install --from tarball --sha256 "$sha1" "$iso/tar-pkgs/v1/demotool.tar.gz" > "$iso/tb-v1.json"
     validate_ndjson 0 "$iso/tb-v1.json"
-    [ "$("${iso}/user-prefix/bin/demotool")" = "tarball-v1" ]
+    [[ "$("${iso}/user-prefix/bin/demotool")" == "tarball-v1" ]]
 
     "${tx_env[@]}" "$RPMX_BIN" --output json --user --yes install --from tarball --sha256 "$sha2" "$iso/tar-pkgs/v2/demotool.tar.gz" > "$iso/tb-v2.json"
     validate_ndjson 0 "$iso/tb-v2.json"
-    [ "$("${iso}/user-prefix/bin/demotool")" = "tarball-v2" ]
+    [[ "$("${iso}/user-prefix/bin/demotool")" == "tarball-v2" ]]
 
     "${tx_env[@]}" "$RPMX_BIN" --output json --user --yes rollback --from tarball > "$iso/tb-rb.json"
     validate_ndjson 0 "$iso/tb-rb.json"
-    [ "$("${iso}/user-prefix/bin/demotool")" = "tarball-v1" ]
+    [[ "$("${iso}/user-prefix/bin/demotool")" == "tarball-v1" ]]
 
     "${tx_env[@]}" "$RPMX_BIN" --output json --user --yes remove --from tarball demotool > "$iso/tb-rm.json"
     validate_ndjson 0 "$iso/tb-rm.json"
-    [ ! -e "${iso}/user-prefix/bin/demotool" ]
+    [[ ! -e "${iso}/user-prefix/bin/demotool" ]]
     record_result "user-tx:tarball" "PASS"
 
     # --- B. Flatpak --user local OSTree repo ---
     if command -v flatpak >/dev/null 2>&1 && command -v ostree >/dev/null 2>&1; then
         local runtime_ref
         runtime_ref="$(flatpak list --runtime --columns=application,arch,branch | awk '$1=="org.freedesktop.Platform"{print $1"/"$2"/"$3; exit}')"
-        if [ -z "$runtime_ref" ]; then
+        if [[ -z "$runtime_ref" ]]; then
             runtime_ref="$(flatpak list --runtime --columns=application,arch,branch | awk 'NR==1{print $1"/"$2"/"$3; exit}')"
         fi
-        if [ -n "$runtime_ref" ]; then
+        if [[ -n "$runtime_ref" ]]; then
             mkdir -p "$iso/fp-repo" "$iso/fp-app/files/bin" "$iso/fp-app/export/share/metainfo"
             ostree --repo="$iso/fp-repo" init --mode=archive
             cat > "$iso/fp-app/files/bin/realdemo" <<'EOF'
@@ -451,7 +451,7 @@ run_container() {
 
             rc=0
             /mnt/rpmx-bin --output json install --from native tree > /tmp/tw-plan.json || rc=$?
-            [ "$rc" -eq 10 ]
+            [[ "$rc" -eq 10 ]]
 
             /mnt/rpmx-bin --output json --yes install --from native tree > /tmp/tw-in.json
             rpm -q tree
@@ -484,7 +484,7 @@ SPEC
             rc_u=0
             /mnt/rpmx-bin --output json --yes install "$UNSIGNED_RPM" > /tmp/tw-unsigned.json || rc_u=$?
             echo "Unsigned RPM install exit: $rc_u"
-            [ "$rc_u" -eq 13 ]
+            [[ "$rc_u" -eq 13 ]]
         '
     record_result "container:tw" "PASS"
 }
@@ -499,7 +499,7 @@ run_gui_mcp() {
         return 1
     fi
     local capi_lib="${GTK_MCP_CAPI_LIB:-${HOME}/.local/lib/libgtk_mcp_agent_capi.so}"
-    if [ ! -f "$capi_lib" ]; then
+    if [[ ! -f "$capi_lib" ]]; then
         echo "error: libgtk_mcp_agent_capi.so not found at $capi_lib" >&2
         return 1
     fi
@@ -513,7 +513,7 @@ run_gui_mcp() {
 
     # Fallback to broadwayd if no graphical display is available
     local gui_disp_env=()
-    if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    if [[ -z "${DISPLAY:-}" ]] && [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
         local bw_bin=""
         if command -v gtk4-broadwayd >/dev/null 2>&1; then
             bw_bin="gtk4-broadwayd"
@@ -535,7 +535,7 @@ run_gui_mcp() {
             wait "$BW_PID" 2>/dev/null || true
             BW_PID=""
         done
-        if [ -z "$bw_disp" ]; then
+        if [[ -z "$bw_disp" ]]; then
             echo "error: failed to start $bw_bin" >&2
             return 1
         fi
@@ -547,7 +547,7 @@ run_gui_mcp() {
     local gui_cfg="${gui_iso}/config.toml"
     local offline_val="false"
     local enabled_sources='["native", "flatpak", "appimage", "tarball", "cargo-binstall"]'
-    if [ "$OFFLINE" -eq 1 ]; then
+    if [[ "$OFFLINE" -eq 1 ]]; then
         offline_val="true"
         enabled_sources='["native", "flatpak", "appimage", "tarball"]'
     fi
@@ -563,7 +563,7 @@ theme = "system"
 EOF
 
     local gui_args=("--tab" "dashboard")
-    [ "$OFFLINE" -eq 1 ] && gui_args+=("--offline")
+    [[ "$OFFLINE" -eq 1 ]] && gui_args+=("--offline")
 
     env -u GTK_MCP_DIR \
         "${gui_disp_env[@]}" \
@@ -586,8 +586,8 @@ EOF
         --artifacts-dir "${ARTIFACTS_DIR}/gui-mcp"
         --preset-check
     )
-    [ "$OFFLINE" -eq 1 ] && verify_args+=(--offline)
-    [ "$SKIP_PENDING" -eq 1 ] && verify_args+=(--skip-pending)
+    [[ "$OFFLINE" -eq 1 ]] && verify_args+=(--offline)
+    [[ "$SKIP_PENDING" -eq 1 ]] && verify_args+=(--skip-pending)
 
     python3 "${REPO_ROOT}/tests/e2e/verify_gui_mcp.py" "${verify_args[@]}"
 
@@ -605,7 +605,7 @@ EOF
 run_e2e_tiers() {
     echo "=== [e2e-tiers] Running E2E self-tests and Tiers 1-4 ==="
     bash "${REPO_ROOT}/scripts/run-e2e-suite.sh" --self-test -v
-    if [ "$SKIP_PENDING" -eq 1 ]; then
+    if [[ "$SKIP_PENDING" -eq 1 ]]; then
         RPMX_E2E_SKIP_PENDING=1 bash "${REPO_ROOT}/scripts/run-e2e-suite.sh" --tier all -v
     else
         bash "${REPO_ROOT}/scripts/run-e2e-suite.sh" --tier all -v
@@ -613,15 +613,15 @@ run_e2e_tiers() {
     record_result "e2e-tiers" "PASS"
 }
 
-if [ "$RUN_HOST_CLI" -eq 1 ]; then run_host_cli; fi
-if [ "$RUN_USER_TX" -eq 1 ]; then run_user_tx; fi
-if [ "$RUN_CONTAINER" -eq 1 ]; then run_container; fi
-if [ "$RUN_GUI_MCP" -eq 1 ]; then run_gui_mcp; fi
-if [ "$RUN_E2E_TIERS" -eq 1 ]; then run_e2e_tiers; fi
+if [[ "$RUN_HOST_CLI" -eq 1 ]]; then run_host_cli; fi
+if [[ "$RUN_USER_TX" -eq 1 ]]; then run_user_tx; fi
+if [[ "$RUN_CONTAINER" -eq 1 ]]; then run_container; fi
+if [[ "$RUN_GUI_MCP" -eq 1 ]]; then run_gui_mcp; fi
+if [[ "$RUN_E2E_TIERS" -eq 1 ]]; then run_e2e_tiers; fi
 
 echo ""
 echo "=== Real-World Verification Summary ==="
 cat "$RESULTS_LOG"
-if [ "$USER_ARTIFACTS" -eq 1 ] || [ "$KEEP_ARTIFACTS" -eq 1 ]; then
+if [[ "$USER_ARTIFACTS" -eq 1 ]] || [[ "$KEEP_ARTIFACTS" -eq 1 ]]; then
     echo "Artifacts directory: ${ARTIFACTS_DIR}"
 fi
