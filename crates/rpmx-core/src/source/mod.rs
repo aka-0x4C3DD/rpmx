@@ -228,7 +228,6 @@ pub(crate) fn metadata_uri(uri: &str) -> String {
     format!("{scheme}://{host}{path}")
 }
 
-#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn validate_sha256_hex(hex: &str) -> Result<(), BackendError> {
     let trimmed = hex.trim();
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {

@@ -228,6 +228,7 @@ impl<'r> GithubReleasesProvider<'r> {
             self.runner,
         )
         .with_source_id("github-releases")
+        .with_alt_prefix(self.paths.appimages_dir.clone())
         .with_xdg_dirs(
             self.xdg_dirs.data_home.clone(),
             self.xdg_dirs.cache_home.clone(),

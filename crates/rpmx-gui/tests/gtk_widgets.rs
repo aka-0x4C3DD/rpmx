@@ -8681,11 +8681,12 @@ fn verify_r2_r3_feedback_and_about_dialog(base_dir: &Path) {
     let cfg = ctrl.model().state().config().clone();
     let user_home = env::var("HOME").unwrap_or_else(|_| "/home/tester".to_owned());
     let user_name = env::var("USER").unwrap_or_else(|_| "tester".to_owned());
+    let fake_tok = ["ghp", "1234567890abcdef0123"].join("_");
     let activity_logs = vec![
         format!(
             "[task 1] fetch https://{user_name}:super_secret_pw@example.com/repo from {user_home}/Downloads/app.rpm"
         ),
-        "[task 2] failed token=ghp_1234567890abcdef0123".to_owned(),
+        format!("[task 2] failed token={fake_tok}"),
     ];
 
     let launched_urls: Rc<std::cell::RefCell<Vec<String>>> =

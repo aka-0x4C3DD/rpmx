@@ -64,6 +64,10 @@ criteria = "safe-to-deploy"
 version = "0.2.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.chacha20]]
+version = "0.10.2"
+criteria = "safe-to-run"
+
 [[exemptions.clap]]
 version = "4.6.10"
 criteria = "safe-to-deploy"
@@ -83,6 +87,14 @@ criteria = "safe-to-deploy"
 [[exemptions.colorchoice]]
 version = "1.0.5"
 criteria = "safe-to-deploy"
+
+[[exemptions.core_detect]]
+version = "1.0.0"
+criteria = "safe-to-run"
+
+[[exemptions.cpufeatures]]
+version = "0.3.2"
+criteria = "safe-to-run"
 
 [[exemptions.ctrlc]]
 version = "3.5.3"
@@ -175,10 +187,6 @@ criteria = "safe-to-deploy"
 [[exemptions.gdk4-sys]]
 version = "0.11.5"
 criteria = "safe-to-deploy"
-
-[[exemptions.getrandom]]
-version = "0.3.4"
-criteria = "safe-to-run"
 
 [[exemptions.getrandom]]
 version = "0.4.3"
@@ -328,10 +336,6 @@ criteria = "safe-to-deploy"
 version = "0.3.34"
 criteria = "safe-to-deploy"
 
-[[exemptions.ppv-lite86]]
-version = "0.2.21"
-criteria = "safe-to-run"
-
 [[exemptions.proc-macro-crate]]
 version = "3.5.0"
 criteria = "safe-to-deploy"
@@ -341,7 +345,7 @@ version = "1.0.107"
 criteria = "safe-to-deploy"
 
 [[exemptions.proptest]]
-version = "1.11.0"
+version = "1.12.0"
 criteria = "safe-to-run"
 
 [[exemptions.quote]]
@@ -349,27 +353,19 @@ version = "1.0.47"
 criteria = "safe-to-deploy"
 
 [[exemptions.r-efi]]
-version = "5.3.0"
-criteria = "safe-to-run"
-
-[[exemptions.r-efi]]
 version = "6.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rand]]
-version = "0.9.5"
-criteria = "safe-to-run"
-
-[[exemptions.rand_chacha]]
-version = "0.9.0"
+version = "0.10.5"
 criteria = "safe-to-run"
 
 [[exemptions.rand_core]]
-version = "0.9.5"
-criteria = "safe-to-run"
+version = "0.10.1"
+criteria = "safe-to-deploy"
 
 [[exemptions.rand_xorshift]]
-version = "0.4.0"
+version = "0.5.0"
 criteria = "safe-to-run"
 
 [[exemptions.regex-syntax]]
@@ -524,10 +520,6 @@ criteria = "safe-to-deploy"
 version = "0.2.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.wasip2]]
-version = "1.0.1+wasi-0.2.4"
-criteria = "safe-to-run"
-
 [[exemptions.wasm-bindgen]]
 version = "0.2.130"
 criteria = "safe-to-deploy"
@@ -555,18 +547,6 @@ criteria = "safe-to-deploy"
 [[exemptions.winnow]]
 version = "1.0.5"
 criteria = "safe-to-deploy"
-
-[[exemptions.wit-bindgen]]
-version = "0.46.0"
-criteria = "safe-to-run"
-
-[[exemptions.zerocopy]]
-version = "0.8.66"
-criteria = "safe-to-run"
-
-[[exemptions.zerocopy-derive]]
-version = "0.8.66"
-criteria = "safe-to-run"
 
 [[exemptions.zmij]]
 version = "1.0.23"

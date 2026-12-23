@@ -136,7 +136,7 @@ jobs:
             podman flatpak ostree xvfb xauth dbus-x11 systemd xdg-desktop-portal fuse3
           sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           RUNTIME_VER="$(sed -n "s/^runtime-version:[[:space:]]*['\"]\{0,1\}\([0-9][0-9.]*\)['\"]\{0,1\}[[:space:]]*$/\1/p" dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml | head -n 1)"
-          [ -n "$RUNTIME_VER" ]
+          case "$RUNTIME_VER" in ''|*[!0-9.]*) echo "Invalid Flatpak runtime-version: $RUNTIME_VER" >&2; exit 1 ;; esac
           sudo flatpak install -y flathub "org.gnome.Platform//${RUNTIME_VER}"
       - name: Build glibc-2.40 Flatpak-compatible binaries via openSUSE Leap 16.0 Podman
         run: |
@@ -169,7 +169,7 @@ jobs:
 
   native-distro-vm:
     name: Native Fedora / openSUSE VM Integration (Self-Hosted)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_native_vm
+    if: github.event_name == 'workflow_dispatch' && inputs.run_native_vm && github.repository == 'aka-0x4C3DD/rpmx'
     runs-on: [self-hosted, linux, x64, rpmx-native]
     timeout-minutes: 30
     steps:

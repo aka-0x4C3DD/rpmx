@@ -1747,6 +1747,12 @@ pub fn fetch_flathub_appstream_icon(app_id: &str, cache_dir: &Path) -> Option<Pa
     )
 }
 
+fn is_valid_curl_program(curl_program: &str) -> bool {
+    !curl_program.trim().is_empty()
+        && !curl_program.starts_with('-')
+        && !curl_program.bytes().any(|b| b.is_ascii_control())
+}
+
 /// Fetches a Flatpak app icon from `api_base/<app_id>` using `curl_program` into `cache_dir`.
 #[must_use]
 pub fn fetch_flathub_appstream_icon_with_program(
@@ -1756,6 +1762,7 @@ pub fn fetch_flathub_appstream_icon_with_program(
     cache_dir: &Path,
 ) -> Option<PathBuf> {
     if !is_valid_flatpak_app_id(app_id)
+        || !is_valid_curl_program(curl_program)
         || !api_base.starts_with("https://")
         || api_base.starts_with('-')
         || api_base.bytes().any(|b| b.is_ascii_control())
@@ -1770,6 +1777,7 @@ pub fn fetch_flathub_appstream_icon_with_program(
     let api_url = format!("{}/{}", api_base.trim_end_matches('/'), app_id.trim());
     let mut attempts = 0_u8;
     let output = loop {
+        // nosemgrep: AIK_Rust-command-injection
         match Command::new(curl_program)
             .args([
                 "-fsSL",
@@ -1856,8 +1864,12 @@ fn fetch_https_to_atomic_path(
     dest: &Path,
 ) -> Option<PathBuf> {
     // shortcut: uses curl rather than adding a pure-Rust HTTP/TLS crate tree; replace if offline sandboxing ever strips curl.
+    if !is_valid_curl_program(curl_program) {
+        return None;
+    }
     let mut attempts = 0_u8;
     let output = loop {
+        // nosemgrep: AIK_Rust-command-injection
         match Command::new(curl_program)
             .args([
                 "-fsSL",
@@ -1976,5 +1988,100 @@ mod tests {
             "expected depth-6 Flatpak icons/flatpak/128x128 dir in {out:?}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn curl_program_validation_blocks_invalid_and_allows_valid_fetches() {
+        assert!(!is_valid_curl_program(""));
+        assert!(!is_valid_curl_program("   "));
+        assert!(!is_valid_curl_program("-s"));
+        assert!(!is_valid_curl_program("/usr/bin/curl\n"));
+        assert!(!is_valid_curl_program("/usr/bin/curl\0"));
+        assert!(is_valid_curl_program("/usr/bin/curl"));
+
+        let dir = env::temp_dir().join(format!("rpmx-curl-val-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache_ok = dir.join("cache-ok");
+        let cache_bad = dir.join("cache-bad");
+        fs::create_dir_all(&cache_ok).expect("create cache-ok");
+        fs::create_dir_all(&cache_bad).expect("create cache-bad");
+
+        let fake_curl = dir.join("fake-curl.sh");
+        let script = r#"#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output" ]; then
+    shift
+    out="$1"
+  fi
+  shift
+done
+if [ -n "$out" ]; then
+  printf '%s' '<svg xmlns="http://www.w3.org/2000/svg"></svg>' > "$out"
+else
+  printf '%s' '{"icon":"https://dl.flathub.org/media/icon.svg"}'
+fi
+"#;
+        fs::write(&fake_curl, script).expect("write fake curl");
+        let bad_tab_curl = dir.join("curl\tbad");
+        fs::copy(&fake_curl, &bad_tab_curl).expect("copy bad tab curl");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(&fake_curl, perms.clone()).expect("chmod fake curl");
+            fs::set_permissions(&bad_tab_curl, perms).expect("chmod bad tab curl");
+        }
+
+        let fake_curl_str = fake_curl.to_string_lossy().into_owned();
+        let bad_tab_curl_str = bad_tab_curl.to_string_lossy().into_owned();
+
+        assert!(
+            fetch_flathub_appstream_icon_with_program(
+                &fake_curl_str,
+                "https://flathub.org/api/v2/appstream",
+                "org.example.Demo",
+                &cache_ok,
+            )
+            .is_some()
+        );
+        assert!(
+            fetch_flathub_appstream_icon_with_program(
+                &fake_curl_str,
+                "https://flathub.org/api/v2/appstream",
+                "invalid_id",
+                &cache_bad,
+            )
+            .is_none()
+        );
+        assert!(
+            fetch_flathub_appstream_icon_with_program(
+                &bad_tab_curl_str,
+                "https://flathub.org/api/v2/appstream",
+                "org.example.Demo",
+                &cache_bad,
+            )
+            .is_none()
+        );
+        assert!(
+            fetch_https_to_atomic_path(
+                &bad_tab_curl_str,
+                "https://dl.flathub.org/media/icon.svg",
+                &dir.join("tmp.svg"),
+                &dir.join("dest.svg"),
+            )
+            .is_none()
+        );
+        assert!(
+            fetch_https_to_atomic_path(
+                &fake_curl_str,
+                "https://dl.flathub.org/media/icon.svg",
+                &dir.join("tmp2.svg"),
+                &dir.join("dest2.svg"),
+            )
+            .is_some()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

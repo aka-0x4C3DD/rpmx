@@ -8,6 +8,14 @@ exclude:
     - .qlty/
     - mutants.out
     - supply-chain/
+    - .sonar-config.json
+
+ignore:
+  cves:
+    AIKIDO-2026-882584:
+      reason: "Transitive fragile 2.1.0 via latest relm4 0.11.0; relm4 only wraps Unpin RefCell<Vec<Callback>> in LateInit and never polls Fragile/Sticky as a Future or Stream."
+    AIKIDO-2026-635394:
+      reason: "Transitive fragile 2.1.0 via latest relm4 0.11.0; relm4 only wraps Unpin RefCell<Vec<Callback>> in LateInit and never polls Fragile/Sticky as a Future or Stream."
 
 autofix:
   fix_context:

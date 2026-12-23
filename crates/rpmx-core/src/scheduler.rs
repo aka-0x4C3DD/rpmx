@@ -176,7 +176,9 @@ impl CommandInvocation {
                 args.insert(insert_pos, flag.to_owned());
             }
         }
-        if let Some(ref hex) = overrides.sha256 {
+        if let Some(ref hex) = overrides.sha256
+            && crate::source::validate_sha256_hex(hex).is_ok()
+        {
             let mut idx = 0;
             while idx < args.len() {
                 if args[idx] == "--sha256" {
@@ -413,6 +415,7 @@ pub enum SchedulerError {
         expected: TaskState,
         actual: TaskState,
     },
+    InvalidOverride(String),
 }
 
 /// Events streamed from [`ExecutionScheduler`] to UI or headless subscribers.
@@ -584,11 +587,23 @@ impl CommandExecutor for SubprocessExecutor {
         invocation: &CommandInvocation,
         on_event: Box<dyn FnMut(EventEnvelope) + Send>,
     ) -> Result<Box<dyn RunningCommand>, String> {
+        if invocation.program.trim().is_empty()
+            || invocation.program.starts_with('-')
+            || invocation.program.chars().any(char::is_control)
+        {
+            return Err("invalid subprocess executable".to_owned());
+        }
+        // nosemgrep: AIK_Rust-command-injection
         let mut cmd = Command::new(&invocation.program);
         cmd.args(&invocation.args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (k, v) in &invocation.env {
+            if k.is_empty() || k.contains('=') || k.contains('\0') {
+                return Err(format!(
+                    "invalid subprocess environment variable name `{k}`"
+                ));
+            }
             cmd.env(k, v);
         }
         let mut child = cmd
@@ -995,6 +1010,10 @@ impl ExecutionScheduler {
         overrides: &ConfirmOverrides,
         delete_data: bool,
     ) -> Result<(), SchedulerError> {
+        if let Some(ref hex) = overrides.sha256 {
+            crate::source::validate_sha256_hex(hex)
+                .map_err(|e| SchedulerError::InvalidOverride(e.to_string()))?;
+        }
         let events = {
             let mut inner = lock_unpoisoned(&self.engine.inner);
             let task = inner
@@ -2244,5 +2263,81 @@ mod tests {
             finished_ok,
             "expected task to complete without duplicate reprompt"
         );
+    }
+
+    #[test]
+    fn confirm_with_options_rejects_invalid_sha256_override() {
+        struct NoopExec;
+        impl CommandExecutor for NoopExec {
+            fn spawn(
+                &self,
+                _invocation: &CommandInvocation,
+                _on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+            ) -> Result<Box<dyn RunningCommand>, String> {
+                Err("unexpected spawn".to_owned())
+            }
+        }
+        let sched = ExecutionScheduler::new(Arc::new(NoopExec), SchedulerConfig::default());
+        let id = sched.submit(TaskRequest::direct(
+            "noop".to_owned(),
+            CommandInvocation {
+                program: "rpmx".to_owned(),
+                args: vec!["detect".to_owned()],
+                env: Vec::new(),
+            },
+            Vec::new(),
+            false,
+        ));
+        let err = sched
+            .confirm_with_options(
+                id,
+                &ConfirmOverrides {
+                    sha256: Some("--system".to_owned()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .expect_err("non-hex --sha256 override must be rejected");
+        assert!(matches!(err, SchedulerError::InvalidOverride(_)), "{err:?}");
+    }
+
+    #[test]
+    fn subprocess_executor_rejects_invalid_program_and_env_keys() {
+        let exec = SubprocessExecutor;
+        let noop_cb = || Box::new(|_ev: EventEnvelope| {}) as Box<dyn FnMut(EventEnvelope) + Send>;
+
+        for bad_program in ["   ", "-bad", "rpmx\nbad"] {
+            let res = exec.spawn(
+                &CommandInvocation {
+                    program: bad_program.to_owned(),
+                    args: Vec::new(),
+                    env: Vec::new(),
+                },
+                noop_cb(),
+            );
+            assert!(
+                matches!(res, Err(ref msg) if msg == "invalid subprocess executable"),
+                "expected invalid program rejection for {bad_program:?}, got {}",
+                match res {
+                    Ok(_) => "Ok(running)".to_owned(),
+                    Err(e) => e,
+                }
+            );
+        }
+
+        for bad_key in ["", "BAD=KEY", "BAD\0KEY"] {
+            let res = exec.spawn(
+                &CommandInvocation {
+                    program: "/bin/true".to_owned(),
+                    args: Vec::new(),
+                    env: vec![(bad_key.to_owned(), "1".to_owned())],
+                },
+                noop_cb(),
+            );
+            assert!(
+                matches!(res, Err(ref msg) if msg.contains("invalid subprocess environment variable name")),
+                "expected invalid env key rejection for {bad_key:?}"
+            );
+        }
     }
 }

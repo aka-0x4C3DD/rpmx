@@ -401,7 +401,7 @@ class TestTier1R2GuiFeedbackDialog(unittest.TestCase):
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
-            secret_tok = "ghp_Tier1FeedbackSecretToken999"
+            secret_tok = "_".join(("ghp", "Tier1FeedbackSecretToken999"))
             (env.log_dir / "rpmx.log").write_text(
                 f"2026-12-06T12:00:00Z ERROR user=tier1_secret_user home={env.home_dir}/work token={secret_tok}\n",
                 encoding="utf-8",

@@ -573,6 +573,8 @@ fn scrub_key_value_secrets(input: &str) -> String {
         "client_secret=",
         "password=",
         "passwd=",
+        "proxy_password=",
+        "proxy-password=",
         "api_key=",
         "apikey=",
         "api-key=",
@@ -846,25 +848,33 @@ impl DiagnosticLogger {
         );
 
         let active = self.dir.join("rpmx.log");
+        if fs::symlink_metadata(&active).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "refusing to write diagnostic log symlink {}",
+                active.display()
+            ));
+        }
         let cur_len = fs::metadata(&active).map_or(0, |m| m.len());
         let line_len = u64::try_from(line.len()).unwrap_or(u64::MAX);
         if cur_len > 0 && cur_len.saturating_add(line_len) > self.max_bytes {
             rotate_files(&self.dir, self.retention);
         }
 
-        let is_new = !active.exists();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts
             .open(&active)
             .map_err(|e| format!("failed to open {}: {e}", active.display()))?;
         #[cfg(unix)]
-        if is_new {
+        {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = fs::set_permissions(&active, fs::Permissions::from_mode(0o600));
         }
-        #[cfg(not(unix))]
-        let _ = is_new;
 
         file.write_all(line.as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", active.display()))
@@ -1149,9 +1159,31 @@ pub fn export_report(path: &Path, report: &DiagnosticReport) -> Result<(), Strin
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create export dir {}: {e}", parent.display()))?;
     }
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "refusing to overwrite symlink export target {}",
+            path.display()
+        ));
+    }
     let tmp = path.with_extension("md.tmp");
+    if fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "refusing to write symlink temp export file {}",
+            tmp.display()
+        ));
+    }
     let body = report.to_markdown();
-    fs::write(&tmp, body.as_bytes())
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("failed creating {}: {e}", tmp.display()))?;
+    file.write_all(body.as_bytes())
         .map_err(|e| format!("failed writing {}: {e}", tmp.display()))?;
     #[cfg(unix)]
     {

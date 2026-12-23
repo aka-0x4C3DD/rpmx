@@ -857,6 +857,13 @@ pub fn fetch_host_diagnostics_via_bridge(
     let inv = bridge
         .invocation(&["diagnostics", "--tail", &tail_str])
         .ok_or_else(|| "host rpmx CLI is unavailable".to_owned())?;
+    if inv.program.trim().is_empty()
+        || inv.program.starts_with('-')
+        || inv.program.chars().any(char::is_control)
+    {
+        return Err("invalid CLI bridge executable".to_owned());
+    }
+    // nosemgrep: AIK_Rust-command-injection
     let mut cmd = std::process::Command::new(&inv.program);
     cmd.args(&inv.args);
     for (k, v) in &inv.env {
@@ -2577,5 +2584,24 @@ impl GuiModel {
             _ => {}
         }
         (false, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_host_diagnostics_rejects_invalid_bridge_executables() {
+        for bad in ["   ", "-bad", "rpmx\nbad"] {
+            let err = fetch_host_diagnostics_via_bridge(
+                &CliBridge::Direct {
+                    program: bad.to_owned(),
+                },
+                20,
+            )
+            .expect_err("invalid CLI bridge executable must be rejected");
+            assert_eq!(err, "invalid CLI bridge executable");
+        }
     }
 }

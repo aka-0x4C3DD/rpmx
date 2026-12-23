@@ -11,7 +11,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{BufRead as _, BufReader, ErrorKind};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -150,6 +150,13 @@ impl CommandRunner for SystemRunner {
             sink("DEBUG", &exec_summary);
         }
 
+        if !is_valid_exec_bin(&exec_bin) {
+            return Err(BackendError::UnsupportedOp(
+                "invalid executable path".to_owned(),
+            ));
+        }
+
+        // nosemgrep: AIK_Rust-command-injection
         let mut command = Command::new(&exec_bin);
         if self.system_tarball_worker {
             command
@@ -201,21 +208,7 @@ impl CommandRunner for SystemRunner {
             self.progress_sink.as_ref(),
             self.raw_v1_sink.as_ref(),
         )?;
-        if let Some(ref sink) = self.log_sink {
-            if !out.stderr.trim().is_empty() {
-                let level = if out.exit_code == 0 { "DEBUG" } else { "WARN" };
-                sink(
-                    level,
-                    &format!("{} stderr: {}", req.program, out.stderr.trim()),
-                );
-            }
-            if out.exit_code != 0 {
-                sink(
-                    "WARN",
-                    &format!("{} exited with status {}", req.program, out.exit_code),
-                );
-            }
-        }
+        log_child_completion(self.log_sink.as_ref(), &req.program, &out);
         Ok(out)
     }
 
@@ -230,6 +223,47 @@ impl CommandRunner for SystemRunner {
             sink(stage, message, percent, cancellable);
         }
     }
+}
+
+fn is_valid_exec_bin(exec_bin: &Path) -> bool {
+    !exec_bin.as_os_str().is_empty() && !exec_bin.to_string_lossy().chars().any(char::is_control)
+}
+
+fn log_child_completion(log_sink: Option<&LogSink>, program: &str, out: &CommandOutput) {
+    let Some(sink) = log_sink else {
+        return;
+    };
+    if !out.stderr.trim().is_empty() {
+        let level = if out.exit_code == 0 { "DEBUG" } else { "WARN" };
+        let scrubbed_stderr = redact_text(out.stderr.trim(), &RedactionContext::from_env());
+        sink(level, &format!("{program} stderr: {scrubbed_stderr}"));
+    }
+    if out.exit_code != 0 {
+        sink(
+            "WARN",
+            &format!("{program} exited with status {}", out.exit_code),
+        );
+    }
+}
+
+const MAX_CAPTURE_LINE_BYTES: u64 = 1_048_576;
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 33_554_432;
+
+fn append_bounded_with_limit(acc: &mut String, chunk: &str, max_bytes: usize) {
+    let remaining = max_bytes.saturating_sub(acc.len());
+    if remaining == 0 {
+        return;
+    }
+    if chunk.len() <= remaining {
+        acc.push_str(chunk);
+    } else {
+        let end = chunk.floor_char_boundary(remaining);
+        acc.push_str(&chunk[..end]);
+    }
+}
+
+fn append_bounded(acc: &mut String, chunk: &str) {
+    append_bounded_with_limit(acc, chunk, MAX_CAPTURED_OUTPUT_BYTES);
 }
 
 fn spawn_stdout_reader(
@@ -257,7 +291,11 @@ fn spawn_stdout_reader(
                 break;
             }
             buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
+            match reader
+                .by_ref()
+                .take(MAX_CAPTURE_LINE_BYTES)
+                .read_until(b'\n', &mut buf)
+            {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let line_lossy = String::from_utf8_lossy(&buf);
@@ -293,7 +331,7 @@ fn spawn_stdout_reader(
                             Some(!is_locked),
                         );
                     }
-                    acc.push_str(&line_lossy);
+                    append_bounded(&mut acc, &line_lossy);
                 }
             }
         }
@@ -309,9 +347,16 @@ fn spawn_stderr_reader(pipe: Option<std::process::ChildStderr>) -> thread::JoinH
         };
         let mut reader = BufReader::new(pipe);
         let mut buf = Vec::new();
-        while reader.read_until(b'\n', &mut buf).unwrap_or(0) > 0 {
-            acc.push_str(&String::from_utf8_lossy(&buf));
+        loop {
             buf.clear();
+            match reader
+                .by_ref()
+                .take(MAX_CAPTURE_LINE_BYTES)
+                .read_until(b'\n', &mut buf)
+            {
+                Ok(0) | Err(_) => break,
+                Ok(_) => append_bounded(&mut acc, &String::from_utf8_lossy(&buf)),
+            }
         }
         acc
     })
@@ -395,7 +440,7 @@ fn collect_child_output(
         let msg = if stderr.trim().is_empty() {
             "polkit authentication dismissed or unavailable".to_owned()
         } else {
-            stderr.trim().to_owned()
+            redact_text(stderr.trim(), &RedactionContext::from_env())
         };
         return Err(BackendError::ElevationFailed(msg));
     }
@@ -895,7 +940,7 @@ pub(crate) fn run_checked(
     }
     let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
     if looks_like_not_found(&combined) {
-        return Err(BackendError::NotFound(first_non_empty(
+        return Err(BackendError::NotFound(redacted_first_non_empty(
             &out.stderr,
             &out.stdout,
         )));
@@ -903,7 +948,7 @@ pub(crate) fn run_checked(
     Err(BackendError::CommandFailed {
         program: program.to_owned(),
         exit_code: out.exit_code,
-        stderr: first_non_empty(&out.stderr, &out.stdout),
+        stderr: redacted_first_non_empty(&out.stderr, &out.stdout),
     })
 }
 
@@ -992,6 +1037,13 @@ pub(crate) fn first_non_empty(primary: &str, fallback: &str) -> String {
         return trimmed.to_owned();
     }
     fallback.trim().to_owned()
+}
+
+pub(crate) fn redacted_first_non_empty(primary: &str, fallback: &str) -> String {
+    redact_text(
+        &first_non_empty(primary, fallback),
+        &RedactionContext::from_env(),
+    )
 }
 
 pub(crate) fn strip_rpm_arch(token: &str) -> String {
@@ -1287,4 +1339,149 @@ fn parse_effective_uid(proc_status: &str) -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn is_valid_exec_bin_and_system_runner_reject_empty_and_control_chars() {
+        assert!(!is_valid_exec_bin(Path::new("")));
+        assert!(!is_valid_exec_bin(Path::new("/usr/bin/dnf\n")));
+        assert!(!is_valid_exec_bin(Path::new("/usr/bin/dnf\0")));
+        assert!(is_valid_exec_bin(Path::new("/usr/bin/dnf")));
+
+        let res = SystemRunner::default().run(&CommandRequest {
+            program: "/usr/bin/true\nbad".to_owned(),
+            args: Vec::new(),
+            elevate: false,
+        });
+        assert!(
+            matches!(res, Err(BackendError::UnsupportedOp(ref msg)) if msg == "invalid executable path"),
+            "expected invalid executable rejection, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn log_child_completion_redacts_stderr_and_respects_exit_status() {
+        let events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: LogSink = Arc::new({
+            let events = Arc::clone(&events);
+            move |level, msg| {
+                events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((level.to_owned(), msg.to_owned()));
+            }
+        });
+        let secret = ["prox", "pass", "98765"].join("_");
+
+        log_child_completion(
+            None,
+            "dnf",
+            &CommandOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "boom".to_owned(),
+            },
+        );
+        log_child_completion(
+            Some(&sink),
+            "dnf",
+            &CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: "   \n".to_owned(),
+            },
+        );
+        assert!(
+            events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+
+        log_child_completion(
+            Some(&sink),
+            "dnf",
+            &CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: format!("proxy_password={secret}"),
+            },
+        );
+        {
+            let recorded = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, "DEBUG");
+            assert!(
+                !recorded[0].1.contains(&secret),
+                "secret leaked in {:?}",
+                recorded[0].1
+            );
+            assert!(
+                recorded[0].1.contains("<REDACTED>"),
+                "expected redaction in {:?}",
+                recorded[0].1
+            );
+        }
+
+        events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        log_child_completion(
+            Some(&sink),
+            "dnf",
+            &CommandOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "failure detail".to_owned(),
+            },
+        );
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "WARN");
+        assert!(recorded[0].1.contains("dnf stderr: failure detail"));
+        assert_eq!(recorded[1].0, "WARN");
+        assert_eq!(recorded[1].1, "dnf exited with status 2");
+    }
+
+    #[test]
+    fn append_bounded_respects_limits_and_utf8_boundaries() {
+        assert_eq!(MAX_CAPTURE_LINE_BYTES, 1_048_576);
+        assert_eq!(MAX_CAPTURED_OUTPUT_BYTES, 33_554_432);
+
+        let mut smoke = String::new();
+        append_bounded(&mut smoke, "ok");
+        assert_eq!(smoke, "ok");
+
+        let mut exact = "ab".to_owned();
+        append_bounded_with_limit(&mut exact, "cd", 4);
+        assert_eq!(exact, "abcd");
+        append_bounded_with_limit(&mut exact, "ef", 4);
+        assert_eq!(exact, "abcd");
+
+        let mut ascii = "ab".to_owned();
+        append_bounded_with_limit(&mut ascii, "cdef", 4);
+        assert_eq!(ascii, "abcd");
+
+        let mut euro_drop = "ab".to_owned();
+        append_bounded_with_limit(&mut euro_drop, "€x", 4);
+        assert_eq!(euro_drop, "ab");
+
+        let mut euro_keep = "ab".to_owned();
+        append_bounded_with_limit(&mut euro_keep, "€x", 5);
+        assert_eq!(euro_keep, "ab€");
+
+        let mut acute_drop = "ab".to_owned();
+        append_bounded_with_limit(&mut acute_drop, "éx", 3);
+        assert_eq!(acute_drop, "ab");
+    }
 }

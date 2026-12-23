@@ -2537,3 +2537,65 @@ fn verify_hostile_appimage_filenames(base: &Path, pwned_marker: &Path, hostile_s
         })
         .expect("remove hostile AppImage");
 }
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_rejects_remote_http_without_sha256_and_tampered_prefix() {
+    let base = temp_dir("rpmx-tar-sec");
+    let prefix = base.join("prefix");
+    let state = StatePaths {
+        user_db: base.join("user.db"),
+        system_db: base.join("sys.db"),
+    };
+    let paths = TarballPaths {
+        prefix: prefix.clone(),
+        state: state.clone(),
+    };
+    let runner = SystemRunner::default();
+    let provider = TarballProvider::with_paths(StateScope::User, paths, None, &runner);
+
+    let http_err = provider
+        .plan(&MutatingOp::Install {
+            target: "http://example.invalid/demo-1.0.tar.gz".to_owned(),
+        })
+        .expect_err("non-loopback http:// tarball without --sha256 must be rejected");
+    assert!(
+        matches!(http_err, BackendError::UnsupportedOp(_)),
+        "{http_err:?}"
+    );
+
+    let store = rpmx_core::state::StateStore::with_paths(state.user_db, state.system_db);
+    let decoy = base.join("decoy-prefix");
+    fs::create_dir_all(decoy.join("bin")).expect("mkdir decoy");
+    let decoy_file = decoy.join("bin/keep");
+    fs::write(&decoy_file, "keep").expect("write decoy");
+    let row = rpmx_core::state::InstalledTarball {
+        scope: StateScope::User,
+        source: "tarball".to_owned(),
+        name: "tampered".to_owned(),
+        version: "1.0".to_owned(),
+        prefix: decoy.to_string_lossy().into_owned(),
+        sha256: None,
+        uri: None,
+        installed_at: 1,
+    };
+    let entry = rpmx_core::state::InstalledFileEntry {
+        path: decoy_file.to_string_lossy().into_owned(),
+        sha256: "0".repeat(64),
+    };
+    store
+        .record_tarball(&row, &[entry])
+        .expect("seed tampered row");
+    let rm_err = provider
+        .plan(&MutatingOp::Remove {
+            pkg: "tampered".to_owned(),
+            delete_data: false,
+        })
+        .expect_err("tampered prefix outside configured prefix must be rejected");
+    assert!(
+        matches!(rm_err, BackendError::UnsupportedOp(_)),
+        "{rm_err:?}"
+    );
+    assert!(decoy_file.exists());
+    let _ = fs::remove_dir_all(&base);
+}
