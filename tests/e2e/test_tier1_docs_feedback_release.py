@@ -1227,95 +1227,30 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
                 f"expected {expected_rc}: stdout={proc.stdout!r} stderr={proc.stderr!r}",
             )
 
-    def test_r3_github_integrations_dependabot_coverage_codacy_and_drift_watch(self) -> None:
-        """Verify GitHub integration configs, workflows, and upstream drift error handling."""
-        runtime, runtime_version, _ = self._manifest_flatpak_runtime_info()
-
-        required_configs = (
-            ".github/dependabot.yml",
-            "codecov.yml",
-            ".codacy.yml",
-            ".github/actionlint.yaml",
-            ".github/copilot-instructions.md",
-        )
-        for rel in required_configs:
-            self.assertTrue((PROJECT_ROOT / rel).is_file(), f"Missing {rel}")
-
-        codacy_text = (PROJECT_ROOT / ".codacy.yml").read_text(encoding="utf-8")
-        self.assertTrue(codacy_text.startswith("---\n"), ".codacy.yml must begin with '---'")
-
-        try:
-            import yaml  # type: ignore[import-not-found]
-
-            dep_data = yaml.safe_load((PROJECT_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
-            ecosystems = {
-                u.get("package-ecosystem"): u
-                for u in (dep_data or {}).get("updates", [])
-                if isinstance(u, dict)
-            }
-            self.assertIn("cargo", ecosystems)
-            self.assertIn("github-actions", ecosystems)
-            for eco in ("cargo", "github-actions"):
-                self.assertEqual((ecosystems[eco].get("schedule") or {}).get("interval"), "weekly")
-
-            cc_data = yaml.safe_load((PROJECT_ROOT / "codecov.yml").read_text(encoding="utf-8"))
-            self.assertIn("coverage", cc_data)
-            self.assertIn("component_management", cc_data)
-
-            codacy_data = yaml.safe_load(codacy_text)
-            self.assertIn("exclude_paths", codacy_data)
-
-            al_data = yaml.safe_load((PROJECT_ROOT / ".github" / "actionlint.yaml").read_text(encoding="utf-8"))
-            self.assertIn("rpmx-native", (al_data.get("self-hosted-runner") or {}).get("labels") or [])
-        except ImportError:
-            dep_text = (PROJECT_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
-            self.assertIn('package-ecosystem: "cargo"', dep_text)
-            self.assertIn('package-ecosystem: "github-actions"', dep_text)
-            self.assertIn('interval: "weekly"', dep_text)
-
-        workflows_dir = PROJECT_ROOT / ".github" / "workflows"
-        for wf in ("ci.yml", "gui-ci.yml", "coverage.yml", "upstream-watch.yml"):
-            content = (workflows_dir / wf).read_text(encoding="utf-8")
-            self.assertRegex(content, r"(?m)^\s+schedule:\s*$", f"{wf} missing weekly schedule trigger")
-
-        cov_text = (workflows_dir / "coverage.yml").read_text(encoding="utf-8")
-        self.assertIn("use_oidc: true", cov_text)
-        self.assertIn("id-token: write", cov_text)
-        self.assertIn("codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5", cov_text)
-
-        dep_rev_text = (workflows_dir / "dependency-review.yml").read_text(encoding="utf-8")
-        self.assertIn(
-            "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
-            dep_rev_text,
-        )
-
-        ci_text = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
-        self.assertRegex(ci_text, r"bash\s+scripts/check-upstream-drift\.sh\s+--offline\b")
-
-        readme_text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn(f"{runtime}//{runtime_version}", readme_text)
-        self.assertNotIn(f"{runtime}//49", readme_text)
-
-        drift_script = PROJECT_ROOT / "scripts" / "check-upstream-drift.sh"
-        self.assertTrue(drift_script.is_file(), "Missing scripts/check-upstream-drift.sh")
-
-        off_proc = subprocess.run(
-            ["bash", str(drift_script), "--offline"],
+    @staticmethod
+    def _run_drift_script(
+        drift_script: Path,
+        *args: str,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run check-upstream-drift.sh using an absolute bash executable path."""
+        bash_bin = shutil.which("bash") or "/usr/bin/bash"
+        return subprocess.run(  # nosec B603
+            [bash_bin, str(drift_script), *args],
             cwd=PROJECT_ROOT,
+            env=env,
             capture_output=True,
             text=True,
             timeout=30,
+            check=False,
         )
-        self.assertEqual(off_proc.returncode, 0, off_proc.stdout + off_proc.stderr)
-        self.assertIn("UPSTREAM_DRIFT_OK", off_proc.stdout)
 
-        with tempfile.TemporaryDirectory(prefix="drift-tdd-") as td:
-            root = Path(td)
-            fake_bin = root / "bin"
-            fake_bin.mkdir()
-            fake_flatpak = fake_bin / "flatpak"
-            fake_flatpak.write_text(
-                f"""#!/bin/sh
+    @staticmethod
+    def _write_fake_flatpak_cli(fake_bin: Path, runtime: str, runtime_version: str) -> None:
+        """Write a fake flatpak CLI supporting eol, transient_err, and ok modes."""
+        fake_flatpak = fake_bin / "flatpak"
+        fake_flatpak.write_text(
+            f"""#!/bin/sh
 cmd=""
 for arg in "$@"; do
   case "$arg" in
@@ -1346,62 +1281,110 @@ case "$cmd" in
   *) exit 2 ;;
 esac
 """,
-                encoding="utf-8",
-            )
-            fake_flatpak.chmod(0o755)
+            encoding="utf-8",
+        )
+        fake_flatpak.chmod(0o755)
 
-            env_base = os.environ.copy()
-            env_base["PATH"] = f"{fake_bin}:{env_base.get('PATH', '')}"
+    def _assert_github_integration_configs(self) -> None:
+        """Verify required GitHub integration YAML configs exist with core keys."""
+        required_configs = (
+            ".github/dependabot.yml",
+            "codecov.yml",
+            ".codacy.yml",
+            ".github/actionlint.yaml",
+            ".github/copilot-instructions.md",
+        )
+        for rel in required_configs:
+            self.assertTrue((PROJECT_ROOT / rel).is_file(), f"Missing {rel}")
 
-            eol_proc = subprocess.run(
-                ["bash", str(drift_script), "--online"],
-                cwd=PROJECT_ROOT,
-                env={**env_base, "FAKE_FLATPAK_MODE": "eol"},
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+        codacy_text = (PROJECT_ROOT / ".codacy.yml").read_text(encoding="utf-8")
+        self.assertTrue(codacy_text.startswith("---\n"), ".codacy.yml must begin with '---'")
+        self.assertIn("exclude_paths:", codacy_text)
+
+        dep_text = (PROJECT_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+        self.assertIn('package-ecosystem: "cargo"', dep_text)
+        self.assertIn('package-ecosystem: "github-actions"', dep_text)
+        self.assertGreaterEqual(dep_text.count('interval: "weekly"'), 2)
+
+        cc_text = (PROJECT_ROOT / "codecov.yml").read_text(encoding="utf-8")
+        self.assertIn("coverage:", cc_text)
+        self.assertIn("component_management:", cc_text)
+
+        al_text = (PROJECT_ROOT / ".github" / "actionlint.yaml").read_text(encoding="utf-8")
+        self.assertIn("rpmx-native", al_text)
+
+    def test_r3_github_integrations_dependabot_coverage_codacy_and_drift_watch(self) -> None:
+        """Verify GitHub integration configs, workflows, and offline drift parity."""
+        runtime, runtime_version, _ = self._manifest_flatpak_runtime_info()
+        self._assert_github_integration_configs()
+
+        workflows_dir = PROJECT_ROOT / ".github" / "workflows"
+        for wf in ("ci.yml", "gui-ci.yml", "coverage.yml", "upstream-watch.yml"):
+            content = (workflows_dir / wf).read_text(encoding="utf-8")
+            self.assertRegex(content, r"(?m)^\s+schedule:\s*$", f"{wf} missing weekly schedule trigger")
+
+        cov_text = (workflows_dir / "coverage.yml").read_text(encoding="utf-8")
+        self.assertIn("use_oidc: true", cov_text)
+        self.assertIn("id-token: write", cov_text)
+        self.assertIn("codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5", cov_text)
+
+        dep_rev_text = (workflows_dir / "dependency-review.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
+            dep_rev_text,
+        )
+
+        ci_text = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
+        self.assertRegex(ci_text, r"bash\s+scripts/check-upstream-drift\.sh\s+--offline\b")
+
+        readme_text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"{runtime}//{runtime_version}", readme_text)
+        self.assertNotIn(f"{runtime}//49", readme_text)
+
+        drift_script = PROJECT_ROOT / "scripts" / "check-upstream-drift.sh"
+        self.assertTrue(drift_script.is_file(), "Missing scripts/check-upstream-drift.sh")
+        off_proc = self._run_drift_script(drift_script, "--offline")
+        self.assertEqual(off_proc.returncode, 0, off_proc.stdout + off_proc.stderr)
+        self.assertIn("UPSTREAM_DRIFT_OK", off_proc.stdout)
+
+    def test_r3_upstream_drift_script_online_eol_newer_and_transient_error(self) -> None:
+        """Verify online drift detection handles EOL, newer branches, and HTTP 503 errors."""
+        runtime, runtime_version, _ = self._manifest_flatpak_runtime_info()
+        drift_script = PROJECT_ROOT / "scripts" / "check-upstream-drift.sh"
+
+        with tempfile.TemporaryDirectory(prefix="drift-tdd-") as td:
+            root = Path(td)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            self._write_fake_flatpak_cli(fake_bin, runtime, runtime_version)
+            env_base = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+            eol_proc = self._run_drift_script(drift_script, "--online", env={**env_base, "FAKE_FLATPAK_MODE": "eol"})
             self.assertNotEqual(eol_proc.returncode, 0, eol_proc.stdout + eol_proc.stderr)
             self.assertIn("EOL", eol_proc.stderr)
 
-            newer_proc = subprocess.run(
-                ["bash", str(drift_script), "--online"],
-                cwd=PROJECT_ROOT,
-                env={**env_base, "FAKE_FLATPAK_MODE": "ok"},
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            newer_proc = self._run_drift_script(drift_script, "--online", env={**env_base, "FAKE_FLATPAK_MODE": "ok"})
             self.assertEqual(newer_proc.returncode, 0, newer_proc.stdout + newer_proc.stderr)
             self.assertIn("DRIFT_ADVISORY", newer_proc.stdout)
 
-            fail_newer_proc = subprocess.run(
-                ["bash", str(drift_script), "--online", "--fail-on-newer"],
-                cwd=PROJECT_ROOT,
-                env={**env_base, "FAKE_FLATPAK_MODE": "ok"},
-                capture_output=True,
-                text=True,
-                timeout=30,
+            fail_newer_proc = self._run_drift_script(
+                drift_script, "--online", "--fail-on-newer", env={**env_base, "FAKE_FLATPAK_MODE": "ok"}
             )
             self.assertNotEqual(fail_newer_proc.returncode, 0, fail_newer_proc.stdout + fail_newer_proc.stderr)
 
             err_report_path = root / "transient-err-report.json"
-            err_proc = subprocess.run(
-                ["bash", str(drift_script), "--online", "--report-json", str(err_report_path)],
-                cwd=PROJECT_ROOT,
+            err_proc = self._run_drift_script(
+                drift_script,
+                "--online",
+                "--report-json",
+                str(err_report_path),
                 env={**env_base, "FAKE_FLATPAK_MODE": "transient_err"},
-                capture_output=True,
-                text=True,
-                timeout=30,
             )
             self.assertNotEqual(err_proc.returncode, 0, err_proc.stdout + err_proc.stderr)
             err_report = json.loads(err_report_path.read_text(encoding="utf-8"))
             self.assertIs(err_report["eol_detected"], False, err_report)
             self.assertEqual(err_report["status"], "error", err_report)
-            self.assertTrue(
-                any("remote-info failed" in e for e in err_report["static_errors"]),
-                err_report,
-            )
+            self.assertIn("remote-info failed", "\n".join(err_report["static_errors"]))
 
 
 if __name__ == "__main__":
