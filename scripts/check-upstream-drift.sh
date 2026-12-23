@@ -170,8 +170,7 @@ def check_flathub_online(runtime: str, sdk: str, runtime_version: str) -> tuple[
                 eol_detected = True
                 eol_reasons.append(f"{ref_id}//{runtime_version}: {eol_m.group(1).strip()}")
             elif info_proc.returncode != 0:
-                eol_detected = True
-                eol_reasons.append(
+                online_errors.append(
                     f"{ref_id}//{runtime_version} remote-info failed (exit {info_proc.returncode}): "
                     f"{(info_proc.stderr or info_proc.stdout).strip()}"
                 )
@@ -226,7 +225,11 @@ def main() -> int:
         if latest_stable is not None and runtime_version.isdigit() and int(latest_stable) > int(runtime_version):
             newer_available = True
 
-    status = "eol" if eol_detected else ("newer_available" if newer_available else "ok")
+    status = (
+        "eol"
+        if eol_detected
+        else ("error" if errors else ("newer_available" if newer_available else "ok"))
+    )
     report = {
         "runtime": runtime,
         "sdk": sdk,

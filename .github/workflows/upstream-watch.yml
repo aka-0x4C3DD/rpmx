@@ -71,6 +71,7 @@ jobs:
               f"| EOL Detected | `{r.get('eol_detected')}` ({r.get('eol_reason') or 'none'}) |",
               f"| Newer Runtime Available | `{r.get('newer_runtime_available')}` |",
               f"| Workspace MSRV | `{r.get('msrv')}` |",
+              f"| Errors | `{len(r.get('static_errors') or [])}` |",
               f"| Status | `{r.get('status')}` (exit `{os.environ.get('DRIFT_RC')}`) |",
           ]
           summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -135,7 +136,12 @@ jobs:
                       ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
                       check=True,
                   )
-          elif r.get("status") == "ok" and matching:
+          elif (
+              r.get("status") == "ok"
+              and not r.get("static_errors")
+              and r.get("latest_stable_version")
+              and matching
+          ):
               num = str(matching[0]["number"])
               ver = r.get("current_version")
               subprocess.run(
