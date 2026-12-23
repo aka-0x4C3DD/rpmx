@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-23
+
+### Security
+
+- Fail-closed `merge_verified_status` in DNF adapter when mixed official and third-party repositories provide a package (`rpmx-core`).
+- Fail-closed Flatpak `ostree` `repo/config` Flathub `url`/`metalink` and DNS-label verification, including when custom `appstream_dirs` are configured (`rpmx-core`).
+- Pre-extraction (`tar --numeric-owner -tvf`) and post-extraction tree caps on compressed archive size, entry count, per-file size, and cumulative uncompressed bytes for tarball installs (`rpmx-core`).
+- Expanded presigned-URL query/fragment and key-value secret redaction across `diagnostics` and `SystemRunner` command logging (`rpmx-core`), plus linear-time non-regex Mermaid arrow stripping in `tests/e2e/harness.py` (resolving all 6 CodeQL / CWE code-scanning alerts).
+
+### Fixed
+
+- Per-canonical-DB-path intra-process SQLite writer `Mutex` registry (`DB_WRITE_LOCKS`), `PRAGMA user_version` schema-DDL gating (preserving `DELETE` journal mode for unprivileged read-only queries), and `15s` cross-process `busy_timeout` (`rpmx-core`).
+- `SystemRunner` `C`/`POSIX` -> `C.UTF-8` `LC_CTYPE` fallback, partial Flatpak/tarball scope `Event::Warning` surfacing in `list --installed`, scope-qualified `Remove` accessibility labels in `rpmx-gui`, bounded `$USER`/`$HOME` diagnostics leak checks in `flatpak-integration.sh`, full-deadline `WNOHANG`/`SIGTERM`/`SIGKILL` PTY child reaping in `verify-polkit-interactive-container.sh`, and explicit `rpm -q` swap checks in `verify-rpm-upgrade-swap.sh`.
+
+### Changed
+
+- Upgraded all GitHub Actions workflows (`ci.yml`, `gui-ci.yml`, `vm-immutable.yml`, `release.yml`) to 40-char SHA-pinned Node 24 actions, bounded `distro-containers` timeout (`25m`), and aligned with GitHub Default CodeQL Setup.
+- Added repository quality & review configurations (`cargo-spellcheck`, `cargo-mutants`, `typos`, `cargo-vet` `supply-chain/`, Qlty `.qlty/qlty.toml` scanning `dist/polkit`, SonarQube Cloud `sonar-project.properties` + `.sonar-config.json` including `dist`, Gitar `.gitar/`, local Graphify `.agents/rules/graphify.md`, and scoped `AND` `.gitleaks.toml` allowlists).
+- Hardened `.github/workflows/release.yml` with `env:`-bound workflow expressions, `lookup-only: true` on `Swatinem/rust-cache`, `persist-credentials: false` on all checkouts, and `pipefail`-safe `grep` / `find` checks.
+
 ## [0.1.4] - 2026-12-18
 
 ### Fixed
@@ -81,7 +101,8 @@ Initial **`v0.1.0`** pre-release of **YAPA** (*Yet Another Package management Ap
 - Enforced workspace-wide `#![forbid(unsafe_code)]` and `cargo-deny` (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Unicode-3.0`; zero ignored advisories).
 - Restricted Polkit action `io.github.aka_0x4C3DD.rpmx.pkexec` to `/usr/bin/rpmx --elevated-worker` (`auth_admin_keep`/`no`/`no`), `FIXED_SYSTEM_DIRS` backend resolution, `/etc/passwd` `PKEXEC_UID` lookup with zero root-owned files in `$HOME`, `validate_non_flag` option-injection guards, tarball symlink/hardlink/ancestor-symlink rejection, and automatic `$USER`/`$HOME`/credential/token redaction (`SECURITY.md`).
 
-[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.1...v0.1.2

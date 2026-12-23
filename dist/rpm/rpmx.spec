@@ -2,7 +2,7 @@
 %{!?upstream_version:%global upstream_version %{version}}
 
 Name:           yapa
-Version:        0.1.4
+Version:        0.1.5
 Release:        1%{?dist}
 Summary:        YAPA (Yet Another Package management Application) for Fedora and openSUSE
 
@@ -118,6 +118,11 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.aka_0x4C3DD
 %{_userunitdir}/rpmx-update-check.timer
 
 %changelog
+* Wed Dec 23 2026 aka-0x4C3DD <noreply@github.com> - 0.1.5-1
+- Harden DNF and Flatpak provenance checks, tarball size caps, and URL/log secret redaction
+- Serialize intra-process SQLite writers with user_version schema gating and upgrade workflows to Node 24 SHAs
+- Add repository quality, supply-chain audit, Qlty, SonarQube, Graphify, and Gitar review configurations
+
 * Fri Dec 18 2026 aka-0x4C3DD <noreply@github.com> - 0.1.4-1
 - Force C message locale while keeping UTF-8 character handling across backend subprocesses
 - Add PackageSummary.scope for dual-scope Flatpak removals and stacked immutable-reboot confirmation warnings

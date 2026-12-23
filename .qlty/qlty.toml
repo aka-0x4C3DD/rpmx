@@ -62,6 +62,26 @@ name = "default"
 default = true
 
 
+# Scoped E2E test-harness Bandit triage (keeps dangerous Bandit rules like B102/B301/B307/B501/B506/B602
+# as well as trufflehog, ruff, osv-scanner, and ripgrep active on tests/e2e/**).
+[[triage]]
+match.rules = [
+  "bandit:B101",
+  "bandit:B103",
+  "bandit:B105",
+  "bandit:B108",
+  "bandit:B112",
+  "bandit:B310",
+  "bandit:B314",
+  "bandit:B404",
+  "bandit:B405",
+  "bandit:B406",
+  "bandit:B603",
+  "bandit:B607",
+]
+match.file_patterns = ["tests/e2e/**"]
+set.ignored = true
+
 [[plugin]]
 name = "bandit"
 

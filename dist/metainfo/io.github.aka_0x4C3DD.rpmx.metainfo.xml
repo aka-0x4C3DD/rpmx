@@ -53,6 +53,16 @@
   </branding>
 
   <releases>
+    <release version="0.1.5" date="2026-12-23" type="development">
+      <description>
+        <p>
+          YAPA hardens DNF and Flatpak provenance checks, enforces tarball extraction size limits,
+          expands URL and log secret redaction, serializes concurrent SQLite writers to prevent busy
+          timeouts, upgrades CI and release workflows to Node 24 actions, and adds repository quality
+          and supply-chain audit configurations.
+        </p>
+      </description>
+    </release>
     <release version="0.1.4" date="2026-12-18" type="development">
       <description>
         <p>
