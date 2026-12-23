@@ -81,7 +81,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy -p rpmx-gui --all-targets --features gtk -- -D warnings
       - run: dbus-run-session -- sh -c "RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' cargo test -p rpmx-gui --features gtk"
-      - run: cargo build -p rpmx-gui --features gtk
+      - run: cargo build --locked -p rpmx-gui --features gtk
       - name: Test GTK widgets and startup on native Wayland
         run: |
           scripts/test-wayland.sh
@@ -187,5 +187,5 @@ jobs:
             echo "No active systemd user session on self-hosted runner" >&2
             exit 1
           fi
-          cargo build -p rpmx
+          cargo build --locked -p rpmx
           sh scripts/offline-container-smoke.sh target/debug/rpmx

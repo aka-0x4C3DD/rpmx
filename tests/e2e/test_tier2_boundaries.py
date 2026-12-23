@@ -22,6 +22,7 @@ def _silverblue_status(
     requested_local: list[str] | None = None,
     deployments: list[dict] | None = None,
 ) -> dict:
+    """Build a mock rpm-ostree status payload for Fedora Silverblue deployments."""
     if deployments is not None:
         return {"deployments": deployments}
     return {
@@ -40,9 +41,12 @@ def _silverblue_status(
 
 
 class TestTier2Boundaries(unittest.TestCase):
+    """Boundary and corner-case tests covering rpmx CLI and GUI features F1-F14."""
+
     # --- F1 boundaries ---
 
     def test_b_f1_multiline_stderr_with_not_currently_requested_on_last_line(self) -> None:
+        """Verify not-requested phrase on the final stderr line still maps to exit 15."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -61,6 +65,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.returncode, 15)
 
     def test_b_f1_exit_0_not_overridden_even_if_stdout_mentions_phrase(self) -> None:
+        """Verify exit 0 is preserved even when stdout mentions 'not currently requested'."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -79,6 +84,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.returncode, 0)
 
     def test_b_f1_missing_rpm_ostree_binary_returns_exit_15(self) -> None:
+        """Verify missing rpm-ostree executable maps to exit 15."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             # No rpm-ostree executable in MOCK_BACKEND
             res = env.run_rpmx(
@@ -88,6 +94,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.returncode, 15)
 
     def test_b_f1_not_found_in_text_mode_preserves_exit_15(self) -> None:
+        """Verify text-mode remove preserves exit 15 on not-requested errors."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -106,6 +113,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.returncode, 15)
 
     def test_b_f1_unmatched_error_text_maps_to_exit_13(self) -> None:
+        """Verify unrelated rpm-ostree stderr maps to exit 13 backend error."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -126,6 +134,7 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F2 boundaries ---
 
     def test_b_f2_config_set_offline_true_propagates_to_rpm_ostree(self) -> None:
+        """Verify config set offline true propagates cache-only flags to rpm-ostree."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(["rpm-ostree"], {"rpm_ostree": {"check_exit": 77}})
             cfg_res = env.run_rpmx(
@@ -142,6 +151,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertTrue(any(f in args for f in ("-C", "--cache-only", "--cacheonly")))
 
     def test_b_f2_upgrade_check_exit_77_offline_returns_empty_exit_0(self) -> None:
+        """Verify offline upgrade check exit 77 returns an empty update list with exit 0."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(["rpm-ostree"], {"rpm_ostree": {"check_exit": 77}})
@@ -153,6 +163,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.item_data("package"), [])
 
     def test_b_f2_upgrade_preview_exit_77_offline_returns_exit_10(self) -> None:
+        """Verify offline upgrade preview exit 77 still plans exit 10 with reboot_required."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(["rpm-ostree"], {"rpm_ostree": {"preview_exit": 77}})
@@ -164,6 +175,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertTrue(res.done_event()["reboot_required"])
 
     def test_b_f2_offline_cache_miss_failure_maps_to_exit_13(self) -> None:
+        """Verify offline cache-miss failures map to exit 13 backend_error."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -183,6 +195,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "backend_error")
 
     def test_b_f2_config_comments_and_whitespace_around_offline_true(self) -> None:
+        """Verify TOML comments and whitespace around offline=true parse cleanly."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config(
                 "# User config\n[behavior]\n  offline = true  # cache-only\n"
@@ -199,6 +212,7 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F3 boundaries ---
 
     def test_b_f3_status_empty_deployments_remove_exits_15(self) -> None:
+        """Verify remove exits 15 when rpm-ostree status has no deployments."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"], {"rpm_ostree": {"status_json": {"deployments": []}}}
@@ -210,6 +224,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.returncode, 15)
 
     def test_b_f3_status_malformed_json_returns_exit_1(self) -> None:
+        """Verify malformed rpm-ostree status JSON returns exit 1."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"], {"rpm_ostree": {"status_raw": "{not-valid-json"}}
@@ -221,6 +236,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
 
     def test_b_f3_requested_local_packages_recognized_in_plan_remove(self) -> None:
+        """Verify requested-local-packages entries are removable in plan mode."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -233,6 +249,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.returncode, 10)
 
     def test_b_f3_rollback_flag_like_tx_id_rejected(self) -> None:
+        """Verify flag-like rollback transaction IDs are rejected."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(["rpm-ostree"], {"rpm_ostree": {"status_json": _silverblue_status()}})
             res = env.run_rpmx(
@@ -242,6 +259,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertIn(res.returncode, (1, 2))
 
     def test_b_f3_rollback_whitespace_tx_id_rejected(self) -> None:
+        """Verify whitespace-only rollback transaction IDs are rejected."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(["rpm-ostree"], {"rpm_ostree": {"status_json": _silverblue_status()}})
             res = env.run_rpmx(
@@ -253,6 +271,7 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F4 boundaries ---
 
     def test_b_f4_non_executable_dnf5_gates_copr(self) -> None:
+        """Verify non-executable dnf5 still gates COPR on Silverblue."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config('[sources]\nenabled = ["native", "copr"]\n')
             env.install_standard_mocks(["rpm-ostree", "curl"])
@@ -278,6 +297,7 @@ class TestTier2Boundaries(unittest.TestCase):
             )
 
     def test_b_f4_non_executable_dnf_gates_copr(self) -> None:
+        """Verify non-executable dnf still gates COPR on Silverblue."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config('[sources]\nenabled = ["native", "copr"]\n')
             env.install_standard_mocks(["rpm-ostree", "curl"])
@@ -291,6 +311,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(env.read_invocations("dnf"), [])
 
     def test_b_f4_ostree_booted_override_gates_copr_on_workstation_os_release(self) -> None:
+        """Verify RPMX_OSTREE_BOOTED=1 gates COPR even with Workstation os-release."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native", "flatpak", "copr"]\n')
             env.install_standard_mocks(["rpm-ostree", "flatpak", "curl"])
@@ -305,6 +326,7 @@ class TestTier2Boundaries(unittest.TestCase):
             )
 
     def test_b_f4_absent_curl_on_silverblue_does_not_break_flatpak_search(self) -> None:
+        """Verify missing curl does not break offline Flatpak search on Silverblue."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config('[sources]\nenabled = ["native", "flatpak", "copr"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -325,6 +347,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.item_data("package")[0]["name"], "org.gnome.Calculator")
 
     def test_b_f4_explicit_from_native_search_on_silverblue_returns_exit_1(self) -> None:
+        """Verify explicit --from native search on Silverblue exits 1 unsupported."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(["rpm-ostree"])
             res = env.run_rpmx(
@@ -337,12 +360,14 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F5 boundaries ---
 
     def test_b_f5_sources_add_missing_uri_rejected(self) -> None:
+        """Verify sources add without a URI argument is rejected."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(["transactional-update", "zypper"])
             res = env.run_rpmx(["--output", "json", "sources", "add", "myrepo"])
             self.assertIn(res.returncode, (1, 2))
 
     def test_b_f5_sources_add_flag_like_name_rejected(self) -> None:
+        """Verify sources add rejects flag-like repository names."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(["transactional-update", "zypper"])
             res = env.run_rpmx(
@@ -351,6 +376,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertIn(res.returncode, (1, 2))
 
     def test_b_f5_sources_disable_with_yes_still_exit_1(self) -> None:
+        """Verify sources disable --yes exits 1 without invoking pkexec on MicroOS."""
         with IsolatedEnv("opensuse-microos") as env:
             env.install_standard_mocks(["transactional-update", "zypper", "pkexec"])
             res = env.run_rpmx(["--output", "json", "--yes", "sources", "disable", "myrepo"])
@@ -358,12 +384,14 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(env.read_invocations("pkexec"), [])
 
     def test_b_f5_sources_remove_with_dry_run_still_exit_1(self) -> None:
+        """Verify sources remove --dry-run still exits 1 on Aeon."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(["transactional-update", "zypper"])
             res = env.run_rpmx(["--output", "json", "--dry-run", "sources", "remove", "myrepo"])
             self.assertEqual(res.returncode, 1)
 
     def test_b_f5_mutable_tumbleweed_with_root_ro_0_keeps_sources_add_plan_10(self) -> None:
+        """Verify mutable Tumbleweed keeps sources add planning at exit 10."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.install_standard_mocks(["zypper"])
             res = env.run_rpmx(
@@ -375,6 +403,7 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F6 boundaries ---
 
     def test_b_f6_zypper_dry_run_exit_5_root_required_still_passes_no_refresh_exits_10(self) -> None:
+        """Verify zypper dry-run exit 5 still passes --no-refresh and returns plan exit 10."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -391,6 +420,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertIn("--no-refresh", env.read_invocations("zypper")[-1]["argv"])
 
     def test_b_f6_zypper_search_offline_passes_no_refresh(self) -> None:
+        """Verify offline zypper search passes --no-refresh."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(["zypper"], {"zypper": {"solvables": []}})
@@ -401,6 +431,7 @@ class TestTier2Boundaries(unittest.TestCase):
             )
 
     def test_b_f6_zypper_list_updates_offline_passes_no_refresh(self) -> None:
+        """Verify offline zypper list --updates passes --no-refresh."""
         with IsolatedEnv("opensuse-leap-15.6") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(["zypper"], {"zypper": {"updates": []}})
@@ -409,6 +440,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertIn("--no-refresh", env.read_invocations("zypper")[-1]["argv"])
 
     def test_b_f6_zypper_sources_list_offline_passes_no_refresh(self) -> None:
+        """Verify offline zypper sources list passes --no-refresh."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(["transactional-update", "zypper"], {"zypper": {"repos": []}})
@@ -417,6 +449,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertIn("--no-refresh", env.read_invocations("zypper")[-1]["argv"])
 
     def test_b_f6_transactional_update_upgrade_offline_plan_passes_no_refresh(self) -> None:
+        """Verify offline transactional-update upgrade plan passes --no-refresh to zypper."""
         with IsolatedEnv("opensuse-microos") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(["transactional-update", "zypper"])
@@ -427,6 +460,7 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F7 boundaries ---
 
     def test_b_f7_snapper_only_snapshot_0_returns_exit_15(self) -> None:
+        """Verify rollback exits 15 when snapper lists only snapshot 0."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(
                 ["transactional-update", "zypper", "snapper"],
@@ -436,6 +470,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.returncode, 15)
 
     def test_b_f7_snapper_missing_falls_back_to_rpmx_zypp_history(self) -> None:
+        """Verify history falls back to RPMX_ZYPP_HISTORY when snapper is absent."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(["transactional-update", "zypper"])
             zypp_hist = env.root / "zypp_history"
@@ -452,6 +487,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertTrue(any("ripgrep" in e.get("command", "") for e in entries))
 
     def test_b_f7_transactional_update_rejects_range_or_non_numeric_rollback_id(self) -> None:
+        """Verify transactional-update rejects range and non-numeric rollback IDs."""
         with IsolatedEnv("opensuse-microos") as env:
             env.install_standard_mocks(
                 ["transactional-update", "zypper", "snapper"],
@@ -470,12 +506,14 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertIn(r_alpha.returncode, (1, 2))
 
     def test_b_f7_transactional_update_rejects_flag_like_rollback_id(self) -> None:
+        """Verify transactional-update rejects flag-like rollback IDs."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(["transactional-update", "zypper", "snapper"])
             res = env.run_rpmx(["--output", "json", "rollback", "--", "-last"])
             self.assertIn(res.returncode, (1, 2))
 
     def test_b_f7_mutable_zypper_history_preserves_range_rollback_id(self) -> None:
+        """Verify mutable Tumbleweed history retains pre..post range rollback IDs."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.install_standard_mocks(
                 ["zypper", "snapper"],
@@ -497,6 +535,7 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F8 boundaries ---
 
     def test_b_f8_elevated_worker_rejected_without_system(self) -> None:
+        """Verify --elevated-worker is rejected with exit 2 unless --system is set."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             tb, _ = env.make_fhs_tarball("demo-1.0.tar.gz")
             res = env.run_rpmx(
@@ -507,6 +546,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "invalid_elevated_worker")
 
     def test_b_f8_elevated_worker_rejected_with_delete_data(self) -> None:
+        """Verify --elevated-worker rejects --delete-data with exit 2."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             res = env.run_rpmx(
                 [
@@ -527,6 +567,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "invalid_elevated_worker")
 
     def test_b_f8_elevated_worker_rejected_with_from_native(self) -> None:
+        """Verify --elevated-worker rejects --from native with exit 2."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             res = env.run_rpmx(
                 ["--elevated-worker", "--output", "json", "--system", "--yes", "install", "--from", "native", "htop"],
@@ -536,6 +577,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "invalid_elevated_worker")
 
     def test_b_f8_elevated_worker_rejected_with_bad_sha256_and_dry_run(self) -> None:
+        """Verify --elevated-worker rejects invalid --sha256 and --dry-run flags."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             tb, _ = env.make_fhs_tarball("demo-1.0.tar.gz")
             r_sha = env.run_rpmx(
@@ -573,6 +615,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(r_dry.returncode, 2)
 
     def test_b_f8_pkexec_exit_126_and_127_map_to_exit_12(self) -> None:
+        """Verify pkexec exit codes 126 and 127 map to exit 12 elevation_failed."""
         for code in (126, 127):
             with IsolatedEnv("fedora-41-silverblue") as env:
                 env.install_standard_mocks(
@@ -587,6 +630,7 @@ class TestTier2Boundaries(unittest.TestCase):
                 self.assertEqual(res.error_events()[-1]["code"], "elevation_failed")
 
     def test_b_f8_delete_data_refuses_symlink_and_preserves_protected_dirs(self) -> None:
+        """Verify --delete-data refuses symlinked data paths and leaves target untouched."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             ai = env.make_appimage("SafeNotes-1.0.AppImage")
@@ -611,6 +655,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertTrue((env.appimage_dir / "SafeNotes-1.0.AppImage").is_file())
 
     def test_b_f8_missing_os_release_returns_exit_1(self) -> None:
+        """Verify detect returns exit 1 when os-release is missing."""
         with IsolatedEnv("fedora-41-workstation") as env:
             (env.mock_dir / "os-release").unlink()
             res = env.run_rpmx(
@@ -622,11 +667,12 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F9 boundaries ---
 
     def test_b_f9_package_summary_omits_optional_version_and_summary_when_absent(self) -> None:
+        """Verify package summaries omit version when absent and mark AppImages unverified."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
-            ai = env.make_appimage("MinimalApp-1.0.AppImage")
+            env.make_appimage("MinimalApp-1.0.AppImage")
             (env.appimage_dir / "MinimalApp-1.0.AppImage").write_text("#!/bin/sh\n", encoding="utf-8")
-            os.chmod(env.appimage_dir / "MinimalApp-1.0.AppImage", 0o755)
+            os.chmod(env.appimage_dir / "MinimalApp-1.0.AppImage", 0o755)  # nosec B103
             res = env.run_rpmx(
                 ["--output", "json", "search", "--from", "appimage", "MinimalApp"],
                 extra_env={"RPMX_OSTREE_BOOTED": "0"},
@@ -638,6 +684,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(pkgs[0], False)
 
     def test_b_f9_unicode_and_quotes_in_summary_preserve_valid_ndjson(self) -> None:
+        """Verify UTF-8, quotes, and backslashes in summaries remain valid NDJSON."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -662,6 +709,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertIn("UTF-8", res.item_data("package")[0]["summary"])
 
     def test_b_f9_empty_search_results_emit_zero_items_and_exit_0(self) -> None:
+        """Verify empty search results emit zero package items and exit 0."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(["dnf5"], {"dnf5": {"search_rows": []}})
@@ -673,6 +721,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.item_data("package"), [])
 
     def test_b_f9_broken_stdout_pipe_exits_0(self) -> None:
+        """Verify closing stdout early produces exit 0 instead of a broken-pipe crash."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             rows = [
@@ -693,6 +742,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(rc, 0)
 
     def test_b_f9_missing_explicit_rpmx_config_fails_with_exit_1(self) -> None:
+        """Verify missing explicit RPMX_CONFIG exits 1."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.remove_config()
             res = env.run_rpmx(
@@ -704,6 +754,7 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F10 boundaries ---
 
     def test_b_f10_corrupt_xml_gz_degrades_gracefully_exit_0(self) -> None:
+        """Verify corrupt gzipped AppStream XML omits verified and exits 0."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n\n[behavior]\noffline = true\n')
             env.write_appstream_xml("flathub", [], gzipped=True, corrupt=True)
@@ -725,6 +776,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], None)
 
     def test_b_f10_truncated_xml_degrades_gracefully_exit_0(self) -> None:
+        """Verify truncated AppStream XML does not emit verified=true and exits 0."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n\n[behavior]\noffline = true\n')
             env.write_appstream_xml(
@@ -750,6 +802,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertNotEqual(res.item_data("package")[0].get("verified"), True)
 
     def test_b_f10_flathub_verification_verified_false_attr_emits_false(self) -> None:
+        """Verify Flathub AppStream verified=false attribute emits boolean false."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n')
             env.write_appstream_xml(
@@ -774,6 +827,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], False)
 
     def test_b_f10_remotes_flathub_beta_only_not_treated_as_flathub_verified(self) -> None:
+        """Verify flathub-beta-only entries are not treated as verified by Flathub XML."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n\n[behavior]\noffline = true\n')
             env.write_appstream_xml(
@@ -798,6 +852,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertNotEqual(res.item_data("package")[0].get("verified"), True)
 
     def test_b_f10_flatpak_empty_search_falls_back_to_remote_ls_with_remotes(self) -> None:
+        """Verify empty flatpak search falls back to remote-ls with remotes verification."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n')
             env.write_appstream_xml(
@@ -831,6 +886,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(pkgs[0], True)
 
     def test_b_f10_flathub_api_http_error_or_bad_json_degrades_to_none(self) -> None:
+        """Verify Flathub API failure degrades gracefully by omitting verified."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n')
             env.install_standard_mocks(
@@ -854,6 +910,7 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F11 boundaries ---
 
     def test_b_f11_repoquery_failure_degrades_to_omitted_verified_exit_0(self) -> None:
+        """Verify dnf5 repoquery failure omits verified and exits 0."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -873,6 +930,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], None)
 
     def test_b_f11_fedora_modular_and_updates_modular_verified_true(self) -> None:
+        """Verify fedora-modular and updates-modular repos emit verified=true."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -896,6 +954,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(by_name["postgresql"], True)
 
     def test_b_f11_installed_at_system_prefix_repo_handled_cleanly(self) -> None:
+        """Verify dnf5 @System repoid entries parse cleanly without error."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -916,6 +975,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(len(res.item_data("package")), 1)
 
     def test_b_f11_third_party_google_chrome_repo_verified_false(self) -> None:
+        """Verify third-party google-chrome repo emits verified=false."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -936,6 +996,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], False)
 
     def test_b_f11_leading_whitespace_flag_query_rejected_cleanly(self) -> None:
+        """Verify leading-whitespace flag-like search queries are rejected before dnf5 runs."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(["dnf5"])
@@ -949,6 +1010,7 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F12 boundaries ---
 
     def test_b_f12_obs_url_sharing_download_opensuse_org_host_must_be_false(self) -> None:
+        """Verify OBS /repositories/ paths on download.opensuse.org emit verified=false."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -972,6 +1034,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], False)
 
     def test_b_f12_opensuse_leap_15_6_distribution_url_verified_true(self) -> None:
+        """Verify official Leap 15.6 distribution repository URL emits verified=true."""
         with IsolatedEnv("opensuse-leap-15.6") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -995,6 +1058,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], True)
 
     def test_b_f12_opensuse_slowroll_url_verified_true(self) -> None:
+        """Verify official openSUSE Slowroll repository URL emits verified=true."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -1018,6 +1082,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], True)
 
     def test_b_f12_opensuse_leap_16_ris_alias_verified_true(self) -> None:
+        """Verify official openSUSE Leap 16 RIS repository alias emits verified=true."""
         with IsolatedEnv("opensuse-leap-15.6") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -1041,6 +1106,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], True)
 
     def test_b_f12_zypper_se_exit_106_with_solvable_list_succeeds(self) -> None:
+        """Verify zypper search exit 106 with solvables still succeeds and verifies entries."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -1065,6 +1131,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], True)
 
     def test_b_f12_github_releases_delete_data_preserves_owner_and_dotdirs(self) -> None:
+        """Verify github-releases --delete-data removes repo data while keeping owner and dotfiles."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5", "curl"])
             ai = env.make_appimage("mygh-1.0.AppImage")
@@ -1126,6 +1193,7 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F13 boundaries ---
 
     def test_b_f13_text_output_with_brackets_in_summary_no_false_verified(self) -> None:
+        """Verify bracketed text inside summaries does not trigger a false [verified] match."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -1150,6 +1218,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_text_verified_badge(res.stdout, "community-tool", False)
 
     def test_b_f13_search_from_unknown_source_returns_exit_15(self) -> None:
+        """Verify search --from an unknown provider returns exit 15 unknown_source."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             res = env.run_rpmx(
@@ -1160,6 +1229,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.error_events()[-1]["code"], "unknown_source")
 
     def test_b_f13_multi_provider_skips_rpm_ostree_unsupported_op(self) -> None:
+        """Verify multi-source search skips unsupported rpm-ostree search and returns Flatpak."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config('[sources]\nenabled = ["native", "flatpak"]\n')
             env.write_appstream_xml(
@@ -1185,6 +1255,7 @@ class TestTier2Boundaries(unittest.TestCase):
             assert_verified_field(pkgs[0], True)
 
     def test_b_f13_sigterm_cancels_cleanly_with_exit_14(self) -> None:
+        """Verify SIGTERM terminates search cleanly with exit 14 and valid NDJSON."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -1215,6 +1286,7 @@ class TestTier2Boundaries(unittest.TestCase):
                     self.assertFalse(dones[0].get("ok"))
 
     def test_b_f13_ambiguous_ask_scope_without_user_or_system_exits_2(self) -> None:
+        """Verify flatpak scope=ask without --user or --system exits 2 ambiguous_scope."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[flatpak]\nscope = "ask"\n')
             env.install_standard_mocks(["dnf5", "flatpak"])
@@ -1228,6 +1300,7 @@ class TestTier2Boundaries(unittest.TestCase):
     # --- F14 boundaries ---
 
     def test_b_f14_gui_missing_rpmx_cli_bin_check_updates_exits_1(self) -> None:
+        """Verify rpmx-gui --check-updates exits 1 when RPMX_CLI_BIN is missing."""
         with IsolatedEnv() as env:
             import shutil
             from tests.e2e.harness import resolve_rpmx_gui_bin
@@ -1247,6 +1320,7 @@ class TestTier2Boundaries(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
 
     def test_b_f14_gui_propagates_nonzero_exit_from_mock_rpmx(self) -> None:
+        """Verify rpmx-gui --check-updates propagates nonzero exit codes from rpmx."""
         with IsolatedEnv() as env:
             cli = env.make_mock_rpmx(
                 """#!/bin/sh
@@ -1260,6 +1334,7 @@ exit 13
             self.assertEqual(res.returncode, 13)
 
     def test_b_f14_gui_check_updates_parses_all_three_verified_states(self) -> None:
+        """Verify --check-updates counts items with verified true, false, and omitted."""
         with IsolatedEnv() as env:
             cli = env.make_mock_rpmx(
                 """#!/bin/sh
@@ -1275,11 +1350,13 @@ echo '{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"done","ok":true,"exit_co
             self.assertIn("3 updates available.", res.stdout)
 
     def test_b_f14_gui_invalid_tab_arg_exits_2(self) -> None:
+        """Verify invalid --tab argument exits 2."""
         with IsolatedEnv() as env:
             res = env.run_rpmx_gui(["--tab", "nonexistent-tab"])
             self.assertEqual(res.returncode, 2)
 
     def test_b_f14_gui_reset_cache_and_check_updates_succeeds(self) -> None:
+        """Verify --reset-cache combined with --check-updates reports up-to-date exit 0."""
         with IsolatedEnv() as env:
             cli = env.make_mock_rpmx(
                 """#!/bin/sh
@@ -1300,6 +1377,7 @@ def load_tests(
     standard_tests: unittest.TestSuite,
     pattern: str | None,
 ) -> unittest.TestSuite:
+    """Include GUI polish boundary tests when unittest discovers this module without a pattern."""
     if pattern is None:
         from tests.e2e import test_tier2_gui_polish_boundaries
 

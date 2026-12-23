@@ -44,6 +44,8 @@ from tests.e2e.test_tier1_gui_polish import _write_gui_mock_cli
 
 
 class TestTier4RealWorldScenarios(unittest.TestCase):
+    """Tier 4 end-to-end real-world user scenarios across Fedora, openSUSE, and GUI flows."""
+
     def test_s1_silverblue_user_lifecycle_search_layer_offline_rollback_copr_gated(self) -> None:
         """Scenario 1: Fedora Silverblue user searches Firefox, checks Copr gated, stages layered install, checks updates offline, removes missing -> 15, rolls back by tx_id."""
         with IsolatedEnv("fedora-41-silverblue") as env:
@@ -226,7 +228,7 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(env.system_db.stat().st_mode), 0o644)
 
             os.chmod(env.system_db, 0o444)
-            os.chmod(env.system_db.parent, 0o555)
+            os.chmod(env.system_db.parent, 0o555)  # nosec B103
             try:
                 self.assertEqual(
                     env.run_rpmx(["--output", "json", "--system", "list", "--installed"], extra_env={"RPMX_OSTREE_BOOTED": "1"}).returncode,
@@ -254,7 +256,7 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
                     1,
                 )
             finally:
-                os.chmod(env.system_db.parent, 0o755)
+                os.chmod(env.system_db.parent, 0o755)  # nosec B103
                 os.chmod(env.system_db, 0o644)
 
             # Rollback v2 -> v1 via elevated-worker

@@ -128,11 +128,26 @@ jobs:
         id: meta
         env:
           MATRIX_VM: ${{ matrix.vm }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
         run: |
-          if [ "$MATRIX_VM" = "coreos" ]; then
-            SHA="$(curl -fsSL https://builds.coreos.fedoraproject.org/streams/stable.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["architectures"]["x86_64"]["artifacts"]["qemu"]["formats"]["qcow2.xz"]["disk"]["sha256"])')"
+          STREAM_JSON="${RUNNER_TEMP_DIR}/stream.json"
+          SHA_FILE="${RUNNER_TEMP_DIR}/microos.sha256"
+          trap 'rm -f "$STREAM_JSON" "$SHA_FILE"' EXIT
+          if [[ "$MATRIX_VM" == "coreos" ]]; then
+            curl --proto '=https' --tlsv1.2 -fsSL -o "$STREAM_JSON" https://builds.coreos.fedoraproject.org/streams/stable.json
+            SHA="$(python3 - "$STREAM_JSON" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              print(json.load(fh)["architectures"]["x86_64"]["artifacts"]["qemu"]["formats"]["qcow2.xz"]["disk"]["sha256"])
+          PY
+          )"
           else
-            SHA="$(curl -fsSL https://download.opensuse.org/tumbleweed/appliances/openSUSE-MicroOS.x86_64-kvm-and-xen.qcow2.sha256 | awk "{print \$1}")"
+            curl --proto '=https' --tlsv1.2 -fsSL -o "$SHA_FILE" https://download.opensuse.org/tumbleweed/appliances/openSUSE-MicroOS.x86_64-kvm-and-xen.qcow2.sha256
+            SHA="$(awk '{print $1}' "$SHA_FILE")"
+          fi
+          if [[ ! "$SHA" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid sha256 digest: $SHA" >&2
+            exit 1
           fi
           echo "sha256=${SHA}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

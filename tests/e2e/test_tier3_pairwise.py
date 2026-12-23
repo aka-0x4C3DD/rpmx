@@ -13,6 +13,7 @@ from tests.e2e.harness import (
 
 
 def _silverblue_status(requested: list[str] | None = None) -> dict:
+    """Build a mock rpm-ostree status payload for Fedora Silverblue deployments."""
     return {
         "deployments": [
             {
@@ -38,7 +39,10 @@ def _silverblue_status(requested: list[str] | None = None) -> dict:
 
 
 class TestTier3Pairwise(unittest.TestCase):
+    """Pairwise cross-feature integration tests across distros, scopes, and providers."""
+
     def test_p01_silverblue_offline_json_flatpak_gz_plus_copr_gated(self) -> None:
+        """Verify Silverblue offline JSON search verifies gzipped Flathub AppStream and gates COPR."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config(
                 '[sources]\nenabled = ["native", "flatpak", "copr"]\n\n[behavior]\noffline = true\n'
@@ -74,6 +78,7 @@ class TestTier3Pairwise(unittest.TestCase):
             assert_verified_field(pkgs[0], True)
 
     def test_p02_silverblue_online_text_flatpak_multiremote_collision(self) -> None:
+        """Verify Silverblue online text search marks only the Flathub-verified Flatpak ID."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n')
             env.write_appstream_xml(
@@ -113,6 +118,7 @@ class TestTier3Pairwise(unittest.TestCase):
             assert_text_verified_badge(res.stdout, "org.mozilla.Firefox", False)
 
     def test_p03_aeon_offline_json_native_vs_obs_and_no_refresh(self) -> None:
+        """Verify Aeon offline JSON search separates official vs OBS packages and passes --no-refresh."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.write_config(
                 '[sources]\nenabled = ["native", "obs"]\n\n[behavior]\noffline = true\n'
@@ -148,6 +154,7 @@ class TestTier3Pairwise(unittest.TestCase):
             )
 
     def test_p04_microos_online_repo_plan_rejected_while_install_staged(self) -> None:
+        """Verify MicroOS rejects repo additions while staging transactional package installs."""
         with IsolatedEnv("opensuse-microos") as env:
             env.install_standard_mocks(["transactional-update", "zypper", "pkexec"])
             r_repo = env.run_rpmx(
@@ -160,6 +167,7 @@ class TestTier3Pairwise(unittest.TestCase):
             self.assertTrue(r_inst.done_event()["reboot_required"])
 
     def test_p05_tumbleweed_offline_text_official_vs_obs_on_same_host(self) -> None:
+        """Verify Tumbleweed offline text search distinguishes official vs OBS repos on one host."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -189,6 +197,7 @@ class TestTier3Pairwise(unittest.TestCase):
             assert_text_verified_badge(res.stdout, "fish-obs", False)
 
     def test_p06_leap_online_upgrade_mode_up_no_refresh_absent(self) -> None:
+        """Verify Leap online upgrade planning uses zypper up without --no-refresh."""
         with IsolatedEnv("opensuse-leap-15.6") as env:
             env.install_standard_mocks(["zypper", "pkexec"])
             plan = env.run_rpmx(["--output", "json", "upgrade"])
@@ -198,6 +207,7 @@ class TestTier3Pairwise(unittest.TestCase):
             self.assertNotIn("--no-refresh", zy_plan)
 
     def test_p07_workstation_dnf5_offline_uncached_degrades_cleanly(self) -> None:
+        """Verify Workstation dnf5 offline search omits verified when repoquery fails."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -217,6 +227,7 @@ class TestTier3Pairwise(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], None)
 
     def test_p08_workstation_dnf4_text_official_modular_vs_copr(self) -> None:
+        """Verify Workstation dnf4 text search marks official modular RPMs verified and COPR unverified."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native", "copr"]\n')
             env.install_standard_mocks(
@@ -246,6 +257,7 @@ class TestTier3Pairwise(unittest.TestCase):
             assert_text_verified_badge(res.stdout, "user/nodejs-alt", False)
 
     def test_p09_silverblue_system_tarball_umask_0555_and_delete_data_refusal(self) -> None:
+        """Verify Silverblue system tarball handles umask 0077, 0555 DB reads, and --delete-data refusal."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(["rpm-ostree", "pkexec"])
             tb, digest = env.make_fhs_tarball("sys-tool-1.0.tar.gz", bin_name="sys-tool")
@@ -267,7 +279,7 @@ class TestTier3Pairwise(unittest.TestCase):
             )
             self.assertEqual(inst.returncode, 0)
             os.chmod(env.system_db, 0o444)
-            os.chmod(env.system_db.parent, 0o555)
+            os.chmod(env.system_db.parent, 0o555)  # nosec B103
             try:
                 self.assertEqual(
                     env.run_rpmx(
@@ -292,10 +304,11 @@ class TestTier3Pairwise(unittest.TestCase):
                 )
                 self.assertEqual(refusal.returncode, 1)
             finally:
-                os.chmod(env.system_db.parent, 0o755)
+                os.chmod(env.system_db.parent, 0o755)  # nosec B103
                 os.chmod(env.system_db, 0o644)
 
     def test_p10_aeon_user_tarball_delete_data_leaves_system_untouched(self) -> None:
+        """Verify Aeon user tarball --delete-data preserves dotfiles and skips the system DB."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.install_standard_mocks(["transactional-update", "zypper"])
             tb, _ = env.make_fhs_tarball("user-note-1.0.tar.gz", bin_name="user-note")
@@ -318,6 +331,7 @@ class TestTier3Pairwise(unittest.TestCase):
             self.assertFalse(env.system_db.exists())
 
     def test_p11_workstation_user_providers_delete_data_preserves_config_state(self) -> None:
+        """Verify AppImage --delete-data removes XDG data while preserving config and state dirs."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5", "flatpak"])
             cfg = env.xdg_config / "NotesApp"
@@ -344,6 +358,7 @@ class TestTier3Pairwise(unittest.TestCase):
             self.assertTrue(state.exists())
 
     def test_p12_silverblue_pkexec_uid_blocks_user_delete_data_and_user_db(self) -> None:
+        """Verify PKEXEC_UID root guard blocks user-scoped Flatpak --delete-data on Silverblue."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(["rpm-ostree", "flatpak"])
             r_del = env.run_rpmx(
@@ -359,6 +374,7 @@ class TestTier3Pairwise(unittest.TestCase):
             self.assertEqual(r_del.error_events()[-1]["code"], "unsupported_operation")
 
     def test_p13_silverblue_offline_remove_plan_vs_apply_not_found(self) -> None:
+        """Verify Silverblue offline remove returns exit 15 for both plan and apply on missing packages."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -383,6 +399,7 @@ class TestTier3Pairwise(unittest.TestCase):
             self.assertEqual(r_apply.returncode, 15)
 
     def test_p14_microos_offline_history_single_id_and_rollback(self) -> None:
+        """Verify MicroOS offline history emits a single snapshot ID and supports staged rollback."""
         with IsolatedEnv("opensuse-microos") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -407,6 +424,7 @@ class TestTier3Pairwise(unittest.TestCase):
             self.assertTrue(apply_res.done_event()["staged"])
 
     def test_p15_silverblue_history_rollback_id_and_tx_rollback(self) -> None:
+        """Verify Silverblue history exposes rollback_id and stages transaction rollback."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.install_standard_mocks(
                 ["rpm-ostree"],
@@ -432,6 +450,7 @@ class TestTier3Pairwise(unittest.TestCase):
             self.assertTrue(app.done_event()["staged"])
 
     def test_p16_workstation_tarball_system_pkexec_126_leaves_no_db(self) -> None:
+        """Verify pkexec dismissal (exit 126) on system tarball install exits 12 without creating a DB."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(
                 ["dnf5", "pkexec"],
@@ -447,6 +466,7 @@ class TestTier3Pairwise(unittest.TestCase):
             self.assertFalse(env.system_db.exists())
 
     def test_p17_tumbleweed_root_ro_1_upgrades_to_transactional_update(self) -> None:
+        """Verify RPMX_ROOT_RO=1 upgrades Tumbleweed detection to transactional-update."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.install_standard_mocks(["transactional-update", "zypper"])
             det = env.run_rpmx(
@@ -466,6 +486,7 @@ class TestTier3Pairwise(unittest.TestCase):
             )
 
     def test_p18_workstation_ostree_booted_1_upgrades_to_atomic_and_gates_copr(self) -> None:
+        """Verify RPMX_OSTREE_BOOTED=1 switches Workstation to rpm-ostree and gates native search."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native", "copr"]\n')
             env.install_standard_mocks(["rpm-ostree", "curl"])
@@ -484,6 +505,7 @@ class TestTier3Pairwise(unittest.TestCase):
             )
 
     def test_p19_gui_check_updates_offline_with_verified_mixed_items(self) -> None:
+        """Verify GUI --check-updates --offline reports update count and propagates offline config."""
         with IsolatedEnv() as env:
             cfg_dump = env.root / "gui_cfg.toml"
             cli = env.make_mock_rpmx(
@@ -504,6 +526,7 @@ echo '{{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"done","ok":true,"exit_c
             self.assertIn("offline = true", cfg_dump.read_text(encoding="utf-8"))
 
     def test_p20_gui_headless_smoke_offline_with_immutable_opensuse_cli(self) -> None:
+        """Verify GUI --headless-smoke --offline exits cleanly against a mock CLI."""
         with IsolatedEnv() as env:
             if not env.has_display():
                 self.skipTest("No graphical display available")
@@ -520,6 +543,7 @@ echo '{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"done","ok":true,"exit_co
             self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_p21_diagnostics_export_redacts_sudo_user_and_home_path(self) -> None:
+        """Verify diagnostics --export redacts SUDO_USER and sensitive tokens from logs."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             (env.log_dir / "rpmx.log").write_text(
@@ -545,6 +569,7 @@ def load_tests(
     standard_tests: unittest.TestSuite,
     pattern: str | None,
 ) -> unittest.TestSuite:
+    """Include GUI polish pairwise tests when unittest discovers this module without a pattern."""
     if pattern is None:
         from tests.e2e import test_tier3_gui_polish_pairwise
 

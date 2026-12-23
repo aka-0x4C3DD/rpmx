@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 RPMX_BIN="${1:-$REPO_ROOT/target/debug/rpmx}"
 IMAGE="${RPMX_PKEXEC_IMAGE:-registry.fedoraproject.org/fedora:latest}"
 
-if [ ! -x "$RPMX_BIN" ]; then
+if [[ ! -x "$RPMX_BIN" ]]; then
   echo "error: rpmx binary not found or not executable at: $RPMX_BIN" >&2
   echo "hint: build first with 'cargo build -p rpmx --offline'" >&2
   exit 2
@@ -16,7 +16,7 @@ fi
 
 RPMX_BIN_ABS="$(readlink -f "$RPMX_BIN")"
 POLICY_FILE="$REPO_ROOT/dist/polkit/io.github.aka_0x4C3DD.rpmx.policy"
-if [ ! -f "$POLICY_FILE" ]; then
+if [[ ! -f "$POLICY_FILE" ]]; then
   echo "error: missing polkit policy file: $POLICY_FILE" >&2
   exit 2
 fi
@@ -26,9 +26,9 @@ echo "Repo root: $REPO_ROOT"
 echo "Binary:    $RPMX_BIN_ABS"
 echo "Image:     $IMAGE"
 HOST_RPMX_USR_BIN="absent"
-[ -e /usr/bin/rpmx ] && HOST_RPMX_USR_BIN="present"
+[[ -e /usr/bin/rpmx ]] && HOST_RPMX_USR_BIN="present"
 HOST_VAR_LIB_RPMX="absent"
-[ -e /var/lib/rpmx ] && HOST_VAR_LIB_RPMX="present"
+[[ -e /var/lib/rpmx ]] && HOST_VAR_LIB_RPMX="present"
 
 # Run inside an ephemeral rootless Podman container:
 # - `--rm`: auto-remove container on exit
@@ -73,7 +73,7 @@ EOF
     /usr/lib/polkit-1/polkitd --no-debug >/tmp/polkitd.log 2>&1 &
     POLKIT_PID=$!
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-      if [ -S /run/dbus/system_bus_socket ] && kill -0 "$POLKIT_PID" 2>/dev/null; then
+      if [[ -S /run/dbus/system_bus_socket ]] && kill -0 "$POLKIT_PID" 2>/dev/null; then
         break
       fi
       sleep 0.2
@@ -83,7 +83,7 @@ EOF
 
     echo "=== 4. Creating unprivileged testuser (uid 1000) and test artifacts ==="
     useradd -m -u 1000 -s /bin/bash testuser
-    [ "$(id -u testuser)" -eq 1000 ]
+    [[ "$(id -u testuser)" -eq 1000 ]]
 
     # Build demo tarball v1.0 and v2.0 as testuser in /tmp
     runuser -u testuser -- bash -euo pipefail -c '\''
@@ -141,32 +141,32 @@ SPEC
       set -e
       echo \"[5a-plan rc=\$PLAN_RC]\"
       echo \"\$PLAN_OUT\"
-      [ \"\$PLAN_RC\" -eq 10 ]
+      [[ \"\$PLAN_RC\" -eq 10 ]]
       echo \"\$PLAN_OUT\" | grep -q '\''\"type\":\"confirm-required\"'\''
       echo \"\$PLAN_OUT\" | grep -q '\''\"requires_elevation\":true'\''
-      [ ! -e /usr/local/bin/demotool ]
-      [ ! -e /var/lib/rpmx/state.db ]
+      [[ ! -e /usr/local/bin/demotool ]]
+      [[ ! -e /var/lib/rpmx/state.db ]]
 
       INSTALL_OUT=\$(umask 077 && /usr/bin/rpmx --output json --yes --system install --from tarball --sha256 \"$SHA_V1\" /tmp/demotool-1.0.tar.gz)
       echo \"[5a-install rc=0]\"
       echo \"\$INSTALL_OUT\"
       echo \"\$INSTALL_OUT\" | grep -q '\''\"type\":\"start\"'\''
-      [ \"\$(echo \"\$INSTALL_OUT\" | grep -c '\''\"type\":\"start\"'\'')\" -eq 1 ]
+      [[ \"\$(echo \"\$INSTALL_OUT\" | grep -c '\''\"type\":\"start\"'\'')\" -eq 1 ]]
       echo \"\$INSTALL_OUT\" | grep -q '\''\"type\":\"done\"'\''
       echo \"\$INSTALL_OUT\" | grep -q '\''\"ok\":true'\''
-      [ \"\$(/usr/local/bin/demotool)\" = \"demotool-v1.0\" ]
+      [[ \"\$(/usr/local/bin/demotool)\" == \"demotool-v1.0\" ]]
     "
 
     echo "=== 5b. Verify /var/lib/rpmx/state.db DELETE journal mode, permissions, unprivileged read-only queries, and zero root files in /home/testuser ==="
     stat -c "%a %U:%G %n" /var/lib/rpmx /var/lib/rpmx/state.db /usr/local/bin/demotool
-    [ "$(stat -c "%a" /var/lib/rpmx)" = "755" ]
-    [ "$(stat -c "%a" /var/lib/rpmx/state.db)" = "644" ]
-    [ "$(stat -c "%a" /usr/local/bin/demotool)" = "755" ]
+    [[ "$(stat -c "%a" /var/lib/rpmx)" == "755" ]]
+    [[ "$(stat -c "%a" /var/lib/rpmx/state.db)" == "644" ]]
+    [[ "$(stat -c "%a" /usr/local/bin/demotool)" == "755" ]]
     JOURNAL_MODE="$(sqlite3 /var/lib/rpmx/state.db "PRAGMA journal_mode;")"
     echo "SQLite PRAGMA journal_mode: $JOURNAL_MODE"
-    [ "$JOURNAL_MODE" = "delete" ]
-    [ ! -e /var/lib/rpmx/state.db-wal ]
-    [ ! -e /var/lib/rpmx/state.db-shm ]
+    [[ "$JOURNAL_MODE" == "delete" ]]
+    [[ ! -e /var/lib/rpmx/state.db-wal ]]
+    [[ ! -e /var/lib/rpmx/state.db-shm ]]
 
     # Also test under 0555 /var/lib/rpmx (read-only directory) AND standard 0755!
     chmod 0555 /var/lib/rpmx
@@ -188,12 +188,12 @@ SPEC
       echo "$HIST_OUT" | grep -q "install demotool-1.0"
     '\''
     chmod 0755 /var/lib/rpmx
-    [ ! -e /var/lib/rpmx/state.db-wal ]
-    [ ! -e /var/lib/rpmx/state.db-shm ]
+    [[ ! -e /var/lib/rpmx/state.db-wal ]]
+    [[ ! -e /var/lib/rpmx/state.db-shm ]]
 
     ROOT_OWNED_IN_HOME="$(find /home/testuser -uid 0)"
     echo "Root-owned files in /home/testuser: [${ROOT_OWNED_IN_HOME}]"
-    [ -z "$ROOT_OWNED_IN_HOME" ]
+    [[ -z "$ROOT_OWNED_IN_HOME" ]]
 
     echo "=== 5c. Tarball remove + rollback via real pkexec as testuser ==="
     runuser -u testuser -- bash -euo pipefail -c '\''
@@ -204,7 +204,7 @@ SPEC
       echo "[5c-remove rc=0]"
       echo "$RM_OUT"
       echo "$RM_OUT" | grep -q "\"ok\":true"
-      [ ! -e /usr/local/bin/demotool ]
+      [[ ! -e /usr/local/bin/demotool ]]
 
       # Verify unprivileged Phase-1 rollback plan works against root-created backup dir, then apply rollback!
       set +e
@@ -213,20 +213,20 @@ SPEC
       set -e
       echo "[5c-rollback-plan rc=$RB_PLAN_RC]"
       echo "$RB_PLAN"
-      [ "$RB_PLAN_RC" -eq 10 ]
+      [[ "$RB_PLAN_RC" -eq 10 ]]
       echo "$RB_PLAN" | grep -q "\"requires_elevation\":true"
 
       RB_OUT=$(/usr/bin/rpmx --output json --yes --system rollback --from tarball 1)
       echo "[5c-rollback-apply rc=0]"
       echo "$RB_OUT"
       echo "$RB_OUT" | grep -q "\"ok\":true"
-      [ "$(/usr/local/bin/demotool)" = "demotool-v1.0" ]
+      [[ "$(/usr/local/bin/demotool)" == "demotool-v1.0" ]]
 
       # Final remove to leave /usr/local/bin/demotool cleanly uninstalled
       RM2_OUT=$(/usr/bin/rpmx --output json --yes --system remove --from tarball demotool)
       echo "[5c-remove-final rc=0]"
       echo "$RM2_OUT"
-      [ ! -e /usr/local/bin/demotool ]
+      [[ ! -e /usr/local/bin/demotool ]]
     '\''
 
     echo "=== SQLite state.db contents after install -> remove -> rollback -> remove ==="
@@ -244,7 +244,7 @@ SPEC
       set -e
       echo \"[5d-1 elevated-worker native reject rc=\$BAD_EW_RC]\"
       echo \"\$BAD_EW\"
-      [ \"\$BAD_EW_RC\" -eq 2 ]
+      [[ \"\$BAD_EW_RC\" -eq 2 ]]
       echo \"\$BAD_EW\" | grep -q '\''\"code\":\"invalid_elevated_worker\"'\''
 
       # 5d-2: With only io.github.aka_0x4C3DD.rpmx.pkexec authorized, native pkexec /usr/bin/dnf5
@@ -255,7 +255,7 @@ SPEC
       set -e
       echo \"[5d-2 native pkexec unauthorized rc=\$DENY_RC]\"
       echo \"\$DENY_OUT\"
-      [ \"\$DENY_RC\" -eq 12 ]
+      [[ \"\$DENY_RC\" -eq 12 ]]
       echo \"\$DENY_OUT\" | grep -q '\''\"code\":\"elevation_failed\"'\''
     "
 
@@ -279,7 +279,7 @@ EOF
       echo \"\$NAT_IN\"
       echo \"\$NAT_IN\" | grep -q '\''\"ok\":true'\''
       rpm -q rpmx-dummy
-      [ \"\$(cat /usr/share/rpmx-dummy/marker)\" = \"native-rpm-ok\" ]
+      [[ \"\$(cat /usr/share/rpmx-dummy/marker)\" == \"native-rpm-ok\" ]]
 
       # Native remove via real pkexec /usr/bin/dnf5
       NAT_RM=\$(/usr/bin/rpmx --output json --yes remove --from native rpmx-dummy)
@@ -298,7 +298,7 @@ EOF
       set -e
       echo \"[5d-5 native remove missing rc=\$NAT_ERR_RC]\"
       echo \"\$NAT_ERR\"
-      [ \"\$NAT_ERR_RC\" -eq 15 ]
+      [[ \"\$NAT_ERR_RC\" -eq 15 ]]
 
       # Tarball error propagation via pkexec --elevated-worker in BOTH --output json AND --output text!
       set +e
@@ -310,8 +310,8 @@ EOF
       echo \"[5d-6 tarball remove missing json rc=\$TB_JSON_RC, text rc=\$TB_TEXT_RC]\"
       echo \"\$TB_JSON_ERR\"
       echo \"\$TB_TEXT_ERR\"
-      [ \"\$TB_JSON_RC\" -eq 15 ]
-      [ \"\$TB_TEXT_RC\" -eq 15 ]
+      [[ \"\$TB_JSON_RC\" -eq 15 ]]
+      [[ \"\$TB_TEXT_RC\" -eq 15 ]]
 
       # 5d-7: --delete-data refusals + /var/home redaction smoke check
       set +e
@@ -322,11 +322,11 @@ EOF
       DEL_EW=\$(/usr/bin/rpmx --output json --elevated-worker --system --yes remove --from tarball --delete-data demotool)
       DEL_EW_RC=\$?
       set -e
-      [ \"\$DEL_NAT_RC\" -eq 1 ]
+      [[ \"\$DEL_NAT_RC\" -eq 1 ]]
       echo \"\$DEL_NAT\" | grep -q '\''\"code\":\"unsupported_operation\"'\''
-      [ \"\$DEL_TB_RC\" -eq 1 ]
+      [[ \"\$DEL_TB_RC\" -eq 1 ]]
       echo \"\$DEL_TB\" | grep -q '\''\"code\":\"unsupported_operation\"'\''
-      [ \"\$DEL_EW_RC\" -eq 2 ]
+      [[ \"\$DEL_EW_RC\" -eq 2 ]]
       echo \"\$DEL_EW\" | grep -q '\''\"code\":\"invalid_elevated_worker\"'\''
 
       VAR_DIAG=\$(HOME=/var/home/atomicuser USER=atomicuser LOGNAME=atomicuser /usr/bin/rpmx --output json diagnostics --export /tmp/atomic-diag.md)
@@ -343,9 +343,9 @@ EOF
 
     # Re-verify zero root-owned files under /home/testuser after all operations + check /var/log/rpmx redaction!
     ROOT_OWNED_AFTER="$(find /home/testuser -uid 0)"
-    [ -z "$ROOT_OWNED_AFTER" ]
+    [[ -z "$ROOT_OWNED_AFTER" ]]
     echo "=== /var/log/rpmx check ==="
-    if [ -f /var/log/rpmx/rpmx.log ]; then
+    if [[ -f /var/log/rpmx/rpmx.log ]]; then
       cat /var/log/rpmx/rpmx.log
       if grep -q "testuser" /var/log/rpmx/rpmx.log; then
         echo "ERROR: unredacted testuser found in /var/log/rpmx/rpmx.log" >&2
@@ -357,10 +357,10 @@ EOF
 
 echo "=== Host post-check ==="
 AFTER_RPMX_USR_BIN="absent"
-[ -e /usr/bin/rpmx ] && AFTER_RPMX_USR_BIN="present"
+[[ -e /usr/bin/rpmx ]] && AFTER_RPMX_USR_BIN="present"
 AFTER_VAR_LIB_RPMX="absent"
-[ -e /var/lib/rpmx ] && AFTER_VAR_LIB_RPMX="present"
-[ "$HOST_RPMX_USR_BIN" = "$AFTER_RPMX_USR_BIN" ]
-[ "$HOST_VAR_LIB_RPMX" = "$AFTER_VAR_LIB_RPMX" ]
+[[ -e /var/lib/rpmx ]] && AFTER_VAR_LIB_RPMX="present"
+[[ "$HOST_RPMX_USR_BIN" == "$AFTER_RPMX_USR_BIN" ]]
+[[ "$HOST_VAR_LIB_RPMX" == "$AFTER_VAR_LIB_RPMX" ]]
 echo "Host /usr/bin/rpmx: $AFTER_RPMX_USR_BIN (unchanged)"
 echo "Host /var/lib/rpmx: $AFTER_VAR_LIB_RPMX (unchanged)"
