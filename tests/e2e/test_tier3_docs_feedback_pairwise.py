@@ -202,7 +202,7 @@ class TestTier3DocsFeedbackReleasePairwise(unittest.TestCase):
         self.assertEqual(lic, "MIT OR Apache-2.0")
 
         app_id = "io.github.aka_0x4C3DD.rpmx"
-        meta = ET.parse(PROJECT_ROOT / "dist" / "metainfo" / f"{app_id}.metainfo.xml").getroot()
+        meta = ET.parse(PROJECT_ROOT / "dist" / "metainfo" / f"{app_id}.metainfo.xml").getroot()  # nosec B314
         self.assertEqual((meta.findtext("./id") or "").strip(), app_id)
         self.assertEqual((meta.findtext("./project_license") or "").strip(), lic)
         self.assertTrue(

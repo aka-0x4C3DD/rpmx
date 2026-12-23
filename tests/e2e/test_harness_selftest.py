@@ -11,7 +11,6 @@ import gzip
 import os
 import shutil
 import tarfile
-import tempfile
 import unittest
 import urllib.error
 import urllib.request
@@ -44,7 +43,10 @@ from tests.e2e.harness import (
 
 
 class TestHarnessSelfTest(unittest.TestCase):
+    """Self-tests verifying harness validators, fixtures, and isolation guarantees."""
+
     def test_compliant_mock_rpmx_passes_v1_and_verified_assertions(self) -> None:
+        """Verify compliant NDJSON and text mock output passes all harness assertions."""
         with IsolatedEnv("fedora-41-workstation") as env:
             mock_bin = env.make_mock_rpmx(
                 r"""#!/bin/sh
@@ -77,6 +79,7 @@ exit 0
             assert_text_verified_badge(res_text.stdout, "unknown-pkg", False)
 
     def test_rejects_duplicate_start_event(self) -> None:
+        """Verify validator rejects NDJSON streams containing duplicate start events."""
         with IsolatedEnv() as env:
             broken = env.make_mock_rpmx(
                 """#!/bin/sh
@@ -89,6 +92,7 @@ echo '{"event":"v1","ts":"2026-12-05T12:00:01Z","type":"done","ok":true,"exit_co
                 env.run_rpmx(["--output", "json", "install", "foo"], bin_path=broken)
 
     def test_rejects_mismatched_done_exit_code(self) -> None:
+        """Verify validator rejects done events whose exit_code differs from process exit."""
         with IsolatedEnv() as env:
             broken = env.make_mock_rpmx(
                 """#!/bin/sh
@@ -101,6 +105,7 @@ exit 15
                 env.run_rpmx(["--output", "json", "remove", "missing"], bin_path=broken)
 
     def test_rejects_null_verified_and_missing_verified(self) -> None:
+        """Verify assert_verified_field rejects null, missing, and non-boolean verified values."""
         with self.assertRaises(AssertionError):
             assert_verified_field({"name": "pkg", "verified": None}, None)
         with self.assertRaises(AssertionError):
@@ -109,6 +114,7 @@ exit 15
             assert_verified_field({"name": "pkg", "verified": "true"}, True)
 
     def test_rejects_false_positive_text_verified_badge(self) -> None:
+        """Verify assert_text_verified_badge catches spurious or missing [verified] markers."""
         bad_stdout = "copr-tool  1.0  Third-party [verified]\n"
         with self.assertRaises(AssertionError):
             assert_text_verified_badge(bad_stdout, "copr-tool", False)
@@ -117,6 +123,7 @@ exit 15
             assert_text_verified_badge(missing_badge_stdout, "ripgrep", True)
 
     def test_rejects_substring_bypass_in_text_verified_badge(self) -> None:
+        """Verify text badge matching anchors package names without substring false positives."""
         tricky_stdout = (
             "ripgrep  14.1.1  Official ripgrep\n"
             "rpmfusion-pkg  1.0  RPMFusion\n"
@@ -136,6 +143,7 @@ exit 15
         assert_text_verified_badge(clean_stdout, "ripgrep-crate", False)
 
     def test_rejects_bad_v1_envelope_or_non_utc_timestamp(self) -> None:
+        """Verify validate_v1_ndjson rejects non-v1 envelopes and non-UTC timestamps."""
         bad_event = (
             '{"event":"v2","ts":"2026-12-05T12:00:00Z","type":"start"}\n'
             '{"event":"v2","ts":"2026-12-05T12:00:01Z","type":"done","ok":true,"exit_code":0,"staged":false,"reboot_required":false}\n'
@@ -151,6 +159,7 @@ exit 15
             validate_v1_ndjson(bad_ts, 0)
 
     def test_isolated_env_scrubs_host_overrides_and_cleans_up(self) -> None:
+        """Verify IsolatedEnv scrubs host RPMX_* overrides and deletes its temp root on exit."""
         old_val = os.environ.get("RPMX_OS_RELEASE")
         os.environ["RPMX_OS_RELEASE"] = "/should/be/scrubbed"
         try:
@@ -170,6 +179,7 @@ exit 15
                 os.environ["RPMX_OS_RELEASE"] = old_val
 
     def test_appstream_and_tarball_fixture_generators(self) -> None:
+        """Verify AppStream XML/gzip and FHS tarball fixture helpers emit valid artifacts."""
         with IsolatedEnv() as env:
             xml_path = env.write_appstream_xml(
                 "flathub",
@@ -182,14 +192,14 @@ exit 15
                 gzipped=True,
                 filename="components.xml.gz",
             )
-            root_xml = ET.fromstring(xml_path.read_text(encoding="utf-8"))
+            root_xml = ET.fromstring(xml_path.read_text(encoding="utf-8"))  # nosec B314
             self.assertEqual(root_xml.findtext(".//id"), "org.mozilla.firefox")
             self.assertEqual(
                 root_xml.find('.//value[@key="flathub::verification::verified"]').text,
                 "true",
             )
             with gzip.open(gz_path, "rt", encoding="utf-8") as gz:
-                root_gz = ET.fromstring(gz.read())
+                root_gz = ET.fromstring(gz.read())  # nosec B314
                 self.assertEqual(
                     root_gz.find('.//value[@key="flathub::verification::verified"]').text,
                     "false",
@@ -203,6 +213,7 @@ exit 15
                 self.assertIn("share/doc/demo/README", names)
 
     def test_standard_mocks_dynamic_flatpak_columns_and_invocation_log(self) -> None:
+        """Verify standard Flatpak mock supports --columns formatting and invocation logging."""
         with IsolatedEnv() as env:
             env.install_standard_mocks(
                 ["flatpak"],
@@ -300,6 +311,7 @@ exit 15
             self.assertEqual(ls_out.stdout.strip(), "org.example.Fed\tfedora")
 
     def test_elevated_worker_validator_expect_start_false(self) -> None:
+        """Verify validate_v1_ndjson enforces absence of start events when expect_start=False."""
         valid_worker = (
             '{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"error","code":"invalid_elevated_worker","message":"bad"}\n'
             '{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"done","ok":false,"exit_code":2,"staged":false,"reboot_required":false}\n'
@@ -317,6 +329,7 @@ exit 15
     def _build_valid_doc_fixture(
         self, root: Path, env: IsolatedEnv, *, ui_theme_doc: str = "system", ui_theme_live: str = "system"
     ) -> tuple[Path, Path]:
+        """Create a minimal valid README, SVG assets, and mock CLI binaries for validator tests."""
         assets = root / "assets"
         assets.mkdir(parents=True, exist_ok=True)
         (assets / "icon.svg").write_text(
@@ -401,6 +414,7 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
         return mock_rpmx, mock_gui
 
     def test_validate_readme_and_svgs_accepts_valid_fixture(self) -> None:
+        """Verify validate_readme_and_svgs accepts a complete valid documentation fixture."""
         with IsolatedEnv() as env:
             repo = env.root / "repo"
             rbin, gbin = self._build_valid_doc_fixture(repo, env)
@@ -411,6 +425,7 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
             self.assertTrue(res["dynamic_svgs"]["architecture.svg"])
 
     def test_validate_readme_and_svgs_rejects_broken_links_and_anchors(self) -> None:
+        """Verify validate_readme_and_svgs rejects missing asset paths and broken anchors."""
         with IsolatedEnv() as env:
             repo = env.root / "repo"
             rbin, gbin = self._build_valid_doc_fixture(repo, env)
@@ -426,6 +441,7 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
                 validate_readme_and_svgs(repo, rpmx_bin=rbin, rpmx_gui_bin=gbin)
 
     def test_validate_readme_and_svgs_rejects_bad_svgs(self) -> None:
+        """Verify validate_readme_and_svgs rejects malformed, static, scripted, or javascript SVGs."""
         with IsolatedEnv() as env:
             repo = env.root / "repo"
             rbin, gbin = self._build_valid_doc_fixture(repo, env)
@@ -483,6 +499,7 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
                 validate_readme_and_svgs(repo, rpmx_bin=rbin, rpmx_gui_bin=gbin)
 
     def test_validate_readme_and_svgs_rejects_unclosed_mermaid_and_wrong_ui_theme(self) -> None:
+        """Verify validate_readme_and_svgs catches unclosed Mermaid fences and ui.theme drift."""
         with IsolatedEnv() as env:
             repo = env.root / "repo"
             rbin, gbin = self._build_valid_doc_fixture(repo, env)
@@ -539,6 +556,7 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
                 validate_readme_and_svgs(repo5, rpmx_bin=rbin5, rpmx_gui_bin=gbin5)
 
     def test_assert_gui_verified_symbol_contract_positive_and_negative(self) -> None:
+        """Verify GUI verified symbol contract accepts valid symbols and rejects legacy pills."""
         # Positive verified
         assert_gui_verified_symbol_contract(
             ["Firefox", "132.0 • Web Browser"],
@@ -593,6 +611,7 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
             )
 
     def test_custom_theme_desktop_icon_fixtures_and_mock_icon_server(self) -> None:
+        """Verify theme, desktop entry, icon writers, and MockIconServer behavior."""
         with IsolatedEnv() as env:
             paths = write_custom_gtk4_theme(
                 env,
@@ -636,15 +655,16 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
 
             png_bytes = make_valid_png_bytes(32, 32)
             with MockIconServer({"/icons/demo.png": (png_bytes, "image/png")}) as srv:
-                with urllib.request.urlopen(f"{srv.base_url}/icons/demo.png", timeout=5) as resp:
+                with urllib.request.urlopen(f"{srv.base_url}/icons/demo.png", timeout=5) as resp:  # nosec B310
                     self.assertEqual(resp.status, 200)
                     self.assertEqual(resp.read(), png_bytes)
                 self.assertEqual(srv.requests, ["/icons/demo.png"])
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(f"{srv.base_url}/missing.png", timeout=5)
+                    urllib.request.urlopen(f"{srv.base_url}/missing.png", timeout=5)  # nosec B310
                 ctx.exception.close()
 
     def test_is_verified_badge_candidate_rejects_unverified_copr_button_and_matches_badge(self) -> None:
+        """Verify badge candidate matching ignores action buttons and matches verified widgets."""
         # Negative: action button whose tooltip contains "unverified-copr" or "verified-copr"
         self.assertFalse(
             is_verified_badge_candidate(
@@ -699,6 +719,7 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
         )
 
     def test_filter_real_layout_findings_ignores_1px_headerbar_and_overlay_only(self) -> None:
+        """Verify layout finding filter drops 1px headerbar and overlay noise while keeping real bugs."""
         audit = {
             "findings": [
                 {
@@ -751,6 +772,7 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
         self.assertEqual(real[2]["type"], "GtkButton")
 
     def test_skip_if_pending_impl_gate_flag(self) -> None:
+        """Verify RPMX_E2E_SKIP_PENDING toggles is_pending_impl_skipped accurately."""
         old = os.environ.get("RPMX_E2E_SKIP_PENDING")
         try:
             os.environ.pop("RPMX_E2E_SKIP_PENDING", None)
@@ -766,6 +788,7 @@ echo "--check-updates --headless-smoke --settings --offline --tab --reset-cache"
                 os.environ["RPMX_E2E_SKIP_PENDING"] = old
 
     def _build_valid_r1_r3_repo_fixture(self, root: Path, env: IsolatedEnv) -> tuple[Path, Path]:
+        """Create a complete valid repo fixture for R1 contribution and R3 release validators."""
         root.mkdir(parents=True, exist_ok=True)
         for rel in (
             "crates/rpmx-core/src/adapter/mod.rs",
@@ -982,6 +1005,7 @@ exit 2
         return root, mock_rpmx
 
     def test_validate_contribution_docs_accepts_valid_fixture_and_catches_faults(self) -> None:
+        """Verify contribution doc validator passes valid repos and flags doc/template regressions."""
         with IsolatedEnv() as env:
             repo, mock_rpmx = self._build_valid_r1_r3_repo_fixture(env.root / "r1_repo", env)
             self.assertEqual(
@@ -1069,6 +1093,7 @@ exit 2
             self.assertTrue(any("rpmx-diagnostics.md" in v for v in v6), v6)
 
     def test_validate_release_and_license_metadata_accepts_valid_fixture_and_catches_faults(self) -> None:
+        """Verify release metadata validator accepts valid repos and catches license/spec drift."""
         with IsolatedEnv() as env:
             repo, _ = self._build_valid_r1_r3_repo_fixture(env.root / "r3_repo", env)
             self.assertEqual(
@@ -1122,6 +1147,7 @@ exit 2
             self.assertTrue(any("yapa-gui" in v and "%license" in v for v in v3), v3)
 
     def test_validate_contribution_docs_regression_edge_cases(self) -> None:
+        """Verify doc validator handles exit-15 config keys, markdown stripping, and YAML comments."""
         with IsolatedEnv() as env:
             repo, _ = self._build_valid_r1_r3_repo_fixture(env.root / "r1_edge", env)
 
@@ -1208,6 +1234,7 @@ exit 2
             self.assertEqual(parsed_tpl["body"][1].get("id"), "diagnostics")
 
     def test_validate_release_metadata_regression_edge_cases(self) -> None:
+        """Verify release metadata validator handles multiline licenses and catches workflow gaps."""
         with IsolatedEnv() as env:
             repo, _ = self._build_valid_r1_r3_repo_fixture(env.root / "r3_edge", env)
 
@@ -1307,6 +1334,7 @@ exit 2
             self.assertTrue(any("build-flatpak" in v for v in v_rel), v_rel)
 
     def test_isolate_no_browser_xdg_sets_isolation_without_clobbering_path(self) -> None:
+        """Verify isolate_no_browser_xdg isolates portal/browser handlers without altering PATH."""
         with IsolatedEnv() as env:
             overrides = isolate_no_browser_xdg(env)
             self.assertEqual(overrides["ADW_DISABLE_PORTAL"], "1")
@@ -1318,6 +1346,7 @@ exit 2
             self.assertEqual(list((xdg_dirs / "applications").iterdir()), [])
 
     def test_strip_mermaid_arrows_and_validate_mermaid_block(self) -> None:
+        """Verify Mermaid arrow stripping and syntax validation accept valid blocks and reject broken ones."""
         cases = [
             ("A-->B", "A B"),
             ("A-.->B", "A B"),

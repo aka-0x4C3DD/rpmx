@@ -6,13 +6,61 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::adapter::{
-    ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
-    ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
-    looks_like_not_found, op_action_and_changes, reject_delete_data_if_requested, run_checked,
-    upgrade_summary, validate_non_flag, validate_op, validate_query,
+    ActionOutcome, BackendError, CommandOutput, CommandRequest, CommandRunner, DistroAdapter,
+    HistoryRecord, ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource,
+    first_non_empty, looks_like_not_found, op_action_and_changes, reject_delete_data_if_requested,
+    run_checked, upgrade_summary, validate_non_flag, validate_op, validate_query,
 };
 use crate::distro::{PackageManager, UpgradeMode};
 use crate::events::PlannedChange;
+
+/// Evaluates `zypper` exit status and maps non-success outputs to [`BackendError`].
+fn eval_zypper_output(out: CommandOutput) -> Result<String, BackendError> {
+    // zypper exit 100 = updates available / info; 106 = uncached repo skipped when cached solvables returned.
+    match out.exit_code {
+        0 | 100 => return Ok(out.stdout),
+        106 if find_xml_tag_start(&out.stdout, "solvable-list").is_some() => {
+            return Ok(out.stdout);
+        }
+        _ => {}
+    }
+    let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+    if out.exit_code == 104 || looks_like_not_found(&combined) {
+        return Err(BackendError::NotFound(first_non_empty(
+            &out.stderr,
+            &out.stdout,
+        )));
+    }
+    Err(BackendError::CommandFailed {
+        program: "zypper".to_owned(),
+        exit_code: out.exit_code,
+        stderr: first_non_empty(&out.stderr, &out.stdout),
+    })
+}
+
+/// Runs `zypper --non-interactive` (adding `--no-refresh` when unprivileged and offline).
+///
+/// # Errors
+/// Returns [`BackendError`] when execution fails or `zypper` exits with a non-success code.
+pub(crate) fn run_zypper_command(
+    runner: &dyn CommandRunner,
+    offline: bool,
+    args: &[String],
+    elevate: bool,
+) -> Result<String, BackendError> {
+    let mut full = Vec::with_capacity(2 + args.len());
+    full.push("--non-interactive".to_owned());
+    if offline && !elevate && !args.iter().any(|a| a == "--no-refresh") {
+        full.push("--no-refresh".to_owned());
+    }
+    full.extend(args.iter().cloned());
+    let out = runner.run(&CommandRequest {
+        program: "zypper".to_owned(),
+        args: full,
+        elevate,
+    })?;
+    eval_zypper_output(out)
+}
 
 /// Adapter for openSUSE Leap/Tumbleweed `zypper`.
 pub struct ZypperAdapter<'r> {
@@ -22,6 +70,7 @@ pub struct ZypperAdapter<'r> {
 }
 
 impl<'r> ZypperAdapter<'r> {
+    /// Creates a new [`ZypperAdapter`] with the given upgrade mode and command runner.
     #[must_use]
     pub const fn new(upgrade_mode: UpgradeMode, runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -38,42 +87,16 @@ impl<'r> ZypperAdapter<'r> {
         self
     }
 
+    /// Executes `zypper` with this adapter's `offline` setting and evaluates the exit code.
     pub(crate) fn run_zypper(
         &self,
         args: &[String],
         elevate: bool,
     ) -> Result<String, BackendError> {
-        let mut full = vec!["--non-interactive".to_owned()];
-        if self.offline && !elevate && !args.iter().any(|a| a == "--no-refresh") {
-            full.push("--no-refresh".to_owned());
-        }
-        full.extend(args.iter().cloned());
-        let out = self.runner.run(&CommandRequest {
-            program: "zypper".to_owned(),
-            args: full,
-            elevate,
-        })?;
-        // zypper exit 100 = updates available / info; 106 = uncached repo skipped when cached solvables returned.
-        if out.exit_code == 0
-            || out.exit_code == 100
-            || (out.exit_code == 106 && find_xml_tag_start(&out.stdout, "solvable-list").is_some())
-        {
-            return Ok(out.stdout);
-        }
-        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
-        if out.exit_code == 104 || looks_like_not_found(&combined) {
-            return Err(BackendError::NotFound(first_non_empty(
-                &out.stderr,
-                &out.stdout,
-            )));
-        }
-        Err(BackendError::CommandFailed {
-            program: "zypper".to_owned(),
-            exit_code: out.exit_code,
-            stderr: first_non_empty(&out.stderr, &out.stdout),
-        })
+        run_zypper_command(self.runner, self.offline, args, elevate)
     }
 
+    /// Builds `zypper` CLI arguments for a mutating operation in dry-run or apply mode.
     fn build_mutating_args(
         &self,
         op: &MutatingOp,
@@ -151,14 +174,17 @@ impl<'r> ZypperAdapter<'r> {
 }
 
 impl DistroAdapter for ZypperAdapter<'_> {
+    /// Returns [`PackageManager::Zypper`].
     fn backend(&self) -> PackageManager {
         PackageManager::Zypper
     }
 
+    /// Returns `false` because `zypper` targets mutable openSUSE systems.
     fn is_immutable(&self) -> bool {
         false
     }
 
+    /// Searches packages via `zypper --xmlout se -s` and annotates verified openSUSE repositories.
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         validate_query(query)?;
         let stdout = self.run_zypper(
@@ -209,6 +235,7 @@ impl DistroAdapter for ZypperAdapter<'_> {
         Ok(pairs.into_iter().map(|(pkg, _)| pkg).collect())
     }
 
+    /// Searches packages providing an exact file or capability via `zypper se --provides`.
     fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
         validate_non_flag(target, "provides target")?;
         let stdout = self.run_zypper(
@@ -224,12 +251,14 @@ impl DistroAdapter for ZypperAdapter<'_> {
         Ok(parse_zypper_solvables(&stdout))
     }
 
+    /// Fetches package details via `zypper info`.
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         validate_non_flag(pkg, "package name")?;
         let stdout = self.run_zypper(&["info".to_owned(), pkg.to_owned()], false)?;
         parse_zypper_info(&stdout).ok_or_else(|| BackendError::NotFound(pkg.to_owned()))
     }
 
+    /// Lists installed packages or available updates via `zypper --xmlout`.
     fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
         match filter {
             ListFilter::Installed => {
@@ -246,15 +275,18 @@ impl DistroAdapter for ZypperAdapter<'_> {
         }
     }
 
+    /// Lists configured `zypper` repositories via `zypper --xmlout lr`.
     fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
         let stdout = self.run_zypper(&["--xmlout".to_owned(), "lr".to_owned()], false)?;
         Ok(parse_zypper_repos(&stdout))
     }
 
+    /// Returns history from `snapper` snapshots or falls back to `/var/log/zypp/history`.
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
         Ok(suse_history(self.runner))
     }
 
+    /// Plans a `zypper` mutation with `--dry-run` or resolves a `snapper` rollback range.
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         reject_delete_data_if_requested(op, self.backend().as_str())?;
@@ -303,6 +335,7 @@ impl DistroAdapter for ZypperAdapter<'_> {
         })
     }
 
+    /// Applies a `zypper` mutation or executes `snapper undochange` for rollbacks.
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         reject_delete_data_if_requested(op, self.backend().as_str())?;
@@ -351,6 +384,7 @@ impl DistroAdapter for ZypperAdapter<'_> {
     }
 }
 
+/// Parses `zypper --xmlout` `<solvable>` elements paired with their optional repository key.
 fn parse_zypper_solvables_with_repos(xml: &str) -> Vec<(PackageSummary, Option<String>)> {
     extract_xml_tags(xml, "solvable")
         .into_iter()
@@ -374,6 +408,7 @@ fn parse_zypper_solvables_with_repos(xml: &str) -> Vec<(PackageSummary, Option<S
         .collect()
 }
 
+/// Parses `zypper --xmlout` `<solvable>` elements into [`PackageSummary`] records.
 pub(crate) fn parse_zypper_solvables(xml: &str) -> Vec<PackageSummary> {
     parse_zypper_solvables_with_repos(xml)
         .into_iter()
@@ -381,6 +416,7 @@ pub(crate) fn parse_zypper_solvables(xml: &str) -> Vec<PackageSummary> {
         .collect()
 }
 
+/// Classifies whether a repository `URI` points to an official openSUSE host and channel.
 fn classify_opensuse_repo_url(uri: &str) -> Option<bool> {
     let trimmed = uri.trim();
     if trimmed.is_empty() {
@@ -435,6 +471,7 @@ fn classify_opensuse_repo_url(uri: &str) -> Option<bool> {
     Some(false)
 }
 
+/// Parses `zypper --xmlout lu` `<update>` elements, falling back to `<solvable>` entries.
 fn parse_zypper_updates(xml: &str) -> Vec<PackageSummary> {
     let from_updates: Vec<PackageSummary> = extract_xml_tags(xml, "update")
         .into_iter()
@@ -456,6 +493,7 @@ fn parse_zypper_updates(xml: &str) -> Vec<PackageSummary> {
     from_updates
 }
 
+/// Parses `zypper --xmlout lr` `<repo>` entries into [`RepoSource`] items.
 pub(crate) fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
     let mut repos = Vec::new();
     let mut cursor = xml;
@@ -501,6 +539,7 @@ pub(crate) fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
     repos
 }
 
+/// Parses key-value output from `zypper info` into [`PackageDetails`].
 fn parse_zypper_info(stdout: &str) -> Option<PackageDetails> {
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut last_key: Option<String> = None;
@@ -543,6 +582,7 @@ fn parse_zypper_info(stdout: &str) -> Option<PackageDetails> {
     })
 }
 
+/// Reads openSUSE history from `snapper --csvout list`, falling back to `libzypp` logs.
 pub(crate) fn suse_history(runner: &dyn CommandRunner) -> Vec<HistoryRecord> {
     if let Ok(out) = run_checked(
         runner,
@@ -562,6 +602,7 @@ pub(crate) fn suse_history(runner: &dyn CommandRunner) -> Vec<HistoryRecord> {
     fs::read_to_string(path).map_or_else(|_| Vec::new(), |raw| parse_zypp_history(&raw))
 }
 
+/// Parses pipe-delimited `/var/log/zypp/history` records into [`HistoryRecord`] items.
 fn parse_zypp_history(content: &str) -> Vec<HistoryRecord> {
     let mut records = Vec::new();
     for (idx, raw) in content.lines().enumerate() {
@@ -603,11 +644,13 @@ fn parse_zypp_history(content: &str) -> Vec<HistoryRecord> {
     records
 }
 
+/// Parsed row from `snapper --csvout list` including an optional `pre` snapshot ID.
 pub(crate) struct SnapperCsvRow {
     pub(crate) record: HistoryRecord,
     pre_number: Option<String>,
 }
 
+/// Parses modern and legacy `snapper --csvout list` output into [`SnapperCsvRow`] entries.
 pub(crate) fn parse_snapper_rows(csv: &str) -> Vec<SnapperCsvRow> {
     let mut rows = Vec::new();
     let (mut id_col, mut type_col, mut pre_col, mut ts_col, mut sum_col, mut cmd_col) =
@@ -687,6 +730,7 @@ pub(crate) fn parse_snapper_rows(csv: &str) -> Vec<SnapperCsvRow> {
     rows
 }
 
+/// Parses `snapper --csvout list` output directly into [`HistoryRecord`] entries.
 pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
     parse_snapper_rows(csv)
         .into_iter()
@@ -694,10 +738,12 @@ pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
         .collect()
 }
 
+/// Returns `true` when `raw` is non-empty and consists only of `ASCII` digits.
 pub(crate) fn is_ascii_digits(raw: &str) -> bool {
     !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Validates and resolves a `snapper undochange` snapshot range for rollback.
 fn resolve_snapper_undo_range(
     runner: &dyn CommandRunner,
     tx_id: Option<&str>,
@@ -762,6 +808,7 @@ fn resolve_snapper_undo_range(
     ))
 }
 
+/// Finds the byte offset of the first opening `XML` tag matching `tag_name`.
 pub(crate) fn find_xml_tag_start(xml: &str, tag_name: &str) -> Option<usize> {
     let prefix = format!("<{tag_name}");
     let mut offset = 0;
@@ -780,6 +827,7 @@ pub(crate) fn find_xml_tag_start(xml: &str, tag_name: &str) -> Option<usize> {
     None
 }
 
+/// Extracts all opening/self-closing `XML` tag slices matching `tag_name`.
 pub(crate) fn extract_xml_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {
     let mut tags = Vec::new();
     let mut rest = xml;
@@ -794,6 +842,7 @@ pub(crate) fn extract_xml_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str>
     tags
 }
 
+/// Extracts and decodes the value of attribute `name` from an `XML` tag slice.
 pub(crate) fn xml_attr(tag: &str, name: &str) -> Option<String> {
     let bytes = tag.as_bytes();
     let mut i = bytes.iter().position(|&b| b == b'<').map_or(0, |p| p + 1);
@@ -871,6 +920,7 @@ pub(crate) fn xml_attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Replaces standard `XML` character entities with their literal characters.
 fn unescape_xml(raw: &str) -> String {
     raw.replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -883,6 +933,7 @@ fn unescape_xml(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Verifies that both modern and legacy `snapper` `CSV` headers parse accurately.
     #[test]
     fn parses_real_and_legacy_snapper_csv_headers() {
         let modern = "\
@@ -905,5 +956,50 @@ root,7,pre,0,2026-11-29 04:00:00,number,zypper in tree
         assert_eq!(legacy_records.len(), 1);
         assert_eq!(legacy_records[0].id, "7");
         assert_eq!(legacy_records[0].command, "zypper in tree");
+    }
+
+    /// Verifies `eval_zypper_output` maps exit `0`, `100`, `106`, `104`, and error fallbacks.
+    #[test]
+    fn eval_zypper_output_maps_success_106_104_and_errors() {
+        let mk = |exit_code: i32, stdout: &str, stderr: &str| CommandOutput {
+            exit_code,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        };
+        assert_eq!(
+            eval_zypper_output(mk(0, "ok", "")).ok().as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            eval_zypper_output(mk(100, "updates", "")).ok().as_deref(),
+            Some("updates")
+        );
+        assert_eq!(
+            eval_zypper_output(mk(106, "<stream><solvable-list/></stream>", ""))
+                .ok()
+                .as_deref(),
+            Some("<stream><solvable-list/></stream>")
+        );
+
+        assert!(matches!(
+            eval_zypper_output(mk(
+                106,
+                "<stream><error>repo failed</error></stream>",
+                "Repository failure"
+            )),
+            Err(BackendError::CommandFailed { exit_code: 106, .. })
+        ));
+        assert!(matches!(
+            eval_zypper_output(mk(104, "", "zypper aborted")),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            eval_zypper_output(mk(1, "", "Package 'foo' not found.")),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            eval_zypper_output(mk(1, "", "zypper unexpected internal failure")),
+            Err(BackendError::CommandFailed { exit_code: 1, .. })
+        ));
     }
 }

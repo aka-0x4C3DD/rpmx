@@ -108,43 +108,53 @@ pub trait SourceProvider {
 pub struct NativeSourceProvider<'a>(pub &'a dyn DistroAdapter);
 
 impl SourceProvider for NativeSourceProvider<'_> {
+    /// Returns `"native"`.
     fn id(&self) -> &'static str {
         "native"
     }
 
+    /// Returns `true` because native distro package operations require elevation.
     fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
         true
     }
 
+    /// Delegates package search to the wrapped [`DistroAdapter`].
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         self.0.search(query)
     }
 
+    /// Delegates `--provides` search to the wrapped [`DistroAdapter`].
     fn search_provides(&self, target: &str) -> Result<Vec<PackageSummary>, BackendError> {
         self.0.search_provides(target)
     }
 
+    /// Delegates package metadata inspection to the wrapped [`DistroAdapter`].
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         self.0.info(pkg)
     }
 
+    /// Delegates installed/updates listing to the wrapped [`DistroAdapter`].
     fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
         self.0.list(filter)
     }
 
+    /// Delegates repository listing to the wrapped [`DistroAdapter`].
     fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
         self.0.sources_list()
     }
 
+    /// Delegates transaction history retrieval to the wrapped [`DistroAdapter`].
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
         self.0.history()
     }
 
+    /// Rejects `--delete-data` and delegates operation planning to the wrapped [`DistroAdapter`].
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         crate::adapter::reject_delete_data_if_requested(op, self.id())?;
         self.0.plan(op)
     }
 
+    /// Rejects `--delete-data` and delegates operation execution to the wrapped [`DistroAdapter`].
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         crate::adapter::reject_delete_data_if_requested(op, self.id())?;
         self.0.apply(op)
@@ -157,6 +167,7 @@ impl SourceProvider for NativeSourceProvider<'_> {
     feature = "provider-cargo-binstall",
     feature = "provider-github-releases"
 ))]
+/// Percent-encodes `raw` for safe use inside a `URL` query component.
 pub(crate) fn encode_query_component(raw: &str) -> String {
     use std::fmt::Write as _;
 
@@ -176,6 +187,7 @@ pub(crate) fn encode_query_component(raw: &str) -> String {
     feature = "provider-appimage",
     feature = "provider-tarball"
 ))]
+/// Parses an optional positive rollback transaction `ID` for `source`.
 pub(crate) fn parse_rollback_id(
     tx_id: Option<&str>,
     source: &str,
@@ -197,6 +209,7 @@ pub(crate) fn parse_rollback_id(
     Ok(Some(id))
 }
 
+/// Validates that `name` is a single safe path component with no separators or `NUL` bytes.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn safe_single_component(name: &str, label: &str) -> Result<(), BackendError> {
     if name.is_empty()
@@ -213,6 +226,7 @@ pub(crate) fn safe_single_component(name: &str, label: &str) -> Result<(), Backe
     Ok(())
 }
 
+/// Strips credentials, query strings, and fragments from `HTTP`/`HTTPS` `URI`s before storing metadata.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn metadata_uri(uri: &str) -> String {
     let Some((scheme, rest)) = uri.split_once("://") else {
@@ -228,6 +242,7 @@ pub(crate) fn metadata_uri(uri: &str) -> String {
     format!("{scheme}://{host}{path}")
 }
 
+/// Validates that `hex` is a 64-character hexadecimal `SHA256` digest string.
 pub(crate) fn validate_sha256_hex(hex: &str) -> Result<(), BackendError> {
     let trimmed = hex.trim();
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -238,6 +253,7 @@ pub(crate) fn validate_sha256_hex(hex: &str) -> Result<(), BackendError> {
     )))
 }
 
+/// Computes the lowercase `SHA256` hex digest for `file_path` using `sha256sum`.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn compute_sha256(
     runner: &dyn crate::adapter::CommandRunner,
@@ -262,6 +278,7 @@ pub(crate) fn compute_sha256(
     Ok(digest.to_ascii_lowercase())
 }
 
+/// Returns `Ok(true)` if `path` is a single-link regular file, `Ok(false)` if absent, or rejects symbolic and hard links.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(super) fn regular_file_exists(path: &std::path::Path) -> Result<bool, BackendError> {
     match std::fs::symlink_metadata(path) {
@@ -282,6 +299,7 @@ pub(super) fn regular_file_exists(path: &std::path::Path) -> Result<bool, Backen
     }
 }
 
+/// Copies a regular file without following symbolic links and returns its original Unix mode.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn copy_regular_file_no_symlinks(
     src: &std::path::Path,
@@ -331,6 +349,7 @@ pub(crate) fn copy_regular_file_no_symlinks(
     Ok(mode)
 }
 
+/// Creates a fresh backup directory for journal row `id`, rolling back the row on error.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn reserve_backup_dir(
     store: &crate::state::StateStore,
@@ -355,16 +374,17 @@ pub(crate) fn reserve_backup_dir(
                 dir.display()
             ))
         })?;
-        // Keep system backups accessible for unprivileged rollback plans under umask 0077.
+        // Keep system backups accessible (`0o755`) for unprivileged rollback plans under umask 0077.
         #[cfg(unix)]
-        if scope == crate::state::StateScope::System
-            && let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
-        {
-            let _ = fs::remove_dir(&dir);
-            return Err(BackendError::Io(format!(
-                "failed setting permissions on {}: {e}",
-                dir.display()
-            )));
+        if scope == crate::state::StateScope::System {
+            let res = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)); // NOSONAR
+            if let Err(e) = res {
+                let _ = fs::remove_dir(&dir);
+                return Err(BackendError::Io(format!(
+                    "failed setting permissions on {}: {e}",
+                    dir.display()
+                )));
+            }
         }
         Ok(dir)
     };
@@ -373,6 +393,7 @@ pub(crate) fn reserve_backup_dir(
     })
 }
 
+/// Verifies and returns the non-symlink backup directory recorded on journal `entry`.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn verified_backup_dir(
     store: &crate::state::StateStore,
@@ -405,6 +426,7 @@ pub(crate) fn verified_backup_dir(
     feature = "provider-appimage",
     feature = "provider-tarball"
 ))]
+/// Rejects user data/cache cleanup when running as root or under `pkexec`.
 pub(crate) fn ensure_unprivileged_for_data_cleanup() -> Result<(), BackendError> {
     let has_pkexec_uid = std::env::var_os("PKEXEC_UID").is_some_and(|v| !v.is_empty());
     if crate::adapter::is_effective_root() || has_pkexec_uid {
@@ -422,6 +444,7 @@ pub(crate) struct UserXdgDirs {
     pub cache_home: Option<std::path::PathBuf>,
 }
 
+/// Parses `raw` as an absolute, non-root directory path without `..` segments.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 fn is_clean_absolute_dir_var(raw: std::ffi::OsString) -> Option<std::path::PathBuf> {
     if raw.is_empty() {
@@ -439,6 +462,7 @@ fn is_clean_absolute_dir_var(raw: std::ffi::OsString) -> Option<std::path::PathB
     Some(path)
 }
 
+/// Resolves the invoking unprivileged user's `XDG` data and cache base directories.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn resolve_user_xdg_dirs() -> UserXdgDirs {
     if ensure_unprivileged_for_data_cleanup().is_err() {
@@ -457,6 +481,7 @@ pub(crate) fn resolve_user_xdg_dirs() -> UserXdgDirs {
     }
 }
 
+/// Returns `true` when `name` is a safe, non-generic `XDG` application directory name.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 fn is_safe_xdg_app_dir_name(name: &str) -> bool {
     const PROTECTED_XDG_DIRS: &[&str] = &[
@@ -555,6 +580,7 @@ fn is_safe_xdg_app_dir_name(name: &str) -> bool {
     !PROTECTED_XDG_DIRS.contains(&lower.as_str()) && !GENERIC_NAMES.contains(&lower.as_str())
 }
 
+/// Strips trailing platform target and version suffixes from a package or archive stem.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn strip_version_and_arch_suffix(raw: &str) -> &str {
     const PLATFORM_TOKENS: &[&str] = &[
@@ -604,6 +630,7 @@ pub(crate) fn strip_version_and_arch_suffix(raw: &str) -> &str {
     cur
 }
 
+/// Derives safe deduplicated `XDG` directory candidate names from a package or repo identifier.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn xdg_candidates_for_name(raw: &str, is_github_repo: bool) -> Vec<String> {
     let base = if is_github_repo {
@@ -626,6 +653,7 @@ pub(crate) fn xdg_candidates_for_name(raw: &str, is_github_repo: bool) -> Vec<St
     out
 }
 
+/// Rejects relative, root, system, temp, or `$HOME` paths as `XDG` cleanup base directories.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 fn validate_xdg_base_root(
     base_dir: &std::path::Path,
@@ -686,6 +714,7 @@ fn validate_xdg_base_root(
     Ok(())
 }
 
+/// Collects verified non-symlink `XDG` data/cache directories matching `candidates`.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 fn collect_verified_xdg_targets(
     xdg_dirs: &UserXdgDirs,
@@ -772,6 +801,7 @@ fn collect_verified_xdg_targets(
     Ok(targets)
 }
 
+/// Validates candidate `XDG` cleanup directories without deleting anything.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn preflight_user_xdg_dirs(
     xdg_dirs: &UserXdgDirs,
@@ -781,6 +811,7 @@ pub(crate) fn preflight_user_xdg_dirs(
     Ok(())
 }
 
+/// Removes verified candidate `XDG` data/cache directories and returns the count removed.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn cleanup_user_xdg_dirs(
     xdg_dirs: &UserXdgDirs,

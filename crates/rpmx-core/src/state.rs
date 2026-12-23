@@ -20,6 +20,7 @@ const SCHEMA_VERSION: i64 = 1;
 
 static DB_WRITE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 
+/// Canonicalizes the parent directory of `db` to form a stable in-process write-lock key.
 fn normalize_lock_key(db: &Path) -> PathBuf {
     let parent = db
         .parent()
@@ -32,6 +33,7 @@ fn normalize_lock_key(db: &Path) -> PathBuf {
     }
 }
 
+/// Returns a per-database `Mutex` shared across threads in the current process.
 fn acquire_in_process_write_lock(db: &Path) -> Arc<Mutex<()>> {
     let registry = DB_WRITE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let key = normalize_lock_key(db);
@@ -97,6 +99,7 @@ pub enum StateScope {
 }
 
 impl StateScope {
+    /// Returns the lowercase string identifier (`"user"` or `"system"`) for this scope.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -278,6 +281,7 @@ impl StateStore {
         }
     }
 
+    /// Returns the resolved `SQLite` database file path for `scope`.
     #[must_use]
     pub fn db_path(&self, scope: StateScope) -> &Path {
         match scope {
@@ -458,6 +462,7 @@ impl StateStore {
         Ok(out)
     }
 
+    /// Queries all recorded package manifest rows for `source` within a single `scope`.
     fn list_manifests_in_scope(
         &self,
         scope: StateScope,
@@ -608,6 +613,7 @@ impl StateStore {
             .collect())
     }
 
+    /// Reads raw history rows from the `SQLite` database for a single `scope`.
     fn read_history_in_scope(&self, scope: StateScope) -> Result<Vec<RawHistoryRow>, BackendError> {
         let Some((conn, db_path)) = self.open_readonly(scope)? else {
             return Ok(Vec::new());
@@ -639,6 +645,7 @@ impl StateStore {
         Ok(out)
     }
 
+    /// Opens the scoped `SQLite` database read-only, returning `Ok(None)` when absent.
     fn open_readonly(
         &self,
         scope: StateScope,
@@ -673,6 +680,7 @@ impl StateStore {
         Ok(Some((conn, db)))
     }
 
+    /// Opens the scoped `SQLite` database read-write, ensures schema version, and runs `f` in a transaction.
     fn with_write_tx<T, F>(&self, scope: StateScope, f: F) -> Result<T, BackendError>
     where
         F: FnOnce(&Transaction<'_>, &Path) -> Result<T, BackendError>,
@@ -704,10 +712,11 @@ impl StateStore {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|e| map_sqlite_err(db, &e))?;
+        // System state DB must remain world-readable (`0o644`) for unprivileged read-only queries.
         #[cfg(unix)]
         if scope == StateScope::System && !db_existed {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(db, fs::Permissions::from_mode(0o644));
+            let _ = fs::set_permissions(db, fs::Permissions::from_mode(0o644)); // NOSONAR: FHS DB
         }
         conn.busy_timeout(BUSY_TIMEOUT)
             .map_err(|e| map_sqlite_err(db, &e))?;
@@ -731,6 +740,7 @@ impl StateStore {
     }
 }
 
+/// Creates `dir` and missing parents, setting `0o755` permissions for newly created system directories.
 pub(crate) fn create_dir_all_for_scope(dir: &Path, scope: StateScope) -> Result<(), BackendError> {
     #[cfg(unix)]
     let missing_ancestors: Vec<PathBuf> = if scope == StateScope::System {
@@ -746,11 +756,12 @@ pub(crate) fn create_dir_all_for_scope(dir: &Path, scope: StateScope) -> Result<
     };
     fs::create_dir_all(dir)
         .map_err(|e| BackendError::Io(format!("failed creating {}: {e}", dir.display())))?;
+    // Newly created system directories must be traversable (`0o755`) by unprivileged readers under umask 0077.
     #[cfg(unix)]
     if scope == StateScope::System {
         use std::os::unix::fs::PermissionsExt;
         for created in missing_ancestors.iter().rev() {
-            let _ = fs::set_permissions(created, fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(created, fs::Permissions::from_mode(0o755)); // NOSONAR
         }
     }
     Ok(())
@@ -764,6 +775,7 @@ struct RawHistoryRow {
     summary: Option<String>,
 }
 
+/// Rejects symlinked `SQLite` database paths and unexpected `-wal` or `-shm` sibling files.
 fn ensure_safe_db_path(db: &Path) -> Result<(), BackendError> {
     if let Ok(meta) = fs::symlink_metadata(db)
         && meta.file_type().is_symlink()
@@ -936,6 +948,7 @@ impl StateStore {
         Ok(entries)
     }
 
+    /// Queries `tx_journal` entries in a single `scope`, optionally filtered by `source`.
     fn list_journal_in_scope(
         &self,
         scope: StateScope,
@@ -1115,6 +1128,7 @@ impl StateStore {
     }
 }
 
+/// Maps a `rusqlite` `tx_journal` query row into a [`JournalEntry`].
 fn row_to_journal_entry(
     scope: StateScope,
     row: &rusqlite::Row<'_>,
@@ -1133,6 +1147,7 @@ fn row_to_journal_entry(
     })
 }
 
+/// Sanitizes `source` into an `ASCII` identifier safe for backup directory path segments.
 fn safe_source_segment(source: &str) -> String {
     let sanitized: String = source
         .chars()
@@ -1151,6 +1166,7 @@ fn safe_source_segment(source: &str) -> String {
     }
 }
 
+/// Rejects strings containing embedded `NUL` bytes before writing to `SQLite`.
 fn check_no_nul(raw: &str) -> Result<(), BackendError> {
     if raw.contains('\0') {
         return Err(BackendError::UnsupportedOp(
@@ -1160,6 +1176,7 @@ fn check_no_nul(raw: &str) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// Converts an unsigned 64-bit timestamp into a signed `SQLite` `i64` integer.
 fn to_sqlite_i64(val: u64) -> Result<i64, BackendError> {
     i64::try_from(val).map_err(|_| {
         BackendError::UnsupportedOp(
@@ -1168,12 +1185,14 @@ fn to_sqlite_i64(val: u64) -> Result<i64, BackendError> {
     })
 }
 
+/// Returns `true` when `err` indicates a missing `SQLite` table on an older or empty DB.
 fn is_missing_table(err: &rusqlite::Error) -> bool {
     err.to_string()
         .to_ascii_lowercase()
         .contains("no such table")
 }
 
+/// Converts a `rusqlite` error into a contextual [`BackendError::Io`] message.
 fn map_sqlite_err(path: &Path, err: &rusqlite::Error) -> BackendError {
     match err {
         rusqlite::Error::SqliteFailure(ffi, msg) => match ffi.code {

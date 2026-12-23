@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import unittest
 
 from tests.e2e.harness import (
@@ -21,6 +20,7 @@ class TestFeature9PackageSummaryVerifiedField(unittest.TestCase):
     """F9: PackageSummary additive `verified` field in v1 NDJSON & backward compatibility."""
 
     def test_f9_verified_true_emits_bool_and_preserves_v1_fields(self) -> None:
+        """Verify verified=true emits a boolean while preserving required v1 fields."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -45,6 +45,7 @@ class TestFeature9PackageSummaryVerifiedField(unittest.TestCase):
             assert_verified_field(pkgs[0], True)
 
     def test_f9_verified_false_emits_bool_false(self) -> None:
+        """Verify third-party COPR search results emit boolean verified=false."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["copr"]\n')
             env.install_standard_mocks(
@@ -70,6 +71,7 @@ class TestFeature9PackageSummaryVerifiedField(unittest.TestCase):
             assert_verified_field(pkgs[0], False)
 
     def test_f9_verified_none_omits_key_never_null(self) -> None:
+        """Verify unknown verification status omits the verified key rather than emitting null."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -91,6 +93,7 @@ class TestFeature9PackageSummaryVerifiedField(unittest.TestCase):
             assert_verified_field(pkgs[0], None)
 
     def test_f9_list_installed_preserves_v1_compatibility(self) -> None:
+        """Verify list --installed retains v1 package summary compatibility."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(
                 ["dnf5"],
@@ -107,6 +110,7 @@ class TestFeature9PackageSummaryVerifiedField(unittest.TestCase):
             self.assertTrue(pkgs[0]["installed"])
 
     def test_f9_search_event_order_and_exit_code_unchanged(self) -> None:
+        """Verify search NDJSON emits start before done with matching exit code 0."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -141,6 +145,7 @@ class TestFeature10FlatpakFlathubVerification(unittest.TestCase):
     """F10: Flatpak / Flathub verified-publisher signal via AppStream XML/.gz + remotes:f."""
 
     def test_f10_flatpak_requests_remotes_and_verifies_uncompressed_xml(self) -> None:
+        """Verify Flatpak search requests remotes and verifies uncompressed Flathub XML."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n')
             env.write_appstream_xml(
@@ -178,6 +183,7 @@ class TestFeature10FlatpakFlathubVerification(unittest.TestCase):
             self.assertIn("remotes", cols_arg)
 
     def test_f10_flatpak_verifies_compressed_xml_gz(self) -> None:
+        """Verify Flatpak search verifies gzipped Flathub AppStream XML."""
         with IsolatedEnv("fedora-41-silverblue") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n')
             env.write_appstream_xml(
@@ -209,6 +215,7 @@ class TestFeature10FlatpakFlathubVerification(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], True)
 
     def test_f10_flatpak_multi_remote_fedora_only_not_marked_verified(self) -> None:
+        """Verify Fedora-only Flatpak entries are not marked verified from Flathub XML."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n\n[behavior]\noffline = true\n')
             env.write_appstream_xml(
@@ -257,6 +264,7 @@ class TestFeature10FlatpakFlathubVerification(unittest.TestCase):
             self.assertNotEqual(by_id["org.mozilla.Firefox"].get("verified"), True)
 
     def test_f10_flatpak_unverified_flathub_entry_is_false(self) -> None:
+        """Verify Flathub AppStream entries without verification emit verified=false."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n')
             env.write_appstream_xml(
@@ -288,6 +296,7 @@ class TestFeature10FlatpakFlathubVerification(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], False)
 
     def test_f10_flatpak_offline_missing_appstream_omits_verified_exits_0(self) -> None:
+        """Verify offline Flatpak search without AppStream omits verified and exits 0."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -315,6 +324,7 @@ class TestFeature10FlatpakFlathubVerification(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], None)
 
     def test_f10_flatpak_online_api_fallback_verifies_when_appstream_absent(self) -> None:
+        """Verify online Flatpak search falls back to the Flathub API when AppStream is absent."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n\n[behavior]\noffline = false\n')
             env.install_standard_mocks(
@@ -346,6 +356,7 @@ class TestFeature10FlatpakFlathubVerification(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], True)
 
     def test_f10_flatpak_sources_list_parses_uri_and_disabled_options(self) -> None:
+        """Verify flatpak sources list parses remote URIs and disabled flags."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["flatpak"]\n')
             env.install_standard_mocks(
@@ -385,6 +396,7 @@ class TestFeature11FedoraRepoVerification(unittest.TestCase):
     """F11: Fedora native dnf/dnf5 official repo verification vs third-party."""
 
     def test_f11_fedora_dnf5_official_repos_verified_true(self) -> None:
+        """Verify dnf5 results from official Fedora repos emit verified=true."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -413,6 +425,7 @@ class TestFeature11FedoraRepoVerification(unittest.TestCase):
                 assert_verified_field(by_name[name], True)
 
     def test_f11_fedora_dnf4_official_repo_verified_true(self) -> None:
+        """Verify dnf4 results from updates-testing emit verified=true."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -433,6 +446,7 @@ class TestFeature11FedoraRepoVerification(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], True)
 
     def test_f11_fedora_copr_and_rpmfusion_repos_verified_false(self) -> None:
+        """Verify dnf5 results from COPR and RPM Fusion emit verified=false."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -464,6 +478,7 @@ class TestFeature11FedoraRepoVerification(unittest.TestCase):
             assert_verified_field(by_name["ffmpeg"], False)
 
     def test_f11_fedora_offline_uncached_degrades_gracefully(self) -> None:
+        """Verify offline dnf5 repoquery failure omits verified and exits 0."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -485,6 +500,7 @@ class TestFeature11FedoraRepoVerification(unittest.TestCase):
             assert_verified_field(pkgs[0], None)
 
     def test_f11_fedora_mixed_official_and_third_party_in_same_search(self) -> None:
+        """Verify mixed official and third-party dnf5 search results classify accurately."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -516,6 +532,7 @@ class TestFeature12OpenSuseAndThirdPartyExclusion(unittest.TestCase):
     """F12: openSUSE official repo verification & third-party provider exclusion."""
 
     def test_f12_opensuse_tumbleweed_official_urls_verified_true(self) -> None:
+        """Verify official Tumbleweed repository URLs emit verified=true."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -546,6 +563,7 @@ class TestFeature12OpenSuseAndThirdPartyExclusion(unittest.TestCase):
             assert_verified_field(by_name["htop"], True)
 
     def test_f12_opensuse_leap16_cdn_and_codecs_verified_true(self) -> None:
+        """Verify official openSUSE CDN and codecs repository URLs emit verified=true."""
         with IsolatedEnv("opensuse-leap-15.6") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -584,6 +602,7 @@ class TestFeature12OpenSuseAndThirdPartyExclusion(unittest.TestCase):
             assert_verified_field(by_name["gstreamer-plugin-openh264"], True)
 
     def test_f12_opensuse_obs_repositories_and_packman_verified_false(self) -> None:
+        """Verify OBS community and Packman repositories emit verified=false."""
         with IsolatedEnv("opensuse-tumbleweed") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -622,6 +641,7 @@ class TestFeature12OpenSuseAndThirdPartyExclusion(unittest.TestCase):
             assert_verified_field(by_name["ffmpeg-full"], False)
 
     def test_f12_opensuse_offline_unknown_repo_omits_verified_exits_0(self) -> None:
+        """Verify offline openSUSE search with unknown repo metadata omits verified."""
         with IsolatedEnv("opensuse-aeon") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -640,6 +660,7 @@ class TestFeature12OpenSuseAndThirdPartyExclusion(unittest.TestCase):
             assert_verified_field(res.item_data("package")[0], None)
 
     def test_f12_third_party_network_providers_always_verified_false(self) -> None:
+        """Verify copr, obs, cargo-binstall, and github-releases always emit verified=false."""
         # Test copr on Fedora, obs on openSUSE, plus cargo-binstall and github-releases
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(
@@ -697,6 +718,7 @@ class TestFeature12OpenSuseAndThirdPartyExclusion(unittest.TestCase):
                 assert_verified_field(p, False)
 
     def test_f12_local_providers_appimage_and_tarball_always_verified_false(self) -> None:
+        """Verify local AppImage and tarball providers always emit verified=false."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             ai = env.make_appimage("LocalNotes-1.0.AppImage")
@@ -734,6 +756,7 @@ class TestFeature13CliSearchTextAndJson(unittest.TestCase):
     """F13: CLI `rpmx search` text output badge & JSON agreement."""
 
     def test_f13_text_output_marks_verified_true_visibly(self) -> None:
+        """Verify text search output appends [verified] for official packages."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -754,6 +777,7 @@ class TestFeature13CliSearchTextAndJson(unittest.TestCase):
             assert_text_verified_badge(res.stdout, "ripgrep", True)
 
     def test_f13_text_output_omits_badge_on_verified_false(self) -> None:
+        """Verify text search output omits [verified] for third-party packages."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -778,6 +802,7 @@ class TestFeature13CliSearchTextAndJson(unittest.TestCase):
             assert_text_verified_badge(res.stdout, "lazygit", False)
 
     def test_f13_text_output_omits_badge_on_verified_none(self) -> None:
+        """Verify text search output omits [verified] when verification is unknown."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n\n[behavior]\noffline = true\n')
             env.install_standard_mocks(
@@ -797,6 +822,7 @@ class TestFeature13CliSearchTextAndJson(unittest.TestCase):
             assert_text_verified_badge(res.stdout, "ripgrep", False)
 
     def test_f13_text_and_json_agree_on_mixed_results(self) -> None:
+        """Verify text and JSON search outputs agree on mixed verified and unverified results."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native", "flatpak"]\n')
             env.write_appstream_xml(
@@ -852,6 +878,7 @@ class TestFeature13CliSearchTextAndJson(unittest.TestCase):
             assert_text_verified_badge(res_text.stdout, "org.example.Plain", False)
 
     def test_f13_search_provides_and_file_flags_preserve_v1_schema(self) -> None:
+        """Verify search --provides and --file preserve v1 NDJSON schema compliance."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.write_config('[sources]\nenabled = ["native"]\n')
             env.install_standard_mocks(
@@ -886,6 +913,7 @@ class TestFeature14GuiVerifiedSearchBadge(unittest.TestCase):
     """F14: `rpmx-gui` opaque-box checks via `RPMX_CLI_BIN`, `--offline`, `--headless-smoke`, AT-SPI."""
 
     def _mock_cli_script(self, env: IsolatedEnv) -> str:
+        """Build a shell mock rpmx script that logs calls and emits mixed verified items."""
         log_file = env.root / "gui_cli_calls.log"
         return f"""#!/bin/sh
 echo "$@" >> "{log_file}"
@@ -919,6 +947,7 @@ esac
 """
 
     def test_f14_gui_help_and_version_exit_zero(self) -> None:
+        """Verify rpmx-gui --help and --version exit 0."""
         with IsolatedEnv() as env:
             h = env.run_rpmx_gui(["--help"])
             self.assertEqual(h.returncode, 0)
@@ -927,6 +956,7 @@ esac
             self.assertEqual(v.returncode, 0)
 
     def test_f14_gui_check_updates_uses_rpmx_cli_bin_and_prints_count(self) -> None:
+        """Verify --check-updates invokes RPMX_CLI_BIN list --updates and prints the count."""
         with IsolatedEnv() as env:
             cli = env.make_mock_rpmx(self._mock_cli_script(env))
             res = env.run_rpmx_gui(
@@ -939,6 +969,7 @@ esac
             self.assertIn("list --updates", calls)
 
     def test_f14_gui_offline_flag_propagates_offline_config_to_rpmx(self) -> None:
+        """Verify rpmx-gui --offline propagates offline=true in RPMX_CONFIG to rpmx."""
         with IsolatedEnv() as env:
             cli = env.make_mock_rpmx(self._mock_cli_script(env))
             res = env.run_rpmx_gui(
@@ -951,6 +982,7 @@ esac
             self.assertIn("offline = true", cfg_copy.read_text(encoding="utf-8"))
 
     def test_f14_gui_headless_smoke_tab_browse_succeeds(self) -> None:
+        """Verify rpmx-gui --headless-smoke --offline --tab browse exits 0."""
         with IsolatedEnv() as env:
             if not env.has_display():
                 self.skipTest("No graphical display available for GTK4 headless-smoke")
@@ -962,6 +994,7 @@ esac
             self.assertEqual(res.returncode, 0, res.stderr)
 
     def test_f14_gui_live_verified_badge_distinguishes_verified_vs_unverified(self) -> None:
+        """Verify live GUI rows display verified symbols only for verified packages."""
         with IsolatedEnv() as env:
             if not env.atspi_available() and not GtkMcpSession.is_available():
                 self.skipTest("AT-SPI / gtk-mcp display unavailable for live widget inspection")
@@ -1012,6 +1045,7 @@ def load_tests(
     standard_tests: unittest.TestSuite,
     pattern: str | None,
 ) -> unittest.TestSuite:
+    """Include GUI polish tests when unittest discovers this module without a pattern."""
     if pattern is None:
         from tests.e2e import test_tier1_gui_polish
 

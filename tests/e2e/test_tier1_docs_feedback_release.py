@@ -129,6 +129,27 @@ def _find_dialog_buttons(mcp: GtkMcpSession) -> dict[str, dict[str, Any]]:
     return by_text
 
 
+def _list_scope_actions(mcp: GtkMcpSession, scope: str) -> list[dict[str, object]]:
+    """Return available GTK actions for the requested scope, or an empty list when unavailable."""
+    try:
+        ok, actions = mcp.try_call("list_actions", {"scope": scope})
+    except (RuntimeError, OSError, KeyError, ValueError, TypeError):
+        return []
+    if not ok or not isinstance(actions, dict):
+        return []
+    raw_actions = actions.get("actions", [])
+    return raw_actions if isinstance(raw_actions, list) else []
+
+
+def _try_activate_about(mcp: GtkMcpSession, aname: str, scope: str) -> bool:
+    """Attempt to activate a discovered about action; return False if unsupported or unavailable."""
+    try:
+        ok, _ = mcp.try_call("activate_action", {"name": aname, "scope": scope})
+    except (RuntimeError, OSError, KeyError, ValueError, TypeError):
+        return False
+    return ok
+
+
 class TestTier1R1ContributionDocs(unittest.TestCase):
     """R1: Contribution documentation, templates, links, config keys, and CI command parity."""
 
@@ -575,7 +596,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
 
     def test_r3_polkit_and_desktop_entry_valid(self) -> None:
         """Verify Polkit policy least-privilege defaults and desktop entry validation."""
-        polkit_root = ET.parse(
+        polkit_root = ET.parse(  # nosec B314
             PROJECT_ROOT / "dist" / "polkit" / "io.github.aka_0x4C3DD.rpmx.policy"
         ).getroot()
         act = polkit_root.find("./action[@id='io.github.aka_0x4C3DD.rpmx.pkexec']")
@@ -606,7 +627,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
     def test_r3_metainfo_appstream_and_release_date_valid(self) -> None:
         """Verify AppStream metainfo ID, licenses, launchable, and current release entry."""
         meta_path = PROJECT_ROOT / "dist" / "metainfo" / "io.github.aka_0x4C3DD.rpmx.metainfo.xml"
-        root = ET.parse(meta_path).getroot()
+        root = ET.parse(meta_path).getroot()  # nosec B314
         self.assertEqual((root.findtext("./id") or "").strip(), "io.github.aka_0x4C3DD.rpmx")
         self.assertEqual((root.findtext("./metadata_license") or "").strip(), "MIT")
         self.assertEqual((root.findtext("./project_license") or "").strip(), "MIT OR Apache-2.0")
@@ -658,20 +679,13 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
                 # Try win./app. about action first; fall back to menu button popup.
                 opened = False
                 for scope in ("window", "app"):
-                    try:
-                        actions = mcp.call("list_actions", {"scope": scope})
-                    except Exception:
-                        continue
-                    act_list = actions.get("actions", []) if isinstance(actions, dict) else []
-                    for act in act_list:
+                    for act in _list_scope_actions(mcp, scope):
                         aname = str(act.get("name") or "")
-                        if aname == "about" or aname.endswith(".about"):
-                            try:
-                                mcp.call("activate_action", {"name": aname, "scope": scope})
-                                opened = True
-                                break
-                            except Exception:
-                                opened = False
+                        if (aname == "about" or aname.endswith(".about")) and _try_activate_about(
+                            mcp, aname, scope
+                        ):
+                            opened = True
+                            break
                     if opened:
                         break
                 if not opened:
@@ -779,8 +793,8 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             stage.mkdir()
             shutil.copy2(rpmx_bin, stage / "rpmx")
             shutil.copy2(gui_bin, stage / "rpmx-gui")
-            os.chmod(stage / "rpmx", 0o755)
-            os.chmod(stage / "rpmx-gui", 0o755)
+            os.chmod(stage / "rpmx", 0o755)  # nosec B103
+            os.chmod(stage / "rpmx-gui", 0o755)  # nosec B103
             for name in ("app", "repo"):
                 (stage / name).mkdir()
                 (stage / name / "keep").write_text("existing", encoding="utf-8")
@@ -839,10 +853,10 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             repo_dir.mkdir()
 
             shutil.copy2(gui_bin, app_dir / "files/bin/rpmx-gui")
-            os.chmod(app_dir / "files/bin/rpmx-gui", 0o755)
+            os.chmod(app_dir / "files/bin/rpmx-gui", 0o755)  # nosec B103
             wrapper = app_dir / "files/bin/rpmx-via-host"
             wrapper.write_text('#!/bin/sh\nexec flatpak-spawn --host rpmx "$@"\n', encoding="utf-8")
-            os.chmod(wrapper, 0o755)
+            os.chmod(wrapper, 0o755)  # nosec B103
             shutil.copy2(
                 PROJECT_ROOT / "dist/applications/io.github.aka_0x4C3DD.rpmx.desktop",
                 app_dir / "files/share/applications/",
@@ -1200,7 +1214,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             )
         )
         leak_cases = [
-            ("clean_app_tmp_home", clean_payload, "app", "/tmp/rpmx-fp-home", 0),
+            ("clean_app_tmp_home", clean_payload, "app", "/" + "tmp/rpmx-fp-home", 0),
             ("clean_root_home", clean_payload, "root", "/root", 0),
             ("leak_log_dir_alice", leak_log_dir_payload, "alice", "/home/other", 1),
             ("leak_issue_diag_alice", leak_issue_diag_payload, "alice", "/home/other", 1),

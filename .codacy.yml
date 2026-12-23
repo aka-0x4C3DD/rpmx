@@ -4,6 +4,37 @@ engines:
     enabled: true
     exclude_paths:
       - "tests/**"
+      - "crates/**/tests/**"
+  lizard:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+      - "crates/**/tests/**"
+  prospector:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+      - "crates/**/tests/**"
+  pylintpython3:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+      - "crates/**/tests/**"
+  ruff:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+      - "crates/**/tests/**"
+  semgrep:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+      - "crates/**/tests/**"
+  opengrep:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+      - "crates/**/tests/**"
 metric:
   exclude_paths:
     - "crates/**/tests/**"

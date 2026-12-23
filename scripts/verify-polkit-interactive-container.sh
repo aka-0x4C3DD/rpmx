@@ -9,7 +9,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 RPMX_BIN="${1:-$REPO_ROOT/target/debug/rpmx}"
 IMAGE="${RPMX_PKEXEC_IMAGE:-registry.fedoraproject.org/fedora:latest}"
 
-if [ ! -x "$RPMX_BIN" ]; then
+if [[ ! -x "$RPMX_BIN" ]]; then
   echo "error: rpmx binary not found or not executable at: $RPMX_BIN" >&2
   echo "hint: build first with 'cargo build -p rpmx --offline'" >&2
   exit 2
@@ -17,15 +17,15 @@ fi
 
 RPMX_BIN_ABS="$(readlink -f "$RPMX_BIN")"
 POLICY_FILE="$REPO_ROOT/dist/polkit/io.github.aka_0x4C3DD.rpmx.policy"
-if [ ! -f "$POLICY_FILE" ]; then
+if [[ ! -f "$POLICY_FILE" ]]; then
   echo "error: missing polkit policy file: $POLICY_FILE" >&2
   exit 2
 fi
 
 HOST_RPMX_USR_BIN="absent"
-[ -e /usr/bin/rpmx ] && HOST_RPMX_USR_BIN="present"
+[[ -e /usr/bin/rpmx ]] && HOST_RPMX_USR_BIN="present"
 HOST_VAR_LIB_RPMX="absent"
-[ -e /var/lib/rpmx ] && HOST_VAR_LIB_RPMX="present"
+[[ -e /var/lib/rpmx ]] && HOST_VAR_LIB_RPMX="present"
 
 podman run --rm --init \
   --security-opt label=disable \
@@ -62,13 +62,13 @@ podman run --rm --init \
 
     READY=0
     for _ in $(seq 1 40); do
-      if [ -S /run/dbus/system_bus_socket ] && pkaction --action-id io.github.aka_0x4C3DD.rpmx.pkexec >/dev/null 2>&1; then
+      if [[ -S /run/dbus/system_bus_socket ]] && pkaction --action-id io.github.aka_0x4C3DD.rpmx.pkexec >/dev/null 2>&1; then
         READY=1
         break
       fi
       sleep 0.1
     done
-    [ "$READY" -eq 1 ]
+    [[ "$READY" -eq 1 ]]
 
     echo "=== 2. Case 0: Unmodified allow_any=no rejects unprivileged caller ==="
     set +e
@@ -77,13 +77,13 @@ podman run --rm --init \
       /tmp/demotool-1.0.tar.gz 2>&1)"
     RC0=$?
     set -e
-    if [ "$RC0" -ne 12 ]; then
+    if [[ "$RC0" -ne 12 ]]; then
       echo "Case 0 unexpected rc=$RC0 output: $OUT0" >&2
       exit 1
     fi
     echo "$OUT0" | grep -q "\"code\":\"elevation_failed\""
-    [ ! -e /usr/local/bin/demotool ]
-    [ ! -e /var/lib/rpmx/state.db ]
+    [[ ! -e /usr/local/bin/demotool ]]
+    [[ ! -e /var/lib/rpmx/state.db ]]
 
     echo "=== 3. Enabling container-only interactive AUTH_ADMIN_KEEP rule ==="
     cat > /etc/polkit-1/rules.d/99-rpmx-interactive-test.rules <<EOF
@@ -252,24 +252,24 @@ print("PTY_POLKIT_CASES_1_TO_5_OK")
 PY
 
     echo "=== 5. Verify SQLite DELETE mode, DB permissions, and zero root files in home ==="
-    [ -x /usr/local/bin/demotool ]
-    [ "$(/usr/local/bin/demotool)" = "demotool-ok" ]
-    [ -f /var/lib/rpmx/state.db ]
-    [ ! -e /var/lib/rpmx/state.db-wal ]
-    [ ! -e /var/lib/rpmx/state.db-shm ]
+    [[ -x /usr/local/bin/demotool ]]
+    [[ "$(/usr/local/bin/demotool)" == "demotool-ok" ]]
+    [[ -f /var/lib/rpmx/state.db ]]
+    [[ ! -e /var/lib/rpmx/state.db-wal ]]
+    [[ ! -e /var/lib/rpmx/state.db-shm ]]
     JM="$(sqlite3 /var/lib/rpmx/state.db "PRAGMA journal_mode;")"
-    [ "$JM" = "delete" ]
+    [[ "$JM" == "delete" ]]
     DB_MODE="$(stat -c %a /var/lib/rpmx/state.db)"
-    [ "$DB_MODE" = "644" ]
+    [[ "$DB_MODE" == "644" ]]
     ROOT_OWNED="$(find /home/testuser -uid 0)"
-    [ -z "$ROOT_OWNED" ]
+    [[ -z "$ROOT_OWNED" ]]
 
     echo "POLKIT_INTERACTIVE_CONTAINER_VERIFICATION_PASSED"
   '
 
 AFTER_RPMX_USR_BIN="absent"
-[ -e /usr/bin/rpmx ] && AFTER_RPMX_USR_BIN="present"
+[[ -e /usr/bin/rpmx ]] && AFTER_RPMX_USR_BIN="present"
 AFTER_VAR_LIB_RPMX="absent"
-[ -e /var/lib/rpmx ] && AFTER_VAR_LIB_RPMX="present"
-[ "$HOST_RPMX_USR_BIN" = "$AFTER_RPMX_USR_BIN" ]
-[ "$HOST_VAR_LIB_RPMX" = "$AFTER_VAR_LIB_RPMX" ]
+[[ -e /var/lib/rpmx ]] && AFTER_VAR_LIB_RPMX="present"
+[[ "$HOST_RPMX_USR_BIN" == "$AFTER_RPMX_USR_BIN" ]]
+[[ "$HOST_VAR_LIB_RPMX" == "$AFTER_VAR_LIB_RPMX" ]]

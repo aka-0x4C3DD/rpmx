@@ -71,6 +71,7 @@ pub struct AppImageProvider<'r> {
 }
 
 impl<'r> AppImageProvider<'r> {
+    /// Creates an [`AppImageProvider`] using paths and updater availability resolved from the environment.
     #[must_use]
     pub fn from_env(runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -84,6 +85,7 @@ impl<'r> AppImageProvider<'r> {
         }
     }
 
+    /// Creates an [`AppImageProvider`] bound to explicit directory `paths` and updater flag.
     #[must_use]
     pub const fn with_paths(
         paths: AppImagePaths,
@@ -151,6 +153,7 @@ impl<'r> AppImageProvider<'r> {
         self
     }
 
+    /// Constructs a [`StateStore`] backed by this provider's configured DB paths.
     fn state_store(&self) -> StateStore {
         StateStore::with_paths(
             self.paths.state.user_db.clone(),
@@ -158,6 +161,7 @@ impl<'r> AppImageProvider<'r> {
         )
     }
 
+    /// Resolves an installed `AppImage` by case-insensitive ID, requiring an exact match when ambiguous.
     fn find_installed(&self, pkg: &str) -> Result<(String, PathBuf), BackendError> {
         let needle = strip_appimage_ext(pkg.trim());
         let mut matches: Vec<_> = self
@@ -178,6 +182,7 @@ impl<'r> AppImageProvider<'r> {
             .ok_or_else(|| BackendError::NotFound(pkg.to_owned()))
     }
 
+    /// Scans `appimages_dir` for managed `AppImage` files, excluding `github-releases`-owned binaries.
     fn installed_images(&self) -> Result<Vec<(String, PathBuf)>, BackendError> {
         let scan_error =
             |err| BackendError::Io(format!("failed scanning installed AppImages: {err}"));
@@ -203,6 +208,7 @@ impl<'r> AppImageProvider<'r> {
         Ok(images)
     }
 
+    /// Collects all `AppImage` paths owned by the `github-releases` provider in user state.
     fn github_owned_appimage_paths(
         &self,
     ) -> Result<std::collections::HashSet<PathBuf>, BackendError> {
@@ -225,6 +231,7 @@ impl<'r> AppImageProvider<'r> {
         Ok(owned)
     }
 
+    /// Rejects overwriting an `AppImage` path managed by the `github-releases` provider.
     fn ensure_not_github_owned(&self, dest_bin: &Path) -> Result<(), BackendError> {
         if self.github_owned_appimage_paths()?.contains(dest_bin) {
             return Err(BackendError::Io(format!(
@@ -235,6 +242,7 @@ impl<'r> AppImageProvider<'r> {
         Ok(())
     }
 
+    /// Appends an `appimage` history record to user state, ignoring storage errors.
     fn record_history_best_effort(&self, command: &str, summary: Option<&str>) {
         let _ = self.state_store().record_history(
             StateScope::User,
@@ -245,6 +253,7 @@ impl<'r> AppImageProvider<'r> {
         );
     }
 
+    /// Computes `XDG` data/cache candidate names for `id` excluding names shared with sibling `AppImages`.
     fn appimage_xdg_candidates(
         &self,
         id: &str,
@@ -272,6 +281,7 @@ impl<'r> AppImageProvider<'r> {
         Ok(cands)
     }
 
+    /// Resolves an installed `AppImage` binary path and optional `.desktop` launcher for removal.
     fn removal_files(&self, pkg: &str) -> Result<(String, PathBuf, Option<PathBuf>), BackendError> {
         let (id, bin) = self.find_installed(pkg)?;
         if !regular_file_exists(&bin)? {
@@ -282,6 +292,7 @@ impl<'r> AppImageProvider<'r> {
         Ok((id, bin, launcher))
     }
 
+    /// Collects verified non-symlink portable `.home` and `.config` sidecar directories for `id`.
     fn collect_verified_portable_sidecars(&self, id: &str) -> Result<Vec<PathBuf>, BackendError> {
         safe_single_component(id, "AppImage ID")?;
         let dir = &self.paths.appimages_dir;
@@ -352,18 +363,22 @@ impl<'r> AppImageProvider<'r> {
 }
 
 impl SourceProvider for AppImageProvider<'_> {
+    /// Returns `"appimage"`.
     fn id(&self) -> &'static str {
         "appimage"
     }
 
+    /// Returns `false` because user-scoped `AppImages` do not require elevation.
     fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
         false
     }
 
+    /// Returns `true` because `AppImage` removal supports opt-in user data cleanup.
     fn supports_delete_data(&self) -> bool {
         true
     }
 
+    /// Searches installed `AppImages` by case-insensitive name or desktop origin substring.
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         let needle = query.trim().to_ascii_lowercase();
         let all = self.list(ListFilter::Installed)?;
@@ -380,6 +395,7 @@ impl SourceProvider for AppImageProvider<'_> {
             .collect())
     }
 
+    /// Returns metadata for an installed `AppImage` matching `pkg`.
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         let (id, bin_path) = self.find_installed(pkg)?;
         let desktop_path = self.desktop_path(&id);
@@ -398,6 +414,7 @@ impl SourceProvider for AppImageProvider<'_> {
         })
     }
 
+    /// Lists installed user-scoped `AppImages` (returns empty for [`ListFilter::Updates`]).
     fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
         if filter == ListFilter::Updates {
             return Ok(Vec::new());
@@ -421,6 +438,7 @@ impl SourceProvider for AppImageProvider<'_> {
         Ok(items)
     }
 
+    /// Returns the single configured user `AppImage` directory source entry.
     fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
         Ok(vec![RepoSource {
             id: "appimage-user".to_owned(),
@@ -431,6 +449,7 @@ impl SourceProvider for AppImageProvider<'_> {
         }])
     }
 
+    /// Returns merged journal and source history entries for `appimage`.
     fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
         let store = self.state_store();
         let mut records = store.history_from_journal(Some(StateScope::User), Some("appimage"))?;
@@ -438,6 +457,7 @@ impl SourceProvider for AppImageProvider<'_> {
         Ok(records)
     }
 
+    /// Validates and plans an `AppImage` install, remove, update, or rollback operation.
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         match op {
@@ -524,6 +544,7 @@ impl SourceProvider for AppImageProvider<'_> {
         }
     }
 
+    /// Validates and executes an `AppImage` install, remove, update, or rollback operation.
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         match op {
@@ -550,6 +571,7 @@ struct AppImageBackupMeta {
 }
 
 impl AppImageProvider<'_> {
+    /// Verifies that every backup blob recorded in `meta` exists and matches its `SHA256` digest.
     fn verify_backup(&self, dir: &Path, meta: &AppImageBackupMeta) -> Result<(), BackendError> {
         if meta.bin_sha256.is_none() || meta.desktop_blob.is_some() != meta.desktop_sha256.is_some()
         {
@@ -582,6 +604,7 @@ impl AppImageProvider<'_> {
         Ok(())
     }
 
+    /// Looks up and validates the backup journal entry, metadata, and target paths for rollback.
     fn resolve_rollback(
         &self,
         tx_id: Option<&str>,
@@ -616,6 +639,7 @@ impl AppImageProvider<'_> {
         Ok((store, entry, meta, dir))
     }
 
+    /// Backs up an existing `AppImage` binary and optional `.desktop` file before overwrite or removal.
     fn save_backup(
         &self,
         id: &str,
@@ -687,6 +711,7 @@ impl AppImageProvider<'_> {
         Ok(())
     }
 
+    /// Restores an `AppImage` binary and optional `.desktop` entry from a verified backup directory.
     fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
         let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
         let dest_bin = self
@@ -719,12 +744,14 @@ impl AppImageProvider<'_> {
         })
     }
 
+    /// Returns the managed `.desktop` launcher path for `AppImage` `id`.
     fn desktop_path(&self, id: &str) -> PathBuf {
         self.paths
             .applications_dir
             .join(format!("rpmx-appimage-{id}.desktop"))
     }
 
+    /// Stages, validates, backs up, installs, and optionally registers a desktop entry for an `AppImage`.
     fn apply_install(&self, target: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         let origin = metadata_uri(target);
         let id = derive_app_id(&origin)?;
@@ -777,13 +804,15 @@ impl AppImageProvider<'_> {
         )?;
         copy_regular_file_no_symlinks(&source_file, &dest_bin, Some(0o755))?;
 
+        // AppImage binaries must remain executable (`0o755`) for the installing user and launchers.
         #[cfg(unix)]
-        fs::set_permissions(&dest_bin, fs::Permissions::from_mode(0o755)).map_err(|e| {
-            BackendError::Io(format!(
-                "failed setting executable bit on {}: {e}",
-                dest_bin.display()
-            ))
-        })?;
+        fs::set_permissions(&dest_bin, fs::Permissions::from_mode(0o755)) // NOSONAR: exec mode
+            .map_err(|e| {
+                BackendError::Io(format!(
+                    "failed setting executable bit on {}: {e}",
+                    dest_bin.display()
+                ))
+            })?;
 
         if self.desktop_entry {
             regular_file_exists(&desktop_dest)?;
@@ -805,6 +834,7 @@ impl AppImageProvider<'_> {
         })
     }
 
+    /// Backs up and removes an installed `AppImage`, launcher, and optional user data/sidecars.
     fn apply_remove(
         &self,
         pkg: &str,
@@ -866,6 +896,7 @@ impl AppImageProvider<'_> {
         })
     }
 
+    /// Updates one or all installed `AppImages` via `AppImageUpdate`.
     fn apply_update(
         &self,
         pkg: Option<&str>,
@@ -904,16 +935,19 @@ impl AppImageProvider<'_> {
     }
 }
 
+/// Returns `true` when `target` starts with `https://` or `http://`.
 fn is_http_url(target: &str) -> bool {
     target.starts_with("https://") || target.starts_with("http://")
 }
 
+/// Returns `true` when `name` ends with an `.appimage` extension (case-insensitive).
 pub(crate) fn has_appimage_ext(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
 }
 
+/// Strips a trailing `.appimage` extension (case-insensitive) when a non-empty stem remains.
 pub(crate) fn strip_appimage_ext(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case("appimage") => stem,
@@ -921,6 +955,7 @@ pub(crate) fn strip_appimage_ext(name: &str) -> &str {
     }
 }
 
+/// Derives a sanitized, single-component `AppImage` identifier from a path or `URL`.
 pub(crate) fn derive_app_id(target: &str) -> Result<String, BackendError> {
     let raw_last = target
         .split('?')
@@ -949,6 +984,7 @@ pub(crate) fn derive_app_id(target: &str) -> Result<String, BackendError> {
     Ok(cleaned)
 }
 
+/// Checks that `path` is a non-empty regular file starting with an `ELF` or shebang header.
 pub(crate) fn validate_appimage_payload(path: &Path) -> Result<(), BackendError> {
     use std::io::Read as _;
 
@@ -979,16 +1015,19 @@ pub(crate) fn validate_appimage_payload(path: &Path) -> Result<(), BackendError>
     Ok(())
 }
 
+/// Removes carriage returns, newlines, and `NUL` bytes from `.desktop` entry field values.
 fn sanitize_desktop_val(raw: &str) -> String {
     raw.chars()
         .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
         .collect()
 }
 
+/// Renders a `.desktop` entry owned by the `appimage` provider.
 fn render_desktop_entry(id: &str, bin_path: &Path, origin: &str) -> String {
     render_desktop_entry_for_source(id, bin_path, origin, "appimage")
 }
 
+/// Renders a `.desktop` launcher entry recording the owning `source` and sanitized `origin`.
 pub(crate) fn render_desktop_entry_for_source(
     id: &str,
     bin_path: &Path,
@@ -1011,6 +1050,7 @@ pub(crate) fn render_desktop_entry_for_source(
     )
 }
 
+/// Reads and sanitizes the `X-Rpmx-Origin=` line from an existing `.desktop` file.
 fn read_desktop_origin(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     raw.lines().find_map(|line| {
@@ -1019,6 +1059,7 @@ fn read_desktop_origin(path: &Path) -> Option<String> {
     })
 }
 
+/// Expands a leading `~/` prefix using `$HOME` when present and non-empty.
 fn expand_tilde_path(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/")
         && let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty())
@@ -1036,6 +1077,7 @@ mod tests {
 
     struct NoopRunner;
     impl CommandRunner for NoopRunner {
+        /// Always fails because unit tests using `NoopRunner` do not expect subprocess calls.
         fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
             Err(BackendError::UnsupportedOp(
                 "unexpected subprocess".to_owned(),
@@ -1043,6 +1085,7 @@ mod tests {
         }
     }
 
+    /// Verifies custom `AppImage` directory configuration and disabled `.desktop` shortcut creation.
     #[test]
     fn with_appimage_config_honors_custom_dir_and_disables_desktop_shortcut() {
         let root = env::temp_dir().join(format!("rpmx-ai-cfg-{}", std::process::id()));

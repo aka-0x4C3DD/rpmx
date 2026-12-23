@@ -175,7 +175,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build rpmx CLI and run Polkit container suites
         run: |
-          cargo build -p rpmx
+          cargo build --locked -p rpmx
           bash scripts/verify-pkexec-container.sh target/debug/rpmx
           bash scripts/verify-polkit-interactive-container.sh target/debug/rpmx
 
@@ -197,7 +197,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build binaries and run E2E self-test + Tiers 1-4
         run: |
-          cargo build -p rpmx --all-features
-          cargo build -p rpmx-gui --features gtk
+          cargo build --locked -p rpmx --all-features
+          cargo build --locked -p rpmx-gui --features gtk
           ./scripts/run-e2e-suite.sh --self-test
           dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" ./scripts/run-e2e-suite.sh --tier all

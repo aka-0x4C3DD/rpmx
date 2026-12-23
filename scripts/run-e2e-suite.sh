@@ -22,10 +22,10 @@ Options:
 EOF
 }
 
-while [ $# -gt 0 ]; do
+while [[ $# -gt 0 ]]; do
     case "$1" in
         --tier)
-            if [ $# -lt 2 ]; then
+            if [[ $# -lt 2 ]]; then
                 echo "error: --tier requires an argument" >&2
                 exit 2
             fi
@@ -67,7 +67,7 @@ esac
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
 RPMX_BIN_EXPLICIT=0
-if [ -n "${RPMX_BIN:-}" ]; then
+if [[ -n "${RPMX_BIN:-}" ]]; then
     RPMX_BIN_EXPLICIT=1
 else
     RPMX_BIN="${REPO_ROOT}/target/debug/rpmx"
@@ -75,7 +75,7 @@ fi
 export RPMX_BIN
 
 RPMX_GUI_BIN_EXPLICIT=0
-if [ -n "${RPMX_GUI_BIN:-}" ]; then
+if [[ -n "${RPMX_GUI_BIN:-}" ]]; then
     RPMX_GUI_BIN_EXPLICIT=1
 else
     RPMX_GUI_BIN="${REPO_ROOT}/target/debug/rpmx-gui"
@@ -84,35 +84,35 @@ export RPMX_GUI_BIN
 
 export GSK_RENDERER="${GSK_RENDERER:-cairo}"
 
-if [ "$SELF_TEST" -eq 0 ]; then
-    if [ "$RPMX_BIN_EXPLICIT" -eq 1 ]; then
-        if [ ! -x "$RPMX_BIN" ]; then
+if [[ "$SELF_TEST" -eq 0 ]]; then
+    if [[ "$RPMX_BIN_EXPLICIT" -eq 1 ]]; then
+        if [[ ! -x "$RPMX_BIN" ]]; then
             echo "error: RPMX_BIN '$RPMX_BIN' does not exist or is not executable" >&2
             exit 2
         fi
-    elif [ "$FORCE_BUILD" -eq 1 ] || [ ! -x "$RPMX_BIN" ]; then
+    elif [[ "$FORCE_BUILD" -eq 1 ]] || [[ ! -x "$RPMX_BIN" ]]; then
         echo "[e2e] Building rpmx (--all-features)..."
         cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p rpmx --all-features
     fi
-    if [ "$RPMX_GUI_BIN_EXPLICIT" -eq 1 ]; then
-        if [ ! -x "$RPMX_GUI_BIN" ]; then
+    if [[ "$RPMX_GUI_BIN_EXPLICIT" -eq 1 ]]; then
+        if [[ ! -x "$RPMX_GUI_BIN" ]]; then
             echo "error: RPMX_GUI_BIN '$RPMX_GUI_BIN' does not exist or is not executable" >&2
             exit 2
         fi
-    elif [ "$FORCE_BUILD" -eq 1 ] || [ ! -x "$RPMX_GUI_BIN" ]; then
+    elif [[ "$FORCE_BUILD" -eq 1 ]] || [[ ! -x "$RPMX_GUI_BIN" ]]; then
         echo "[e2e] Building rpmx-gui (--features gtk)..."
         cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" -p rpmx-gui --features gtk
     fi
 fi
 
 UNITTEST_ARGS=()
-if [ "$VERBOSE" -eq 1 ]; then
+if [[ "$VERBOSE" -eq 1 ]]; then
     UNITTEST_ARGS+=("-v")
 fi
 
 run_unittest() {
     local modules=("$@")
-    if [ "$SELF_TEST" -eq 0 ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    if [[ "$SELF_TEST" -eq 0 ]] && [[ -z "${DISPLAY:-}" ]] && [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
         if command -v xvfb-run >/dev/null 2>&1; then
             local exec_cmd=(xvfb-run -a -s "-screen 0 1440x900x24" python3 -m unittest "${UNITTEST_ARGS[@]}" "${modules[@]}")
             "${exec_cmd[@]}"
@@ -124,7 +124,7 @@ run_unittest() {
         elif command -v broadwayd >/dev/null 2>&1; then
             bw_bin="broadwayd"
         fi
-        if [ -n "$bw_bin" ]; then
+        if [[ -n "$bw_bin" ]]; then
             local bw_disp="" bw_pid="" cand
             for cand in 19 20 21 22 23 24 25 26 27 28 29; do
                 "$bw_bin" ":$cand" >/dev/null 2>&1 &
@@ -137,7 +137,7 @@ run_unittest() {
                 wait "$bw_pid" 2>/dev/null || true
                 bw_pid=""
             done
-            if [ -n "$bw_disp" ]; then
+            if [[ -n "$bw_disp" ]]; then
                 trap 'kill "$bw_pid" 2>/dev/null || true' EXIT
                 local rc=0
                 GDK_BACKEND=broadway BROADWAY_DISPLAY="$bw_disp" \
@@ -154,7 +154,7 @@ run_unittest() {
 
 cd "$REPO_ROOT"
 
-if [ "$SELF_TEST" -eq 1 ]; then
+if [[ "$SELF_TEST" -eq 1 ]]; then
     echo "[e2e] Running harness self-tests..."
     run_unittest tests.e2e.test_harness_selftest
     exit $?
