@@ -23,9 +23,10 @@ use rpmx_core::events::unix_now_secs;
 use rpmx_core::scheduler::{ExecutionScheduler, PlanDelta, ScopeChoice, TaskState};
 
 use super::pages::{
-    bind_row_action_button, build_priority_row_shell, link_entry_error_relation,
+    bind_row_action_button, build_priority_row_shell, icon_frame, link_entry_error_relation,
     set_button_a11y_label, source_pill,
 };
+use super::source_logos::source_logo_image;
 use super::themes::preview_accent_rgb;
 use crate::bridge::CliBridge;
 use crate::model::{
@@ -941,7 +942,7 @@ where
     }));
 
     let narrow = is_narrow_parent(parent);
-    let src_parts = build_sources_page(initial_config, narrow);
+    let src_parts = build_sources_page(initial_config, distro, narrow);
     let app_parts = build_appearance_page(initial_config, distro, narrow);
     let upd_parts = build_updates_page(initial_config, narrow);
     let adv_parts = build_advanced_page(initial_config, narrow);
@@ -1204,14 +1205,11 @@ struct SourcesPageParts {
     reset_btn: gtk::Button,
 }
 
-fn build_sources_page(cfg: &RpmxConfig, narrow: bool) -> SourcesPageParts {
-    let page = new_named_preferences_page(
-        "pref-page-sources",
-        "sources",
-        "Sources",
-        "network-server-symbolic",
-    );
-
+/// Builds the `Enabled Sources` preferences group with provider logo prefixes and switches.
+fn build_enabled_sources_group(
+    cfg: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+) -> (adw::PreferencesGroup, Vec<(String, adw::SwitchRow)>) {
     let prov_group = new_named_preferences_group(
         "pref-grp-providers",
         Some("Enabled Sources"),
@@ -1224,9 +1222,27 @@ fn build_sources_page(cfg: &RpmxConfig, narrow: bool) -> SourcesPageParts {
             .subtitle(subtitle)
             .active(cfg.is_enabled(id))
             .build();
+        sw.add_prefix(&icon_frame(&source_logo_image(id, distro, false)));
         prov_group.add(&sw);
         switches.push((id.to_owned(), sw));
     }
+    (prov_group, switches)
+}
+
+/// Builds the `Sources` preferences page with provider switches, priority rows, and reset controls.
+fn build_sources_page(
+    cfg: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+    narrow: bool,
+) -> SourcesPageParts {
+    let page = new_named_preferences_page(
+        "pref-page-sources",
+        "sources",
+        "Sources",
+        "network-server-symbolic",
+    );
+
+    let (prov_group, switches) = build_enabled_sources_group(cfg, distro);
     page.add(&prov_group);
 
     let priority_group = new_named_preferences_group(
@@ -1317,6 +1333,7 @@ fn move_and_focus_priority(
     }
 }
 
+/// Rebuilds the `Source Priority Order` rows inside `Preferences` from `cfg` and `state`.
 fn rebuild_priority_rows(
     group: &adw::PreferencesGroup,
     rows_ref: &PriorityRowList,
@@ -1327,9 +1344,10 @@ fn rebuild_priority_rows(
     for (old, _, _) in rows_ref.borrow_mut().drain(..) {
         group.remove(&old);
     }
+    let distro = state.borrow().distro.clone();
     let len = cfg.priority.len();
     for (idx, src_id) in cfg.priority.iter().enumerate() {
-        let (row, up, dn) = build_priority_row_shell(idx, len, src_id, false);
+        let (row, up, dn) = build_priority_row_shell(idx, len, src_id, distro.as_ref(), false);
         {
             let st = Rc::clone(state);
             let ctrl = controls.clone();

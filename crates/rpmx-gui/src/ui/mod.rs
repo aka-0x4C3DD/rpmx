@@ -2,6 +2,7 @@
 
 pub mod dialogs;
 pub mod pages;
+pub mod source_logos;
 pub mod themes;
 
 use std::cell::Cell;

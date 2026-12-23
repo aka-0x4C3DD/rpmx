@@ -808,14 +808,6 @@ button.rpmx-stat-cell:focus-visible {
   color: alpha(@window_fg_color, 0.80);
 }
 
-.rpmx-rank-pill {
-  min-width: 24px;
-  padding: 2px 7px;
-  background-color: alpha(@rpmx_accent_bg, 0.14);
-  border-color: alpha(@rpmx_accent_bg, 0.28);
-  color: @rpmx_accent;
-}
-
 .rpmx-icon-frame {
   border-radius: 8px;
   padding: 6px;
