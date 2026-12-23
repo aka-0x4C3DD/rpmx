@@ -10,6 +10,8 @@ optin_rm = "optin_rm"
 ue = "ue"
 
 [default.extend-words]
+Gitar = "Gitar"
+gitar = "gitar"
 Relm = "Relm"
 relm = "relm"
 unparseable = "unparseable"

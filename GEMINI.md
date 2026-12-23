@@ -26,5 +26,5 @@
 | Adding or changing behavior | Strict TDD: write failing unit + `MOCK_BACKEND` test first, watch red, then implement | `test-driven-development` |
 | Starting a task or saving work in Git | Branch per milestone, Conventional Commits (never commit/push directly to `main`; PRs only on request) | `create-branch` + `commit` |
 | Finishing a run or completing a phase | Append **Before / During / End**, commit verified work, and push completed phase branches to `origin` | `docs/journal.md` + `commit` + `git-pushing` |
-| Reviewing changes or a PR | Full plain-English quality & lean review with concrete failure cases | `ponytail-review` |
+| Reviewing changes or a PR | Zero-auth local review gate (`ponytail-review`, `differential-review` for security/auth/privilege diffs, `code-reviewer`) + `qlty` + local `graphify`; keep `.gitar/`, `.coderabbit.yaml`, and `.sonar-config.json` aligned | `ponytail-review` |
 | Editing CI/CD workflows | Keep all quality gates (`fmt`, `clippy`, `test`, `msrv`, `cargo-deny`) | `ci-cd-and-automation` |
