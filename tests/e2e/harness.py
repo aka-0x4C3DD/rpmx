@@ -1903,7 +1903,7 @@ class GtkMcpSession:
         final_wins = self.list_windows().get("windows", [])
         return final_wins[0] if final_wins else latest_win
 
-    def call(
+    def _run_cli_call(
         self,
         tool: str,
         args: dict[str, Any] | None = None,
@@ -1911,8 +1911,8 @@ class GtkMcpSession:
         output_path: Path | str | None = None,
         allow_atspi: bool = False,
         timeout: float = 20.0,
-    ) -> Any:
-        """Invoke a `gtk-mcp` CLI tool against `self.pid` and decode its response."""
+    ) -> tuple[subprocess.CompletedProcess[str], Any]:
+        """Run a `gtk-mcp` CLI command against `self.pid` and decode JSON output on exit 0."""
         cmd = ["gtk-mcp", "call", "--app", str(self.pid)]
         if allow_atspi:
             cmd.append("--allow-atspi")
@@ -1928,17 +1928,55 @@ class GtkMcpSession:
             timeout=timeout,
         )
         if proc.returncode != 0:
+            return proc, None
+        txt = proc.stdout.strip()
+        if not txt:
+            return proc, {}
+        try:
+            return proc, json.loads(txt)
+        except json.JSONDecodeError:
+            return proc, txt
+
+    def call(
+        self,
+        tool: str,
+        args: dict[str, Any] | None = None,
+        *,
+        output_path: Path | str | None = None,
+        allow_atspi: bool = False,
+        timeout: float = 20.0,
+    ) -> Any:
+        """Invoke a `gtk-mcp` CLI tool against `self.pid` and decode its response."""
+        proc, data = self._run_cli_call(
+            tool,
+            args,
+            output_path=output_path,
+            allow_atspi=allow_atspi,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
             raise AssertionError(
                 f"gtk-mcp call {tool} failed (rc={proc.returncode}): "
                 f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
             )
-        txt = proc.stdout.strip()
-        if not txt:
-            return {}
-        try:
-            return json.loads(txt)
-        except json.JSONDecodeError:
-            return txt
+        return data
+
+    def try_call(
+        self,
+        tool: str,
+        args: dict[str, Any] | None = None,
+        *,
+        allow_atspi: bool = False,
+        timeout: float = 20.0,
+    ) -> tuple[bool, Any]:
+        """Invoke a `gtk-mcp` CLI tool and return `(succeeded, decoded_response)` without raising on nonzero exit."""
+        proc, data = self._run_cli_call(
+            tool,
+            args,
+            allow_atspi=allow_atspi,
+            timeout=timeout,
+        )
+        return proc.returncode == 0, data
 
     def batch(
         self,

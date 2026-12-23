@@ -130,24 +130,24 @@ def _find_dialog_buttons(mcp: GtkMcpSession) -> dict[str, dict[str, Any]]:
 
 
 def _list_scope_actions(mcp: GtkMcpSession, scope: str) -> list[dict[str, object]]:
-    """Return available GTK actions for the requested scope, or an empty list on error."""
+    """Return available GTK actions for the requested scope, or an empty list when unavailable."""
     try:
-        actions = mcp.call("list_actions", {"scope": scope})
-    except (AssertionError, RuntimeError, OSError, KeyError, ValueError, TypeError):
+        ok, actions = mcp.try_call("list_actions", {"scope": scope})
+    except (RuntimeError, OSError, KeyError, ValueError, TypeError):
         return []
-    if not isinstance(actions, dict):
+    if not ok or not isinstance(actions, dict):
         return []
     raw_actions = actions.get("actions", [])
     return raw_actions if isinstance(raw_actions, list) else []
 
 
 def _try_activate_about(mcp: GtkMcpSession, aname: str, scope: str) -> bool:
-    """Attempt to activate a discovered about action; return False if activation fails."""
+    """Attempt to activate a discovered about action; return False if unsupported or unavailable."""
     try:
-        mcp.call("activate_action", {"name": aname, "scope": scope})
-    except (AssertionError, RuntimeError, OSError, KeyError, ValueError, TypeError):
+        ok, _ = mcp.try_call("activate_action", {"name": aname, "scope": scope})
+    except (RuntimeError, OSError, KeyError, ValueError, TypeError):
         return False
-    return True
+    return ok
 
 
 class TestTier1R1ContributionDocs(unittest.TestCase):
