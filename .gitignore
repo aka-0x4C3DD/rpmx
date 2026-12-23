@@ -3,3 +3,6 @@
 .DS_Store
 __pycache__/
 *.py[cod]
+mutants.out/
+mutants.out.old/
+graphify-out/

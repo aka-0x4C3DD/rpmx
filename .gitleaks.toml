@@ -1,0 +1,16 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public SonarCloud projectKey identifier in sonar-project.properties"
+condition = "AND"
+paths = ['''^sonar-project\.properties$''']
+regexTarget = "line"
+regexes = ['''^sonar\.projectKey=aka-0x4C3DD_rpmx$''']
+
+[[allowlists]]
+description = "Public SonarCloud projectKey identifier in .sonar-config.json"
+condition = "AND"
+paths = ['''^\.sonar-config\.json$''']
+regexTarget = "line"
+regexes = ['''^\s*"projectKey":\s*"aka-0x4C3DD_rpmx",?\s*$''']
