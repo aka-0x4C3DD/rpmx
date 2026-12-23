@@ -62,16 +62,46 @@ pub struct TarballPaths {
     pub state: StatePaths,
 }
 
+pub(super) fn validate_prefix_override(raw: &std::ffi::OsStr) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path)
+}
+
+fn resolve_system_prefix(
+    is_root: bool,
+    mock_backend: Option<&std::ffi::OsStr>,
+    system_prefix: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    let allow_override = !is_root || mock_backend.is_some_and(|v| !v.is_empty());
+    if allow_override {
+        system_prefix.and_then(validate_prefix_override)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| PathBuf::from("/usr/local"))
+}
+
 /// Resolves target installation prefix (`/usr/local` or `~/.local`) and DB paths by scope.
 #[must_use]
 pub fn resolve_tarball_paths(scope: StateScope) -> TarballPaths {
     let prefix = match scope {
-        StateScope::System => env::var_os("RPMX_SYSTEM_PREFIX")
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| PathBuf::from("/usr/local"), PathBuf::from),
+        StateScope::System => resolve_system_prefix(
+            crate::adapter::is_effective_root(),
+            env::var_os("MOCK_BACKEND").as_deref(),
+            env::var_os("RPMX_SYSTEM_PREFIX").as_deref(),
+        ),
         StateScope::User => env::var_os("RPMX_USER_PREFIX")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+            .and_then(|v| validate_prefix_override(&v))
             .or_else(|| {
                 env::var_os("HOME")
                     .filter(|v| !v.is_empty())
@@ -91,6 +121,8 @@ pub struct TarballProvider<'r> {
     scope: StateScope,
     source_id: &'static str,
     paths: TarballPaths,
+    #[cfg(feature = "provider-github-releases")]
+    allowed_alt_prefix: Option<PathBuf>,
     xdg_dirs: UserXdgDirs,
     expected_sha256: Option<String>,
     accelerator: DownloadAccelerator,
@@ -101,6 +133,7 @@ pub struct TarballProvider<'r> {
 }
 
 impl<'r> TarballProvider<'r> {
+    /// Creates a tarball provider resolving prefix and state DB paths from the environment.
     #[must_use]
     pub fn from_env(
         scope: StateScope,
@@ -116,6 +149,8 @@ impl<'r> TarballProvider<'r> {
             scope,
             source_id: "tarball",
             paths: resolve_tarball_paths(scope),
+            #[cfg(feature = "provider-github-releases")]
+            allowed_alt_prefix: None,
             xdg_dirs,
             expected_sha256,
             accelerator: DownloadAccelerator::Auto,
@@ -126,6 +161,7 @@ impl<'r> TarballProvider<'r> {
         }
     }
 
+    /// Creates a tarball provider using explicit resolved `paths`.
     #[must_use]
     pub const fn with_paths(
         scope: StateScope,
@@ -137,6 +173,8 @@ impl<'r> TarballProvider<'r> {
             scope,
             source_id: "tarball",
             paths,
+            #[cfg(feature = "provider-github-releases")]
+            allowed_alt_prefix: None,
             xdg_dirs: UserXdgDirs {
                 data_home: None,
                 cache_home: None,
@@ -150,10 +188,19 @@ impl<'r> TarballProvider<'r> {
         }
     }
 
+    /// Overrides the owning source identifier (used by `github-releases`).
     #[cfg(feature = "provider-github-releases")]
     #[must_use]
     pub(crate) const fn with_source_id(mut self, source_id: &'static str) -> Self {
         self.source_id = source_id;
+        self
+    }
+
+    /// Permits an alternate install prefix (used for GitHub Releases `AppImage` assets).
+    #[cfg(feature = "provider-github-releases")]
+    #[must_use]
+    pub(crate) fn with_alt_prefix(mut self, prefix: PathBuf) -> Self {
+        self.allowed_alt_prefix = Some(prefix);
         self
     }
 
@@ -199,6 +246,42 @@ impl<'r> TarballProvider<'r> {
             parallel_downloads
         };
         self
+    }
+
+    pub(super) fn ensure_matching_scope_prefix(
+        &self,
+        recorded_prefix: &str,
+    ) -> Result<PathBuf, BackendError> {
+        let prefix = PathBuf::from(recorded_prefix);
+        let matches_primary = prefix == self.paths.prefix;
+        #[cfg(feature = "provider-github-releases")]
+        let matches_alt = self.allowed_alt_prefix.as_deref() == Some(prefix.as_path());
+        #[cfg(not(feature = "provider-github-releases"))]
+        let matches_alt = false;
+        if !prefix.is_absolute()
+            || prefix
+                .components()
+                .any(|comp| matches!(comp, Component::ParentDir))
+            || (!matches_primary && !matches_alt)
+        {
+            return Err(BackendError::UnsupportedOp(format!(
+                "refusing recorded prefix `{recorded_prefix}` outside configured prefix `{}`",
+                self.paths.prefix.display()
+            )));
+        }
+        Ok(prefix)
+    }
+
+    fn validate_remote_tarball_authenticity(&self, target: &str) -> Result<(), BackendError> {
+        if target.starts_with("http://")
+            && !is_loopback_http_url(target)
+            && self.expected_sha256.is_none()
+        {
+            return Err(BackendError::UnsupportedOp(
+                "unencrypted http:// tarball installs require `--sha256` verification or an `https://` URL".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     fn state_store(&self) -> StateStore {
@@ -345,12 +428,12 @@ impl<'r> TarballProvider<'r> {
         let (row, files) = self
             .resolve_installed_manifest(store, pkg)?
             .ok_or_else(|| BackendError::NotFound(pkg.to_owned()))?;
-        let prefix = Path::new(&row.prefix);
+        let prefix = self.ensure_matching_scope_prefix(&row.prefix)?;
         let mut paths = Vec::with_capacity(files.len());
         let mut present = Vec::with_capacity(files.len());
         for file in files {
             let path = PathBuf::from(&file.path);
-            ensure_safe_destination_ancestors(prefix, &path)?;
+            ensure_safe_destination_ancestors(&prefix, &path)?;
             match fs::symlink_metadata(&path) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => {
@@ -506,7 +589,9 @@ impl SourceProvider for TarballProvider<'_> {
                     validate_sha256_hex(hex)?;
                 }
                 let (name, _ver) = derive_tarball_name_version(target)?;
-                if !is_http_url(target) {
+                if is_http_url(target) {
+                    self.validate_remote_tarball_authenticity(target)?;
+                } else {
                     let stage = self.fetch_target_archive(target)?;
                     if self.expected_sha256.is_some() {
                         self.verified_sha256(&stage)?;
@@ -616,6 +701,7 @@ impl TarballProvider<'_> {
             stage.copy_local(Path::new(target))?;
             return Ok(stage);
         }
+        self.validate_remote_tarball_authenticity(target)?;
         let dl_path = stage.payload();
         let use_aria2 = match self.accelerator {
             DownloadAccelerator::Aria2c => true,
@@ -632,26 +718,36 @@ impl TarballProvider<'_> {
                 "aria2c",
                 &[
                     max_conn,
+                    "--connect-timeout=30".to_owned(),
+                    "--timeout=60".to_owned(),
                     "-d".to_owned(),
                     stage.path.to_string_lossy().into_owned(),
                     "-o".to_owned(),
                     ArchiveStage::PAYLOAD.to_owned(),
+                    "--".to_owned(),
                     target.to_owned(),
                 ],
                 false,
             )?;
         } else {
-            let _ = run_checked(
-                self.runner,
-                "curl",
-                &[
-                    "-fsSL".to_owned(),
-                    "-o".to_owned(),
-                    dl_path.to_string_lossy().into_owned(),
-                    target.to_owned(),
-                ],
-                false,
-            )?;
+            let mut curl_args = vec![
+                "-fsSL".to_owned(),
+                "--connect-timeout".to_owned(),
+                "30".to_owned(),
+                "--max-filesize".to_owned(),
+                MAX_TARBALL_COMPRESSED_BYTES.to_string(),
+            ];
+            if target.starts_with("https://") {
+                curl_args.push("--proto".to_owned());
+                curl_args.push("=https".to_owned());
+            }
+            curl_args.extend([
+                "-o".to_owned(),
+                dl_path.to_string_lossy().into_owned(),
+                "--".to_owned(),
+                target.to_owned(),
+            ]);
+            let _ = run_checked(self.runner, "curl", &curl_args, false)?;
         }
         Ok(stage)
     }
@@ -736,6 +832,13 @@ impl TarballProvider<'_> {
 
         let store = self.state_store();
         let previous = store.find_manifest_for_source(self.scope, self.source_id, logical_name)?;
+        let prev_cleanup = match previous {
+            Some((ref prev_row, ref prev_files)) => {
+                let prev_prefix = self.ensure_matching_scope_prefix(&prev_row.prefix)?;
+                Some((prev_prefix, prev_files))
+            }
+            None => None,
+        };
         check_destination_conflicts(
             &store,
             self.scope,
@@ -769,7 +872,7 @@ impl TarballProvider<'_> {
             cleanup_copied(&copied_paths, &self.paths.prefix);
             return Err(err);
         }
-        if let Some((ref prev_row, ref prev_files)) = previous {
+        if let Some((prev_prefix, prev_files)) = prev_cleanup {
             let new_paths: HashSet<&str> = manifest_entries
                 .iter()
                 .map(|entry| entry.path.as_str())
@@ -779,7 +882,7 @@ impl TarballProvider<'_> {
                 .filter(|entry| !new_paths.contains(entry.path.as_str()))
                 .cloned()
                 .collect();
-            let _ = remove_managed_files(Path::new(&prev_row.prefix), &stale_files);
+            let _ = remove_managed_files(&prev_prefix, &stale_files);
         }
         let _ = store.record_history(
             self.scope,
@@ -902,12 +1005,12 @@ impl TarballProvider<'_> {
             },
         )?;
         let dir = reserve_backup_dir(store, self.scope, self.source_id, jid)?;
-        let prefix = Path::new(&row.prefix);
+        let prefix = self.ensure_matching_scope_prefix(&row.prefix)?;
         let meta_res = (|| -> Result<TarballBackupMeta, BackendError> {
             let mut backup_files = Vec::new();
             for (idx, file) in files.iter().enumerate() {
                 let p = Path::new(&file.path);
-                let rel = p.strip_prefix(prefix).map_err(|_| {
+                let rel = p.strip_prefix(&prefix).map_err(|_| {
                     BackendError::UnsupportedOp(format!(
                         "installed path `{}` escapes prefix `{}`",
                         p.display(),
@@ -915,7 +1018,7 @@ impl TarballProvider<'_> {
                     ))
                 })?;
                 validate_relative_normal_path(rel)?;
-                ensure_safe_destination_ancestors(prefix, p)?;
+                ensure_safe_destination_ancestors(&prefix, p)?;
                 if fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                 {
                     continue;
@@ -960,6 +1063,7 @@ impl TarballProvider<'_> {
         Ok(())
     }
 
+    /// Resolves the logical package name targeted by a rollback transaction.
     #[cfg(feature = "provider-github-releases")]
     pub(crate) fn resolve_rollback_target(
         &self,
@@ -1047,7 +1151,7 @@ impl TarballProvider<'_> {
 
     fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
         let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
-        let restore_prefix = Path::new(&meta.prefix);
+        let restore_prefix = self.ensure_matching_scope_prefix(&meta.prefix)?;
         let blob_paths = self.verify_backup_blobs(&dir, &meta.files)?;
 
         let cur_manifest =
@@ -1059,7 +1163,7 @@ impl TarballProvider<'_> {
             });
         for file_meta in &meta.files {
             let dest = restore_prefix.join(&file_meta.rel_path);
-            ensure_safe_destination_ancestors(restore_prefix, &dest)?;
+            ensure_safe_destination_ancestors(&restore_prefix, &dest)?;
             let dest_str = dest.to_string_lossy();
             if (dest.exists() || fs::symlink_metadata(&dest).is_ok())
                 && !cur_owned.contains(dest_str.as_ref())
@@ -1071,26 +1175,27 @@ impl TarballProvider<'_> {
         }
 
         if let Some((cur_row, cur_files)) = cur_manifest {
-            remove_managed_files(Path::new(&cur_row.prefix), &cur_files)?;
+            let cur_prefix = self.ensure_matching_scope_prefix(&cur_row.prefix)?;
+            remove_managed_files(&cur_prefix, &cur_files)?;
         }
-        ensure_prefix_dir_ready(restore_prefix, self.scope)?;
+        ensure_prefix_dir_ready(&restore_prefix, self.scope)?;
 
         let mut restored_entries = Vec::with_capacity(meta.files.len());
         let mut copied_dests = Vec::with_capacity(meta.files.len());
         for (file_meta, blob) in meta.files.iter().zip(blob_paths) {
             let dest = restore_prefix.join(&file_meta.rel_path);
-            if let Err(err) = ensure_safe_destination_ancestors(restore_prefix, &dest) {
-                cleanup_copied(&copied_dests, restore_prefix);
+            if let Err(err) = ensure_safe_destination_ancestors(&restore_prefix, &dest) {
+                cleanup_copied(&copied_dests, &restore_prefix);
                 return Err(err);
             }
             if let Some(parent) = dest.parent()
                 && let Err(err) = create_dir_all_for_scope(parent, self.scope)
             {
-                cleanup_copied(&copied_dests, restore_prefix);
+                cleanup_copied(&copied_dests, &restore_prefix);
                 return Err(err);
             }
             if let Err(err) = copy_regular_file_no_symlinks(&blob, &dest, Some(file_meta.mode)) {
-                cleanup_copied(&copied_dests, restore_prefix);
+                cleanup_copied(&copied_dests, &restore_prefix);
                 return Err(err);
             }
             copied_dests.push(dest.clone());
@@ -1111,7 +1216,7 @@ impl TarballProvider<'_> {
             installed_at: meta.installed_at,
         };
         if let Err(err) = store.record_tarball(&pkg_row, &restored_entries) {
-            cleanup_copied(&copied_dests, restore_prefix);
+            cleanup_copied(&copied_dests, &restore_prefix);
             return Err(err);
         }
         store.mark_journal_rolled_back(self.scope, entry.id)?;
@@ -1200,6 +1305,41 @@ struct FileMapping {
 
 fn is_http_url(target: &str) -> bool {
     target.starts_with("https://") || target.starts_with("http://")
+}
+
+/// Splits an HTTP authority into `(host, optional_port_tail)` while preserving `:port`.
+fn split_http_host_and_port(authority: &str) -> Option<(&str, &str)> {
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split_once(']')
+    } else if let Some((host, _)) = authority.split_once(':') {
+        Some((host, &authority[host.len()..]))
+    } else {
+        Some((authority, ""))
+    }
+}
+
+/// Returns `true` when `port_tail` is empty or `:` followed by one or more ASCII digits.
+fn is_valid_optional_port(port_tail: &str) -> bool {
+    port_tail.is_empty()
+        || port_tail
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Returns `true` when `target` is an `http://` URL pointing to a loopback host without userinfo.
+fn is_loopback_http_url(target: &str) -> bool {
+    let Some(rest) = target.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let Some((host, port_tail)) = split_http_host_and_port(authority) else {
+        return false;
+    };
+    let is_loopback_host = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    is_valid_optional_port(port_tail) && is_loopback_host
 }
 
 fn derive_tarball_name_version(target: &str) -> Result<(String, String), BackendError> {
@@ -1844,5 +1984,172 @@ fn prune_empty_parents(mut current: Option<&Path>, prefix: &Path) {
             break;
         }
         current = dir.parent();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::{CommandOutput, CommandRequest};
+    use std::ffi::OsStr;
+
+    struct NoopRunner;
+
+    impl CommandRunner for NoopRunner {
+        fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            Err(BackendError::UnsupportedOp("unused".to_owned()))
+        }
+    }
+
+    #[test]
+    fn validate_prefix_override_enforces_absolute_without_parent_dir() {
+        assert_eq!(validate_prefix_override(OsStr::new("")), None);
+        assert_eq!(validate_prefix_override(OsStr::new("rel/prefix")), None);
+        assert_eq!(validate_prefix_override(OsStr::new("/opt/../usr")), None);
+        assert_eq!(
+            validate_prefix_override(OsStr::new("/opt/rpmx")),
+            Some(PathBuf::from("/opt/rpmx"))
+        );
+    }
+
+    #[test]
+    fn resolve_system_prefix_gates_root_overrides_behind_mock_backend() {
+        let custom = Some(OsStr::new("/tmp/p"));
+        assert_eq!(
+            resolve_system_prefix(true, None, custom),
+            PathBuf::from("/usr/local")
+        );
+        assert_eq!(
+            resolve_system_prefix(true, Some(OsStr::new("")), custom),
+            PathBuf::from("/usr/local")
+        );
+        assert_eq!(
+            resolve_system_prefix(true, Some(OsStr::new("1")), custom),
+            PathBuf::from("/tmp/p")
+        );
+        assert_eq!(
+            resolve_system_prefix(false, None, custom),
+            PathBuf::from("/tmp/p")
+        );
+        assert_eq!(
+            resolve_system_prefix(false, None, None),
+            PathBuf::from("/usr/local")
+        );
+    }
+
+    #[test]
+    fn ensure_matching_scope_prefix_rejects_relative_parent_and_mismatched_prefixes() {
+        let runner = NoopRunner;
+        let paths = TarballPaths {
+            prefix: PathBuf::from("/tmp/p"),
+            state: StatePaths {
+                user_db: PathBuf::from("/tmp/u.db"),
+                system_db: PathBuf::from("/tmp/s.db"),
+            },
+        };
+        let provider = TarballProvider::with_paths(StateScope::User, paths, None, &runner);
+
+        for bad in ["rel/path", "/tmp/p/../p", "/tmp/other"] {
+            assert!(
+                matches!(
+                    provider.ensure_matching_scope_prefix(bad),
+                    Err(BackendError::UnsupportedOp(_))
+                ),
+                "expected refusal for {bad}"
+            );
+        }
+        assert_eq!(
+            provider.ensure_matching_scope_prefix("/tmp/p").ok(),
+            Some(PathBuf::from("/tmp/p"))
+        );
+
+        for invalid_primary in ["rel/path", "/tmp/p/../p"] {
+            let bad_paths = TarballPaths {
+                prefix: PathBuf::from(invalid_primary),
+                state: StatePaths {
+                    user_db: PathBuf::from("/tmp/u.db"),
+                    system_db: PathBuf::from("/tmp/s.db"),
+                },
+            };
+            let bad_provider =
+                TarballProvider::with_paths(StateScope::User, bad_paths, None, &runner);
+            assert!(
+                matches!(
+                    bad_provider.ensure_matching_scope_prefix(invalid_primary),
+                    Err(BackendError::UnsupportedOp(_))
+                ),
+                "expected refusal even when matching invalid primary prefix {invalid_primary}"
+            );
+        }
+    }
+
+    #[cfg(feature = "provider-github-releases")]
+    #[test]
+    fn ensure_matching_scope_prefix_validates_alt_prefix() {
+        let runner = NoopRunner;
+        let alt_paths = TarballPaths {
+            prefix: PathBuf::from("/tmp/p"),
+            state: StatePaths {
+                user_db: PathBuf::from("/tmp/u.db"),
+                system_db: PathBuf::from("/tmp/s.db"),
+            },
+        };
+        let alt_ok =
+            TarballProvider::with_paths(StateScope::User, alt_paths.clone(), None, &runner)
+                .with_alt_prefix(PathBuf::from("/tmp/alt-appimages"));
+        assert_eq!(
+            alt_ok
+                .ensure_matching_scope_prefix("/tmp/alt-appimages")
+                .ok(),
+            Some(PathBuf::from("/tmp/alt-appimages"))
+        );
+        for bad_alt in ["rel/appimages", "/tmp/../appimages"] {
+            let alt_bad =
+                TarballProvider::with_paths(StateScope::User, alt_paths.clone(), None, &runner)
+                    .with_alt_prefix(PathBuf::from(bad_alt));
+            assert!(
+                matches!(
+                    alt_bad.ensure_matching_scope_prefix(bad_alt),
+                    Err(BackendError::UnsupportedOp(_))
+                ),
+                "expected refusal for invalid alt prefix {bad_alt}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_loopback_http_url_matches_only_loopback_hosts() {
+        for url in [
+            "http://127.0.0.1:8080/pkg.tar.gz",
+            "http://127.0.0.1/pkg.tar.gz",
+            "http://localhost:8080/pkg.tar.gz",
+            "http://localhost/pkg.tar.gz",
+            "http://LOCALHOST/pkg.tar.gz",
+            "http://127.0.0.1?dl=1",
+            "http://127.0.0.1#v1",
+            "http://[::1]:8080/pkg.tar.gz",
+            "http://[::1]/pkg.tar.gz",
+        ] {
+            assert!(is_loopback_http_url(url), "expected loopback for {url}");
+        }
+        for url in [
+            "http://127.0.0.1.evil.test/pkg.tar.gz",
+            "http://localhost.evil.test/pkg.tar.gz",
+            "http://[::1].evil.test/pkg.tar.gz",
+            "http://localhost:x@evil.test/pkg.tar.gz",
+            "http://127.0.0.1:80@attacker.example/pkg.tar.gz",
+            "http://user@127.0.0.1/pkg.tar.gz",
+            "http://[::1/pkg.tar.gz",
+            "http://[::1]extra/pkg.tar.gz",
+            "http://localhost:/pkg.tar.gz",
+            "http://localhost:80a/pkg.tar.gz",
+            "http://192.0.2.1:8080/pkg.tar.gz",
+            "https://127.0.0.1/pkg.tar.gz",
+        ] {
+            assert!(
+                !is_loopback_http_url(url),
+                "expected non-loopback for {url}"
+            );
+        }
     }
 }

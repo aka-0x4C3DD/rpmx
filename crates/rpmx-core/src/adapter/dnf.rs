@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
-    ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
-    looks_like_not_found, op_action_and_changes, query_rpm_whatprovides,
+    ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, looks_like_not_found,
+    op_action_and_changes, query_rpm_whatprovides, redacted_first_non_empty,
     reject_delete_data_if_requested, run_checked, strip_rpm_arch, validate_non_flag, validate_op,
     validate_query,
 };
@@ -20,6 +20,7 @@ pub struct DnfAdapter<'r> {
 }
 
 impl<'r> DnfAdapter<'r> {
+    /// Creates a Fedora DNF (`dnf4` or `dnf5`) adapter backed by `runner`.
     #[must_use]
     pub const fn new(use_dnf5: bool, runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -88,6 +89,11 @@ impl<'r> DnfAdapter<'r> {
                 vec!["upgrade", confirm_flag]
             }
             MutatingOp::SourceAdd { name, uri } => {
+                validate_dnf_repo_id(name)?;
+                let target_uri = uri.as_deref().ok_or_else(|| {
+                    BackendError::UnsupportedOp("adding a Fedora repo requires a URI".to_owned())
+                })?;
+                validate_dnf_repo_uri(target_uri)?;
                 if dry_run {
                     return Ok(vec![
                         "repolist".to_owned(),
@@ -95,9 +101,6 @@ impl<'r> DnfAdapter<'r> {
                         "-q".to_owned(),
                     ]);
                 }
-                let target_uri = uri.as_deref().ok_or_else(|| {
-                    BackendError::UnsupportedOp("adding a Fedora repo requires a URI".to_owned())
-                })?;
                 if self.use_dnf5 {
                     if std::path::Path::new(target_uri)
                         .extension()
@@ -123,6 +126,7 @@ impl<'r> DnfAdapter<'r> {
                 ]);
             }
             MutatingOp::SourceRemove { name } | MutatingOp::SourceDisable { name } => {
+                validate_dnf_repo_id(name)?;
                 if dry_run {
                     return Ok(vec![
                         "repolist".to_owned(),
@@ -215,6 +219,32 @@ impl<'r> DnfAdapter<'r> {
         }
         Ok(())
     }
+}
+
+fn validate_dnf_repo_id(name: &str) -> Result<(), BackendError> {
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('-')
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        return Err(BackendError::UnsupportedOp(format!(
+            "invalid Fedora repository ID `{name}`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_dnf_repo_uri(uri: &str) -> Result<(), BackendError> {
+    validate_non_flag(uri, "source URI")?;
+    if uri.chars().any(char::is_whitespace) {
+        return Err(BackendError::UnsupportedOp(
+            "source URI must not contain whitespace".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn classify_fedora_repoid(repoid: &str) -> Option<bool> {
@@ -310,7 +340,7 @@ impl DistroAdapter for DnfAdapter<'_> {
         Err(BackendError::CommandFailed {
             program: self.program().to_owned(),
             exit_code: out.exit_code,
-            stderr: first_non_empty(&out.stderr, &out.stdout),
+            stderr: redacted_first_non_empty(&out.stderr, &out.stdout),
         })
     }
 
@@ -323,7 +353,7 @@ impl DistroAdapter for DnfAdapter<'_> {
             elevate: false,
         })?;
         if out.exit_code != 0 {
-            let detail = first_non_empty(&out.stderr, &out.stdout);
+            let detail = redacted_first_non_empty(&out.stderr, &out.stdout);
             let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
             // `dnf5 info -q` exits 1 with empty output when no package matches.
             if (out.exit_code == 1 && detail.is_empty()) || looks_like_not_found(&combined) {
@@ -362,7 +392,7 @@ impl DistroAdapter for DnfAdapter<'_> {
                 Err(BackendError::CommandFailed {
                     program: self.program().to_owned(),
                     exit_code: out.exit_code,
-                    stderr: first_non_empty(&out.stderr, &out.stdout),
+                    stderr: redacted_first_non_empty(&out.stderr, &out.stdout),
                 })
             }
         }
@@ -391,29 +421,30 @@ impl DistroAdapter for DnfAdapter<'_> {
         })?;
         let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
         if matches!(op, MutatingOp::Remove { .. }) && combined.contains("no packages to remove") {
-            return Err(BackendError::NotFound(first_non_empty(
+            return Err(BackendError::NotFound(redacted_first_non_empty(
                 &out.stderr,
                 &out.stdout,
             )));
         }
         if out.exit_code != 0 {
             if looks_like_not_found(&combined) {
-                return Err(BackendError::NotFound(first_non_empty(
+                return Err(BackendError::NotFound(redacted_first_non_empty(
                     &out.stderr,
                     &out.stdout,
                 )));
             }
             // `dnf --assumeno` normally exits 1 when aborting at the confirmation prompt.
-            let is_expected_abort = combined.contains("aborted")
-                || combined.contains("installing:")
-                || combined.contains("removing:")
-                || combined.contains("upgrading:")
-                || combined.contains("transaction summary");
+            let is_expected_abort = out.exit_code == 1
+                && (combined.contains("aborted")
+                    || combined.contains("installing:")
+                    || combined.contains("removing:")
+                    || combined.contains("upgrading:")
+                    || combined.contains("transaction summary"));
             if !is_expected_abort {
                 return Err(BackendError::CommandFailed {
                     program: self.program().to_owned(),
                     exit_code: out.exit_code,
-                    stderr: first_non_empty(&out.stderr, &out.stdout),
+                    stderr: redacted_first_non_empty(&out.stderr, &out.stdout),
                 });
             }
         }
@@ -433,7 +464,7 @@ impl DistroAdapter for DnfAdapter<'_> {
         let out = run_checked(self.runner, self.program(), &args, true)?;
         let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
         if matches!(op, MutatingOp::Remove { .. }) && combined.contains("no packages to remove") {
-            return Err(BackendError::NotFound(first_non_empty(
+            return Err(BackendError::NotFound(redacted_first_non_empty(
                 &out.stderr,
                 &out.stdout,
             )));
@@ -753,4 +784,132 @@ fn looks_like_metadata_offline_error(lower_combined: &str) -> bool {
         || lower_combined.contains("cannot prepare internal mirrorlist")
         || lower_combined.contains("could not resolve host")
         || lower_combined.contains("download failed: curl error")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::CommandOutput;
+
+    struct StubRunner {
+        output: CommandOutput,
+    }
+
+    impl CommandRunner for StubRunner {
+        fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            Ok(self.output.clone())
+        }
+    }
+
+    #[test]
+    fn validate_dnf_repo_id_enforces_length_prefix_and_charset() {
+        assert!(validate_dnf_repo_id("").is_err());
+        assert!(validate_dnf_repo_id(&"a".repeat(128)).is_ok());
+        assert!(validate_dnf_repo_id(&"a".repeat(129)).is_err());
+        assert!(validate_dnf_repo_id("-repo").is_err());
+        assert!(validate_dnf_repo_id(".repo").is_err());
+        assert!(validate_dnf_repo_id("fedora_41-updates.1").is_ok());
+        assert!(validate_dnf_repo_id("copr:copr.fedorainfracloud.org:atim:lazygit").is_ok());
+        assert!(validate_dnf_repo_id("bad/id").is_err());
+        assert!(validate_dnf_repo_id("bad=1").is_err());
+    }
+
+    #[test]
+    fn plan_handles_no_packages_to_remove_and_expected_exit_1_aborts() {
+        let remove_op = MutatingOp::Remove {
+            pkg: "demo".to_owned(),
+            delete_data: false,
+        };
+        let install_op = MutatingOp::Install {
+            target: "demo".to_owned(),
+        };
+        let no_rm = StubRunner {
+            output: CommandOutput {
+                exit_code: 0,
+                stdout: "No packages to remove".to_owned(),
+                stderr: String::new(),
+            },
+        };
+        let adapter = DnfAdapter::new(true, &no_rm);
+        assert!(matches!(
+            adapter.plan(&remove_op),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(adapter.plan(&install_op).is_ok());
+
+        for phrase in [
+            "Operation aborted.",
+            "Installing:",
+            "Removing:",
+            "Upgrading:",
+            "Transaction Summary",
+        ] {
+            let runner = StubRunner {
+                output: CommandOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: phrase.to_owned(),
+                },
+            };
+            assert!(
+                DnfAdapter::new(true, &runner).plan(&install_op).is_ok(),
+                "expected exit 1 with {phrase:?} to be treated as expected abort"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_rejects_exit_2_abort_and_unrelated_exit_1_failures() {
+        let install_op = MutatingOp::Install {
+            target: "demo".to_owned(),
+        };
+        let exit2 = StubRunner {
+            output: CommandOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "Operation aborted.".to_owned(),
+            },
+        };
+        assert!(matches!(
+            DnfAdapter::new(true, &exit2).plan(&install_op),
+            Err(BackendError::CommandFailed { exit_code: 2, .. })
+        ));
+        let other = StubRunner {
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Fatal repository failure".to_owned(),
+            },
+        };
+        assert!(matches!(
+            DnfAdapter::new(true, &other).plan(&install_op),
+            Err(BackendError::CommandFailed { exit_code: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn apply_maps_no_packages_to_remove_only_for_remove_op() {
+        let runner = StubRunner {
+            output: CommandOutput {
+                exit_code: 0,
+                stdout: "No packages to remove".to_owned(),
+                stderr: String::new(),
+            },
+        };
+        let adapter = DnfAdapter::new(true, &runner);
+        assert!(matches!(
+            adapter.apply(&MutatingOp::Remove {
+                pkg: "demo".to_owned(),
+                delete_data: false,
+            }),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(
+            adapter
+                .apply(&MutatingOp::Install {
+                    target: "demo".to_owned(),
+                })
+                .is_ok()
+        );
+    }
 }

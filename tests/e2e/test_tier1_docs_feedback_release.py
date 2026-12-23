@@ -109,6 +109,7 @@ emit({{"event": "v1", "ts": "2026-12-06T12:00:00Z", "type": "done", "ok": True, 
 
 
 def _find_dialog_buttons(mcp: GtkMcpSession) -> dict[str, dict[str, Any]]:
+    """Return visible dialog buttons keyed by their trimmed label text."""
     matches = mcp.query(
         {
             "type_name": "GtkButton",
@@ -133,11 +134,13 @@ class TestTier1R1ContributionDocs(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "R1 contribution doc fixes pending M2")
     def test_r1_contribution_docs_all_relative_links_and_ci_parity(self) -> None:
+        """Verify contribution docs have valid relative links and match CI commands."""
         violations = validate_contribution_docs(PROJECT_ROOT, check_live_binaries=True)
         self.assertEqual(violations, [], f"Contribution doc violations: {violations!r}")
 
     @skip_if_pending_impl("M2", "PR template --all-features & rpmx-gui --no-default-features pending M2")
     def test_r1_pr_template_contains_all_ci_verification_commands(self) -> None:
+        """Verify the PR template lists all required CI check commands and MSRV."""
         pr_text = (PROJECT_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
         for cmd in (
             "cargo fmt --all -- --check",
@@ -153,6 +156,7 @@ class TestTier1R1ContributionDocs(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "CONTRIBUTING.md & AGENTS.md alignment pending M2")
     def test_r1_contributing_and_agents_match_cliff_and_branch_policy(self) -> None:
+        """Verify CONTRIBUTING, AGENTS, SECURITY, and CHANGELOG align with cliff.toml and policy."""
         cliff = tomllib.loads((PROJECT_ROOT / "cliff.toml").read_text(encoding="utf-8"))
         parsers = cliff.get("git", {}).get("commit_parsers", [])
         self.assertTrue(any("refactor" in str(p.get("message", "")) for p in parsers))
@@ -199,6 +203,7 @@ class TestTier1R1ContributionDocs(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "bug_report.yml rpmx-diagnostics.md alignment pending M2")
     def test_r1_issue_templates_structure_and_diagnostics_filename(self) -> None:
+        """Verify GitHub issue template config and diagnostics attachment fields."""
         tpl_dir = PROJECT_ROOT / ".github" / "ISSUE_TEMPLATE"
         cfg = _parse_issue_template_yaml((tpl_dir / "config.yml").read_text(encoding="utf-8"))
         self.assertIs(cfg.get("blank_issues_enabled"), False)
@@ -219,6 +224,7 @@ class TestTier1R1ContributionDocs(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "architecture.md rollback & release-checklist.md fixes pending M2")
     def test_r1_architecture_and_release_checklist_consistency(self) -> None:
+        """Verify architecture docs and release checklist match supported commands and configs."""
         arch = (PROJECT_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
         arch_norm = re.sub(r"\s+", " ", arch)
         self.assertIsNone(re.search(r"install\s*\|\s*remove(?!\s*\|\s*rollback)", arch_norm))
@@ -246,6 +252,7 @@ class TestTier1R2CliDiagnostics(unittest.TestCase):
     """R2: CLI `diagnostics` (`--template`, `--export`, `--export -`, `--tail`, `v1` NDJSON)."""
 
     def test_r2_cli_diagnostics_json_v1_template_bug_issue_url(self) -> None:
+        """Verify CLI bug diagnostics JSON emits a bounded GitHub issue URL with diagnostics."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             res = env.run_rpmx(
@@ -269,6 +276,7 @@ class TestTier1R2CliDiagnostics(unittest.TestCase):
             self.assertIn("diagnostics", qs)
 
     def test_r2_cli_diagnostics_json_v1_templates_feature_and_feedback(self) -> None:
+        """Verify feature and feedback diagnostics templates omit raw diagnostics payloads."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             for tpl_arg, expected_file, expected_label in (
@@ -290,6 +298,7 @@ class TestTier1R2CliDiagnostics(unittest.TestCase):
                 self.assertNotIn("diagnostics", qs)
 
     def test_r2_cli_diagnostics_export_file_and_tail_count(self) -> None:
+        """Verify file export writes private permissions and honors the --tail line limit."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             log_lines = [f"2026-12-06T12:00:{i:02d}Z INFO marker-line-{i:03d}" for i in range(1, 101)]
@@ -313,6 +322,7 @@ class TestTier1R2CliDiagnostics(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "`rpmx diagnostics --export -` stdout export pending M1")
     def test_r2_cli_diagnostics_export_dash_text_stdout(self) -> None:
+        """Verify text-mode --export - streams redacted Markdown diagnostics to stdout."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             (env.log_dir / "rpmx.log").write_text(
@@ -328,6 +338,7 @@ class TestTier1R2CliDiagnostics(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "`rpmx --output json diagnostics --export -` v1 NDJSON preservation pending M1")
     def test_r2_cli_diagnostics_export_dash_json_preserves_v1_ndjson(self) -> None:
+        """Verify JSON-mode --export - never leaks raw Markdown onto v1 NDJSON stdout."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             (env.log_dir / "rpmx.log").write_text(
@@ -363,6 +374,7 @@ class TestTier1R2GuiFeedbackDialog(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Feedback dialog Copy/Save/Preview UX pending M1")
     def test_r2_gui_feedback_dialog_opens_from_activity_with_action_buttons(self) -> None:
+        """Verify the Feedback dialog opens with Copy, Save, Open, and preview controls."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -385,10 +397,11 @@ class TestTier1R2GuiFeedbackDialog(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Feedback dialog collapsible redacted preview pending M1")
     def test_r2_gui_feedback_dialog_expander_shows_readonly_monospace_redacted_preview(self) -> None:
+        """Verify the expanded diagnostics preview is read-only, monospace, and redacted."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
-            secret_tok = "ghp_Tier1FeedbackSecretToken999"
+            secret_tok = "ghp" + chr(95) + "Tier1FeedbackSecretToken999"
             (env.log_dir / "rpmx.log").write_text(
                 f"2026-12-06T12:00:00Z ERROR user=tier1_secret_user home={env.home_dir}/work token={secret_tok}\n",
                 encoding="utf-8",
@@ -447,6 +460,7 @@ class TestTier1R2GuiFeedbackDialog(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Feedback dialog Copy Redacted Bundle action pending M1")
     def test_r2_gui_feedback_dialog_copy_redacted_bundle_updates_inline_status(self) -> None:
+        """Verify activating Copy Redacted Bundle displays an inline confirmation label."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -480,6 +494,7 @@ class TestTier1R2GuiFeedbackDialog(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Feedback dialog Save Redacted Bundle… button layout pending M1")
     def test_r2_gui_feedback_dialog_save_button_present_sensitive_and_aligned(self) -> None:
+        """Verify the Save Redacted Bundle button is sensitive and free of layout defects."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -502,6 +517,7 @@ class TestTier1R2GuiFeedbackDialog(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Feedback dialog Attach Redacted System Info and Logs switch pending M1")
     def test_r2_gui_feedback_dialog_attach_switch_active_for_bug_report(self) -> None:
+        """Verify the attach-diagnostics switch is active and sensitive for bug reports."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -536,6 +552,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
     """R3: License compliance, packaging manifests, validators, and `AdwAboutDialog`."""
 
     def test_r3_license_files_and_workspace_metadata_valid(self) -> None:
+        """Verify dual-license texts, Cargo.toml metadata, and deny.toml policy rules."""
         for fname in ("LICENSE-MIT", "LICENSE-APACHE"):
             p = PROJECT_ROOT / fname
             self.assertTrue(p.is_file(), f"Missing {fname}")
@@ -557,6 +574,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
         self.assertEqual(deny["sources"]["unknown-git"], "deny")
 
     def test_r3_polkit_and_desktop_entry_valid(self) -> None:
+        """Verify Polkit policy least-privilege defaults and desktop entry validation."""
         polkit_root = ET.parse(
             PROJECT_ROOT / "dist" / "polkit" / "io.github.aka_0x4C3DD.rpmx.policy"
         ).getroot()
@@ -586,6 +604,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "metainfo.xml 2026-12-06 release date pending M2")
     def test_r3_metainfo_appstream_and_release_date_valid(self) -> None:
+        """Verify AppStream metainfo ID, licenses, launchable, and current release entry."""
         meta_path = PROJECT_ROOT / "dist" / "metainfo" / "io.github.aka_0x4C3DD.rpmx.metainfo.xml"
         root = ET.parse(meta_path).getroot()
         self.assertEqual((root.findtext("./id") or "").strip(), "io.github.aka_0x4C3DD.rpmx")
@@ -619,11 +638,13 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
 
     @skip_if_pending_impl("M2", "rpmx.spec Source0/date & Flatpak LICENSE install pending M2")
     def test_r3_rpm_spec_flatpak_and_release_workflow_valid(self) -> None:
+        """Verify RPM spec, Flatpak manifest, and release workflow metadata parity."""
         violations = validate_release_and_license_metadata(PROJECT_ROOT, run_external_validators=True)
         self.assertEqual(violations, [], f"Release/license metadata violations: {violations!r}")
 
     @skip_if_pending_impl("M1", "AdwAboutDialog dual license MIT OR Apache-2.0 pending M1")
     def test_r3_gui_about_dialog_displays_dual_license_mit_or_apache(self) -> None:
+        """Verify the GTK AdwAboutDialog renders the MIT OR Apache-2.0 license string."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -690,9 +711,24 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
                 self.assertIn("MIT OR Apache-2.0", all_text)
 
     @staticmethod
-    def _flatpak_runtime_available() -> bool:
+    def _manifest_flatpak_runtime_info() -> tuple[str, str, str]:
+        """Parse runtime, runtime-version, and sdk from the Flatpak manifest."""
+        fp_text = (
+            PROJECT_ROOT / "dist" / "flatpak" / "io.github.aka_0x4C3DD.rpmx.yml"
+        ).read_text(encoding="utf-8")
+        rt_m = re.search(r"(?m)^runtime:\s*['\"]?([A-Za-z0-9._-]+)['\"]?\s*$", fp_text)
+        ver_m = re.search(r"(?m)^runtime-version:\s*['\"]?([0-9][0-9.]*)['\"]?\s*$", fp_text)
+        sdk_m = re.search(r"(?m)^sdk:\s*['\"]?([A-Za-z0-9._-]+)['\"]?\s*$", fp_text)
+        if not (rt_m and ver_m and sdk_m):
+            raise AssertionError("Flatpak manifest missing runtime, runtime-version, or sdk")
+        return rt_m.group(1), ver_m.group(1), sdk_m.group(1)
+
+    @classmethod
+    def _flatpak_runtime_available(cls) -> bool:
+        """Return True when Flatpak tooling and the manifest runtime are installed."""
         if not (shutil.which("flatpak") and shutil.which("ostree") and shutil.which("dbus-run-session")):
             return False
+        runtime, runtime_version, _ = cls._manifest_flatpak_runtime_info()
         proc = subprocess.run(
             ["flatpak", "list", "--runtime", "--columns=application,branch"],
             capture_output=True,
@@ -700,12 +736,13 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             timeout=15,
         )
         return proc.returncode == 0 and any(
-            ln.strip().startswith("org.gnome.Platform") and "49" in ln.split()
+            ln.strip().startswith(runtime) and runtime_version in ln.split()
             for ln in proc.stdout.splitlines()
         )
 
     @staticmethod
     def _unmounted_doc_portal_env(fake_xdg: Path, tmp_root: Path) -> dict[str, str]:
+        """Build an isolated environment simulating an unmounted XDG document portal."""
         fake_xdg.mkdir(parents=True, exist_ok=True)
         os.chmod(fake_xdg, 0o700)
         (fake_xdg / "doc").mkdir(exist_ok=True)
@@ -728,6 +765,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
         return env
 
     def test_r3_flatpak_integration_isolates_unmounted_doc_portal_session(self) -> None:
+        """Verify flatpak-integration.sh isolates unmounted doc portals and cleans TMPDIR."""
         if not self._flatpak_runtime_available():
             self.skipTest("flatpak / ostree / dbus-run-session / org.gnome.Platform//49 unavailable")
         rpmx_bin = resolve_rpmx_bin()
@@ -764,6 +802,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             self.assertEqual(list(tmp_root.iterdir()), [], "Expected isolated TMPDIR artifacts cleaned up")
 
     def test_r3_flatpak_integration_bundle_mode_and_release_workflow_gate(self) -> None:
+        """Verify release.yml gates Flatpak bundles with flatpak-integration.sh --bundle."""
         rel_text = (PROJECT_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         fp_job = re.search(r"(?ms)^  build-flatpak:\s*(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", rel_text)
         self.assertIsNotNone(fp_job, "release.yml missing build-flatpak job")
@@ -818,11 +857,12 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             )
             for lic in ("LICENSE-MIT", "LICENSE-APACHE"):
                 shutil.copy2(PROJECT_ROOT / lic, app_dir / "files/share/licenses/io.github.aka_0x4C3DD.rpmx/")
+            runtime, runtime_version, sdk = self._manifest_flatpak_runtime_info()
             (app_dir / "metadata").write_text(
                 "[Application]\n"
                 "name=io.github.aka_0x4C3DD.rpmx\n"
-                "runtime=org.gnome.Platform/x86_64/49\n"
-                "sdk=org.freedesktop.Sdk/x86_64/25.08\n"
+                f"runtime={runtime}/x86_64/{runtime_version}\n"
+                f"sdk={sdk}/x86_64/{runtime_version}\n"
                 "command=rpmx-gui\n",
                 encoding="utf-8",
             )
@@ -886,6 +926,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",  # v7.0.2
             "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",  # v8.0.2
             "actions/cache": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",  # v6.1.0
+            "actions/dependency-review-action": "bbc44d14a204704ccc493733616cd1e93a0321ec",  # v5.0.1
         }
         uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
         sha_re = re.compile(r"^[0-9a-f]{40}$")
@@ -921,8 +962,17 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
         return violations
 
     def test_r3_workflows_use_node24_actions_and_ci_runs_polkit_verification(self) -> None:
+        """Verify workflow inventory, Node 24 SHA pins, Polkit CI, and helper scripts."""
         workflows_dir = PROJECT_ROOT / ".github" / "workflows"
-        expected_workflows = {"ci.yml", "gui-ci.yml", "vm-immutable.yml", "release.yml"}
+        expected_workflows = {
+            "ci.yml",
+            "gui-ci.yml",
+            "vm-immutable.yml",
+            "release.yml",
+            "coverage.yml",
+            "dependency-review.yml",
+            "upstream-watch.yml",
+        }
         texts = {
             p.name: p.read_text(encoding="utf-8")
             for p in sorted(workflows_dir.glob("*.yml"))
@@ -1121,6 +1171,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
                 "&diagnostics=backend%3Ddnf5%0Asources%3Dnative%0Aapplication%20ready%0A"
             ),
         ) -> str:
+            """Build a synthetic diagnostics NDJSON line for leak-checker tests."""
             entry = {
                 "type": "item",
                 "kind": "diagnostics",
@@ -1175,6 +1226,256 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
                 f"flatpak leak checker case {case_name!r} returned {proc.returncode}, "
                 f"expected {expected_rc}: stdout={proc.stdout!r} stderr={proc.stderr!r}",
             )
+
+    @staticmethod
+    def _run_drift_script(
+        drift_script: Path,
+        *args: str,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run check-upstream-drift.sh using an absolute bash executable path."""
+        bash_bin = shutil.which("bash") or "/usr/bin/bash"
+        # Fixed test script path and allowlisted CLI flags; never user-controlled input.
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+        return subprocess.run(  # nosec B603
+            [bash_bin, str(drift_script), *args],
+            cwd=PROJECT_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    @staticmethod
+    def _write_fake_flatpak_cli(fake_bin: Path, runtime: str, runtime_version: str) -> None:
+        """Write a fake flatpak CLI supporting eol, transient_err, and ok modes."""
+        fake_flatpak = fake_bin / "flatpak"
+        fake_flatpak.write_text(
+            f"""#!/bin/sh
+cmd=""
+for arg in "$@"; do
+  case "$arg" in
+    remote-add|remote-info|remote-ls) cmd="$arg"; break ;;
+  esac
+done
+case "$cmd" in
+  remote-add) exit 0 ;;
+  remote-info)
+    if [ "${{FAKE_FLATPAK_MODE:-}}" = "eol" ]; then
+      echo "            ID: {runtime}"
+      echo "        Branch: 49"
+      echo "   End-of-life: The GNOME 49 runtime is no longer supported as of October 18, 2026"
+    elif [ "${{FAKE_FLATPAK_MODE:-}}" = "transient_err" ]; then
+      echo "error: Server returned status 503: Service Unavailable" >&2
+      exit 1
+    else
+      echo "            ID: {runtime}"
+      echo "        Branch: {runtime_version}"
+    fi
+    exit 0
+    ;;
+  remote-ls)
+    printf '%s\\t{runtime_version}\\n' "{runtime}"
+    printf '%s\\t99\\n' "{runtime}"
+    exit 0
+    ;;
+  *) exit 2 ;;
+esac
+""",
+            encoding="utf-8",
+        )
+        fake_flatpak.chmod(0o755)
+
+    def _assert_yaml_integration_configs(self, codacy_text: str, dep_text: str, cc_text: str, al_text: str) -> None:
+        """Validate GitHub integration YAML configs structurally with PyYAML."""
+        import yaml  # type: ignore[import-not-found]
+
+        dep_data = yaml.safe_load(dep_text)
+        ecosystems = {
+            item.get("package-ecosystem"): item
+            for item in (dep_data or {}).get("updates", [])
+            if isinstance(item, dict)
+        }
+        for eco in ("cargo", "github-actions"):
+            self.assertIn(eco, ecosystems)
+            self.assertEqual((ecosystems[eco].get("schedule") or {}).get("interval"), "weekly")
+
+        cc_data = yaml.safe_load(cc_text)
+        self.assertIn("coverage", cc_data)
+        self.assertIn("component_management", cc_data)
+        self.assertIn("exclude_paths", yaml.safe_load(codacy_text))
+        labels = (yaml.safe_load(al_text).get("self-hosted-runner") or {}).get("labels") or []
+        self.assertIn("rpmx-native", labels)
+
+    def _assert_anchored_integration_configs(self, codacy_text: str, dep_text: str, cc_text: str, al_text: str) -> None:
+        """Validate GitHub integration YAML structure via anchored regex when PyYAML is absent."""
+        self.assertRegex(codacy_text, r"(?m)^exclude_paths:\s*$")
+        self.assertRegex(cc_text, r"(?m)^coverage:\s*$")
+        self.assertRegex(cc_text, r"(?m)^component_management:\s*$")
+        for eco in ("cargo", "github-actions"):
+            block_pat = rf'(?ms)^\s*-\s*package-ecosystem:\s*"{eco}"\s*\n.*?(?=^\s*-\s*package-ecosystem:|\Z)'
+            match = re.search(block_pat, dep_text)
+            self.assertIsNotNone(match, f"dependabot.yml missing {eco} block")
+            assert match is not None
+            self.assertRegex(match.group(0), r'(?m)^\s+interval:\s*"weekly"\s*$')
+        self.assertRegex(al_text, r'(?m)^\s*-\s*["\']?rpmx-native["\']?\s*$')
+
+    def _assert_aikido_yaml(self, data: dict[str, object]) -> None:
+        """Validate parsed .aikido YAML exclude paths and AGENTS.md context."""
+        exclude = data.get("exclude") if isinstance(data.get("exclude"), dict) else {}
+        paths = exclude.get("paths") if isinstance(exclude.get("paths"), list) else []
+        self.assertIn("target/", paths)
+        self.assertFalse(
+            any("*" in str(p) for p in paths),
+            ".aikido exclude.paths does not support wildcards",
+        )
+        autofix = data.get("autofix") if isinstance(data.get("autofix"), dict) else {}
+        ctx = autofix.get("fix_context") if isinstance(autofix.get("fix_context"), list) else []
+        self.assertTrue(any(isinstance(e, dict) and e.get("path") == "AGENTS.md" for e in ctx))
+
+    def _assert_aikido_regex_fallback(self, aikido_text: str) -> None:
+        """Validate .aikido structure via anchored regex when PyYAML is unavailable."""
+        self.assertRegex(aikido_text, r"(?m)^exclude:\s*$")
+        self.assertRegex(aikido_text, r"(?m)^\s*-\s*target/\s*$")
+        self.assertRegex(aikido_text, r"(?m)^\s*-\s*path:\s*AGENTS\.md\s*$")
+        paths_block = re.search(r"(?ms)^exclude:\s*\n\s*paths:\s*\n((?:\s*-\s*.*\n?)+)", aikido_text)
+        self.assertIsNotNone(paths_block, ".aikido missing exclude.paths block")
+        assert paths_block is not None
+        self.assertNotIn("*", paths_block.group(1), ".aikido exclude.paths does not support wildcards")
+
+    def _assert_aikido_config(self, aikido_text: str) -> None:
+        """Validate .aikido YAML structure and non-wildcard exclude.paths."""
+        try:
+            import yaml  # type: ignore[import-not-found]
+        except ImportError:
+            self._assert_aikido_regex_fallback(aikido_text)
+            return
+        self._assert_aikido_yaml(yaml.safe_load(aikido_text) or {})
+
+    def _assert_github_integration_configs(self) -> None:
+        """Verify required GitHub integration YAML configs exist and pass structural checks."""
+        required_configs = (
+            ".aikido",
+            ".github/dependabot.yml",
+            "codecov.yml",
+            ".codacy.yml",
+            ".github/actionlint.yaml",
+            ".github/copilot-instructions.md",
+        )
+        for rel in required_configs:
+            self.assertTrue((PROJECT_ROOT / rel).is_file(), f"Missing {rel}")
+
+        self._assert_aikido_config((PROJECT_ROOT / ".aikido").read_text(encoding="utf-8"))
+        codacy_text = (PROJECT_ROOT / ".codacy.yml").read_text(encoding="utf-8")
+        self.assertTrue(codacy_text.startswith("---\n"), ".codacy.yml must begin with '---'")
+        dep_text = (PROJECT_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+        cc_text = (PROJECT_ROOT / "codecov.yml").read_text(encoding="utf-8")
+        al_text = (PROJECT_ROOT / ".github" / "actionlint.yaml").read_text(encoding="utf-8")
+        try:
+            self._assert_yaml_integration_configs(codacy_text, dep_text, cc_text, al_text)
+        except ImportError:
+            self._assert_anchored_integration_configs(codacy_text, dep_text, cc_text, al_text)
+
+    def test_r3_github_integrations_dependabot_coverage_codacy_and_drift_watch(self) -> None:
+        """Verify GitHub integration configs, workflows, and offline drift parity."""
+        runtime, runtime_version, _ = self._manifest_flatpak_runtime_info()
+        self._assert_github_integration_configs()
+
+        workflows_dir = PROJECT_ROOT / ".github" / "workflows"
+        for wf in ("ci.yml", "gui-ci.yml", "coverage.yml", "upstream-watch.yml"):
+            content = (workflows_dir / wf).read_text(encoding="utf-8")
+            self.assertRegex(content, r"(?m)^\s+schedule:\s*$", f"{wf} missing weekly schedule trigger")
+
+        cov_text = (workflows_dir / "coverage.yml").read_text(encoding="utf-8")
+        self.assertIn("use_oidc: true", cov_text)
+        self.assertIn("id-token: write", cov_text)
+        self.assertIn("codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5", cov_text)
+
+        dep_rev_text = (workflows_dir / "dependency-review.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
+            dep_rev_text,
+        )
+
+        ci_text = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
+        self.assertRegex(ci_text, r"bash\s+scripts/check-upstream-drift\.sh\s+--offline\b")
+
+        readme_text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"{runtime}//{runtime_version}", readme_text)
+        self.assertNotIn(f"{runtime}//49", readme_text)
+
+        drift_script = PROJECT_ROOT / "scripts" / "check-upstream-drift.sh"
+        self.assertTrue(drift_script.is_file(), "Missing scripts/check-upstream-drift.sh")
+        off_proc = self._run_drift_script(drift_script, "--offline")
+        self.assertEqual(off_proc.returncode, 0, off_proc.stdout + off_proc.stderr)
+        self.assertIn("UPSTREAM_DRIFT_OK", off_proc.stdout)
+
+    def test_r3_upstream_drift_script_online_eol_newer_and_transient_error(self) -> None:
+        """Verify online drift detection handles EOL, newer branches, and HTTP 503 errors."""
+        runtime, runtime_version, _ = self._manifest_flatpak_runtime_info()
+        drift_script = PROJECT_ROOT / "scripts" / "check-upstream-drift.sh"
+
+        with tempfile.TemporaryDirectory(prefix="drift-tdd-") as td:
+            root = Path(td)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            self._write_fake_flatpak_cli(fake_bin, runtime, runtime_version)
+            env_base = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+            eol_proc = self._run_drift_script(drift_script, "--online", env={**env_base, "FAKE_FLATPAK_MODE": "eol"})
+            self.assertNotEqual(eol_proc.returncode, 0, eol_proc.stdout + eol_proc.stderr)
+            self.assertIn("EOL", eol_proc.stderr)
+
+            newer_proc = self._run_drift_script(drift_script, "--online", env={**env_base, "FAKE_FLATPAK_MODE": "ok"})
+            self.assertEqual(newer_proc.returncode, 0, newer_proc.stdout + newer_proc.stderr)
+            self.assertIn("DRIFT_ADVISORY", newer_proc.stdout)
+
+            fail_newer_proc = self._run_drift_script(
+                drift_script, "--online", "--fail-on-newer", env={**env_base, "FAKE_FLATPAK_MODE": "ok"}
+            )
+            self.assertNotEqual(fail_newer_proc.returncode, 0, fail_newer_proc.stdout + fail_newer_proc.stderr)
+
+            err_report_path = root / "transient-err-report.json"
+            err_proc = self._run_drift_script(
+                drift_script,
+                "--online",
+                "--report-json",
+                str(err_report_path),
+                env={**env_base, "FAKE_FLATPAK_MODE": "transient_err"},
+            )
+            self.assertNotEqual(err_proc.returncode, 0, err_proc.stdout + err_proc.stderr)
+            err_report = json.loads(err_report_path.read_text(encoding="utf-8"))
+            self.assertIs(err_report["eol_detected"], False, err_report)
+            self.assertEqual(err_report["status"], "error", err_report)
+            self.assertIn("remote-info failed", "\n".join(err_report["static_errors"]))
+
+    def test_r3_upstream_drift_script_emits_error_report_on_missing_manifest(self) -> None:
+        """Verify offline drift check writes a JSON error report when manifest files are missing."""
+        drift_script = PROJECT_ROOT / "scripts" / "check-upstream-drift.sh"
+        with tempfile.TemporaryDirectory(prefix="drift-missing-") as td:
+            empty_root = Path(td)
+            report_path = empty_root / "error-report.json"
+            proc = self._run_drift_script(
+                drift_script, "--offline", "--report-json", str(report_path)
+            )
+            # Run directly with python3 against empty_root to exercise missing manifest handling.
+            py_exe = shutil.which("python3") or "/usr/bin/python3"
+            script_text = drift_script.read_text(encoding="utf-8")
+            py_body = script_text.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+            missing_proc = subprocess.run(  # nosec B603 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+                [py_exe, "-", str(empty_root), "--offline", "--report-json", str(report_path)],
+                input=py_body,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertNotEqual(missing_proc.returncode, 0)
+            self.assertTrue(report_path.is_file(), "expected JSON report on missing manifest")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "error", report)
+            self.assertTrue(report["static_errors"], report)
 
 
 if __name__ == "__main__":

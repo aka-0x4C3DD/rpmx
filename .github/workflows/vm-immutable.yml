@@ -39,6 +39,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Podman
         run: |
           if ! command -v podman >/dev/null 2>&1; then
@@ -46,11 +48,13 @@ jobs:
             sudo apt-get install -y --no-install-recommends podman
           fi
       - name: Build rpmx, headless rpmx-gui, and dummy RPM inside openSUSE Leap 16.0
+        env:
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
         run: |
-          mkdir -p "${{ runner.temp }}/rpmx-vm-stage"
+          mkdir -p "${RUNNER_TEMP_DIR}/rpmx-vm-stage"
           podman run --rm \
             -v "$GITHUB_WORKSPACE:/work:ro" \
-            -v "${{ runner.temp }}/rpmx-vm-stage:/stage" \
+            -v "${RUNNER_TEMP_DIR}/rpmx-vm-stage:/stage" \
             registry.opensuse.org/opensuse/leap:16.0 sh -eu -c '
               zypper --non-interactive refresh
               zypper --non-interactive install --no-recommends \
@@ -102,12 +106,16 @@ jobs:
         vm: [coreos, microos]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rpmx-vm-stage
           path: ${{ runner.temp }}/rpmx-vm-stage
       - name: Make stage binaries executable
-        run: chmod 755 "${{ runner.temp }}/rpmx-vm-stage/rpmx" "${{ runner.temp }}/rpmx-vm-stage/rpmx-gui"
+        env:
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: chmod 755 "${RUNNER_TEMP_DIR}/rpmx-vm-stage/rpmx" "${RUNNER_TEMP_DIR}/rpmx-vm-stage/rpmx-gui"
       - name: Install QEMU & VM tooling
         run: |
           sudo apt-get update
@@ -118,8 +126,10 @@ jobs:
           fi
       - name: Resolve upstream base QCOW2 digest
         id: meta
+        env:
+          MATRIX_VM: ${{ matrix.vm }}
         run: |
-          if [ "${{ matrix.vm }}" = "coreos" ]; then
+          if [ "$MATRIX_VM" = "coreos" ]; then
             SHA="$(curl -fsSL https://builds.coreos.fedoraproject.org/streams/stable.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["architectures"]["x86_64"]["artifacts"]["qemu"]["formats"]["qcow2.xz"]["disk"]["sha256"])')"
           else
             SHA="$(curl -fsSL https://download.opensuse.org/tumbleweed/appliances/openSUSE-MicroOS.x86_64-kvm-and-xen.qcow2.sha256 | awk "{print \$1}")"
@@ -131,6 +141,8 @@ jobs:
           key: vm-qcow2-${{ matrix.vm }}-${{ steps.meta.outputs.sha256 }}
       - name: Execute 3-boot immutable lifecycle integration
         env:
+          MATRIX_VM: ${{ matrix.vm }}
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
           RPMX_VM_CACHE_DIR: ${{ runner.temp }}/rpmx-vm-cache
           RPMX_VM_WORK_DIR: ${{ runner.temp }}/rpmx-vm-work
-        run: sh scripts/vm-immutable-integration.sh "${{ matrix.vm }}" "${{ runner.temp }}/rpmx-vm-stage"
+        run: sh scripts/vm-immutable-integration.sh "$MATRIX_VM" "${RUNNER_TEMP_DIR}/rpmx-vm-stage"

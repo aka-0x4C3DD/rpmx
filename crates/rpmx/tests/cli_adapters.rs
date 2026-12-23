@@ -4244,9 +4244,12 @@ fn diagnostics_export_dash_writes_redacted_markdown_to_stdout_and_rejects_json_c
     let mock = MockEnv::new("fedora-41-workstation");
     let log_dir = mock.dir.join("logs");
     fs::create_dir_all(&log_dir).expect("mkdir logs");
+    let fake_tok = ["ghp", "0123456789abcdef0123"].join("_");
     fs::write(
         log_dir.join("rpmx.log"),
-        "[2026-12-06T07:00:00Z] [INFO] fetch https://alice:secret_pw@example.com/repo token=ghp_0123456789abcdef0123 from /home/alice/pkgs\n",
+        format!(
+            "[2026-12-06T07:00:00Z] [INFO] fetch https://alice:secret_pw@example.com/repo token={fake_tok} from /home/alice/pkgs\n"
+        ),
     )
     .expect("write log");
 

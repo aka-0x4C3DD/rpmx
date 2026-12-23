@@ -108,6 +108,7 @@ pub struct GithubReleasesProvider<'r> {
 }
 
 impl<'r> GithubReleasesProvider<'r> {
+    /// Creates a GitHub Releases provider resolving paths from the current environment.
     #[must_use]
     pub fn from_env(expected_sha256: Option<String>, runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -124,6 +125,7 @@ impl<'r> GithubReleasesProvider<'r> {
         }
     }
 
+    /// Creates a GitHub Releases provider using explicit resolved `paths`.
     #[must_use]
     pub const fn with_paths(
         paths: GithubReleasePaths,
@@ -169,7 +171,10 @@ impl<'r> GithubReleasesProvider<'r> {
             } else {
                 PathBuf::from(custom)
             };
-            self.paths.appimages_dir = expanded;
+            if let Some(valid_dir) = super::tarball::validate_prefix_override(expanded.as_os_str())
+            {
+                self.paths.appimages_dir = valid_dir;
+            }
         }
         self.desktop_entry = desktop_entry;
         self
@@ -228,6 +233,7 @@ impl<'r> GithubReleasesProvider<'r> {
             self.runner,
         )
         .with_source_id("github-releases")
+        .with_alt_prefix(self.paths.appimages_dir.clone())
         .with_xdg_dirs(
             self.xdg_dirs.data_home.clone(),
             self.xdg_dirs.cache_home.clone(),
@@ -629,6 +635,8 @@ impl GithubReleasesProvider<'_> {
         op: &MutatingOp,
     ) -> Result<ActionOutcome, BackendError> {
         let tarball = self.tarball_delegate();
+        let _ =
+            tarball.ensure_matching_scope_prefix(&self.paths.appimages_dir.to_string_lossy())?;
         if let Some(ref expected) = self.expected_sha256 {
             validate_sha256_hex(expected)?;
         }
@@ -934,4 +942,42 @@ fn score_linux_asset(name: &str) -> u8 {
 fn staging_tests_reject_release_names_with_directories() {
     let metadata = r#"{"assets":[{"name":"folder/demo-linux.tar.gz","browser_download_url":"https://github.com/example/demo/releases/download/v1/demo-linux.tar.gz"}]}"#;
     assert!(parse_release_json(metadata, "example/demo").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn with_appimage_config_rejects_relative_and_parent_dirs() {
+    struct NoopRunner;
+    impl CommandRunner for NoopRunner {
+        fn run(
+            &self,
+            _req: &crate::adapter::CommandRequest,
+        ) -> Result<crate::adapter::CommandOutput, BackendError> {
+            Err(BackendError::UnsupportedOp("unused".to_owned()))
+        }
+    }
+    let runner = NoopRunner;
+    let default_paths = GithubReleasePaths {
+        tarball: TarballPaths {
+            prefix: PathBuf::from("/tmp/p"),
+            state: crate::state::StatePaths {
+                user_db: PathBuf::from("/tmp/u.db"),
+                system_db: PathBuf::from("/tmp/s.db"),
+            },
+        },
+        appimages_dir: PathBuf::from("/tmp/default-apps"),
+        applications_dir: PathBuf::from("/tmp/apps"),
+    };
+    let rel = GithubReleasesProvider::with_paths(default_paths.clone(), None, &runner)
+        .with_appimage_config(Some("relative/dir"), false);
+    assert_eq!(rel.paths.appimages_dir, PathBuf::from("/tmp/default-apps"));
+    let parent = GithubReleasesProvider::with_paths(default_paths.clone(), None, &runner)
+        .with_appimage_config(Some("/tmp/../escape"), false);
+    assert_eq!(
+        parent.paths.appimages_dir,
+        PathBuf::from("/tmp/default-apps")
+    );
+    let ok = GithubReleasesProvider::with_paths(default_paths, None, &runner)
+        .with_appimage_config(Some("/tmp/custom-apps"), false);
+    assert_eq!(ok.paths.appimages_dir, PathBuf::from("/tmp/custom-apps"));
 }

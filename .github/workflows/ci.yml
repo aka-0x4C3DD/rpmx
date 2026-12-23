@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "23 5 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -21,6 +23,8 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install GTK4 / Libadwaita dev headers
         run: |
           sudo apt-get update
@@ -30,6 +34,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check upstream runtime & integration parity
+        run: bash scripts/check-upstream-drift.sh --offline
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy (--all-features)
@@ -50,6 +56,8 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.93.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install GTK4 / Libadwaita dev headers
         run: |
           sudo apt-get update
@@ -75,6 +83,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check
@@ -97,14 +107,19 @@ jobs:
             install_cmd: zypper --non-interactive install --no-recommends rust cargo gcc tar rpm-build flatpak ostree gzip util-linux
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Podman on Ubuntu VM runner
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends podman
       - name: Build, test, and run offline non-mock smoke in Podman
+        env:
+          MATRIX_IMAGE: ${{ matrix.image }}
+          MATRIX_INSTALL_CMD: ${{ matrix.install_cmd }}
         run: |
-          podman run --rm -v "$GITHUB_WORKSPACE:/work:ro" "${{ matrix.image }}" sh -eu -c '
-            '"${{ matrix.install_cmd }}"'
+          podman run --rm -e MATRIX_INSTALL_CMD -v "$GITHUB_WORKSPACE:/work:ro" "$MATRIX_IMAGE" sh -eu -c '
+            sh -eu -c "$MATRIX_INSTALL_CMD"
             mkdir -p /tmp/src
             tar -C /work --exclude=target --exclude=.git -cf - . | tar -C /tmp/src -xf -
             cd /tmp/src
@@ -121,6 +136,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install GTK4 / Libadwaita, Xvfb & systemd user-session tools
         run: |
           sudo apt-get update
@@ -148,6 +165,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Podman on Ubuntu VM runner
         run: |
           sudo apt-get update
@@ -166,6 +185,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install GTK4 / Libadwaita, Xvfb & desktop metadata validators
         run: |
           sudo apt-get update

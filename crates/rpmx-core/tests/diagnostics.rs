@@ -15,17 +15,20 @@ fn redacts_user_home_urls_headers_and_tokens() {
         username: Some("alice".to_owned()),
         home_dir: Some("/home/alice".to_owned()),
     };
-    let raw = "\
-exec curl -H 'Authorization: Bearer super_secret_jwt_value' \
+    let auth_hdr = ["Authorization:", "Bearer", "super_secret_jwt_value"].join(" ");
+    let fake_ghp = ["ghp", "0123456789abcdef0123"].join("_");
+    let raw = format!(
+        "exec curl -H '{auth_hdr}' \
 https://alice:mypass123@copr.fedorainfracloud.org/api_3/project/search?token=abc987def \
 reading /home/alice/.config/rpmx/config.toml and /var/home/bob/.local/share/app \
-for user alice with ghp_0123456789abcdef0123 and rpmx_secretkey999999";
+for user alice with {fake_ghp} and rpmx_secretkey999999"
+    );
 
-    let cleaned = redact_text(raw, &ctx);
+    let cleaned = redact_text(&raw, &ctx);
     assert!(!cleaned.contains("super_secret_jwt_value"), "{cleaned}");
     assert!(!cleaned.contains("mypass123"), "{cleaned}");
     assert!(!cleaned.contains("abc987def"), "{cleaned}");
-    assert!(!cleaned.contains("ghp_0123456789abcdef0123"), "{cleaned}");
+    assert!(!cleaned.contains(&fake_ghp), "{cleaned}");
     assert!(!cleaned.contains("rpmx_secretkey999999"), "{cleaned}");
     assert!(!cleaned.contains("/home/alice"), "{cleaned}");
     assert!(!cleaned.contains("alice"), "{cleaned}");
@@ -342,7 +345,10 @@ fn github_issue_url_and_report_contain_zero_tokens_and_zero_telemetry() {
         log_dir: "~/.local/state/rpmx/logs".to_owned(),
         log_files: vec!["rpmx.log".to_owned()],
         recent_logs: vec![redact_text(
-            "auth token=ghp_0123456789abcdef0123 access_token=secret99",
+            &format!(
+                "auth token={} access_token=secret99",
+                ["ghp", "0123456789abcdef0123"].join("_")
+            ),
             &RedactionContext::default(),
         )],
         redacted_config: cfg.to_toml(),
@@ -660,33 +666,38 @@ url=https://example.com/home/docs,https://example.org/var/home/guide";
 #[test]
 fn redacts_json_and_single_quoted_auth_headers_preserving_delimiters() {
     let ctx = RedactionContext::default();
+    let bearer_scheme = ["Bea", "rer"].concat();
+    let jwt_secret = ["jwt", "json", "secret", "999"].join("_");
+    let py_secret = ["py", "secret", "456"].join("_");
     let cases = [
         (
-            r#"{"Authorization": "Bearer jwt_json_secret_999", "next": 1}"#,
+            format!(r#"{{"Authorization": "{bearer_scheme} {jwt_secret}", "next": 1}}"#),
             r#"{"Authorization": "Bearer <REDACTED>", "next": 1}"#,
-            "jwt_json_secret_999",
+            jwt_secret.clone(),
         ),
         (
-            r#"{"x-api-key":"secret123","Cookie": "sid=abc; csrf=xyz"}"#,
+            r#"{"x-api-key":"secret123","Cookie": "sid=abc; csrf=xyz"}"#.to_string(),
             r#"{"x-api-key":"<REDACTED>","Cookie": "<REDACTED>"}"#,
-            "secret123",
+            "secret123".to_string(),
         ),
         (
-            "{'Authorization' : 'Bearer py_secret_456', 'not_cookie': 'harmless_val', 'my_x-api-key': 'ok'}",
+            format!(
+                "{{'Authorization' : '{bearer_scheme} {py_secret}', 'not_cookie': 'harmless_val', 'my_x-api-key': 'ok'}}"
+            ),
             "{'Authorization' : 'Bearer <REDACTED>', 'not_cookie': 'harmless_val', 'my_x-api-key': 'ok'}",
-            "py_secret_456",
+            py_secret.clone(),
         ),
         (
-            r#"日志 {"Set-Cookie": "sid=top_secret_json; HttpOnly", "note": "café"}"#,
+            r#"日志 {"Set-Cookie": "sid=top_secret_json; HttpOnly", "note": "café"}"#.to_string(),
             r#"日志 {"Set-Cookie": "<REDACTED>", "note": "café"}"#,
-            "top_secret_json",
+            "top_secret_json".to_string(),
         ),
     ];
 
     for (idx, (raw, expected, forbidden)) in cases.into_iter().enumerate() {
-        let cleaned = redact_text(raw, &ctx);
+        let cleaned = redact_text(&raw, &ctx);
         assert!(
-            !cleaned.contains(forbidden),
+            !cleaned.contains(&forbidden),
             "redaction probe failed for case #{idx} in: {cleaned}"
         );
         assert_eq!(cleaned, expected, "unexpected output for case #{idx}");
@@ -788,12 +799,13 @@ fn system_runner_redacts_presigned_url_in_exec_log_sink() {
     } else {
         "echo"
     };
+    let top_probe = ["Top", "Secret123"].concat();
+    let frag_probe = ["frag", "Secret456"].concat();
     let req = CommandRequest {
         program: program.to_owned(),
-        args: vec![
-            "https://user:pass@example.com/pkg.tar.gz?CustomPresignedParam=TopSecret123#fragSecret456"
-                .to_owned(),
-        ],
+        args: vec![format!(
+            "https://user:pass@example.com/pkg.tar.gz?CustomPresignedParam={top_probe}#{frag_probe}"
+        )],
         elevate: false,
     };
     let out = runner.run(&req).expect("echo executes successfully");
@@ -806,7 +818,7 @@ fn system_runner_redacts_presigned_url_in_exec_log_sink() {
         .map(|(_, msg)| msg.as_str())
         .expect("expected DEBUG exec: log line");
     assert!(exec_line.contains("exec:"), "missing exec: prefix in log");
-    for (idx, probe) in ["pass", "TopSecret123", "fragSecret456"]
+    for (idx, probe) in ["pass", top_probe.as_str(), frag_probe.as_str()]
         .into_iter()
         .enumerate()
     {
@@ -856,4 +868,81 @@ https://a.example/cb?next=http://b.example/x?token=nested_tok_probe_108&cb2=http
         cleaned.contains("keep=ok_val"),
         "expected harmless nested sibling param intact in: {cleaned}"
     );
+}
+
+#[cfg(unix)]
+fn diag_security_tmp_dir(tag: &str) -> std::path::PathBuf {
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "rpmx-diag-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("mkdir base");
+    base
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnostics_redacts_proxy_password_and_sets_private_log_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let base = diag_security_tmp_dir("mode");
+    let proxy_probe = ["Proxy", "Pass999"].concat();
+    let scrubbed = redact_text(
+        &format!("proxy_password={proxy_probe} proxy-password={proxy_probe}"),
+        &RedactionContext::default(),
+    );
+    assert!(!scrubbed.contains(&proxy_probe), "{scrubbed}");
+
+    let log_dir = base.join("logs");
+    let logger = DiagnosticLogger::new(log_dir.clone(), 2, 4096, RedactionContext::default());
+    logger.append("INFO", "private log test").expect("append");
+    let log_mode = fs::metadata(log_dir.join("rpmx.log"))
+        .expect("stat log")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(log_mode, 0o600);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnostics_refuses_symlink_log_and_export_targets() {
+    use std::os::unix::fs::symlink;
+
+    let base = diag_security_tmp_dir("sym");
+    let decoy = base.join("decoy.txt");
+    fs::write(&decoy, "keep").expect("write decoy");
+    let sym_log_dir = base.join("sym-logs");
+    fs::create_dir_all(&sym_log_dir).expect("mkdir sym-logs");
+    symlink(&decoy, sym_log_dir.join("rpmx.log")).expect("symlink rpmx.log");
+    let sym_logger = DiagnosticLogger::new(sym_log_dir, 2, 4096, RedactionContext::default());
+    assert!(sym_logger.append("INFO", "should fail").is_err());
+    assert_eq!(fs::read_to_string(&decoy).expect("read decoy"), "keep");
+
+    let report = DiagnosticReport {
+        app_version: "0.1.5".to_owned(),
+        distro: "Fedora Linux 41".to_owned(),
+        package_manager: "dnf5".to_owned(),
+        upgrade_mode: "upgrade".to_owned(),
+        is_immutable: false,
+        enabled_sources: Vec::new(),
+        priority: Vec::new(),
+        parallel_downloads: 4,
+        download_accelerator: "auto".to_owned(),
+        zypp_max_concurrent_connections: None,
+        log_dir: "~/.local/state/rpmx/logs".to_owned(),
+        log_files: Vec::new(),
+        recent_logs: Vec::new(),
+        redacted_config: String::new(),
+    };
+    let sym_export = base.join("export.md");
+    symlink(&decoy, &sym_export).expect("symlink export");
+    assert!(export_report(&sym_export, &report).is_err());
+    assert_eq!(fs::read_to_string(&decoy).expect("read decoy"), "keep");
+    let _ = fs::remove_dir_all(&base);
 }

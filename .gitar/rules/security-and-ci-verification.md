@@ -2,7 +2,7 @@
 title: "Security, Privilege Boundary & CI Verification"
 description: "Verify Polkit privilege boundaries, input guards, redaction, feature symmetry, and SHA-pinned workflows on sensitive PRs."
 type: check
-when: "PRs modifying dist/polkit/**, crates/rpmx-core/src/**, crates/rpmx/src/**, crates/rpmx-gui/src/**, scripts/**, or .github/workflows/**"
+when: "PRs modifying dist/polkit/**, crates/rpmx-core/src/**, crates/rpmx/src/**, crates/rpmx-gui/src/**, scripts/**, .github/workflows/**, .github/dependabot.yml, .aikido, codecov.yml, or .codacy.yml"
 actions: "Verify every invariant checklist item and flag missing negative security tests or SHA-pinning regressions."
 ---
 

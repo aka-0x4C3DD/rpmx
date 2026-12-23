@@ -1,0 +1,21 @@
+---
+engines:
+  bandit:
+    enabled: true
+    exclude_paths:
+      - "tests/**"
+metric:
+  exclude_paths:
+    - "crates/**/tests/**"
+    - "tests/**"
+duplication:
+  exclude_paths:
+    - "crates/**/tests/**"
+    - "tests/**"
+exclude_paths:
+  - "target/**"
+  - "assets/**"
+  - "graphify-out/**"
+  - ".qlty/**"
+  - "mutants.out*/**"
+  - "supply-chain/**"

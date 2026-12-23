@@ -190,7 +190,7 @@ rpmbuild -ba dist/rpm/rpmx.spec --define "_sourcedir /tmp/rpmx-rpm-out" --define
 <details>
 <summary><h3>Flatpak sandbox</h3></summary>
 
-[`dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`](dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml) targets `org.gnome.Platform//49` and delegates host operations via `/app/bin/rpmx-via-host` (`flatpak-spawn --host rpmx`), so running the Flatpak requires `rpmx` on the host `PATH`. Run the local OSTree/Flatpak integration harness with:
+[`dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`](dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml) targets `org.gnome.Platform//51` and delegates host operations via `/app/bin/rpmx-via-host` (`flatpak-spawn --host rpmx`), so running the Flatpak requires `rpmx` on the host `PATH`. Run the local OSTree/Flatpak integration harness with:
 
 ```bash
 sh scripts/flatpak-integration.sh /tmp/rpmx-fp-stage

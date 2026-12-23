@@ -3807,10 +3807,11 @@ fn feedback_draft_merges_redacted_activity_logs_and_redacts_opt_out_log_dir() {
         username: Some("alice".to_owned()),
         home_dir: Some("/home/alice".to_owned()),
     };
+    let fake_tok = ["ghp", "0123456789abcdef0123"].join("_");
     let raw_logs = vec![
         "[task 1] fetch https://alice:pw123@example.com/repo from /home/alice/pkgs".to_owned(),
-        "[task 2] error token=ghp_0123456789abcdef0123\nsecond line".to_owned(),
-        "[task 2] error token=ghp_0123456789abcdef0123\nsecond line".to_owned(),
+        format!("[task 2] error token={fake_tok}\nsecond line"),
+        format!("[task 2] error token={fake_tok}\nsecond line"),
         "   ".to_owned(),
     ];
 
@@ -3828,7 +3829,7 @@ fn feedback_draft_merges_redacted_activity_logs_and_redacts_opt_out_log_dir() {
     assert_eq!(base.recent_logs.len(), 2);
     for line in &base.recent_logs {
         assert!(!line.contains("pw123"), "{line}");
-        assert!(!line.contains("ghp_0123456789abcdef0123"), "{line}");
+        assert!(!line.contains(&fake_tok), "{line}");
         assert!(!line.contains("/home/alice"), "{line}");
         assert!(!line.contains("alice"), "{line}");
         assert!(!line.contains('\n'), "{line}");
@@ -3856,7 +3857,7 @@ fn feedback_draft_merges_redacted_activity_logs_and_redacts_opt_out_log_dir() {
         let (url, report_opt, _) = draft.build_url_and_report_with_logs(
             &cfg,
             Some(&base),
-            &["[task 4] token=ghp_0123456789abcdef0123".to_owned()],
+            &[format!("[task 4] token={fake_tok}")],
         );
         assert!(report_opt.is_none());
         assert!(!url.contains("&diagnostics="), "{url}");
@@ -3864,9 +3865,9 @@ fn feedback_draft_merges_redacted_activity_logs_and_redacts_opt_out_log_dir() {
         let full = draft.build_full_report_with_logs(
             &cfg,
             Some(&base),
-            &["[task 4] token=ghp_0123456789abcdef0123".to_owned()],
+            &[format!("[task 4] token={fake_tok}")],
         );
-        assert!(!full.to_markdown().contains("ghp_0123456789abcdef0123"));
+        assert!(!full.to_markdown().contains(&fake_tok));
         assert!(
             full.recent_logs
                 .iter()

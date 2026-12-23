@@ -1,0 +1,207 @@
+name: Upstream & Runtime Drift Watch
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/dependabot.yml"
+      - ".github/workflows/**"
+      - "Cargo.toml"
+      - "README.md"
+      - ".aikido"
+      - "codecov.yml"
+      - ".codacy.yml"
+      - "dist/flatpak/**"
+      - "scripts/check-upstream-drift.sh"
+      - "scripts/flatpak-integration.sh"
+
+permissions:
+  contents: read
+
+jobs:
+  flatpak-and-workflow-drift:
+    name: Flatpak Runtime & Workflow Drift Watch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Flatpak & certificates
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak ca-certificates python3
+
+      - name: Run upstream runtime & workflow drift check
+        id: drift
+        run: |
+          rc=0
+          bash scripts/check-upstream-drift.sh --online --report-json "${RUNNER_TEMP}/drift-report.json" || rc=$?
+          echo "drift_rc=${rc}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish step summary
+        if: always()
+        env:
+          REPORT_PATH: ${{ runner.temp }}/drift-report.json
+          DRIFT_RC: ${{ steps.drift.outputs.drift_rc }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          p = Path(os.environ["REPORT_PATH"])
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          if not p.is_file():
+              summary.write_text("### Upstream Drift Report\n\nNo JSON report produced.\n", encoding="utf-8")
+              raise SystemExit(0)
+          r = json.loads(p.read_text(encoding="utf-8"))
+          lines = [
+              "### Upstream & Runtime Drift Watch",
+              "",
+              "| Check | Value |",
+              "| :--- | :--- |",
+              f"| Flatpak Runtime | `{r.get('runtime')}//{r.get('current_version')}` |",
+              f"| Flatpak SDK | `{r.get('sdk')}//{r.get('current_version')}` |",
+              f"| Latest Stable Branch | `{r.get('latest_stable_version')}` |",
+              f"| EOL Detected | `{r.get('eol_detected')}` ({r.get('eol_reason') or 'none'}) |",
+              f"| Newer Runtime Available | `{r.get('newer_runtime_available')}` |",
+              f"| Workspace MSRV | `{r.get('msrv')}` |",
+              f"| Errors | `{len(r.get('static_errors') or [])}` |",
+              f"| Status | `{r.get('status')}` (exit `{os.environ.get('DRIFT_RC')}`) |",
+          ]
+          summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Sync deduplicated upstream drift issue
+        if: always() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPORT_PATH: ${{ runner.temp }}/drift-report.json
+          DRIFT_RC: ${{ steps.drift.outputs.drift_rc }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          p = Path(os.environ["REPORT_PATH"])
+          drift_rc = os.environ.get("DRIFT_RC", "1")
+          if p.is_file():
+              r = json.loads(p.read_text(encoding="utf-8"))
+          elif drift_rc != "0":
+              r = {
+                  "runtime": "unknown",
+                  "sdk": "unknown",
+                  "current_version": "unknown",
+                  "status": "error",
+                  "static_errors": [f"Drift check exited {drift_rc} without writing a JSON report."],
+              }
+          else:
+              raise SystemExit(0)
+          repo = os.environ["GH_REPO"]
+          list_proc = subprocess.run(
+              [
+                  "gh", "issue", "list", "--repo", repo, "--state", "open",
+                  "--search", "[Upstream Drift] in:title",
+                  "--json", "number,title",
+              ],
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+          open_issues = json.loads(list_proc.stdout or "[]")
+          drift_issues = [i for i in open_issues if str(i.get("title", "")).startswith("[Upstream Drift] Flatpak runtime ")]
+          error_issues = [i for i in open_issues if str(i.get("title", "")) == "[Upstream Drift] Check execution failed"]
+
+          def upsert_issue(issues, title, body):
+              if issues:
+                  subprocess.run(
+                      ["gh", "issue", "edit", str(issues[0]["number"]), "--repo", repo, "--title", title, "--body", body],
+                      check=True,
+                  )
+              else:
+                  subprocess.run(
+                      ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
+                      check=True,
+                  )
+
+          def close_issues(issues, comment):
+              for issue in issues:
+                  subprocess.run(
+                      ["gh", "issue", "close", str(issue["number"]), "--repo", repo, "--comment", comment],
+                      check=True,
+                  )
+
+          if r.get("eol_detected"):
+              ver = r.get("current_version")
+              latest = r.get("latest_stable_version")
+              title = f"[Upstream Drift] Flatpak runtime {r.get('runtime')}//{ver} is EOL"
+              body_lines = [
+                  "Automated weekly check detected Flatpak runtime drift:",
+                  "",
+                  f"- Current runtime/SDK: `{r.get('runtime')}//{ver}` / `{r.get('sdk')}//{ver}`",
+                  f"- Latest Flathub stable branch: `{latest}`",
+                  f"- EOL detected: `True` (`{r.get('eol_reason') or 'none'}`)",
+                  "",
+                  "### Remediation",
+                  "1. Update `runtime-version` (and `sdk` if needed) in `dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`.",
+                  "2. Update `README.md` Flatpak section to match the new `runtime//runtime-version`.",
+                  "3. Run `bash scripts/check-upstream-drift.sh --online` and the Flatpak integration suite before merging.",
+              ]
+              if r.get("static_errors"):
+                  body_lines.extend(["", "### Additional Check Errors", *[f"- {err}" for err in r["static_errors"]]])
+              upsert_issue(drift_issues, title, "\n".join(body_lines))
+              if r.get("static_errors"):
+                  err_body = "\n".join([
+                      "Automated weekly upstream drift check also encountered errors while EOL was confirmed:",
+                      "",
+                      *[f"- {err}" for err in r["static_errors"]],
+                  ])
+                  upsert_issue(error_issues, "[Upstream Drift] Check execution failed", err_body)
+              else:
+                  close_issues(error_issues, "Closing automatically: weekly upstream drift check completed cleanly.")
+          elif r.get("status") == "error" or r.get("static_errors"):
+              errs = r.get("static_errors") or [f"Drift check returned status={r.get('status')} (exit {drift_rc})"]
+              body = "\n".join([
+                  "Automated weekly upstream drift check failed to complete cleanly:",
+                  "",
+                  *[f"- {err}" for err in errs],
+              ])
+              upsert_issue(error_issues, "[Upstream Drift] Check execution failed", body)
+          elif r.get("newer_runtime_available"):
+              ver = r.get("current_version")
+              latest = r.get("latest_stable_version")
+              title = f"[Upstream Drift] Flatpak runtime {r.get('runtime')}//{ver} -> {latest} available"
+              body = "\n".join([
+                  "Automated weekly check detected Flatpak runtime drift:",
+                  "",
+                  f"- Current runtime/SDK: `{r.get('runtime')}//{ver}` / `{r.get('sdk')}//{ver}`",
+                  f"- Latest Flathub stable branch: `{latest}`",
+                  "- EOL detected: `False` (`none`)",
+                  "",
+                  "### Remediation",
+                  "1. Update `runtime-version` (and `sdk` if needed) in `dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`.",
+                  "2. Update `README.md` Flatpak section to match the new `runtime//runtime-version`.",
+                  "3. Run `bash scripts/check-upstream-drift.sh --online` and the Flatpak integration suite before merging.",
+              ])
+              upsert_issue(drift_issues, title, body)
+              close_issues(error_issues, "Closing automatically: weekly upstream drift check completed cleanly.")
+          elif r.get("status") == "ok" and r.get("latest_stable_version"):
+              ver = r.get("current_version")
+              close_issues(error_issues, "Closing automatically: weekly upstream drift check completed cleanly.")
+              close_issues(
+                  drift_issues,
+                  f"Closing automatically: `{r.get('runtime')}//{ver}` is current and supported on Flathub.",
+              )
+          PY
+
+      - name: Enforce EOL & static parity gate
+        env:
+          DRIFT_RC: ${{ steps.drift.outputs.drift_rc }}
+        run: exit "$DRIFT_RC"

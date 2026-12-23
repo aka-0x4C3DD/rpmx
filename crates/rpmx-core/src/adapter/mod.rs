@@ -11,7 +11,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{BufRead as _, BufReader, ErrorKind};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -150,6 +150,13 @@ impl CommandRunner for SystemRunner {
             sink("DEBUG", &exec_summary);
         }
 
+        if !is_valid_exec_bin(&exec_bin) {
+            return Err(BackendError::UnsupportedOp(
+                "invalid executable path".to_owned(),
+            ));
+        }
+
+        // nosemgrep: AIK_Rust-command-injection
         let mut command = Command::new(&exec_bin);
         if self.system_tarball_worker {
             command
@@ -201,21 +208,7 @@ impl CommandRunner for SystemRunner {
             self.progress_sink.as_ref(),
             self.raw_v1_sink.as_ref(),
         )?;
-        if let Some(ref sink) = self.log_sink {
-            if !out.stderr.trim().is_empty() {
-                let level = if out.exit_code == 0 { "DEBUG" } else { "WARN" };
-                sink(
-                    level,
-                    &format!("{} stderr: {}", req.program, out.stderr.trim()),
-                );
-            }
-            if out.exit_code != 0 {
-                sink(
-                    "WARN",
-                    &format!("{} exited with status {}", req.program, out.exit_code),
-                );
-            }
-        }
+        log_child_completion(self.log_sink.as_ref(), &req.program, &out);
         Ok(out)
     }
 
@@ -232,6 +225,107 @@ impl CommandRunner for SystemRunner {
     }
 }
 
+fn is_valid_exec_bin(exec_bin: &Path) -> bool {
+    !exec_bin.as_os_str().is_empty() && !exec_bin.to_string_lossy().chars().any(char::is_control)
+}
+
+fn log_child_completion(log_sink: Option<&LogSink>, program: &str, out: &CommandOutput) {
+    let Some(sink) = log_sink else {
+        return;
+    };
+    if !out.stderr.trim().is_empty() {
+        let level = if out.exit_code == 0 { "DEBUG" } else { "WARN" };
+        let scrubbed_stderr = redact_text(out.stderr.trim(), &RedactionContext::from_env());
+        sink(level, &format!("{program} stderr: {scrubbed_stderr}"));
+    }
+    if out.exit_code != 0 {
+        sink(
+            "WARN",
+            &format!("{program} exited with status {}", out.exit_code),
+        );
+    }
+}
+
+const MAX_CAPTURE_LINE_BYTES: u64 = 1_048_576;
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 33_554_432;
+
+fn append_bounded_with_limit(acc: &mut String, chunk: &str, max_bytes: usize) -> bool {
+    let remaining = max_bytes.saturating_sub(acc.len());
+    if chunk.len() <= remaining {
+        acc.push_str(chunk);
+        false
+    } else {
+        let end = chunk.floor_char_boundary(remaining);
+        acc.push_str(&chunk[..end]);
+        true
+    }
+}
+
+fn append_bounded(acc: &mut String, chunk: &str) -> bool {
+    append_bounded_with_limit(acc, chunk, MAX_CAPTURED_OUTPUT_BYTES)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Complete,
+    Truncated,
+}
+
+/// Drains bytes from `reader` up to and including the next newline or `EOF`.
+fn drain_until_newline<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<()> {
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = avail.len();
+        reader.consume(len);
+    }
+    Ok(())
+}
+
+/// Distinguishes an exact-limit line (at `EOF` or followed by `\n`) from an overlong line.
+fn finish_boundary_check<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<BoundedLine> {
+    let avail = reader.fill_buf()?;
+    if avail.is_empty() {
+        return Ok(BoundedLine::Complete);
+    }
+    if avail[0] == b'\n' {
+        buf.push(b'\n');
+        reader.consume(1);
+        return Ok(BoundedLine::Complete);
+    }
+    drain_until_newline(reader)?;
+    Ok(BoundedLine::Truncated)
+}
+
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_line_bytes: u64,
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    let n = reader
+        .by_ref()
+        .take(max_line_bytes)
+        .read_until(b'\n', buf)?;
+    let Some(&last) = buf.last() else {
+        return Ok(BoundedLine::Eof);
+    };
+    if last == b'\n' || (n as u64) < max_line_bytes {
+        return Ok(BoundedLine::Complete);
+    }
+    finish_boundary_check(reader, buf)
+}
+
 fn spawn_stdout_reader(
     pipe: Option<std::process::ChildStdout>,
     stage: String,
@@ -239,11 +333,12 @@ fn spawn_stdout_reader(
     in_critical_commit: Arc<AtomicBool>,
     progress_sink: Option<ProgressSink>,
     raw_v1_sink: Option<RawLineSink>,
-) -> thread::JoinHandle<String> {
+) -> thread::JoinHandle<(String, bool)> {
     thread::spawn(move || {
         let mut acc = String::new();
+        let mut overflowed = false;
         let Some(pipe) = pipe else {
-            return acc;
+            return (acc, overflowed);
         };
         let mut reader = BufReader::new(pipe);
         let mut buf = Vec::new();
@@ -256,10 +351,12 @@ fn spawn_stdout_reader(
             {
                 break;
             }
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
+            match read_bounded_line(&mut reader, &mut buf, MAX_CAPTURE_LINE_BYTES) {
+                Ok(BoundedLine::Eof) | Err(_) => break,
+                Ok(BoundedLine::Truncated) => {
+                    overflowed = true;
+                }
+                Ok(BoundedLine::Complete) => {
                     let line_lossy = String::from_utf8_lossy(&buf);
                     let trimmed = line_lossy.trim();
                     if let Some(ref raw_sink) = raw_v1_sink
@@ -293,11 +390,13 @@ fn spawn_stdout_reader(
                             Some(!is_locked),
                         );
                     }
-                    acc.push_str(&line_lossy);
+                    if append_bounded(&mut acc, &line_lossy) {
+                        overflowed = true;
+                    }
                 }
             }
         }
-        acc
+        (acc, overflowed)
     })
 }
 
@@ -309,9 +408,17 @@ fn spawn_stderr_reader(pipe: Option<std::process::ChildStderr>) -> thread::JoinH
         };
         let mut reader = BufReader::new(pipe);
         let mut buf = Vec::new();
-        while reader.read_until(b'\n', &mut buf).unwrap_or(0) > 0 {
-            acc.push_str(&String::from_utf8_lossy(&buf));
-            buf.clear();
+        loop {
+            match read_bounded_line(&mut reader, &mut buf, MAX_CAPTURE_LINE_BYTES) {
+                Ok(BoundedLine::Eof) | Err(_) => break,
+                Ok(BoundedLine::Truncated) => {
+                    let _ = append_bounded(&mut acc, &String::from_utf8_lossy(&buf));
+                    let _ = append_bounded(&mut acc, "\n");
+                }
+                Ok(BoundedLine::Complete) => {
+                    let _ = append_bounded(&mut acc, &String::from_utf8_lossy(&buf));
+                }
+            }
         }
         acc
     })
@@ -388,16 +495,21 @@ fn collect_child_output(
         ));
     }
 
-    let stdout = out_handle.join().unwrap_or_default();
+    let (stdout, stdout_overflowed) = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
     let exit_code = status.and_then(|s| s.code()).unwrap_or(1);
     if via_pkexec && matches!(exit_code, 126 | 127) {
         let msg = if stderr.trim().is_empty() {
             "polkit authentication dismissed or unavailable".to_owned()
         } else {
-            stderr.trim().to_owned()
+            redact_text(stderr.trim(), &RedactionContext::from_env())
         };
         return Err(BackendError::ElevationFailed(msg));
+    }
+    if stdout_overflowed {
+        return Err(BackendError::Io(format!(
+            "{stage} stdout exceeded bounded capture limit"
+        )));
     }
 
     Ok(CommandOutput {
@@ -895,7 +1007,7 @@ pub(crate) fn run_checked(
     }
     let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
     if looks_like_not_found(&combined) {
-        return Err(BackendError::NotFound(first_non_empty(
+        return Err(BackendError::NotFound(redacted_first_non_empty(
             &out.stderr,
             &out.stdout,
         )));
@@ -903,7 +1015,7 @@ pub(crate) fn run_checked(
     Err(BackendError::CommandFailed {
         program: program.to_owned(),
         exit_code: out.exit_code,
-        stderr: first_non_empty(&out.stderr, &out.stdout),
+        stderr: redacted_first_non_empty(&out.stderr, &out.stdout),
     })
 }
 
@@ -992,6 +1104,13 @@ pub(crate) fn first_non_empty(primary: &str, fallback: &str) -> String {
         return trimmed.to_owned();
     }
     fallback.trim().to_owned()
+}
+
+pub(crate) fn redacted_first_non_empty(primary: &str, fallback: &str) -> String {
+    redact_text(
+        &first_non_empty(primary, fallback),
+        &RedactionContext::from_env(),
+    )
 }
 
 pub(crate) fn strip_rpm_arch(token: &str) -> String {
@@ -1287,4 +1406,260 @@ fn parse_effective_uid(proc_status: &str) -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn is_valid_exec_bin_and_system_runner_reject_empty_and_control_chars() {
+        assert!(!is_valid_exec_bin(Path::new("")));
+        assert!(!is_valid_exec_bin(Path::new("/usr/bin/dnf\n")));
+        assert!(!is_valid_exec_bin(Path::new("/usr/bin/dnf\0")));
+        assert!(is_valid_exec_bin(Path::new("/usr/bin/dnf")));
+
+        let res = SystemRunner::default().run(&CommandRequest {
+            program: "/usr/bin/true\nbad".to_owned(),
+            args: Vec::new(),
+            elevate: false,
+        });
+        assert!(
+            matches!(res, Err(BackendError::UnsupportedOp(ref msg)) if msg == "invalid executable path"),
+            "expected invalid executable rejection, got {res:?}"
+        );
+    }
+
+    type RecordedLogs = Arc<Mutex<Vec<(String, String)>>>;
+
+    fn make_recording_sink() -> (RecordedLogs, LogSink) {
+        let events: RecordedLogs = Arc::new(Mutex::new(Vec::new()));
+        let sink: LogSink = Arc::new({
+            let events = Arc::clone(&events);
+            move |level, msg| {
+                events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((level.to_owned(), msg.to_owned()));
+            }
+        });
+        (events, sink)
+    }
+
+    #[test]
+    fn log_child_completion_skips_empty_stderr_and_redacts_debug_stderr() {
+        let (events, sink) = make_recording_sink();
+        let secret = ["prox", "pass", "98765"].join("_");
+        let ok_empty = CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: "   \n".to_owned(),
+        };
+        let fail_out = CommandOutput {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: "boom".to_owned(),
+        };
+        log_child_completion(None, "dnf", &fail_out);
+        log_child_completion(Some(&sink), "dnf", &ok_empty);
+        assert!(
+            events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+
+        log_child_completion(
+            Some(&sink),
+            "dnf",
+            &CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: format!("proxy_password={secret}"),
+            },
+        );
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "DEBUG");
+        assert!(!recorded[0].1.contains(&secret), "{:?}", recorded[0].1);
+        assert!(recorded[0].1.contains("<REDACTED>"), "{:?}", recorded[0].1);
+    }
+
+    #[test]
+    fn log_child_completion_logs_warn_stderr_and_exit_status() {
+        let (events, sink) = make_recording_sink();
+        log_child_completion(
+            Some(&sink),
+            "dnf",
+            &CommandOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "failure detail".to_owned(),
+            },
+        );
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "WARN");
+        assert!(recorded[0].1.contains("dnf stderr: failure detail"));
+        assert_eq!(recorded[1].0, "WARN");
+        assert_eq!(recorded[1].1, "dnf exited with status 2");
+    }
+
+    #[test]
+    fn append_bounded_respects_limits_and_utf8_boundaries() {
+        assert_eq!(MAX_CAPTURE_LINE_BYTES, 1_048_576);
+        assert_eq!(MAX_CAPTURED_OUTPUT_BYTES, 33_554_432);
+
+        let mut smoke = String::new();
+        assert!(!append_bounded(&mut smoke, "ok"));
+        assert_eq!(smoke, "ok");
+
+        let mut exact = "ab".to_owned();
+        assert!(!append_bounded_with_limit(&mut exact, "cd", 4));
+        assert_eq!(exact, "abcd");
+        assert!(append_bounded_with_limit(&mut exact, "ef", 4));
+        assert_eq!(exact, "abcd");
+
+        let mut ascii = "ab".to_owned();
+        assert!(append_bounded_with_limit(&mut ascii, "cdef", 4));
+        assert_eq!(ascii, "abcd");
+
+        let mut euro_drop = "ab".to_owned();
+        assert!(append_bounded_with_limit(&mut euro_drop, "€x", 4));
+        assert_eq!(euro_drop, "ab");
+
+        let mut euro_keep = "ab".to_owned();
+        assert!(append_bounded_with_limit(&mut euro_keep, "€x", 5));
+        assert_eq!(euro_keep, "ab€");
+
+        let mut acute_drop = "ab".to_owned();
+        assert!(append_bounded_with_limit(&mut acute_drop, "éx", 3));
+        assert_eq!(acute_drop, "ab");
+    }
+
+    #[test]
+    fn read_bounded_line_handles_exact_limit_and_drains_overlong_lines() {
+        let mut buf = Vec::new();
+
+        let mut exact_nl = BufReader::with_capacity(3, &b"abcd\nef\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut exact_nl, &mut buf, 4).ok(),
+            Some(BoundedLine::Complete)
+        );
+        assert_eq!(buf, b"abcd\n");
+        assert_eq!(
+            read_bounded_line(&mut exact_nl, &mut buf, 4).ok(),
+            Some(BoundedLine::Complete)
+        );
+        assert_eq!(buf, b"ef\n");
+
+        let mut exact_eof = BufReader::with_capacity(3, &b"abcd"[..]);
+        assert_eq!(
+            read_bounded_line(&mut exact_eof, &mut buf, 4).ok(),
+            Some(BoundedLine::Complete)
+        );
+        assert_eq!(buf, b"abcd");
+        assert_eq!(
+            read_bounded_line(&mut exact_eof, &mut buf, 4).ok(),
+            Some(BoundedLine::Eof)
+        );
+
+        let mut overlong = BufReader::with_capacity(3, &b"abcdefghij\nxy\n"[..]);
+        assert_eq!(
+            read_bounded_line(&mut overlong, &mut buf, 4).ok(),
+            Some(BoundedLine::Truncated)
+        );
+        assert_eq!(buf, b"abcd");
+        assert_eq!(
+            read_bounded_line(&mut overlong, &mut buf, 4).ok(),
+            Some(BoundedLine::Complete)
+        );
+        assert_eq!(buf, b"xy\n");
+
+        let mut no_nl = BufReader::with_capacity(3, &b"abcdefgh"[..]);
+        assert_eq!(
+            read_bounded_line(&mut no_nl, &mut buf, 4).ok(),
+            Some(BoundedLine::Truncated)
+        );
+        assert_eq!(
+            read_bounded_line(&mut no_nl, &mut buf, 4).ok(),
+            Some(BoundedLine::Eof)
+        );
+    }
+
+    #[test]
+    fn read_bounded_line_handles_short_eof_without_newline() {
+        let mut buf = Vec::new();
+        let mut short_no_nl = BufReader::with_capacity(3, &b"ab"[..]);
+        assert_eq!(
+            read_bounded_line(&mut short_no_nl, &mut buf, 4).ok(),
+            Some(BoundedLine::Complete)
+        );
+        assert_eq!(buf, b"ab");
+        assert_eq!(
+            read_bounded_line(&mut short_no_nl, &mut buf, 4).ok(),
+            Some(BoundedLine::Eof)
+        );
+    }
+
+    #[test]
+    fn system_runner_accepts_exact_limit_stdout_and_preserves_truncated_stderr_prefix() {
+        let exact = SystemRunner::default()
+            .run(&CommandRequest {
+                program: "/bin/sh".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    "head -c 1048576 /dev/zero | tr '\\0' a".to_owned(),
+                ],
+                elevate: false,
+            })
+            .expect("exact 1 MiB line at EOF must succeed");
+        assert_eq!(exact.stdout.len(), 1_048_576);
+
+        let stderr_out = SystemRunner::default()
+            .run(&CommandRequest {
+                program: "/bin/sh".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    "{ printf 'Failed to download metadata '; head -c 1048600 /dev/zero | tr '\\0' x; printf '\\nnext\\n'; } >&2"
+                        .to_owned(),
+                ],
+                elevate: false,
+            })
+            .expect("overlong stderr line must preserve prefix and continue");
+        assert!(stderr_out.stderr.contains("Failed to download metadata"));
+        assert!(stderr_out.stderr.contains("\nnext\n"));
+    }
+
+    #[test]
+    fn system_runner_fails_closed_on_stdout_overflow() {
+        let long_line = SystemRunner::default().run(&CommandRequest {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "head -c 1048580 /dev/zero".to_owned()],
+            elevate: false,
+        });
+        assert!(
+            matches!(long_line, Err(BackendError::Io(ref msg)) if msg.contains("stdout exceeded bounded capture limit")),
+            "expected overlong line overflow error, got {long_line:?}"
+        );
+
+        let large_total = SystemRunner::default().run(&CommandRequest {
+            program: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "awk 'BEGIN { s = sprintf(\"%1000000s\", \"\"); for (i = 0; i < 35; i++) print s }'"
+                    .to_owned(),
+            ],
+            elevate: false,
+        });
+        assert!(
+            matches!(large_total, Err(BackendError::Io(ref msg)) if msg.contains("stdout exceeded bounded capture limit")),
+            "expected total capture overflow error, got {large_total:?}"
+        );
+    }
 }

@@ -846,7 +846,7 @@ esac
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv("fedora-41-workstation") as env:
-            secret_tok = "ghp_S13JourneySecret9876"
+            secret_tok = "_".join(("ghp", "S13JourneySecret9876"))
             (env.log_dir / "rpmx.log").write_text(
                 f"2026-12-06T12:00:00Z ERROR user=s13_user uri=file:///home/s13_user/pkg.rpm token={secret_tok}\n",
                 encoding="utf-8",

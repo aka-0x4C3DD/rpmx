@@ -2840,3 +2840,56 @@ exit 1
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn dnf_rejects_repo_id_and_uri_injection_and_redacts_errors() {
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "dnf5",
+        expect_args_contain: &["info", "-q", "missing"],
+        expect_elevate: Some(false),
+        output: CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "fetch https://alice:s3cr3t@example.com failed".to_owned(),
+        },
+    }]);
+    let adapter = DnfAdapter::new(true, &runner);
+
+    let err_id = adapter
+        .plan(&MutatingOp::SourceDisable {
+            name: "fedora.gpgcheck=0".to_owned(),
+        })
+        .expect_err("repo id with '=' must be rejected even during dry-run plan");
+    assert!(
+        matches!(err_id, BackendError::UnsupportedOp(_)),
+        "{err_id:?}"
+    );
+
+    let err_uri = adapter
+        .plan(&MutatingOp::SourceAdd {
+            name: "myrepo".to_owned(),
+            uri: Some("https://example.com/repo --gpgcheck=0".to_owned()),
+        })
+        .expect_err("repo URI with whitespace must be rejected even during dry-run plan");
+    assert!(
+        matches!(err_uri, BackendError::UnsupportedOp(_)),
+        "{err_uri:?}"
+    );
+
+    let err_missing = adapter
+        .plan(&MutatingOp::SourceAdd {
+            name: "myrepo".to_owned(),
+            uri: None,
+        })
+        .expect_err("SourceAdd without URI must be rejected even during dry-run plan");
+    assert!(
+        matches!(err_missing, BackendError::UnsupportedOp(_)),
+        "{err_missing:?}"
+    );
+
+    let err_info = adapter.info("missing").expect_err("info failure");
+    assert!(
+        !err_info.to_string().contains("s3cr3t"),
+        "dnf error must redact credentials: {err_info}"
+    );
+}

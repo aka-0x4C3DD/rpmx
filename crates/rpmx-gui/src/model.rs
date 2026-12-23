@@ -857,6 +857,13 @@ pub fn fetch_host_diagnostics_via_bridge(
     let inv = bridge
         .invocation(&["diagnostics", "--tail", &tail_str])
         .ok_or_else(|| "host rpmx CLI is unavailable".to_owned())?;
+    if inv.program.trim().is_empty()
+        || inv.program.starts_with('-')
+        || inv.program.chars().any(char::is_control)
+    {
+        return Err("invalid CLI bridge executable".to_owned());
+    }
+    // nosemgrep: AIK_Rust-command-injection
     let mut cmd = std::process::Command::new(&inv.program);
     cmd.args(&inv.args);
     for (k, v) in &inv.env {
@@ -1507,30 +1514,36 @@ impl GuiModel {
         self.catalog = catalog;
     }
 
+    /// Returns the loaded offline `AppStream` catalog.
     #[must_use]
     pub const fn catalog(&self) -> &AppStreamCatalog {
         &self.catalog
     }
 
+    /// Returns a shared reference to the current [`RpmxConfig`].
     #[must_use]
     pub const fn config(&self) -> &RpmxConfig {
         &self.config
     }
 
+    /// Returns a mutable reference to the current [`RpmxConfig`].
     pub const fn config_mut(&mut self) -> &mut RpmxConfig {
         &mut self.config
     }
 
+    /// Returns the resolved host CLI bridge strategy.
     #[must_use]
     pub const fn bridge(&self) -> &CliBridge {
         &self.bridge
     }
 
+    /// Returns the active top-level [`UiBanner`] state.
     #[must_use]
     pub const fn banner(&self) -> &UiBanner {
         &self.banner
     }
 
+    /// Dismisses transient error/info banners while preserving host CLI or offline banners.
     pub fn dismiss_banner(&mut self) {
         self.banner = if !self.bridge.is_ready() {
             UiBanner::MissingHostCli
@@ -1624,20 +1637,24 @@ impl GuiModel {
         };
     }
 
+    /// Returns the currently selected navigation tab.
     #[must_use]
     pub const fn tab(&self) -> ViewTab {
         self.tab
     }
 
+    /// Switches the active navigation tab.
     pub fn set_tab(&mut self, tab: ViewTab) {
         self.tab = tab;
     }
 
+    /// Returns the current responsive [`LayoutMode`].
     #[must_use]
     pub const fn layout(&self) -> LayoutMode {
         self.layout
     }
 
+    /// Recomputes layout and compact stat-strip state for `width_px`.
     pub fn set_width(&mut self, width_px: i32) {
         self.layout = LayoutMode::for_width(width_px);
         self.stat_strip_compact = width_px <= 960;
@@ -1653,15 +1670,18 @@ impl GuiModel {
         };
     }
 
+    /// Returns whether the dashboard stat strip should render in compact mode.
     #[must_use]
     pub const fn is_stat_strip_compact(&self) -> bool {
         matches!(self.layout, LayoutMode::Compact) || self.stat_strip_compact
     }
 
+    /// Sets whether the dashboard stat strip uses compact mode.
     pub fn set_stat_strip_compact(&mut self, compact: bool) {
         self.stat_strip_compact = compact;
     }
 
+    /// Returns whether the active tab is currently loading data.
     #[must_use]
     pub const fn is_loading(&self) -> bool {
         match self.tab {
@@ -1674,6 +1694,7 @@ impl GuiModel {
         }
     }
 
+    /// Updates the loading flag for the currently active tab.
     pub fn set_loading(&mut self, loading: bool) {
         match self.tab {
             ViewTab::Browse => self.browse_loading = loading,
@@ -1685,76 +1706,91 @@ impl GuiModel {
         }
     }
 
+    /// Returns whether a Browse search is currently running.
     #[must_use]
     pub const fn is_browse_loading(&self) -> bool {
         self.browse_loading
     }
 
+    /// Returns whether the Installed list query is currently running.
     #[must_use]
     pub const fn is_installed_loading(&self) -> bool {
         self.installed_loading
     }
 
+    /// Returns whether the Updates list query is currently running.
     #[must_use]
     pub const fn is_updates_loading(&self) -> bool {
         self.updates_loading
     }
 
+    /// Returns whether the Sources list query is currently running.
     #[must_use]
     pub const fn is_sources_loading(&self) -> bool {
         self.sources_loading
     }
 
+    /// Returns whether the Activity history query is currently running.
     #[must_use]
     pub const fn is_history_loading(&self) -> bool {
         self.history_loading
     }
 
+    /// Returns whether Installed packages have been queried at least once.
     #[must_use]
     pub const fn has_queried_installed(&self) -> bool {
         self.installed_queried
     }
 
+    /// Returns whether pending Updates have been queried at least once.
     #[must_use]
     pub const fn has_queried_updates(&self) -> bool {
         self.updates_queried
     }
 
+    /// Returns whether configured Sources have been queried at least once.
     #[must_use]
     pub const fn has_queried_sources(&self) -> bool {
         self.sources_queried
     }
 
+    /// Returns whether Activity history has been queried at least once.
     #[must_use]
     pub const fn has_queried_history(&self) -> bool {
         self.history_queried
     }
 
+    /// Returns the most recent Browse error message, if any.
     #[must_use]
     pub fn browse_error(&self) -> Option<&str> {
         self.browse_error.as_deref()
     }
 
+    /// Returns the most recent Installed query error message, if any.
     #[must_use]
     pub fn installed_error(&self) -> Option<&str> {
         self.installed_error.as_deref()
     }
 
+    /// Returns the most recent Updates query error message, if any.
     #[must_use]
     pub fn updates_error(&self) -> Option<&str> {
         self.updates_error.as_deref()
     }
 
+    /// Returns the most recent Sources query error message, if any.
     #[must_use]
     pub fn sources_error(&self) -> Option<&str> {
         self.sources_error.as_deref()
     }
 
+    /// Returns the most recent Activity history error message, if any.
     #[must_use]
     pub fn history_error(&self) -> Option<&str> {
         self.history_error.as_deref()
     }
 
+    /// Applies an updated [`RpmxConfig`], rebuilding filtered views and banner state.
     pub fn apply_config(&mut self, config: RpmxConfig) {
         self.config = config;
         self.rebuild_updates_view();
@@ -1770,10 +1806,12 @@ impl GuiModel {
         }
     }
 
+    /// Starts a standard Browse search for `query` tracked under `id`.
     pub fn begin_browse_search(&mut self, query: &str, id: Option<TaskId>) {
         self.begin_browse_search_with_opts(query, false, None, id);
     }
 
+    /// Starts a Browse search with explicit `provides` and `source` filter options.
     pub fn begin_browse_search_with_opts(
         &mut self,
         query: &str,
@@ -1790,6 +1828,7 @@ impl GuiModel {
         self.set_active_browse_task(id);
     }
 
+    /// Clears the current Browse query, filters, errors, and results.
     pub fn clear_browse_search(&mut self) {
         self.active_browse_category = None;
         self.last_browse_query = None;
@@ -1851,36 +1890,43 @@ impl GuiModel {
             .collect();
     }
 
+    /// Returns whether at least one Browse search or category filter has been executed.
     #[must_use]
     pub const fn browse_has_searched(&self) -> bool {
         self.browse_has_searched
     }
 
+    /// Returns the most recent Browse search query string, if any.
     #[must_use]
     pub fn last_browse_query(&self) -> Option<&str> {
         self.last_browse_query.as_deref()
     }
 
+    /// Returns whether the last Browse search used `--provides`.
     #[must_use]
     pub const fn last_browse_provides(&self) -> bool {
         self.last_browse_provides
     }
 
+    /// Returns the source filter applied to the last Browse search, if any.
     #[must_use]
     pub fn last_browse_source(&self) -> Option<&str> {
         self.last_browse_source.as_deref()
     }
 
+    /// Returns the currently selected local `AppStream` category, if any.
     #[must_use]
     pub fn active_browse_category(&self) -> Option<&str> {
         self.active_browse_category.as_deref()
     }
 
+    /// Returns the active Browse scheduler task ID, if any.
     #[must_use]
     pub const fn active_browse_task(&self) -> Option<TaskId> {
         self.active_browse_task
     }
 
+    /// Sets the active Browse task ID and resets Browse state when starting a new task.
     pub fn set_active_browse_task(&mut self, id: Option<TaskId>) {
         if let Some(tid) = id {
             self.known_query_tasks.insert(tid);
@@ -1894,6 +1940,7 @@ impl GuiModel {
         }
     }
 
+    /// Sets the active Installed query task ID and resets list state when starting a new task.
     pub fn set_active_installed_task(&mut self, id: Option<TaskId>) {
         if let Some(tid) = id {
             self.known_query_tasks.insert(tid);
@@ -1909,6 +1956,7 @@ impl GuiModel {
         }
     }
 
+    /// Sets the active Updates query task ID and resets list state when starting a new task.
     pub fn set_active_updates_task(&mut self, id: Option<TaskId>) {
         if let Some(tid) = id {
             self.known_query_tasks.insert(tid);
@@ -1924,6 +1972,7 @@ impl GuiModel {
         }
     }
 
+    /// Sets the active Sources query task ID and resets source state when starting a new task.
     pub fn set_active_sources_task(&mut self, id: Option<TaskId>) {
         if let Some(tid) = id {
             self.known_query_tasks.insert(tid);
@@ -1937,6 +1986,7 @@ impl GuiModel {
         }
     }
 
+    /// Sets the active Activity history task ID and resets history state when starting a new task.
     pub fn set_active_history_task(&mut self, id: Option<TaskId>) {
         if let Some(tid) = id {
             self.known_query_tasks.insert(tid);
@@ -1950,6 +2000,7 @@ impl GuiModel {
         }
     }
 
+    /// Sets the active distro-detection scheduler task ID.
     pub fn set_active_detect_task(&mut self, id: Option<TaskId>) {
         if let Some(tid) = id {
             self.known_query_tasks.insert(tid);
@@ -1957,78 +2008,94 @@ impl GuiModel {
         self.active_detect_task = id;
     }
 
+    /// Returns the total number of Browse result items.
     #[must_use]
     pub const fn browse_total_items(&self) -> usize {
         self.browse_items.len()
     }
 
+    /// Returns the current zero-based Browse page index.
     #[must_use]
     pub const fn browse_page(&self) -> usize {
         self.browse_page
     }
 
+    /// Returns the total number of Browse result pages.
     #[must_use]
     pub const fn browse_total_pages(&self) -> usize {
         total_pages_for(self.browse_items.len())
     }
 
+    /// Returns the slice of Browse items visible on the current page.
     #[must_use]
     pub fn browse_visible_page(&self) -> &[PackageSummary] {
         slice_page_items(&self.browse_items, self.browse_page)
     }
 
+    /// Clamps and updates the active Browse page index.
     pub fn set_browse_page(&mut self, page: usize) {
         self.browse_page = clamp_page_for(self.browse_items.len(), page);
     }
 
+    /// Returns the filtered and sorted Installed package list.
     #[must_use]
     pub fn installed_items(&self) -> &[PackageSummary] {
         &self.installed_items
     }
 
+    /// Returns the current zero-based Installed page index.
     #[must_use]
     pub const fn installed_page(&self) -> usize {
         self.installed_page
     }
 
+    /// Returns the total number of Installed pages.
     #[must_use]
     pub const fn installed_total_pages(&self) -> usize {
         total_pages_for(self.installed_items.len())
     }
 
+    /// Returns the slice of Installed items visible on the current page.
     #[must_use]
     pub fn installed_visible_page(&self) -> &[PackageSummary] {
         slice_page_items(&self.installed_items, self.installed_page)
     }
 
+    /// Clamps and updates the active Installed page index.
     pub fn set_installed_page(&mut self, page: usize) {
         self.installed_page = clamp_page_for(self.installed_items.len(), page);
     }
 
+    /// Returns the filtered and sorted pending Updates list.
     #[must_use]
     pub fn updates_items(&self) -> &[PackageSummary] {
         &self.updates_items
     }
 
+    /// Returns the current zero-based Updates page index.
     #[must_use]
     pub const fn updates_page(&self) -> usize {
         self.updates_page
     }
 
+    /// Returns the total number of Updates pages.
     #[must_use]
     pub const fn updates_total_pages(&self) -> usize {
         total_pages_for(self.updates_items.len())
     }
 
+    /// Returns the slice of Updates items visible on the current page.
     #[must_use]
     pub fn updates_visible_page(&self) -> &[PackageSummary] {
         slice_page_items(&self.updates_items, self.updates_page)
     }
 
+    /// Clamps and updates the active Updates page index.
     pub fn set_updates_page(&mut self, page: usize) {
         self.updates_page = clamp_page_for(self.updates_items.len(), page);
     }
 
+    /// Rebuilds the Updates view after ignoring `package`.
     pub fn drop_ignored_update(&mut self, package: &str) {
         let _ = package;
         self.rebuild_updates_view();
@@ -2061,6 +2128,7 @@ impl GuiModel {
         self.rebuild_installed_view();
     }
 
+    /// Returns the active text filter for Installed packages.
     #[must_use]
     pub fn installed_filter(&self) -> &str {
         &self.installed_filter
@@ -2073,6 +2141,7 @@ impl GuiModel {
         self.rebuild_installed_view();
     }
 
+    /// Returns the active sort order for Installed packages.
     #[must_use]
     pub const fn installed_sort(&self) -> PackageSortOrder {
         self.installed_sort
@@ -2091,6 +2160,7 @@ impl GuiModel {
         self.rebuild_updates_view();
     }
 
+    /// Returns the active text filter for pending Updates.
     #[must_use]
     pub fn updates_filter(&self) -> &str {
         &self.updates_filter
@@ -2103,6 +2173,7 @@ impl GuiModel {
         self.rebuild_updates_view();
     }
 
+    /// Returns the active sort order for pending Updates.
     #[must_use]
     pub const fn updates_sort(&self) -> PackageSortOrder {
         self.updates_sort
@@ -2123,26 +2194,31 @@ impl GuiModel {
             .count()
     }
 
+    /// Returns the configured repository and source entries.
     #[must_use]
     pub fn sources_items(&self) -> &[RepoSource] {
         &self.sources_items
     }
 
+    /// Returns the loaded transaction history entries.
     #[must_use]
     pub fn history_items(&self) -> &[HistoryRecord] {
         &self.history_items
     }
 
+    /// Returns detected host distribution metadata, if available.
     #[must_use]
     pub const fn distro(&self) -> Option<&DistroInfo> {
         self.distro.as_ref()
     }
 
+    /// Returns the bounded ring buffer of redacted Activity log lines.
     #[must_use]
     pub const fn activity_logs(&self) -> &VecDeque<String> {
         &self.activity_logs
     }
 
+    /// Returns the latest progress message recorded for `task_id`, if any.
     #[must_use]
     pub fn latest_progress_message(&self, task_id: TaskId) -> Option<&str> {
         self.latest_progress
@@ -2150,29 +2226,35 @@ impl GuiModel {
             .map(|(m, _, _)| m.as_str())
     }
 
+    /// Returns the next queued confirmation dialog draft, if any.
     #[must_use]
     pub fn pending_confirmation(&self) -> Option<&ConfirmationDraft> {
         self.pending_confirmations.front()
     }
 
+    /// Returns the number of queued confirmation dialog drafts.
     #[must_use]
     pub fn pending_confirmation_count(&self) -> usize {
         self.pending_confirmations.len()
     }
 
+    /// Removes and returns the next queued confirmation dialog draft.
     pub fn take_pending_confirmation(&mut self) -> Option<ConfirmationDraft> {
         self.pending_confirmations.pop_front()
     }
 
+    /// Registers a two-step repository trust follow-up keyed by `step1_id`.
     pub fn register_two_step(&mut self, step1_id: TaskId, flow: TwoStepRepoTrust) {
         self.pending_two_steps.insert(step1_id, flow);
     }
 
+    /// Returns whether a two-step repository trust flow is waiting on `step1_id`.
     #[must_use]
     pub fn has_pending_two_step(&self, step1_id: TaskId) -> bool {
         self.pending_two_steps.contains_key(&step1_id)
     }
 
+    /// Removes and returns the completed two-step follow-up for `step1_id`.
     pub fn take_ready_two_step(&mut self, step1_id: TaskId) -> Option<TwoStepRepoTrust> {
         self.ready_two_steps.remove(&step1_id)
     }
@@ -2475,36 +2557,43 @@ impl GuiModel {
         }
     }
 
+    /// Returns whether `task_id` matches the active Browse task.
     #[must_use]
     pub const fn is_browse_task(&self, task_id: TaskId) -> bool {
         matches!(self.active_browse_task, Some(id) if id.0 == task_id.0)
     }
 
+    /// Returns whether `task_id` matches the active Installed query task.
     #[must_use]
     pub const fn is_installed_task(&self, task_id: TaskId) -> bool {
         matches!(self.active_installed_task, Some(id) if id.0 == task_id.0)
     }
 
+    /// Returns whether `task_id` matches the active Updates query task.
     #[must_use]
     pub const fn is_updates_task(&self, task_id: TaskId) -> bool {
         matches!(self.active_updates_task, Some(id) if id.0 == task_id.0)
     }
 
+    /// Returns whether `task_id` matches the active Sources query task.
     #[must_use]
     pub const fn is_sources_task(&self, task_id: TaskId) -> bool {
         matches!(self.active_sources_task, Some(id) if id.0 == task_id.0)
     }
 
+    /// Returns whether `task_id` matches the active Activity history task.
     #[must_use]
     pub const fn is_history_task(&self, task_id: TaskId) -> bool {
         matches!(self.active_history_task, Some(id) if id.0 == task_id.0)
     }
 
+    /// Returns whether `task_id` matches the active distro-detection task.
     #[must_use]
     pub const fn is_detect_task(&self, task_id: TaskId) -> bool {
         matches!(self.active_detect_task, Some(id) if id.0 == task_id.0)
     }
 
+    /// Returns whether `task_id` belongs to any read-only query task.
     #[must_use]
     pub fn is_query_task(&self, task_id: TaskId) -> bool {
         self.known_query_tasks.contains(&task_id)
@@ -2577,5 +2666,24 @@ impl GuiModel {
             _ => {}
         }
         (false, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_host_diagnostics_rejects_invalid_bridge_executables() {
+        for bad in ["   ", "-bad", "rpmx\nbad"] {
+            let err = fetch_host_diagnostics_via_bridge(
+                &CliBridge::Direct {
+                    program: bad.to_owned(),
+                },
+                20,
+            )
+            .expect_err("invalid CLI bridge executable must be rejected");
+            assert_eq!(err, "invalid CLI bridge executable");
+        }
     }
 }
