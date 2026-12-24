@@ -1145,11 +1145,49 @@ def _read_snapshot_label(mcp: GtkMcpSession, node: dict[str, Any]) -> str:
     return ""
 
 
+_EXPECTED_CFG_PROVIDERS: dict[str, tuple[str, bool]] = {
+    "Fedora Linux": ("Native", True),
+    "Flathub": ("Flatpak", True),
+    "atim/lazygit": ("COPR", True),
+    "home:obs:demo": ("OBS", True),
+    "crates.io": ("Cargo", False),
+    "GitHub Releases": ("GitHub", False),
+    "AppImage Directory": ("AppImage", False),
+    "Local Tarballs": ("Tarball", False),
+    "Custom Mirror": ("Source", False),
+}
+
+
+def _assert_configured_rows_provider_a11y(
+    testcase: unittest.TestCase, mcp: GtkMcpSession, group_root: dict[str, Any]
+) -> None:
+    """Verify configured provider rows expose icon tooltips and live AT-SPI button descriptions."""
+    provider_rows = [
+        row
+        for row in _collect_snapshot_widgets(group_root, "AdwActionRow")
+        if _find_icon_frame_images(row)
+    ]
+    testcase.assertEqual(len(provider_rows), len(_EXPECTED_CFG_PROVIDERS))
+    for row in provider_rows:
+        title = str(row.get("label") or "").strip()
+        testcase.assertIn(title, _EXPECTED_CFG_PROVIDERS, f"Unexpected configured row {title!r}")
+        label, has_toggle_btns = _EXPECTED_CFG_PROVIDERS[title]
+        imgs = _find_icon_frame_images(row)
+        testcase.assertEqual(mcp.get_property(str(imgs[0]["ref"]), "tooltip-text"), label)
+        if has_toggle_btns:
+            btns = _collect_snapshot_widgets(row, "GtkButton")
+            testcase.assertTrue(bool(btns), f"Expected action buttons on {title!r}")
+            fields = mcp.inspect_accessible(str(btns[0]["ref"]), allow_atspi=True).get("fields", {})
+            desc = str((fields.get("description") or {}).get("value") or "").strip()
+            testcase.assertEqual(desc, f"Provider: {label}", f"Button a11y mismatch on {title!r}")
+
+
 def _assert_configured_repos_no_provider_pills(
     testcase: unittest.TestCase, mcp: GtkMcpSession, expected_rows: int
 ) -> None:
     """Verify `Configured Repositories` omits provider pills while keeping status pills and buttons."""
     group_root = _snapshot_preferences_group(testcase, mcp, "Configured Repositories")
+    _assert_configured_rows_provider_a11y(testcase, mcp, group_root)
     nodes = _collect_snapshot_widgets(group_root)
     bad_src = _find_rpmx_src_widgets(nodes)
     testcase.assertEqual(

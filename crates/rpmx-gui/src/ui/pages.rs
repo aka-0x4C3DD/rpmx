@@ -1646,6 +1646,12 @@ fn build_configured_source_actions<C: PageCallbacks>(
     act_box
 }
 
+/// Formats the accessible row description announcing a configured repository's provider.
+#[must_use]
+pub fn configured_source_a11y_description(provider: &str) -> String {
+    format!("Provider: {}", source_badge_label(provider))
+}
+
 /// Builds a `Configured Repositories` row with its provider logo, status pill, and action buttons.
 fn build_configured_source_row<C: PageCallbacks>(
     src: &rpmx_core::adapter::RepoSource,
@@ -1666,10 +1672,9 @@ fn build_configured_source_row<C: PageCallbacks>(
     };
     let row = plain_row(&src.name, Some(&sub));
     row.upcast_ref::<gtk::Widget>()
-        .update_property(&[gtk::accessible::Property::Description(&format!(
-            "Provider: {}",
-            source_badge_label(provider),
-        ))]);
+        .update_property(&[gtk::accessible::Property::Description(
+            &configured_source_a11y_description(provider),
+        )]);
     row.set_subtitle_lines(2);
     let logo = source_logo_image(provider, model.distro(), compact);
     logo.set_tooltip_text(Some(source_badge_label(provider)));

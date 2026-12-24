@@ -4105,6 +4105,10 @@ fn assert_configured_copr_row_without_provider_pill(copr_row: &adw::ActionRow) {
         ),
         "Configured Repositories row must expose accessible provider description"
     );
+    assert_eq!(
+        rpmx_gui::ui::pages::configured_source_a11y_description("copr"),
+        "Provider: COPR"
+    );
     let icon_frame = find_all_matching(copr_row.upcast_ref(), |w| {
         w.has_css_class("rpmx-icon-frame")
     })
@@ -9512,6 +9516,52 @@ fn assert_priority_reorder_keeps_logos(prio_root: &gtk::Widget) {
     );
 }
 
+/// Verifies configured provider rows (filtered by `.rpmx-icon-frame`) expose expected provider a11y metadata.
+fn assert_configured_provider_rows_a11y(cfg_root: &gtk::Widget) {
+    let provider_rows: Vec<gtk::Widget> = find_all_matching(cfg_root, |w| {
+        w.is::<adw::ActionRow>()
+            && !find_all_matching(w, |c| c.has_css_class("rpmx-icon-frame")).is_empty()
+    });
+    assert_eq!(
+        provider_rows.len(),
+        9,
+        "expected 9 configured provider rows in Configured Repositories"
+    );
+    let expected = [
+        ("native", "Native"),
+        ("flatpak", "Flatpak"),
+        ("copr", "COPR"),
+        ("obs", "OBS"),
+        ("cargo-binstall", "Cargo"),
+        ("github-releases", "GitHub"),
+        ("appimage", "AppImage"),
+        ("tarball", "Tarball"),
+        ("custom-mirror", "Source"),
+    ];
+    for (row, (provider, label)) in provider_rows.iter().zip(expected) {
+        assert!(
+            gtk::test_accessible_has_property(row, gtk::AccessibleProperty::Description),
+            "Configured Repositories provider row must expose accessible provider description"
+        );
+        let frame = find_all_matching(row, |c| c.has_css_class("rpmx-icon-frame"))
+            .into_iter()
+            .next()
+            .expect("provider row icon frame");
+        assert_eq!(
+            frame
+                .first_child()
+                .and_then(|w| w.tooltip_text())
+                .as_deref(),
+            Some(label),
+            "provider row logo tooltip must match expected provider label"
+        );
+        assert_eq!(
+            rpmx_gui::ui::pages::configured_source_a11y_description(provider),
+            format!("Provider: {label}")
+        );
+    }
+}
+
 /// Verifies priority and configured repository logos on `ViewTab::Sources` across reorders.
 fn verify_sources_tab_logos_and_reorder(base_dir: &Path) {
     let mut ctrl = launch_sources_logo_app(base_dir);
@@ -9541,12 +9591,7 @@ fn verify_sources_tab_logos_and_reorder(base_dir: &Path) {
             .any(|c| c.as_str().starts_with("rpmx-src-"))
     });
     assert_eq!(cfg_src_pills, [] as [gtk::Widget; 0]);
-    for row in find_all_matching(&cfg_root, glib::object::ObjectExt::is::<adw::ActionRow>) {
-        assert!(
-            gtk::test_accessible_has_property(&row, gtk::AccessibleProperty::Description),
-            "Configured Repositories row must expose accessible provider description"
-        );
-    }
+    assert_configured_provider_rows_a11y(&cfg_root);
 
     win.close();
     ctrl.detach_runtime();
