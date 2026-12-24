@@ -1665,6 +1665,11 @@ fn build_configured_source_row<C: PageCallbacks>(
         raw_sub.to_owned()
     };
     let row = plain_row(&src.name, Some(&sub));
+    row.upcast_ref::<gtk::Widget>()
+        .update_property(&[gtk::accessible::Property::Description(&format!(
+            "Provider: {}",
+            source_badge_label(provider),
+        ))]);
     row.set_subtitle_lines(2);
     let logo = source_logo_image(provider, model.distro(), compact);
     logo.set_tooltip_text(Some(source_badge_label(provider)));

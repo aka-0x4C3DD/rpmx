@@ -127,44 +127,28 @@ impl BundledSourceSvg {
     }
 }
 
-/// Resolution result for a package or repository source provider logo.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SourceLogoResolution {
-    /// Legacy host `GTK` icon theme variant retained for compatibility.
-    #[allow(dead_code)]
-    ThemeIcon(String),
-    /// Embedded monochrome vector badge bundled with `rpmx-gui`.
-    BundledSvg(BundledSourceSvg),
-}
-
 /// Resolves native `RPM` source branding from `distro`, defaulting to [`BundledSourceSvg::NativeRpm`].
-fn resolve_native_source_logo(distro: Option<&DistroInfo>) -> SourceLogoResolution {
+fn resolve_native_source_logo(distro: Option<&DistroInfo>) -> BundledSourceSvg {
     let Some(info) = distro.filter(|d| !d.id.eq_ignore_ascii_case("generic-linux")) else {
-        return SourceLogoResolution::BundledSvg(BundledSourceSvg::NativeRpm);
+        return BundledSourceSvg::NativeRpm;
     };
-    let badge = match info.family {
+    match info.family {
         DistroFamily::Fedora => BundledSourceSvg::Fedora,
         DistroFamily::OpenSuse => BundledSourceSvg::OpenSuse,
-    };
-    SourceLogoResolution::BundledSvg(badge)
+    }
 }
 
 /// Resolves the bundled monochrome `SVG` badge for a package or repository `source`.
 #[must_use]
-pub fn resolve_source_logo_with(
-    source: &str,
-    distro: Option<&DistroInfo>,
-    _theme_has_full_color: impl Fn(&str) -> bool,
-) -> SourceLogoResolution {
+pub fn resolve_source_logo(source: &str, distro: Option<&DistroInfo>) -> BundledSourceSvg {
     let normalized = source.trim().to_ascii_lowercase();
     if NATIVE_SOURCE_ALIASES.contains(&normalized.as_str()) {
         return resolve_native_source_logo(distro);
     }
-    let svg = STATIC_SOURCE_BADGES
+    STATIC_SOURCE_BADGES
         .iter()
         .find_map(|(id, badge)| (*id == normalized).then_some(*badge))
-        .unwrap_or(BundledSourceSvg::Generic);
-    SourceLogoResolution::BundledSvg(svg)
+        .unwrap_or(BundledSourceSvg::Generic)
 }
 
 /// Decodes raw `SVG` bytes into a `64x64` `GTK` texture without reading or updating the cache.
@@ -194,22 +178,18 @@ pub fn decode_bundled_source_texture(svg: BundledSourceSvg) -> Option<gtk::gdk::
     Some(decoded)
 }
 
-/// Builds a decorative source logo `gtk::Image` from bundled monochrome `SVG` assets.
+/// Builds a decorative source logo `gtk::Image` at `pixel_size` from bundled monochrome `SVG` assets.
 #[must_use]
-pub fn source_logo_image_with_theme(
+pub fn source_logo_image_sized(
     source: &str,
     distro: Option<&DistroInfo>,
-    _theme: Option<&gtk::IconTheme>,
     pixel_size: i32,
 ) -> gtk::Image {
-    let resolved = resolve_source_logo_with(source, distro, |_| false);
-    let img = match resolved {
-        SourceLogoResolution::ThemeIcon(name) => gtk::Image::from_icon_name(&name),
-        SourceLogoResolution::BundledSvg(svg) => decode_bundled_source_texture(svg).map_or_else(
-            || gtk::Image::from_icon_name(source_icon_name(source)),
-            |tex| gtk::Image::from_paintable(Some(&tex)),
-        ),
-    };
+    let svg = resolve_source_logo(source, distro);
+    let img = decode_bundled_source_texture(svg).map_or_else(
+        || gtk::Image::from_icon_name(source_icon_name(source)),
+        |tex| gtk::Image::from_paintable(Some(&tex)),
+    );
     img.set_pixel_size(pixel_size);
     img.set_valign(gtk::Align::Center);
     img.set_accessible_role(gtk::AccessibleRole::Presentation);
@@ -220,8 +200,7 @@ pub fn source_logo_image_with_theme(
 #[must_use]
 pub fn source_logo_image(source: &str, distro: Option<&DistroInfo>, compact: bool) -> gtk::Image {
     let pixel_size = if compact { 20 } else { 24 };
-    let display_theme = gtk::gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
-    source_logo_image_with_theme(source, distro, display_theme.as_ref(), pixel_size)
+    source_logo_image_sized(source, distro, pixel_size)
 }
 
 #[cfg(test)]
@@ -230,7 +209,7 @@ mod tests {
 
     use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
 
-    use super::{BundledSourceSvg, SourceLogoResolution, resolve_source_logo_with};
+    use super::{BundledSourceSvg, resolve_source_logo};
 
     /// Builds a minimal [`DistroInfo`] fixture for source logo resolution tests.
     fn sample_distro(id: &str, family: DistroFamily, logo: Option<&str>) -> DistroInfo {
@@ -263,24 +242,22 @@ mod tests {
             "zypper",
             "transactional-update",
         ] {
-            for check_theme in [true, false] {
-                assert_eq!(
-                    resolve_source_logo_with(alias, Some(&fedora), |_| check_theme),
-                    SourceLogoResolution::BundledSvg(BundledSourceSvg::Fedora)
-                );
-                assert_eq!(
-                    resolve_source_logo_with(alias, Some(&opensuse), |_| check_theme),
-                    SourceLogoResolution::BundledSvg(BundledSourceSvg::OpenSuse)
-                );
-                assert_eq!(
-                    resolve_source_logo_with(alias, Some(&generic), |_| check_theme),
-                    SourceLogoResolution::BundledSvg(BundledSourceSvg::NativeRpm)
-                );
-                assert_eq!(
-                    resolve_source_logo_with(alias, None, |_| check_theme),
-                    SourceLogoResolution::BundledSvg(BundledSourceSvg::NativeRpm)
-                );
-            }
+            assert_eq!(
+                resolve_source_logo(alias, Some(&fedora)),
+                BundledSourceSvg::Fedora
+            );
+            assert_eq!(
+                resolve_source_logo(alias, Some(&opensuse)),
+                BundledSourceSvg::OpenSuse
+            );
+            assert_eq!(
+                resolve_source_logo(alias, Some(&generic)),
+                BundledSourceSvg::NativeRpm
+            );
+            assert_eq!(
+                resolve_source_logo(alias, None),
+                BundledSourceSvg::NativeRpm
+            );
         }
     }
 
@@ -288,16 +265,12 @@ mod tests {
     #[test]
     fn flatpak_always_resolves_to_bundled_svg() {
         assert_eq!(
-            resolve_source_logo_with("flatpak", None, |n| n == "org.flatpak.Flatpak"),
-            SourceLogoResolution::BundledSvg(BundledSourceSvg::Flatpak)
+            resolve_source_logo("flatpak", None),
+            BundledSourceSvg::Flatpak
         );
         assert_eq!(
-            resolve_source_logo_with("flatpak", None, |_| true),
-            SourceLogoResolution::BundledSvg(BundledSourceSvg::Flatpak)
-        );
-        assert_eq!(
-            resolve_source_logo_with(" FLATPAK ", None, |_| false),
-            SourceLogoResolution::BundledSvg(BundledSourceSvg::Flatpak)
+            resolve_source_logo(" FLATPAK ", None),
+            BundledSourceSvg::Flatpak
         );
     }
 
@@ -318,13 +291,10 @@ mod tests {
         ];
 
         for (src, expected) in cases {
+            assert_eq!(resolve_source_logo(src, Some(&fedora)), expected);
             assert_eq!(
-                resolve_source_logo_with(src, Some(&fedora), |_| true),
-                SourceLogoResolution::BundledSvg(expected)
-            );
-            assert_eq!(
-                resolve_source_logo_with(&src.to_ascii_uppercase(), Some(&opensuse), |_| false),
-                SourceLogoResolution::BundledSvg(expected)
+                resolve_source_logo(&src.to_ascii_uppercase(), Some(&opensuse)),
+                expected
             );
         }
     }

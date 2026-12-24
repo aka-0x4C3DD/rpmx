@@ -4098,6 +4098,13 @@ fn assert_configured_copr_row_without_provider_pill(copr_row: &adw::ActionRow) {
         src_pills.is_empty(),
         "Configured Repositories row must have zero .rpmx-src-* provider pills"
     );
+    assert!(
+        gtk::test_accessible_has_property(
+            copr_row.upcast_ref::<gtk::Widget>(),
+            gtk::AccessibleProperty::Description
+        ),
+        "Configured Repositories row must expose accessible provider description"
+    );
     let icon_frame = find_all_matching(copr_row.upcast_ref(), |w| {
         w.has_css_class("rpmx-icon-frame")
     })
@@ -9289,24 +9296,24 @@ fn verify_bundled_source_svg_decoding() {
 /// Asserts `native` and `flatpak` resolve to monochrome bundled `SVG`s while `COPR` and `OBS` remain distinct.
 fn assert_distinct_copr_obs_and_distro_resolution(fedora: &DistroInfo, suse: &DistroInfo) {
     assert_eq!(
-        source_logos::resolve_source_logo_with("native", Some(suse), |_| true),
-        source_logos::SourceLogoResolution::BundledSvg(source_logos::BundledSourceSvg::OpenSuse)
+        source_logos::resolve_source_logo("native", Some(suse)),
+        source_logos::BundledSourceSvg::OpenSuse
     );
     assert_eq!(
-        source_logos::resolve_source_logo_with("native", Some(fedora), |_| true),
-        source_logos::SourceLogoResolution::BundledSvg(source_logos::BundledSourceSvg::Fedora)
+        source_logos::resolve_source_logo("native", Some(fedora)),
+        source_logos::BundledSourceSvg::Fedora
     );
     assert_eq!(
-        source_logos::resolve_source_logo_with("flatpak", Some(fedora), |_| true),
-        source_logos::SourceLogoResolution::BundledSvg(source_logos::BundledSourceSvg::Flatpak)
+        source_logos::resolve_source_logo("flatpak", Some(fedora)),
+        source_logos::BundledSourceSvg::Flatpak
     );
     assert_eq!(
-        source_logos::resolve_source_logo_with("copr", Some(fedora), |_| true),
-        source_logos::SourceLogoResolution::BundledSvg(source_logos::BundledSourceSvg::Copr)
+        source_logos::resolve_source_logo("copr", Some(fedora)),
+        source_logos::BundledSourceSvg::Copr
     );
     assert_eq!(
-        source_logos::resolve_source_logo_with("obs", Some(suse), |_| true),
-        source_logos::SourceLogoResolution::BundledSvg(source_logos::BundledSourceSvg::Obs)
+        source_logos::resolve_source_logo("obs", Some(suse)),
+        source_logos::BundledSourceSvg::Obs
     );
     let copr_svg =
         std::str::from_utf8(source_logos::BundledSourceSvg::Copr.svg_bytes()).expect("copr utf8");
@@ -9315,13 +9322,9 @@ fn assert_distinct_copr_obs_and_distro_resolution(fedora: &DistroInfo, suse: &Di
     assert_ne!(copr_svg, obs_svg);
 }
 
-/// Verifies bundled `SVG` decoding, empty-theme fallbacks, and distro branding variants.
-fn verify_bundled_source_svgs_and_distro_variants(base_dir: &Path) {
+/// Verifies bundled `SVG` decoding, compact/regular sizing, and distro branding variants.
+fn verify_bundled_source_svgs_and_distro_variants() {
     verify_bundled_source_svg_decoding();
-    let empty_theme = gtk::IconTheme::new();
-    let empty_dir = base_dir.join("src-logos-empty-theme");
-    fs::create_dir_all(&empty_dir).expect("mkdir src-logos-empty-theme");
-    empty_theme.set_search_path(&[empty_dir.as_path()]);
     let suse = sample_source_distro("opensuse-tumbleweed", DistroFamily::OpenSuse);
     let fedora = sample_source_distro("fedora", DistroFamily::Fedora);
 
@@ -9336,11 +9339,13 @@ fn verify_bundled_source_svgs_and_distro_variants(base_dir: &Path) {
         "tarball",
         "custom-mirror",
     ] {
-        let img =
-            source_logos::source_logo_image_with_theme(src, Some(&suse), Some(&empty_theme), 24);
+        let img = source_logos::source_logo_image_sized(src, Some(&suse), 24);
         assert_eq!(img.pixel_size(), 24);
         assert_eq!(img.storage_type(), gtk::ImageType::Paintable);
         assert!(img.paintable().is_some());
+        let compact_img = source_logos::source_logo_image(src, Some(&fedora), true);
+        assert_eq!(compact_img.pixel_size(), 20);
+        assert_eq!(compact_img.storage_type(), gtk::ImageType::Paintable);
     }
     assert_distinct_copr_obs_and_distro_resolution(&fedora, &suse);
 }
@@ -9536,6 +9541,12 @@ fn verify_sources_tab_logos_and_reorder(base_dir: &Path) {
             .any(|c| c.as_str().starts_with("rpmx-src-"))
     });
     assert_eq!(cfg_src_pills, [] as [gtk::Widget; 0]);
+    for row in find_all_matching(&cfg_root, glib::object::ObjectExt::is::<adw::ActionRow>) {
+        assert!(
+            gtk::test_accessible_has_property(&row, gtk::AccessibleProperty::Description),
+            "Configured Repositories row must expose accessible provider description"
+        );
+    }
 
     win.close();
     ctrl.detach_runtime();
@@ -9624,7 +9635,7 @@ fn verify_preferences_sources_logos(base_dir: &Path) {
 
 /// Runs the `Sources` screen and `Preferences` provider logo widget verification suite.
 fn verify_sources_provider_logos(base_dir: &Path) {
-    verify_bundled_source_svgs_and_distro_variants(base_dir);
+    verify_bundled_source_svgs_and_distro_variants();
     verify_sources_tab_logos_and_reorder(base_dir);
     verify_preferences_sources_logos(base_dir);
 }
