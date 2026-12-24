@@ -33,7 +33,7 @@ Unprivileged CLI / GUI
 [`dist/polkit/io.github.aka_0x4C3DD.rpmx.policy`](../dist/polkit/io.github.aka_0x4C3DD.rpmx.policy) registers action `io.github.aka_0x4C3DD.rpmx.pkexec`:
 
 | Policy Attribute / Rule | Value / Invariant | Enforcement Point |
-|---|---|---|
+| --- | --- | --- |
 | Action ID | `io.github.aka_0x4C3DD.rpmx.pkexec` | `dist/polkit/io.github.aka_0x4C3DD.rpmx.policy` |
 | `<defaults>` | `allow_any=no`, `allow_inactive=no`, `allow_active=auth_admin_keep` | Polkit daemon |
 | `org.freedesktop.policykit.exec.path` | `/usr/bin/rpmx` | Polkit + `elevate_self_single_pkexec` |
@@ -57,7 +57,7 @@ Unprivileged CLI / GUI
 Reproducibly automated via [`scripts/verify-pkexec-container.sh`](../scripts/verify-pkexec-container.sh), which launches an ephemeral rootless Fedora Podman container (`podman run --rm --init --security-opt label=disable` with default rootless capabilities and no `--privileged`, `dbus-daemon --system`, `/usr/lib/polkit-1/polkitd`, `/usr/bin/rpmx`, `/usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy`, and unprivileged `testuser` UID `1000`) with zero mutation to live host `/`:
 
 | # | Check | Observed Result |
-|---|---|---|
+| --- | --- | --- |
 | 1 | `pkaction --verbose` & Phase-1 `confirm-required` (`tarball --system`) | `exec.path=/usr/bin/rpmx`, `exec.argv1=--elevated-worker`; unprivileged plan exits `10` with zero `pkexec` spawn |
 | 2 | Unauthorized native `pkexec /usr/bin/dnf5` (only `io.github.aka_0x4C3DD.rpmx.pkexec` allowed) | Exit `12` (`"code":"elevation_failed"`) with zero system mutation |
 | 3 | Authorized `pkexec` `rpmx --yes --system install --from tarball ...` | Exit `0` (single `start` event); writes `0755 root:root /usr/local/bin/demotool`, `0755 /var/lib/rpmx`, `0644 /var/lib/rpmx/state.db` (`PRAGMA journal_mode = delete`) |
@@ -82,6 +82,7 @@ Reproducibly automated via [`scripts/verify-pkexec-container.sh`](../scripts/ver
 - Any symlinked XDG base, XDG target, or AppImage portable sidecar path
 
 **Why Option A is chosen over `$HOME/.<dotfolder>` expansion (Option B):**
+
 1. **No package-level ownership manifest for user data:** Tarballs, AppImages, and GitHub Releases carry no declarative user-data manifest. Deleting top-level `$HOME/.<name>` directories on heuristic string matching risks destroying irreplaceable personal dotfiles (e.g., `.ssh`, `.git`, `.vim`, `.gnupg`, `.mozilla`) because no static blocklist in `$HOME` is complete.
 2. **Configuration and state preservation** protects host configuration, state and custom dotfolders. AppImage portable configuration and files inside a Flatpak sandbox are part of the opt-in cleanup. The confirmation dialog describes the affected data and warns that rollback cannot restore it.
 3. **Symlink & root-elevation safety:** Narrowing the cleanup boundary to `$XDG_DATA_HOME`, `$XDG_CACHE_HOME`, and `<id>.AppImage.{home,config}` allows strict base-root validation, parent-canonicalization, and non-symlink preflight checks before any binary or manifest is mutated.
@@ -89,7 +90,7 @@ Reproducibly automated via [`scripts/verify-pkexec-container.sh`](../scripts/ver
 ### 2.2 Provider Support Matrix
 
 | Provider | `supports_delete_data()` | Scope Allowed | Target Paths Cleaned | Refusal Conditions (`UnsupportedOp` / exit `1`) |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `flatpak` | `scope == User` | `--user` only | `~/.var/app/<app_id>` (via `flatpak --user uninstall -y --delete-data`, never `--unused`) | `--system`, root / `PKEXEC_UID` |
 | `appimage` | `true` | User only | `$XDG_DATA_HOME/<cand>`, `$XDG_CACHE_HOME/<cand>`, `<appimages_dir>/<id>.AppImage.{home,config}` (preserving shared stems of other installed AppImages) | `--system`, root / `PKEXEC_UID`, unsafe/relative/symlink XDG roots or symlinked sidecars |
 | `tarball` | `scope == User` | `--user` only | `$XDG_DATA_HOME/<cand>`, `$XDG_CACHE_HOME/<cand>` (from manifest name + `bin/*` names) | `--system`, root / `PKEXEC_UID`, `--elevated-worker` (exit `2`), unsafe/symlink XDG roots |

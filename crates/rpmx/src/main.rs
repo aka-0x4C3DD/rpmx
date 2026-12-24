@@ -49,7 +49,7 @@ use rpmx_core::source::GithubReleasesProvider;
 #[cfg(feature = "provider-tarball")]
 use rpmx_core::source::TarballProvider;
 #[cfg(feature = "provider-homebrew")]
-use rpmx_core::source::{HomebrewProvider, resolve_brew_bin};
+use rpmx_core::source::{HomebrewProvider, resolve_homebrew_paths};
 use rpmx_core::source::{NativeSourceProvider, SourceProvider};
 #[cfg(feature = "provider-obs")]
 use rpmx_core::source::{ObsProvider, obs_distro_target};
@@ -543,6 +543,23 @@ fn format_distro_summary(info: &DistroInfo) -> String {
     )
 }
 
+/// Registers the `Homebrew` provider once using a single [`resolve_homebrew_paths`] probe.
+#[cfg(feature = "provider-homebrew")]
+fn push_homebrew_provider<'a>(
+    entries: &mut Vec<ProviderEntry<'a>>,
+    config: &RpmxConfig,
+    runner: &'a SystemRunner,
+) {
+    let brew_paths = resolve_homebrew_paths();
+    let auto_usable = brew_paths.brew_bin.is_some();
+    entries.push(ProviderEntry {
+        provider: Box::new(
+            HomebrewProvider::with_paths(brew_paths, runner).with_offline(config.offline),
+        ),
+        auto_usable,
+    });
+}
+
 /// Registers native and compile-time enabled `SourceProvider` adapters for the active host.
 fn build_registry<'a>(
     info: &'a DistroInfo,
@@ -572,10 +589,7 @@ fn build_registry<'a>(
         });
     }
     #[cfg(feature = "provider-homebrew")]
-    entries.push(ProviderEntry {
-        provider: Box::new(HomebrewProvider::from_env(runner).with_offline(config.offline)),
-        auto_usable: resolve_brew_bin().is_some(),
-    });
+    push_homebrew_provider(&mut entries, config, runner);
     #[cfg(not(feature = "provider-flatpak"))]
     let _ = config;
 
@@ -907,102 +921,127 @@ fn make_progress_sink(output: OutputFormat, gate: Arc<AtomicBool>) -> ProgressSi
     )
 }
 
-fn run_mutating(
-    ctx: &DispatchCtx<'_>,
+/// Builds the [`BackendError::UnsupportedOp`] returned when `--system` targets `homebrew`.
+fn homebrew_system_scope_error() -> BackendError {
+    BackendError::UnsupportedOp(
+        "`homebrew` manages a user-scoped prefix only and does not support `--system`; omit `--system` or pass `--user`."
+            .to_owned(),
+    )
+}
+
+/// Runs Phase-1 `plan()` for `--dry-run` and emits the completion summary.
+fn run_mutating_dry_run(
+    output: OutputFormat,
+    provider: &dyn SourceProvider,
+    op: &MutatingOp,
+) -> ExitCode {
+    match provider.plan(op) {
+        Ok(outcome) => emit_done(
+            output,
+            ExitCode::Ok,
+            outcome.staged,
+            outcome.reboot_required,
+            Some(format!("[dry-run] {}", outcome.summary)),
+        ),
+        Err(err) => fail_backend(output, &err),
+    }
+}
+
+/// Runs Phase-1 `plan()` without `--yes` and emits [`Event::ConfirmRequired`].
+fn run_mutating_confirm(
+    output: OutputFormat,
     provider: &dyn SourceProvider,
     op: &MutatingOp,
     action_label: &str,
 ) -> ExitCode {
-    let cli = ctx.cli;
-    if cli.dry_run {
-        return match provider.plan(op) {
-            Ok(outcome) => emit_done(
-                cli.output,
-                ExitCode::Ok,
-                outcome.staged,
-                outcome.reboot_required,
-                Some(format!("[dry-run] {}", outcome.summary)),
-            ),
-            Err(err) => fail_backend(cli.output, &err),
-        };
-    }
-
-    if !cli.yes {
-        return match provider.plan(op) {
-            Ok(outcome) => {
-                emit_event(
-                    cli.output,
-                    Event::ConfirmRequired {
-                        action: action_label.to_owned(),
-                        source: provider.id().to_owned(),
-                        requires_elevation: provider.requires_elevation_for(op)
-                            && !is_effective_root(),
-                        reboot_required: outcome.reboot_required,
-                        summary: outcome.summary.clone(),
-                        changes: outcome.changes,
-                    },
-                );
-                emit_done(
-                    cli.output,
-                    ExitCode::ConfirmRequired,
-                    false,
-                    outcome.reboot_required,
-                    None,
-                )
-            }
-            Err(err) => fail_backend(cli.output, &err),
-        };
-    }
-
-    if !cli.user && !cli.system {
-        let ask_source = match provider.id() {
-            "flatpak" if ctx.config.flatpak_scope_setting == ScopeSetting::Ask => {
-                Some(("flatpak", "flatpak.scope"))
-            }
-            "tarball" if ctx.config.tarball_scope_setting == ScopeSetting::Ask => {
-                Some(("tarball", "tarball.scope"))
-            }
-            _ => None,
-        };
-        if let Some((src, key)) = ask_source {
-            return emit_failure(
-                cli.output,
-                ExitCode::CliUsage,
-                "ambiguous_scope",
-                &format!(
-                    "`{key}` is set to \"ask\"; pass `--user` or `--system` explicitly when running `{src}` with `--yes`."
-                ),
-                Some(
-                    "Re-run with `--user` or `--system`, or change the config setting with `rpmx config set`."
-                        .to_owned(),
-                ),
+    match provider.plan(op) {
+        Ok(outcome) => {
+            emit_event(
+                output,
+                Event::ConfirmRequired {
+                    action: action_label.to_owned(),
+                    source: provider.id().to_owned(),
+                    requires_elevation: provider.requires_elevation_for(op) && !is_effective_root(),
+                    reboot_required: outcome.reboot_required,
+                    summary: outcome.summary.clone(),
+                    changes: outcome.changes,
+                },
             );
+            emit_done(
+                output,
+                ExitCode::ConfirmRequired,
+                false,
+                outcome.reboot_required,
+                None,
+            )
         }
+        Err(err) => fail_backend(output, &err),
     }
+}
 
-    // The GUI can collect the digest during confirmation. Enforce it before applying
-    // or forwarding a system install to the worker, which ignores user config.
-    if ctx.config.security.require_sha256
-        && provider.id() == "tarball"
+/// Rejects `--yes` without explicit `--user` or `--system` when the provider scope is `"ask"`.
+fn check_ambiguous_scope(cli: &Cli, config: &RpmxConfig, provider_id: &str) -> Option<ExitCode> {
+    if cli.user || cli.system {
+        return None;
+    }
+    let ask_source = match provider_id {
+        "flatpak" if config.flatpak_scope_setting == ScopeSetting::Ask => {
+            Some(("flatpak", "flatpak.scope"))
+        }
+        "tarball" if config.tarball_scope_setting == ScopeSetting::Ask => {
+            Some(("tarball", "tarball.scope"))
+        }
+        _ => None,
+    }?;
+    Some(emit_failure(
+        cli.output,
+        ExitCode::CliUsage,
+        "ambiguous_scope",
+        &format!(
+            "`{}` is set to \"ask\"; pass `--user` or `--system` explicitly when running `{}` with `--yes`.",
+            ask_source.1, ask_source.0
+        ),
+        Some(
+            "Re-run with `--user` or `--system`, or change the config setting with `rpmx config set`."
+                .to_owned(),
+        ),
+    ))
+}
+
+/// Enforces `security.require_sha256` before applying or elevating a tarball install.
+fn check_tarball_sha256_policy(
+    cli: &Cli,
+    config: &RpmxConfig,
+    provider_id: &str,
+) -> Option<ExitCode> {
+    if config.security.require_sha256
+        && provider_id == "tarball"
         && matches!(cli.command, Command::Install { sha256: None, .. })
     {
-        return emit_failure(
+        return Some(emit_failure(
             cli.output,
             ExitCode::CliUsage,
             "checksum_required",
             "The security.require_sha256 setting requires a checksum for tarball installs.",
             Some("Pass --sha256 with the SHA-256 digest from a trusted source.".to_owned()),
-        );
+        ));
     }
+    None
+}
 
+/// Applies `op` via `provider` (or delegates privileged tarball ops to `pkexec`) and emits completion.
+fn execute_mutating_apply(
+    ctx: &DispatchCtx<'_>,
+    provider: &dyn SourceProvider,
+    op: &MutatingOp,
+) -> ExitCode {
+    let cli = ctx.cli;
     if provider.id() == "tarball" && provider.requires_elevation_for(op) && !is_effective_root() {
         return elevate_self_single_pkexec(cli, op, ctx.runner);
     }
-
     ctx.stream_progress.store(true, Ordering::SeqCst);
     let result = provider.apply(op);
     ctx.stream_progress.store(false, Ordering::SeqCst);
-
     match result {
         Ok(outcome) => emit_done(
             cli.output,
@@ -1013,6 +1052,31 @@ fn run_mutating(
         ),
         Err(err) => fail_backend(cli.output, &err),
     }
+}
+
+/// Executes the scope-checked two-phase or immediate mutating flow for `provider`.
+fn run_mutating(
+    ctx: &DispatchCtx<'_>,
+    provider: &dyn SourceProvider,
+    op: &MutatingOp,
+    action_label: &str,
+) -> ExitCode {
+    let cli = ctx.cli;
+    if cli.system && provider.id() == "homebrew" {
+        return fail_backend(cli.output, &homebrew_system_scope_error());
+    }
+    if cli.dry_run {
+        return run_mutating_dry_run(cli.output, provider, op);
+    }
+    if !cli.yes {
+        return run_mutating_confirm(cli.output, provider, op, action_label);
+    }
+    if let Some(code) = check_ambiguous_scope(cli, ctx.config, provider.id())
+        .or_else(|| check_tarball_sha256_policy(cli, ctx.config, provider.id()))
+    {
+        return code;
+    }
+    execute_mutating_apply(ctx, provider, op)
 }
 
 fn merge_provider_results<T, I>(provider_count: usize, results: I) -> Result<Vec<T>, BackendError>
@@ -1316,6 +1380,97 @@ fn emit_query_result<T: Serialize>(
     }
 }
 
+/// Excludes user-scoped `homebrew` from auto-routing when `--system` is active without `--from`.
+fn exclude_homebrew_system_auto(
+    cli: &Cli,
+    from: Option<&str>,
+    targets: &mut Vec<&dyn SourceProvider>,
+) -> Result<(), ExitCode> {
+    if cli.system && from.is_none() {
+        targets.retain(|p| p.id() != "homebrew");
+        if targets.is_empty() {
+            return Err(fail_backend(cli.output, &homebrew_system_scope_error()));
+        }
+    }
+    Ok(())
+}
+
+/// Filters removal candidate providers to match explicit `--user` or `--system` scope flags.
+fn filter_remove_scope_targets(
+    cli: &Cli,
+    op: &MutatingOp,
+    targets: &mut Vec<&dyn SourceProvider>,
+) -> Result<(), ExitCode> {
+    // Restrict discovery as well as execution when the same package exists in both scopes.
+    if matches!(op, MutatingOp::Remove { .. }) && (cli.user || cli.system) {
+        targets.retain(|provider| provider.requires_elevation_for(op) == cli.system);
+        if targets.is_empty() {
+            let scope = if cli.system { "--system" } else { "--user" };
+            return Err(fail_backend(
+                cli.output,
+                &BackendError::UnsupportedOp(format!(
+                    "The selected sources do not support {scope} removal."
+                )),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects `--sha256` when routing resolved to a provider other than `tarball` or `github-releases`.
+fn validate_sha256_flag(cli: &Cli, provider_id: &str) -> Result<(), ExitCode> {
+    if let Command::Install {
+        sha256: Some(_), ..
+    } = &cli.command
+        && !matches!(provider_id, "tarball" | "github-releases")
+    {
+        return Err(fail_backend(
+            cli.output,
+            &BackendError::UnsupportedOp(format!(
+                "--sha256 checksum verification applies to tarball and github-releases installs (resolved `{provider_id}`)"
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects `--delete-data` when unsupported by the selected provider or combined with `--system`.
+fn validate_delete_data_flag(
+    cli: &Cli,
+    provider: &dyn SourceProvider,
+    op: &MutatingOp,
+) -> Result<(), ExitCode> {
+    if !matches!(
+        op,
+        MutatingOp::Remove {
+            delete_data: true,
+            ..
+        }
+    ) {
+        return Ok(());
+    }
+    if !provider.supports_delete_data() {
+        return Err(fail_backend(
+            cli.output,
+            &BackendError::UnsupportedOp(format!(
+                "source `{}` does not support `--delete-data` in this scope",
+                provider.id()
+            )),
+        ));
+    }
+    if cli.system && provider.id() != "flatpak" {
+        return Err(fail_backend(
+            cli.output,
+            &BackendError::UnsupportedOp(format!(
+                "`--delete-data` cannot be used with `--system` for `{}`",
+                provider.id()
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// Routes a mutating operation to its target provider, validates flags, and executes `run_mutating`.
 fn run_routed_mutation(
     ctx: &DispatchCtx<'_>,
     from: Option<&str>,
@@ -1326,62 +1481,20 @@ fn run_routed_mutation(
         Ok(t) => t,
         Err(code) => return code,
     };
-    // Restrict discovery as well as execution when the same package exists in both scopes.
-    if matches!(op, MutatingOp::Remove { .. }) && (ctx.cli.user || ctx.cli.system) {
-        targets.retain(|provider| provider.requires_elevation_for(op) == ctx.cli.system);
-        if targets.is_empty() {
-            let scope = if ctx.cli.system { "--system" } else { "--user" };
-            return fail_backend(
-                ctx.cli.output,
-                &BackendError::UnsupportedOp(format!(
-                    "The selected sources do not support {scope} removal."
-                )),
-            );
-        }
+    if let Err(code) = exclude_homebrew_system_auto(ctx.cli, from, &mut targets)
+        .and_then(|()| filter_remove_scope_targets(ctx.cli, op, &mut targets))
+    {
+        return code;
     }
     let provider = if from.is_some() {
         targets[0]
     } else {
         resolve_mutating_provider(&targets, op)
     };
-    if let Command::Install {
-        sha256: Some(_), ..
-    } = &ctx.cli.command
-        && !matches!(provider.id(), "tarball" | "github-releases")
+    if let Err(code) = validate_sha256_flag(ctx.cli, provider.id())
+        .and_then(|()| validate_delete_data_flag(ctx.cli, provider, op))
     {
-        return fail_backend(
-            ctx.cli.output,
-            &BackendError::UnsupportedOp(format!(
-                "--sha256 checksum verification applies to tarball and github-releases installs (resolved `{}`)",
-                provider.id()
-            )),
-        );
-    }
-    if matches!(
-        op,
-        MutatingOp::Remove {
-            delete_data: true,
-            ..
-        }
-    ) {
-        if !provider.supports_delete_data() {
-            return fail_backend(
-                ctx.cli.output,
-                &BackendError::UnsupportedOp(format!(
-                    "source `{}` does not support `--delete-data` in this scope",
-                    provider.id()
-                )),
-            );
-        }
-        if ctx.cli.system && provider.id() != "flatpak" {
-            return fail_backend(
-                ctx.cli.output,
-                &BackendError::UnsupportedOp(format!(
-                    "`--delete-data` cannot be used with `--system` for `{}`",
-                    provider.id()
-                )),
-            );
-        }
+        return code;
     }
     run_mutating(ctx, provider, op, action)
 }
@@ -2311,6 +2424,10 @@ mod tests {
         fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
             false
         }
+        /// Returns `true` for `flatpak` and `tarball` test stubs.
+        fn supports_delete_data(&self) -> bool {
+            matches!(self.id, "flatpak" | "tarball")
+        }
         fn search(&self, _q: &str) -> Result<Vec<PackageSummary>, BackendError> {
             Ok(Vec::new())
         }
@@ -2505,5 +2622,67 @@ mod tests {
         assert_eq!(records[0].id, "github-releases-1");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Verifies `check_ambiguous_scope` enforces `flatpak.scope` and `tarball.scope` `"ask"` rules.
+    #[test]
+    fn check_ambiguous_scope_enforces_flatpak_and_tarball_ask_rules() {
+        let mut cfg = RpmxConfig {
+            flatpak_scope_setting: ScopeSetting::User,
+            tarball_scope_setting: ScopeSetting::User,
+            ..RpmxConfig::default()
+        };
+        let cli_plain = Cli::try_parse_from(["rpmx", "--yes", "install", "pkg"]).unwrap();
+        assert_eq!(check_ambiguous_scope(&cli_plain, &cfg, "tarball"), None);
+        assert_eq!(check_ambiguous_scope(&cli_plain, &cfg, "flatpak"), None);
+        cfg.tarball_scope_setting = ScopeSetting::Ask;
+        assert_eq!(
+            check_ambiguous_scope(&cli_plain, &cfg, "tarball"),
+            Some(ExitCode::CliUsage)
+        );
+    }
+
+    /// Verifies `--delete-data` scope rules and `--system` `homebrew` auto-routing exclusion.
+    #[test]
+    fn delete_data_and_homebrew_auto_route_guards_enforce_scope_rules() {
+        let cli_plain = Cli::try_parse_from(["rpmx", "--yes", "install", "pkg"]).unwrap();
+        let cli_sys = Cli::try_parse_from([
+            "rpmx",
+            "--system",
+            "--yes",
+            "remove",
+            "--delete-data",
+            "app",
+        ])
+        .unwrap();
+        let fp = HistoryStub {
+            id: "flatpak",
+            history_res: Ok(Vec::new()),
+        };
+        let tb = HistoryStub {
+            id: "tarball",
+            history_res: Ok(Vec::new()),
+        };
+        let hb = HistoryStub {
+            id: "homebrew",
+            history_res: Ok(Vec::new()),
+        };
+        let rm_del = MutatingOp::Remove {
+            pkg: "app".to_owned(),
+            delete_data: true,
+        };
+        assert!(validate_delete_data_flag(&cli_sys, &fp, &rm_del).is_ok());
+        assert!(validate_delete_data_flag(&cli_sys, &tb, &rm_del).is_err());
+
+        let mut targets: Vec<&dyn SourceProvider> = vec![&hb, &fp];
+        assert!(exclude_homebrew_system_auto(&cli_plain, None, &mut targets).is_ok());
+        assert_eq!(targets.len(), 2);
+        assert!(exclude_homebrew_system_auto(&cli_sys, Some("homebrew"), &mut targets).is_ok());
+        assert_eq!(targets.len(), 2);
+        assert!(exclude_homebrew_system_auto(&cli_sys, None, &mut targets).is_ok());
+        assert_eq!(
+            targets.iter().map(|p| p.id()).collect::<Vec<_>>(),
+            vec!["flatpak"]
+        );
     }
 }

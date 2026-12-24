@@ -50,7 +50,7 @@
 ### Fedora & openSUSE Backends
 
 | Host Family | Editions & Variants | Native Adapter | Update Mode | Staged Reboot & Rollback |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | **Fedora Workstation / Server** | Mutable RPM hosts (`dnf5` / `dnf`) | `DnfAdapter` | `upgrade` | Live apply (`dnf history` transaction log) |
 | **Fedora Atomic Desktops** | Silverblue, Kinoite, Sericea, CoreOS (`rpm-ostree`) | `RpmOstreeAdapter` | `upgrade` | Staged deployment + `rpm-ostree rollback` |
 | **openSUSE Rolling / Stable** | Tumbleweed (`dup`), Slowroll (`dup`), Leap (`up`) | `ZypperAdapter` | `dup` / `up` | Live apply + Snapper rollback when configured |
@@ -63,7 +63,7 @@
 </div>
 
 | Priority | Provider ID | Default | Privilege Scope | Verification & Rollback Strategy |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `1` | `native` | Enabled | System (`pkexec`) | Official RPM repos marked `verified: true`; deployment / Snapper rollback |
 | `2` | `flatpak` | Enabled | `--user` (no root) or `--system` | Flathub AppStream publisher verification (`verified: true`); `--commit` rollback |
 | `3` | `homebrew` | Opt-in | User (`/home/linuxbrew/.linuxbrew` / `/var/home/linuxbrew/.linuxbrew`, no `pkexec`) | Formulae API index + offline `Cellar` receipt scan; `--dry-run` plan + tap management |
@@ -205,24 +205,30 @@ sudo dnf install ./yapa-cli-*.rpm    # or: sudo zypper install ./yapa-cli-*.rpm
 <summary>Alternative installation methods (Flatpak sandbox, portable tarball, build from source, and optional Linuxbrew)</summary>
 
 - **Flatpak bundle (`org.gnome.Platform//51`):**
+
   ```bash
   flatpak install --user ./io.github.aka_0x4C3DD.rpmx.flatpak
   # Inside the `org.gnome.Platform//51` sandbox, YAPA calls `flatpak-spawn --host rpmx`.
   # Install `yapa-cli` (or place `rpmx` in host PATH) on the host first.
   ```
+
 - **Portable archive (`x86_64` / `aarch64`):**
+
   ```bash
   tar -xf yapa-*-linux-*.tar.gz && cd yapa-*/
   ./rpmx detect
   ./rpmx-gui
   ```
+
 - **Build from source (Rust `1.93.0+`, GTK4 + Libadwaita dev headers):**
+
   ```bash
   cargo build --release -p rpmx
   cargo build --release -p rpmx-gui --features gtk
   # Optional minimal native-only CLI (no optional providers):
   cargo build --release -p rpmx --no-default-features
   ```
+
 - **Optional Homebrew on Linux setup:**
   When [Homebrew on Linux](https://brew.sh) is installed under `/home/linuxbrew/.linuxbrew` (or `/var/home/linuxbrew/.linuxbrew` on Fedora Atomic) or `$HOME/.linuxbrew`, enable `"homebrew"` in `Sources` or `config.toml` to search, install, update, remove, and tap formulae directly without root privileges.
 
@@ -269,7 +275,7 @@ rpmx diagnostics --export -
 ### Workspace Crates & Entry Points
 
 | Crate | Path | Description |
-|---|---|---|
+| --- | --- | --- |
 | `rpmx-core` | [`crates/rpmx-core`](crates/rpmx-core) | Distro detection, adapters, 8 optional `SourceProvider` implementations, SQLite store, scheduler, diagnostics, and `v1` NDJSON schema |
 | `rpmx` | [`crates/rpmx`](crates/rpmx) | Headless CLI (`detect`, `list`, `info`, `search`, `install`, `remove`, `update`, `upgrade`, `sources`, `config`, `diagnostics`, `history`, `rollback`) and Polkit `--elevated-worker` |
 | `rpmx-gui` | [`crates/rpmx-gui`](crates/rpmx-gui) | Relm4 + GTK4 / Libadwaita desktop app (`YAPA`), AppStream/desktop icon cache, and **Diagnostics & Feedback** modal |
@@ -277,7 +283,7 @@ rpmx diagnostics --export -
 ### Desktop GUI Flags (`rpmx-gui`)
 
 | Flag | Behavior |
-|---|---|
+| --- | --- |
 | `--tab <VIEW>` | Jump straight to `dashboard`, `browse`, `installed`, `updates`, `sources`, or `activity` |
 | `--settings` | Open the searchable 4-page Libadwaita `PreferencesDialog` on launch |
 | `--offline` | Start cleanly in transient offline mode without mutating `config.toml` |
@@ -288,7 +294,7 @@ rpmx diagnostics --export -
 ### Deterministic Exit Codes
 
 | Code | Name | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `0` | `Ok` | Query or transaction succeeded |
 | `1` | `GeneralError` | Unexpected runtime or unsupported operation error |
 | `2` | `CliUsage` | Invalid flags, malformed target, or invalid worker invocation |

@@ -30,7 +30,9 @@ pub use flatpak::FlatpakProvider;
 #[cfg(feature = "provider-github-releases")]
 pub use github_releases::{GithubReleasePaths, GithubReleasesProvider, normalize_github_repo};
 #[cfg(feature = "provider-homebrew")]
-pub use homebrew::{HomebrewPaths, HomebrewProvider, resolve_brew_bin, validate_formula_name};
+pub use homebrew::{
+    HomebrewPaths, HomebrewProvider, resolve_homebrew_paths, validate_formula_name,
+};
 #[cfg(feature = "provider-obs")]
 pub use obs::{ObsProvider, obs_distro_target};
 #[cfg(feature = "provider-tarball")]

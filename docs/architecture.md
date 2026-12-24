@@ -25,14 +25,15 @@ User / GUI ──▶ rpmx (unprivileged)
 When running privileged operations via `pkexec`, Linux systems match either Polkit's generic fallback action or an installed application policy:
 
 | Property | Generic `org.freedesktop.policykit.exec` | App-Specific [`io.github.aka_0x4C3DD.rpmx.pkexec`](../dist/polkit/io.github.aka_0x4C3DD.rpmx.policy) |
-|---|---|---|
+| --- | --- | --- |
 | Prompt title & UX | Generic `"Authentication is required to run /usr/bin/... as super user"` | Clear app identity (`YAPA`: `"Run privileged YAPA package operations"`) |
 | Default authorization | `auth_admin` (often prompts repeatedly per binary invocation) | `allow_any=no`, `allow_inactive=no`, `allow_active=auth_admin_keep` |
 | Binary restriction | Any binary allowed by local policy unless constrained | Strictly `/usr/bin/rpmx` via `org.freedesktop.policykit.exec.path` |
 | Argument boundary | Arbitrary CLI arguments forwarded to root | Restricted to `org.freedesktop.policykit.exec.argv1 = "--elevated-worker"` |
-| Abuse resistance | Broad surface if applied to multi-purpose CLIs | Minimal attack surface: [`validate_elevated_worker`](../crates/rpmx/src/main.rs) rejects every flag/subcommand except `--system --yes install|remove|rollback --from tarball` and skips user `config.toml` |
+| Abuse resistance | Broad surface if applied to multi-purpose CLIs | Minimal attack surface: [`validate_elevated_worker`](../crates/rpmx/src/main.rs) rejects every flag/subcommand except `--system --yes install\|remove\|rollback --from tarball` and skips user `config.toml` |
 
 **Boundary design:**
+
 - System package managers (`dnf`, `dnf5`, `zypper`, `rpm-ostree`, `transactional-update`, `flatpak --system`) elevate directly via `ELEVATED_BACKENDS` resolved inside `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` (never `$PATH`).
 - System-wide tarballs (`/usr/local`) elevate `rpmx` itself once via `io.github.aka_0x4C3DD.rpmx.pkexec` (`--elevated-worker`) so extraction, FHS validation, copy to `/usr/local`, and `/var/lib/rpmx/state.db` recording happen atomically inside one Polkit session.
 - Dismissal or missing `pkexec` (`126`/`127`) maps to `ExitCode::ElevationFailed` (`12`); missing backends map to `ExitCode::NotFound` (`15`); `SIGINT`/`SIGTERM` kills active child processes and maps to `ExitCode::Cancelled` (`14`).

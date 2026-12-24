@@ -1209,6 +1209,7 @@ fn homebrew_offline_cellar_and_online_two_phase_work() {
 
     let runner = MockRunner::new(vec![
         ok(r#"[{"name":"jq","versions":{"stable":"1.7.1"},"desc":"JSON processor"}]"#),
+        ok(""),
         ok(
             r#"{"formulae":[{"name":"bat","installed_versions":["0.24.0"],"current_version":"0.25.0"}]}"#,
         ),

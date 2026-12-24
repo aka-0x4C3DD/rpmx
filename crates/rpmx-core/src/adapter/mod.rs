@@ -111,45 +111,13 @@ fn is_usable_ctype_locale(val: &std::ffi::OsStr) -> bool {
 }
 
 impl CommandRunner for SystemRunner {
+    /// Executes `req` via [`Command`], optionally elevating via `pkexec` or sandboxed worker mode.
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
         if self.is_cancelled() {
             return Err(BackendError::Cancelled("interrupted by signal".to_owned()));
         }
-
-        let (exec_bin, exec_args, via_pkexec) = if self.system_tarball_worker {
-            if req.elevate
-                || !matches!(
-                    req.program.as_str(),
-                    "tar" | "sha256sum" | "curl" | "aria2c"
-                )
-            {
-                return Err(BackendError::UnsupportedOp(
-                    "unexpected command in system tarball worker".to_owned(),
-                ));
-            }
-            let dirs: Vec<_> = FIXED_SYSTEM_DIRS.iter().map(Path::new).collect();
-            (
-                resolve_fixed_program(&req.program, &dirs)?,
-                req.args.clone(),
-                false,
-            )
-        } else {
-            let mock_dir = env::var_os("MOCK_BACKEND")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from);
-            let needs_pkexec = req.elevate && !is_effective_root();
-            let target_program = resolve_program(&req.program, needs_pkexec, mock_dir.as_deref())?;
-            build_invocation(&target_program, &req.args, req.elevate, mock_dir.as_deref())
-        };
-
-        let exec_summary = format_exec_summary(&exec_bin, &exec_args);
-        if self.verbose {
-            eprintln!("[rpmx] {exec_summary}");
-        }
-        if let Some(ref sink) = self.log_sink {
-            sink("DEBUG", &exec_summary);
-        }
-
+        let (exec_bin, exec_args, via_pkexec) = self.resolve_runner_exec(req)?;
+        self.log_exec_start(&exec_bin, &exec_args);
         if !is_valid_exec_bin(&exec_bin) {
             return Err(BackendError::UnsupportedOp(
                 "invalid executable path".to_owned(),
@@ -158,47 +126,8 @@ impl CommandRunner for SystemRunner {
 
         // nosemgrep: AIK_Rust-command-injection
         let mut command = Command::new(&exec_bin);
-        if self.system_tarball_worker {
-            command
-                .env_clear()
-                .env("PATH", FIXED_SYSTEM_DIRS.join(":"))
-                .env("LC_ALL", "C");
-        } else {
-            // Force English/C diagnostics without discarding UTF-8 filename/text handling
-            // (`LC_CTYPE`) or wrapping `pkexec` with `/usr/bin/env`.
-            if env::var_os("LC_CTYPE").is_none_or(|v| !is_usable_ctype_locale(&v)) {
-                let ctype = env::var_os("LC_ALL")
-                    .filter(|v| is_usable_ctype_locale(v))
-                    .or_else(|| env::var_os("LANG").filter(|v| is_usable_ctype_locale(v)))
-                    .unwrap_or_else(|| OsString::from("C.UTF-8"));
-                command.env("LC_CTYPE", ctype);
-            }
-            command
-                .env_remove("LC_ALL")
-                .env("LC_MESSAGES", "C")
-                .env("LANGUAGE", "C");
-        }
-        let child = command
-            .args(&exec_args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                if e.kind() == ErrorKind::NotFound {
-                    if via_pkexec {
-                        return BackendError::ElevationFailed(format!(
-                            "pkexec executable not found: {}",
-                            exec_bin.display()
-                        ));
-                    }
-                    return BackendError::NotFound(format!(
-                        "backend executable not found: {}",
-                        exec_bin.display()
-                    ));
-                }
-                BackendError::Io(format!("failed to run {}: {e}", exec_bin.display()))
-            })?;
-
+        self.apply_runner_env(&mut command, req, &exec_bin);
+        let child = spawn_command_child(&exec_bin, &exec_args, command, via_pkexec)?;
         let out = collect_child_output(
             child,
             req.program.clone(),
@@ -223,6 +152,124 @@ impl CommandRunner for SystemRunner {
             sink(stage, message, percent, cancellable);
         }
     }
+}
+
+impl SystemRunner {
+    /// Resolves an allowlisted `tarball` helper binary from `FIXED_SYSTEM_DIRS` without elevation.
+    fn resolve_tarball_worker_exec(
+        req: &CommandRequest,
+    ) -> Result<(PathBuf, Vec<String>, bool), BackendError> {
+        if req.elevate
+            || !matches!(
+                req.program.as_str(),
+                "tar" | "sha256sum" | "curl" | "aria2c"
+            )
+        {
+            return Err(BackendError::UnsupportedOp(
+                "unexpected command in system tarball worker".to_owned(),
+            ));
+        }
+        let dirs: Vec<_> = FIXED_SYSTEM_DIRS.iter().map(Path::new).collect();
+        Ok((
+            resolve_fixed_program(&req.program, &dirs)?,
+            req.args.clone(),
+            false,
+        ))
+    }
+
+    /// Resolves the target executable, final arguments, and whether `pkexec` elevation is active.
+    fn resolve_runner_exec(
+        &self,
+        req: &CommandRequest,
+    ) -> Result<(PathBuf, Vec<String>, bool), BackendError> {
+        if self.system_tarball_worker {
+            return Self::resolve_tarball_worker_exec(req);
+        }
+        let mock_dir = env::var_os("MOCK_BACKEND")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let needs_pkexec = req.elevate && !is_effective_root();
+        let target_program = resolve_program(&req.program, needs_pkexec, mock_dir.as_deref())?;
+        Ok(build_invocation(
+            &target_program,
+            &req.args,
+            req.elevate,
+            mock_dir.as_deref(),
+        ))
+    }
+
+    /// Emits a redacted execution summary to stderr and the optional debug log sink.
+    fn log_exec_start(&self, exec_bin: &Path, exec_args: &[String]) {
+        let exec_summary = format_exec_summary(exec_bin, exec_args);
+        if self.verbose {
+            eprintln!("[rpmx] {exec_summary}");
+        }
+        if let Some(ref sink) = self.log_sink {
+            sink("DEBUG", &exec_summary);
+        }
+    }
+
+    /// Configures locale and privacy-safe subprocess environment variables (`HOMEBREW_NO_ANALYTICS=1`).
+    fn apply_runner_env(&self, command: &mut Command, req: &CommandRequest, exec_bin: &Path) {
+        if self.system_tarball_worker {
+            command
+                .env_clear()
+                .env("PATH", FIXED_SYSTEM_DIRS.join(":"))
+                .env("LC_ALL", "C");
+            return;
+        }
+        // Force English/C diagnostics without discarding UTF-8 filename/text handling
+        // (`LC_CTYPE`) or wrapping `pkexec` with `/usr/bin/env`.
+        if env::var_os("LC_CTYPE").is_none_or(|v| !is_usable_ctype_locale(&v)) {
+            let ctype = env::var_os("LC_ALL")
+                .filter(|v| is_usable_ctype_locale(v))
+                .or_else(|| env::var_os("LANG").filter(|v| is_usable_ctype_locale(v)))
+                .unwrap_or_else(|| OsString::from("C.UTF-8"));
+            command.env("LC_CTYPE", ctype);
+        }
+        command
+            .env_remove("LC_ALL")
+            .env("LC_MESSAGES", "C")
+            .env("LANGUAGE", "C");
+        if is_homebrew_program(&req.program, exec_bin) {
+            command.env("HOMEBREW_NO_ANALYTICS", "1");
+        }
+    }
+}
+
+/// Returns `true` when `program` or `exec_bin` resolves to a `Homebrew` `brew` executable.
+fn is_homebrew_program(program: &str, exec_bin: &Path) -> bool {
+    Path::new(program).file_name().is_some_and(|n| n == "brew")
+        || exec_bin.file_name().is_some_and(|n| n == "brew")
+}
+
+/// Spawns `command` with piped stdout/stderr and maps `NotFound` or `I/O` errors to [`BackendError`].
+fn spawn_command_child(
+    exec_bin: &Path,
+    exec_args: &[String],
+    mut command: Command,
+    via_pkexec: bool,
+) -> Result<std::process::Child, BackendError> {
+    command
+        .args(exec_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                if via_pkexec {
+                    return BackendError::ElevationFailed(format!(
+                        "pkexec executable not found: {}",
+                        exec_bin.display()
+                    ));
+                }
+                return BackendError::NotFound(format!(
+                    "backend executable not found: {}",
+                    exec_bin.display()
+                ));
+            }
+            BackendError::Io(format!("failed to run {}: {e}", exec_bin.display()))
+        })
 }
 
 fn is_valid_exec_bin(exec_bin: &Path) -> bool {
@@ -1661,5 +1708,145 @@ mod tests {
             matches!(large_total, Err(BackendError::Io(ref msg)) if msg.contains("stdout exceeded bounded capture limit")),
             "expected total capture overflow error, got {large_total:?}"
         );
+    }
+
+    /// Returns a clean per-test scratch directory under workspace `target/rpmx-test-tmp`.
+    fn test_scratch_dir(tag: &str) -> PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("target")
+            .join("rpmx-test-tmp")
+            .join(format!("rpmx-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create scratch dir");
+        root
+    }
+
+    /// Verifies [`SystemRunner`] sets `HOMEBREW_NO_ANALYTICS=1` exclusively for `brew` invocations.
+    #[test]
+    fn system_runner_injects_homebrew_no_analytics_only_for_brew() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(is_homebrew_program("brew", Path::new("/usr/bin/env")));
+        assert!(is_homebrew_program("wrapper", Path::new("/opt/bin/brew")));
+        assert!(!is_homebrew_program(
+            "/usr/bin/dnf",
+            Path::new("/usr/bin/dnf")
+        ));
+        let runner = SystemRunner::default();
+        for (prog, bin, want) in [
+            ("brew", "/opt/wrapper", true),
+            ("wrapper", "/opt/bin/brew", true),
+            ("/usr/bin/dnf", "/usr/bin/dnf", false),
+        ] {
+            let mut cmd = Command::new("/bin/true");
+            cmd.env_remove("HOMEBREW_NO_ANALYTICS");
+            let req = CommandRequest {
+                program: prog.to_owned(),
+                args: Vec::new(),
+                elevate: false,
+            };
+            runner.apply_runner_env(&mut cmd, &req, Path::new(bin));
+            let has_no_analytics = cmd
+                .get_envs()
+                .any(|(k, v)| k == "HOMEBREW_NO_ANALYTICS" && v == Some(OsStr::new("1")));
+            assert_eq!(has_no_analytics, want, "program={prog}, bin={bin}");
+        }
+        let root = test_scratch_dir("brew-analytics");
+        let brew = root.join("brew");
+        fs::write(
+            &brew,
+            "#!/bin/sh\necho \"${HOMEBREW_NO_ANALYTICS:-unset}\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&brew, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = runner
+            .run(&CommandRequest {
+                program: brew.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                elevate: false,
+            })
+            .expect("run brew script");
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(out.stdout.trim(), "1");
+    }
+
+    /// Verifies `system_tarball_worker` allows safe archive binaries and rejects elevation or other tools.
+    #[test]
+    fn system_tarball_worker_exec_allows_safe_tools_and_rejects_elevation_or_other_bins() {
+        let runner = SystemRunner {
+            system_tarball_worker: true,
+            ..SystemRunner::default()
+        };
+        assert!(matches!(
+            runner.resolve_runner_exec(&CommandRequest {
+                program: "tar".to_owned(),
+                args: vec!["--version".to_owned()],
+                elevate: true,
+            }),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(matches!(
+            runner.resolve_runner_exec(&CommandRequest {
+                program: "dnf".to_owned(),
+                args: Vec::new(),
+                elevate: false,
+            }),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        let (bin, args, via_pkexec) = runner
+            .resolve_runner_exec(&CommandRequest {
+                program: "tar".to_owned(),
+                args: vec!["--version".to_owned()],
+                elevate: false,
+            })
+            .expect("tar allowed in tarball worker");
+        assert_eq!(bin.file_name().and_then(|n| n.to_str()), Some("tar"));
+        assert_eq!(args, vec!["--version"]);
+        assert!(!via_pkexec);
+    }
+
+    /// Verifies [`SystemRunner`] maps spawn failures cleanly and rejects untrusted elevated paths.
+    #[test]
+    fn system_runner_maps_spawn_errors_and_rejects_untrusted_elevated_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let runner = SystemRunner::default();
+        if !is_effective_root() {
+            assert!(matches!(
+                resolve_program("/tmp/untrusted-tool", true, None),
+                Err(BackendError::UnsupportedOp(_))
+            ));
+            if env::var_os("MOCK_BACKEND").is_none_or(|v| v.is_empty()) {
+                assert!(matches!(
+                    runner.resolve_runner_exec(&CommandRequest {
+                        program: "/tmp/untrusted-tool".to_owned(),
+                        args: Vec::new(),
+                        elevate: true,
+                    }),
+                    Err(BackendError::UnsupportedOp(_))
+                ));
+            }
+        }
+        let root = test_scratch_dir("adapter-err");
+        let nonexec = root.join("nonexec");
+        fs::write(&nonexec, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&nonexec, fs::Permissions::from_mode(0o644)).unwrap();
+        let missing_res = runner.run(&CommandRequest {
+            program: root.join("missing").to_string_lossy().into_owned(),
+            args: Vec::new(),
+            elevate: false,
+        });
+        let nonexec_res = runner.run(&CommandRequest {
+            program: nonexec.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            elevate: false,
+        });
+        let _ = fs::remove_dir_all(&root);
+        assert!(matches!(missing_res, Err(BackendError::NotFound(_))));
+        assert!(matches!(nonexec_res, Err(BackendError::Io(_))));
     }
 }

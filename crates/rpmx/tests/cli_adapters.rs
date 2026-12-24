@@ -4615,12 +4615,12 @@ fn cli_list_installed_queries_both_tarball_scopes_unless_flagged() {
 }
 
 #[cfg(feature = "provider-homebrew")]
-/// Creates mock `brew` and `curl` executables plus enabled `homebrew` config inside a [`MockEnv`].
-fn setup_homebrew_cli_mock(fixture: &str) -> (MockEnv, PathBuf, PathBuf, PathBuf) {
+/// Builds a `MockEnv` configured with `brew`/`curl` mocks and returns `(mock, cfg, udb, sdb)`.
+fn setup_homebrew_cli_mock(fixture: &str) -> (MockEnv, String, String, String) {
     let mock = MockEnv::new(fixture);
     mock.write_script(
         "brew",
-        "case \"$1\" in\n  list) echo \"bat 0.24.0\" ;;\n  outdated) echo '{\"formulae\":[{\"name\":\"bat\",\"installed_versions\":[\"0.24.0\"],\"current_version\":\"0.25.0\"}]}' ;;\n  tap) [ \"$#\" -gt 1 ] && echo \"tapped $2\" || echo \"oven-sh/bun\" ;;\n  install|upgrade|uninstall) echo \"ok $*\" ;;\n  search) echo \"jq\" ;;\n  *) exit 0 ;;\nesac",
+        "echo \"$*\" >> \"$(dirname \"$0\")/brew.log\"\ncase \"$1\" in\n  list) echo \"bat 0.24.0\" ;;\n  outdated) echo '{\"formulae\":[{\"name\":\"bat\",\"installed_versions\":[\"0.24.0\"],\"current_version\":\"0.25.0\"}]}' ;;\n  tap) [ \"$#\" -gt 1 ] && echo \"tapped $2\" || echo \"oven-sh/bun\" ;;\n  install|upgrade|uninstall) echo \"ok $*\" ;;\n  search) echo \"jq\" ;;\n  *) exit 0 ;;\nesac",
     );
     mock.write_script(
         "curl",
@@ -4628,20 +4628,16 @@ fn setup_homebrew_cli_mock(fixture: &str) -> (MockEnv, PathBuf, PathBuf, PathBuf
     );
     let cfg = mock.dir.join("cfg.toml");
     fs::write(&cfg, "[sources]\nenabled = [\"native\", \"homebrew\"]\n").expect("write cfg");
-    let udb = mock.dir.join("user.db");
-    let sdb = mock.dir.join("sys.db");
-    (mock, cfg, udb, sdb)
+    let cfg_s = cfg.to_string_lossy().into_owned();
+    let udb_s = mock.dir.join("user.db").to_string_lossy().into_owned();
+    let sdb_s = mock.dir.join("sys.db").to_string_lossy().into_owned();
+    (mock, cfg_s, udb_s, sdb_s)
 }
 
 #[cfg(feature = "provider-homebrew")]
 /// Asserts `--from homebrew` search, two-phase plan/apply, and tap listing on `fixture`.
 fn verify_homebrew_cli_on_fixture(fixture: &str) {
-    let (mock, cfg, udb, sdb) = setup_homebrew_cli_mock(fixture);
-    let (udb_s, sdb_s, cfg_s) = (
-        udb.to_string_lossy().into_owned(),
-        sdb.to_string_lossy().into_owned(),
-        cfg.to_string_lossy().into_owned(),
-    );
+    let (mock, cfg_s, udb_s, sdb_s) = setup_homebrew_cli_mock(fixture);
     let ostree = if fixture.contains("silverblue") {
         "1"
     } else {
@@ -4654,43 +4650,24 @@ fn verify_homebrew_cli_on_fixture(fixture: &str) {
         ("RPMX_USER_STATE_DB", udb_s.as_str()),
         ("RPMX_SYSTEM_STATE_DB", sdb_s.as_str()),
     ];
-    let s_out = run_rpmx(
-        &mock.dir,
-        &env_vars,
-        &["--output", "json", "search", "--from", "homebrew", "jq"],
+    let search_args = ["--output", "json", "search", "--from", "homebrew", "jq"];
+    let plan_args = ["--output", "json", "install", "--from", "homebrew", "jq"];
+    let apply_args = [
+        "--output", "json", "--yes", "install", "--from", "homebrew", "jq",
+    ];
+    let tap_args = ["--output", "json", "sources", "list", "--from", "homebrew"];
+    let s_out = run_rpmx(&mock.dir, &env_vars, &search_args);
+    let plan = run_rpmx(&mock.dir, &env_vars, &plan_args);
+    let apply = run_rpmx(&mock.dir, &env_vars, &apply_args);
+    let tap_out = run_rpmx(&mock.dir, &env_vars, &tap_args);
+    assert_eq!(
+        (s_out.status.code(), plan.status.code(), apply.status.code()),
+        (Some(0), Some(10), Some(0))
     );
-    assert_eq!(s_out.status.code(), Some(0));
-    let s_ev = parse_ndjson(&s_out.stdout);
     assert!(
-        s_ev.iter()
+        parse_ndjson(&s_out.stdout)
+            .iter()
             .any(|v| v["kind"] == "package" && v["data"]["name"] == "jq")
-    );
-    assert_eq!(
-        run_rpmx(
-            &mock.dir,
-            &env_vars,
-            &["--output", "json", "install", "--from", "homebrew", "jq"]
-        )
-        .status
-        .code(),
-        Some(10)
-    );
-    assert_eq!(
-        run_rpmx(
-            &mock.dir,
-            &env_vars,
-            &[
-                "--output", "json", "--yes", "install", "--from", "homebrew", "jq"
-            ]
-        )
-        .status
-        .code(),
-        Some(0)
-    );
-    let tap_out = run_rpmx(
-        &mock.dir,
-        &env_vars,
-        &["--output", "json", "sources", "list", "--from", "homebrew"],
     );
     assert!(
         parse_ndjson(&tap_out.stdout)
@@ -4705,4 +4682,177 @@ fn verify_homebrew_cli_on_fixture(fixture: &str) {
 fn homebrew_cli_round_trip_works_on_fedora_atomic_and_opensuse() {
     verify_homebrew_cli_on_fixture("fedora-41-silverblue");
     verify_homebrew_cli_on_fixture("opensuse-tumbleweed");
+}
+
+#[cfg(feature = "provider-homebrew")]
+/// Asserts that `args` fails with `UnsupportedOp` without executing `brew`.
+fn assert_homebrew_system_rejected(dir: &Path, env_vars: &[(&str, &str)], args: &[&str]) {
+    let out = run_rpmx(dir, env_vars, args);
+    assert_ne!(out.status.code(), Some(0), "expected failure for {args:?}");
+    assert!(
+        parse_ndjson(&out.stdout).iter().any(|v| {
+            v["type"] == "error"
+                && v["code"] == "unsupported_operation"
+                && v["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("--system"))
+        }),
+        "expected UnsupportedOp error for {args:?}"
+    );
+    assert!(!dir.join("brew.log").exists(), "brew ran for {args:?}");
+}
+
+#[cfg(feature = "provider-homebrew")]
+/// Verifies `--system` rejects explicit `homebrew` install, update, and tap mutations.
+#[test]
+fn homebrew_rejects_explicit_system_scope_commands() {
+    let (mock, cfg_s, udb_s, sdb_s) = setup_homebrew_cli_mock("fedora-41-silverblue");
+    let env_vars = [
+        ("RPMX_CONFIG", cfg_s.as_str()),
+        ("RPMX_OSTREE_BOOTED", "1"),
+        ("RPMX_HOMEBREW_API", "https://formulae.brew.sh/api"),
+        ("RPMX_USER_STATE_DB", udb_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sdb_s.as_str()),
+    ];
+    let cases: [&[&str]; 5] = [
+        &[
+            "--output", "json", "--system", "install", "--from", "homebrew", "jq",
+        ],
+        &[
+            "--output", "json", "--system", "--yes", "install", "--from", "homebrew", "jq",
+        ],
+        &[
+            "--output",
+            "json",
+            "--system",
+            "--dry-run",
+            "install",
+            "--from",
+            "homebrew",
+            "jq",
+        ],
+        &[
+            "--output", "json", "--system", "update", "--from", "homebrew",
+        ],
+        &[
+            "--output",
+            "json",
+            "--system",
+            "sources",
+            "add",
+            "--from",
+            "homebrew",
+            "oven-sh/bun",
+        ],
+    ];
+    for args in cases {
+        assert_homebrew_system_rejected(&mock.dir, &env_vars, args);
+    }
+}
+
+#[cfg(feature = "provider-homebrew")]
+/// Verifies `--system` excludes `homebrew` from auto-routing across single and mixed configs.
+#[test]
+fn homebrew_excluded_from_system_auto_routing() {
+    let (mock, _, udb_s, sdb_s) = setup_homebrew_cli_mock("fedora-41-silverblue");
+    let brew_only = mock.dir.join("brew-only.toml");
+    fs::write(&brew_only, "[sources]\nenabled = [\"homebrew\"]\n").unwrap();
+    let brew_s = brew_only.to_string_lossy().into_owned();
+    let brew_env = [
+        ("RPMX_CONFIG", brew_s.as_str()),
+        ("RPMX_OSTREE_BOOTED", "1"),
+        ("RPMX_USER_STATE_DB", udb_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sdb_s.as_str()),
+    ];
+    assert_homebrew_system_rejected(
+        &mock.dir,
+        &brew_env,
+        &["--output", "json", "--system", "--yes", "install", "jq"],
+    );
+
+    mock.write_script("rpm-ostree", "exit 0");
+    let mixed = mock.dir.join("brew-native.toml");
+    fs::write(
+        &mixed,
+        "[sources]\nenabled = [\"homebrew\", \"native\"]\npriority = [\"homebrew\", \"native\"]\n",
+    )
+    .unwrap();
+    let mixed_s = mixed.to_string_lossy().into_owned();
+    let mixed_env = [
+        ("RPMX_CONFIG", mixed_s.as_str()),
+        ("RPMX_OSTREE_BOOTED", "1"),
+        ("RPMX_USER_STATE_DB", udb_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sdb_s.as_str()),
+    ];
+    let out = run_rpmx(
+        &mock.dir,
+        &mixed_env,
+        &["--output", "json", "--system", "--yes", "install", "htop"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!mock.dir.join("brew.log").exists());
+}
+
+#[cfg(feature = "provider-homebrew")]
+/// Verifies `--user` permits explicit `homebrew` install, update, and tap mutations.
+#[test]
+fn homebrew_allows_user_scope_mutations() {
+    let (mock, cfg_s, udb_s, sdb_s) = setup_homebrew_cli_mock("fedora-41-silverblue");
+    let env_vars = [
+        ("RPMX_CONFIG", cfg_s.as_str()),
+        ("RPMX_OSTREE_BOOTED", "1"),
+        ("RPMX_HOMEBREW_API", "https://formulae.brew.sh/api"),
+        ("RPMX_USER_STATE_DB", udb_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sdb_s.as_str()),
+    ];
+    let cases: [&[&str]; 3] = [
+        &[
+            "--output", "json", "--user", "--yes", "install", "--from", "homebrew", "jq",
+        ],
+        &[
+            "--output", "json", "--user", "--yes", "update", "--from", "homebrew",
+        ],
+        &[
+            "--output",
+            "json",
+            "--user",
+            "--yes",
+            "sources",
+            "add",
+            "--from",
+            "homebrew",
+            "oven-sh/bun",
+        ],
+    ];
+    for args in cases {
+        let out = run_rpmx(&mock.dir, &env_vars, args);
+        assert_eq!(out.status.code(), Some(0), "expected success for {args:?}");
+    }
+    let log = fs::read_to_string(mock.dir.join("brew.log")).expect("brew.log");
+    assert!(log.contains("install --formula -- jq"));
+    assert!(log.contains("upgrade --formula -- bat"));
+    assert!(log.contains("tap -- oven-sh/bun"));
+}
+
+#[cfg(feature = "provider-homebrew")]
+/// Verifies unflagged user installs auto-route to `homebrew` when it is the enabled source.
+#[test]
+fn homebrew_auto_routes_unflagged_user_install() {
+    let (mock, _, udb_s, sdb_s) = setup_homebrew_cli_mock("fedora-41-silverblue");
+    let auto_cfg = mock.dir.join("auto-homebrew.toml");
+    fs::write(&auto_cfg, "[sources]\nenabled = [\"homebrew\"]\n").unwrap();
+    let auto_s = auto_cfg.to_string_lossy().into_owned();
+    let out = run_rpmx(
+        &mock.dir,
+        &[
+            ("RPMX_CONFIG", auto_s.as_str()),
+            ("RPMX_OSTREE_BOOTED", "1"),
+            ("RPMX_USER_STATE_DB", udb_s.as_str()),
+            ("RPMX_SYSTEM_STATE_DB", sdb_s.as_str()),
+        ],
+        &["--output", "json", "--yes", "install", "jq"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let log = fs::read_to_string(mock.dir.join("brew.log")).expect("brew.log");
+    assert!(log.contains("install --formula -- jq"));
 }
