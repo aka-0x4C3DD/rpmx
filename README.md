@@ -207,7 +207,7 @@ sudo dnf install ./yapa-cli-*.rpm    # or: sudo zypper install ./yapa-cli-*.rpm
 - **Flatpak bundle (`org.gnome.Platform//51`):**
 
   ```bash
-  flatpak install --user ./io.github.aka_0x4C3DD.rpmx.flatpak
+  flatpak install --user ./yapa-gui-*.flatpak
   # Inside the `org.gnome.Platform//51` sandbox, YAPA calls `flatpak-spawn --host rpmx`.
   # Install `yapa-cli` (or place `rpmx` in host PATH) on the host first.
   ```
@@ -215,7 +215,7 @@ sudo dnf install ./yapa-cli-*.rpm    # or: sudo zypper install ./yapa-cli-*.rpm
 - **Portable archive (`x86_64` / `aarch64`):**
 
   ```bash
-  tar -xf yapa-*-linux-*.tar.gz && cd yapa-*/
+  mkdir -p yapa && tar -xf yapa-*-linux-*.tar.gz -C yapa && cd yapa
   ./rpmx detect
   ./rpmx-gui
   ```

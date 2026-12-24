@@ -15,7 +15,7 @@ use super::HomebrewProvider;
 use super::ops_tests::StubRunner;
 use super::paths::{
     DEFAULT_HOMEBREW_API, HomebrewPaths, find_prefixed_brew_bin, find_system_brew_bin,
-    formula_index_cache_path, homebrew_api_base, homebrew_api_base_with, is_executable_file,
+    formula_index_cache_path_with, homebrew_api_base, homebrew_api_base_with, is_executable_file,
     resolve_cellar_dir, resolve_homebrew_paths, resolve_homebrew_paths_with,
 };
 
@@ -312,6 +312,7 @@ fn resolves_homebrew_paths_cache_toggle_and_path_cellar() {
         &map_env(&[("XDG_CACHE_HOME", &xdg_s), ("PATH", &bin_dir_s)]),
         &[],
         paths.state.clone(),
+        false,
     );
     assert_eq!(
         resolved.brew_bin.as_deref(),
@@ -322,23 +323,25 @@ fn resolves_homebrew_paths_cache_toggle_and_path_cellar() {
         resolved.formula_cache,
         Some(xdg.join("rpmx/homebrew-formulae.json"))
     );
-    let api_pairs = [
-        ("XDG_CACHE_HOME", xdg_s.as_str()),
-        ("RPMX_HOMEBREW_API", "x"),
-    ];
-    let api_ov = resolve_homebrew_paths_with(&map_env(&api_pairs), &[], paths.state.clone());
+    let cache_for = |pairs: &[(&str, &str)], root_uid: bool| {
+        resolve_homebrew_paths_with(&map_env(pairs), &[], paths.state.clone(), root_uid)
+    };
+    let api_ov = cache_for(
+        &[("XDG_CACHE_HOME", &xdg_s), ("RPMX_HOMEBREW_API", "x")],
+        false,
+    );
     assert_eq!(api_ov.formula_cache, None);
-    let mock_pairs = [
-        ("XDG_CACHE_HOME", xdg_s.as_str()),
-        ("MOCK_BACKEND", "/tmp/m"),
-    ];
-    let mock_ov = resolve_homebrew_paths_with(&map_env(&mock_pairs), &[], paths.state);
-    assert_eq!(mock_ov.formula_cache, None);
-    assert_eq!(mock_ov.cellar_dir, None);
+    let mock_ov = cache_for(
+        &[("XDG_CACHE_HOME", &xdg_s), ("MOCK_BACKEND", "/tmp/m")],
+        false,
+    );
+    assert_eq!((mock_ov.formula_cache, mock_ov.cellar_dir), (None, None));
+    let root_ov = cache_for(&[("XDG_CACHE_HOME", &xdg_s)], true);
+    assert_eq!(root_ov.formula_cache, None);
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Verifies `homebrew_api_base_with` and `formula_index_cache_path` edge cases.
+/// Verifies `homebrew_api_base_with` and `formula_index_cache_path_with` edge cases.
 #[test]
 fn resolves_api_base_and_cache_paths() {
     assert_eq!(homebrew_api_base_with(&map_env(&[])), DEFAULT_HOMEBREW_API);
@@ -349,16 +352,24 @@ fn resolves_api_base_and_cache_paths() {
     let mirror = map_env(&[("RPMX_HOMEBREW_API", "https://mirror.test/api")]);
     assert_eq!(homebrew_api_base_with(&mirror), "https://mirror.test/api");
     let xdg_env = map_env(&[("XDG_CACHE_HOME", "/tmp/xc")]);
-    assert_eq!(
-        formula_index_cache_path(&xdg_env),
-        Some(PathBuf::from("/tmp/xc/rpmx/homebrew-formulae.json"))
-    );
+    let exp = Some(PathBuf::from("/tmp/xc/rpmx/homebrew-formulae.json"));
+    assert_eq!(formula_index_cache_path_with(&xdg_env, false), exp);
+    assert_eq!(formula_index_cache_path_with(&xdg_env, true), None);
+    for key in ["PKEXEC_UID", "SUDO_UID"] {
+        let p_set = [("XDG_CACHE_HOME", "/tmp/xc"), (key, "1000")];
+        let p_empty = [("XDG_CACHE_HOME", "/tmp/xc"), (key, "")];
+        assert_eq!(formula_index_cache_path_with(&map_env(&p_set), false), None);
+        assert_eq!(
+            formula_index_cache_path_with(&map_env(&p_empty), false),
+            exp
+        );
+    }
     let home_env = map_env(&[("XDG_CACHE_HOME", ""), ("HOME", "/tmp/h")]);
     assert_eq!(
-        formula_index_cache_path(&home_env),
+        formula_index_cache_path_with(&home_env, false),
         Some(PathBuf::from("/tmp/h/.cache/rpmx/homebrew-formulae.json"))
     );
-    assert_eq!(formula_index_cache_path(&map_env(&[])), None);
+    assert_eq!(formula_index_cache_path_with(&map_env(&[]), false), None);
 }
 
 /// Verifies process-environment wrappers match injected `env::var_os` lookups.
@@ -375,7 +386,12 @@ fn env_wrappers_read_process_environment() {
     );
     assert_eq!(
         resolve_homebrew_paths(),
-        resolve_homebrew_paths_with(&|k| env::var_os(k), &PREFIXES, resolve_state_paths())
+        resolve_homebrew_paths_with(
+            &|k| env::var_os(k),
+            &PREFIXES,
+            resolve_state_paths(),
+            crate::adapter::is_effective_root(),
+        )
     );
     let runner = StubRunner::new(Vec::new());
     let provider = HomebrewProvider::from_env(&runner).with_offline(true);

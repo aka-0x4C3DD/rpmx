@@ -161,11 +161,12 @@ pub(super) fn resolve_cellar_dir(
     resolve_default_cellar_dir(env_get, prefixes)
 }
 
-/// Resolves [`HomebrewPaths`] using injected environment lookups, prefix list, and `StatePaths`.
+/// Resolves [`HomebrewPaths`] using injected environment lookups, prefix list, `StatePaths`, and root status.
 pub(super) fn resolve_homebrew_paths_with(
     env_get: &dyn Fn(&str) -> Option<OsString>,
     prefixes: &[&str],
     state: StatePaths,
+    effective_root: bool,
 ) -> HomebrewPaths {
     let brew_bin = find_system_brew_bin(env_get, prefixes);
     let cellar_dir = resolve_cellar_dir(env_get, brew_bin.as_deref(), prefixes);
@@ -175,7 +176,7 @@ pub(super) fn resolve_homebrew_paths_with(
         brew_bin,
         cellar_dir,
         formula_cache: (!has_override)
-            .then(|| formula_index_cache_path(env_get))
+            .then(|| formula_index_cache_path_with(env_get, effective_root))
             .flatten(),
         state,
     }
@@ -188,6 +189,7 @@ pub fn resolve_homebrew_paths() -> HomebrewPaths {
         &|key| env::var_os(key),
         &LINUXBREW_PREFIXES,
         resolve_state_paths(),
+        crate::adapter::is_effective_root(),
     )
 }
 
@@ -204,10 +206,17 @@ pub(super) fn homebrew_api_base() -> String {
     homebrew_api_base_with(&|key| env::var_os(key))
 }
 
-/// Resolves the user cache path for the `Homebrew` formula `JSON` index using `env_get`.
-pub(super) fn formula_index_cache_path(
+/// Resolves the unprivileged user cache path for `formula.json`, returning `None` when elevated.
+pub(super) fn formula_index_cache_path_with(
     env_get: &dyn Fn(&str) -> Option<OsString>,
+    effective_root: bool,
 ) -> Option<PathBuf> {
+    if effective_root
+        || non_empty_env(env_get, "PKEXEC_UID").is_some()
+        || non_empty_env(env_get, "SUDO_UID").is_some()
+    {
+        return None;
+    }
     let base = non_empty_env(env_get, "XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| non_empty_env(env_get, "HOME").map(|h| PathBuf::from(h).join(".cache")))?;
