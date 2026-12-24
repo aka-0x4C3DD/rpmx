@@ -494,16 +494,13 @@ fn spawn_stderr_reader(pipe: Option<std::process::ChildStderr>) -> thread::JoinH
     })
 }
 
-/// Reads at most `max_bytes` from `reader`, returning `(text, overflowed)`.
+/// Reads at most `max_bytes` from `reader`, returning `(text, failed_or_overflowed)`.
 fn read_bounded_blob<R: std::io::Read>(reader: R, max_bytes: usize) -> (String, bool) {
     let mut raw = Vec::new();
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    if reader.take(limit).read_to_end(&mut raw).is_err() {
-        return (String::new(), false);
-    }
-    if raw.len() > max_bytes {
+    if reader.take(limit).read_to_end(&mut raw).is_err() || raw.len() > max_bytes {
         return (String::new(), true);
     }
     (String::from_utf8_lossy(&raw).into_owned(), false)
@@ -1957,7 +1954,7 @@ mod tests {
             read_bounded_blob(&b"123456789"[..], 8),
             (String::new(), true)
         );
-        assert_eq!(read_bounded_blob(ErrReader, 8), (String::new(), false));
+        assert_eq!(read_bounded_blob(ErrReader, 8), (String::new(), true));
         assert_eq!(
             spawn_blob_stdout_reader(None, 8).join().unwrap(),
             (String::new(), false)
