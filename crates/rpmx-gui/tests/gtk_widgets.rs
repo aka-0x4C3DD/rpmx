@@ -26,7 +26,7 @@ use rpmx_gui::catalog::{AppStreamCatalog, AppStreamComponent};
 use rpmx_gui::model::{
     ConfirmationDraft, GuiModel, LayoutMode, UiBanner, ViewTab, parse_diagnostics_ndjson_output,
 };
-use rpmx_gui::ui::{AppInit, AppModel, AppMsg, dialogs};
+use rpmx_gui::ui::{AppInit, AppModel, AppMsg, dialogs, source_logos};
 
 struct ScriptedDummyHandle(i32);
 
@@ -1002,6 +1002,7 @@ fn run_widget_checks() {
     verify_r2_r3_feedback_and_about_dialog(&dir);
     verify_dual_scope_installed_and_reboot_warning(&dir);
     verify_real_gtk_drop_target(&dir);
+    verify_sources_provider_logos(&dir);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -4080,6 +4081,80 @@ fn rgba_contrast_ratio(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Verifies `Configured Repositories` row omits provider pills while exposing icon tooltip and ordering.
+fn assert_configured_copr_row_without_provider_pill(copr_row: &adw::ActionRow) {
+    let rm_btn = find_button_by_label(copr_row.upcast_ref(), "Remove").expect("Sources Remove");
+    assert!(
+        !rm_btn.has_css_class("destructive-action"),
+        "Gap 2: Sources per-row Remove button must not use .destructive-action"
+    );
+    let enable_btn = find_button_by_label(copr_row.upcast_ref(), "Enable").expect("Sources Enable");
+    let src_pills = find_all_matching(copr_row.upcast_ref(), |w| {
+        w.css_classes()
+            .iter()
+            .any(|c| c.as_str().starts_with("rpmx-src-"))
+    });
+    assert!(
+        src_pills.is_empty(),
+        "Configured Repositories row must have zero .rpmx-src-* provider pills"
+    );
+    assert!(
+        gtk::test_accessible_has_property(
+            copr_row.upcast_ref::<gtk::Widget>(),
+            gtk::AccessibleProperty::Description
+        ),
+        "Configured Repositories row must expose accessible provider description"
+    );
+    assert_eq!(
+        rpmx_gui::ui::pages::configured_source_a11y_description("copr"),
+        "Provider: COPR"
+    );
+    let icon_frame = find_all_matching(copr_row.upcast_ref(), |w| {
+        w.has_css_class("rpmx-icon-frame")
+    })
+    .into_iter()
+    .next()
+    .expect("COPR logo icon frame");
+    assert_eq!(
+        icon_frame
+            .first_child()
+            .and_then(|w| w.tooltip_text())
+            .as_deref(),
+        Some("COPR"),
+        "Configured Repositories row logo must expose provider tooltip"
+    );
+    for _ in 0..25 {
+        if icon_frame.width() > 0 && rm_btn.width() > 0 {
+            break;
+        }
+        flush_events(2);
+    }
+    let status_pill = find_all_matching(copr_row.upcast_ref(), |w| {
+        w.has_css_class("rpmx-status-muted")
+    })
+    .into_iter()
+    .next()
+    .expect("Disabled status pill");
+    let x_icon = icon_frame
+        .compute_bounds(copr_row)
+        .expect("icon bounds")
+        .x();
+    let x_st = status_pill
+        .compute_bounds(copr_row)
+        .expect("status bounds")
+        .x();
+    let x_en = enable_btn
+        .compute_bounds(copr_row)
+        .expect("enable bounds")
+        .x();
+    let x_rm = rm_btn.compute_bounds(copr_row).expect("remove bounds").x();
+    assert!(
+        x_icon < x_st && x_st < x_en && x_en < x_rm,
+        "Sources row order must be [Icon] [Status] [Enable] [Remove] (got {x_icon} < {x_st} < {x_en} < {x_rm})"
+    );
+}
+
+/// Verifies M3 round-1 layout, focus, lock, and widget remediation contracts.
 #[allow(clippy::too_many_lines)]
 fn verify_m3_r1_remediations(base_dir: &Path) {
     use relm4::gtk::gdk;
@@ -4258,46 +4333,7 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
         "Disabled COPR Repo",
     )
     .expect("Disabled COPR Repo row");
-    let src_rm_btn = find_button_by_label(copr_row.upcast_ref(), "Remove").expect("Sources Remove");
-    assert!(
-        !src_rm_btn.has_css_class("destructive-action"),
-        "Gap 2: Sources per-row Remove button must not use .destructive-action"
-    );
-    let src_enable_btn =
-        find_button_by_label(copr_row.upcast_ref(), "Enable").expect("Sources Enable");
-    let copr_pill = find_all_matching(copr_row.upcast_ref(), |w| w.has_css_class("rpmx-src-copr"))
-        .into_iter()
-        .next()
-        .expect("COPR source pill");
-    for _ in 0..25 {
-        if copr_pill.width() > 0 && src_rm_btn.width() > 0 {
-            break;
-        }
-        flush_events(2);
-    }
-    let status_pill = find_all_matching(copr_row.upcast_ref(), |w| {
-        w.has_css_class("rpmx-status-muted")
-    })
-    .into_iter()
-    .next()
-    .expect("Disabled status pill");
-    let x_src = copr_pill.compute_bounds(&copr_row).expect("src bounds").x();
-    let x_st = status_pill
-        .compute_bounds(&copr_row)
-        .expect("status bounds")
-        .x();
-    let x_en = src_enable_btn
-        .compute_bounds(&copr_row)
-        .expect("enable bounds")
-        .x();
-    let x_rm = src_rm_btn
-        .compute_bounds(&copr_row)
-        .expect("remove bounds")
-        .x();
-    assert!(
-        x_src < x_st && x_st < x_en && x_en < x_rm,
-        "Gap 2: Sources suffix order must be [Source] [Status] [Enable] [Remove] (got {x_src} < {x_st} < {x_en} < {x_rm})"
-    );
+    assert_configured_copr_row_without_provider_pill(&copr_row);
 
     // Gap 2: Activity row suffix order [Source] [Rollback ready] [Roll Back]
     controller.emit(AppMsg::ViewportCollapsed(false));
@@ -9202,6 +9238,451 @@ fn verify_real_gtk_drop_target(base_dir: &Path) {
     win.close();
     ctrl.detach_runtime();
     flush_events(6);
+}
+
+/// Builds a sample [`DistroInfo`] fixture for `Sources` logo widget checks.
+fn sample_source_distro(id: &str, family: DistroFamily) -> DistroInfo {
+    let is_suse = matches!(family, DistroFamily::OpenSuse);
+    DistroInfo {
+        id: id.to_owned(),
+        family,
+        variant: None,
+        version_id: None,
+        pretty_name: id.to_owned(),
+        logo: None,
+        is_immutable: false,
+        package_manager: if is_suse {
+            PackageManager::Zypper
+        } else {
+            PackageManager::Dnf5
+        },
+        upgrade_mode: if is_suse {
+            UpgradeMode::Dup
+        } else {
+            UpgradeMode::Upgrade
+        },
+        supports_rollback: true,
+    }
+}
+
+/// Asserts that an `.rpmx-icon-frame` holds a decorative, non-blank `gtk::Image` logo.
+fn assert_source_icon_frame(
+    frame: &gtk::Widget,
+    expected_px: i32,
+    require_paintable: bool,
+) -> gtk::Image {
+    let img = frame
+        .first_child()
+        .and_downcast::<gtk::Image>()
+        .expect("gtk::Image inside .rpmx-icon-frame");
+    assert_eq!(img.accessible_role(), gtk::AccessibleRole::Presentation);
+    assert_eq!(img.pixel_size(), expected_px);
+    assert_ne!(img.storage_type(), gtk::ImageType::Empty);
+    if require_paintable {
+        assert_eq!(img.storage_type(), gtk::ImageType::Paintable);
+        assert!(img.paintable().is_some());
+    } else {
+        let has_color_icon = img.icon_name().is_some_and(|n| !n.ends_with("-symbolic"));
+        assert!(img.paintable().is_some() || has_color_icon);
+    }
+    img
+}
+
+/// Verifies all 11 bundled `SVG` badges decode cleanly to `64x64` textures.
+fn verify_bundled_source_svg_decoding() {
+    for variant in source_logos::BundledSourceSvg::ALL {
+        let tex = source_logos::decode_bundled_source_texture(variant)
+            .unwrap_or_else(|| panic!("decode {variant:?} texture"));
+        assert_eq!((tex.width(), tex.height()), (64, 64));
+    }
+}
+
+/// Asserts `native` and `flatpak` resolve to monochrome bundled `SVG`s while `COPR` and `OBS` remain distinct.
+fn assert_distinct_copr_obs_and_distro_resolution(fedora: &DistroInfo, suse: &DistroInfo) {
+    assert_eq!(
+        source_logos::resolve_source_logo("native", Some(suse)),
+        source_logos::BundledSourceSvg::OpenSuse
+    );
+    assert_eq!(
+        source_logos::resolve_source_logo("native", Some(fedora)),
+        source_logos::BundledSourceSvg::Fedora
+    );
+    assert_eq!(
+        source_logos::resolve_source_logo("flatpak", Some(fedora)),
+        source_logos::BundledSourceSvg::Flatpak
+    );
+    assert_eq!(
+        source_logos::resolve_source_logo("copr", Some(fedora)),
+        source_logos::BundledSourceSvg::Copr
+    );
+    assert_eq!(
+        source_logos::resolve_source_logo("obs", Some(suse)),
+        source_logos::BundledSourceSvg::Obs
+    );
+    let copr_svg =
+        std::str::from_utf8(source_logos::BundledSourceSvg::Copr.svg_bytes()).expect("copr utf8");
+    let obs_svg =
+        std::str::from_utf8(source_logos::BundledSourceSvg::Obs.svg_bytes()).expect("obs utf8");
+    assert_ne!(copr_svg, obs_svg);
+}
+
+/// Verifies bundled `SVG` decoding, compact/regular sizing, and distro branding variants.
+fn verify_bundled_source_svgs_and_distro_variants() {
+    verify_bundled_source_svg_decoding();
+    let suse = sample_source_distro("opensuse-tumbleweed", DistroFamily::OpenSuse);
+    let fedora = sample_source_distro("fedora", DistroFamily::Fedora);
+
+    for src in [
+        "native",
+        "flatpak",
+        "copr",
+        "obs",
+        "cargo-binstall",
+        "github-releases",
+        "appimage",
+        "tarball",
+        "custom-mirror",
+    ] {
+        let img = source_logos::source_logo_image_sized(src, Some(&suse), 24);
+        assert_eq!(img.pixel_size(), 24);
+        assert_eq!(img.storage_type(), gtk::ImageType::Paintable);
+        assert!(img.paintable().is_some());
+        let compact_img = source_logos::source_logo_image(src, Some(&fedora), true);
+        assert_eq!(compact_img.pixel_size(), 20);
+        assert_eq!(compact_img.storage_type(), gtk::ImageType::Paintable);
+    }
+    assert_distinct_copr_obs_and_distro_resolution(&fedora, &suse);
+}
+
+/// Builds seeded `RepoSource` scheduler events for all providers plus a custom fallback.
+fn sample_repo_sources_events(src_id: TaskId) -> Vec<SchedulerEvent> {
+    let providers = [
+        ("native", "Fedora 42"),
+        ("flatpak", "Flathub"),
+        ("copr", "COPR Repo"),
+        ("obs", "OBS Repo"),
+        ("cargo-binstall", "Cargo Binstall"),
+        ("github-releases", "GitHub Releases"),
+        ("appimage", "AppImage Dir"),
+        ("tarball", "Tarball Archive"),
+        ("custom-mirror", "Custom Mirror"),
+    ];
+    let mut evs: Vec<SchedulerEvent> = providers
+        .into_iter()
+        .map(|(prov, name)| SchedulerEvent::Item {
+            task_id: src_id,
+            kind: "source".to_owned(),
+            data: serde_json::to_value(RepoSource {
+                id: format!("{prov}-id"),
+                name: name.to_owned(),
+                enabled: true,
+                uri: Some(format!("https://example.invalid/{prov}")),
+                source: Some(prov.to_owned()),
+            })
+            .expect("source json"),
+        })
+        .collect();
+    evs.push(SchedulerEvent::Finished {
+        task_id: src_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Listed 9 sources".to_owned()),
+    });
+    evs
+}
+
+/// Builds a [`GuiModel`] seeded with all providers and a custom fallback repository.
+fn seed_sources_logo_model(distro: DistroInfo, priority: Vec<String>) -> GuiModel {
+    let cfg = RpmxConfig {
+        priority,
+        ..RpmxConfig::default()
+    };
+    let mut model = GuiModel::new(
+        cfg,
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let detect_id = TaskId(810);
+    model.set_active_detect_task(Some(detect_id));
+    model.ingest_events(&[SchedulerEvent::Item {
+        task_id: detect_id,
+        kind: "distro".to_owned(),
+        data: serde_json::to_value(distro).expect("distro json"),
+    }]);
+    let src_id = TaskId(811);
+    model.set_active_sources_task(Some(src_id));
+    model.ingest_events(&sample_repo_sources_events(src_id));
+    model.set_tab(ViewTab::Sources);
+    model
+}
+
+/// Launches an isolated [`AppModel`] window opened directly on `ViewTab::Sources`.
+fn launch_sources_logo_app(base_dir: &Path) -> relm4::Controller<AppModel> {
+    let priority: Vec<String> = [
+        "native",
+        "flatpak",
+        "copr",
+        "obs",
+        "cargo-binstall",
+        "github-releases",
+        "appimage",
+        "tarball",
+        "custom-mirror",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let fedora = sample_source_distro("fedora", DistroFamily::Fedora);
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(seed_sources_logo_model(fedora, priority)),
+            scheduler: Some(sched),
+            icon_cache_dirs: Some(vec![base_dir.join("icons-src-logos")]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join("src-logos.toml")),
+            cache_dir: Some(base_dir.join("cache-src-logos")),
+            ..Default::default()
+        })
+        .detach();
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1280, 800);
+    present_and_settle(&win);
+    flush_events(10);
+    ctrl
+}
+
+/// Asserts `priority_slot` renders source logos cleanly without rank pills.
+fn assert_priority_slot_logos_and_reorder(prio_root: &gtk::Widget) {
+    assert_eq!(
+        find_all_matching(prio_root, |w| w.has_css_class("rpmx-rank-pill")),
+        [] as [gtk::Widget; 0]
+    );
+    let dup_pills = find_all_matching(prio_root, |w| {
+        w.css_classes()
+            .iter()
+            .any(|c| c.as_str().starts_with("rpmx-src-"))
+    });
+    assert_eq!(dup_pills, [] as [gtk::Widget; 0]);
+    let mut labels = Vec::new();
+    collect_all_labels(prio_root, &mut labels);
+    assert!(!labels.iter().any(|l| matches!(
+        l.as_str(),
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+    )));
+    let frames = find_all_matching(prio_root, |w| w.has_css_class("rpmx-icon-frame"));
+    assert_eq!(frames.len(), 9);
+    for frame in &frames {
+        let img = assert_source_icon_frame(frame, 24, true);
+        assert!(img.widget_name().starts_with("prio-logo:"));
+    }
+    let custom_logo = find_widget_by_name(prio_root, "prio-logo:custom-mirror")
+        .and_downcast::<gtk::Image>()
+        .expect("custom-mirror fallback logo");
+    assert_eq!(custom_logo.storage_type(), gtk::ImageType::Paintable);
+    assert_priority_reorder_keeps_logos(prio_root);
+}
+
+/// Clicks `prio-dn:0` inside `prio_root` and checks logos, tooltips, and focus after reorder.
+fn assert_priority_reorder_keeps_logos(prio_root: &gtk::Widget) {
+    let dn0 = find_widget_by_name(prio_root, "prio-dn:0").expect("prio-dn:0");
+    let _ = dn0.grab_focus();
+    dn0.downcast::<gtk::Button>()
+        .expect("prio-dn:0 button")
+        .emit_clicked();
+    flush_events(10);
+    let reordered: Vec<String> =
+        find_all_matching(prio_root, |w| w.has_css_class("rpmx-icon-frame"))
+            .into_iter()
+            .map(|f| f.first_child().expect("logo").widget_name().to_string())
+            .collect();
+    assert_eq!(&reordered[..2], &["prio-logo:flatpak", "prio-logo:native"]);
+    assert_eq!(
+        find_widget_by_name(prio_root, "prio-dn:0")
+            .and_then(|w| w.tooltip_text())
+            .as_deref(),
+        Some("Move Flatpak down")
+    );
+    assert!(
+        find_widget_by_name(prio_root, "prio-dn:1").is_some_and(|w| w.is_focus()),
+        "focus must track moved row to prio-dn:1"
+    );
+}
+
+/// Verifies configured provider rows (filtered by `.rpmx-icon-frame`) expose expected provider a11y metadata.
+fn assert_configured_provider_rows_a11y(cfg_root: &gtk::Widget) {
+    let provider_rows: Vec<gtk::Widget> = find_all_matching(cfg_root, |w| {
+        w.is::<adw::ActionRow>()
+            && !find_all_matching(w, |c| c.has_css_class("rpmx-icon-frame")).is_empty()
+    });
+    assert_eq!(
+        provider_rows.len(),
+        9,
+        "expected 9 configured provider rows in Configured Repositories"
+    );
+    let expected = [
+        ("native", "Native"),
+        ("flatpak", "Flatpak"),
+        ("copr", "COPR"),
+        ("obs", "OBS"),
+        ("cargo-binstall", "Cargo"),
+        ("github-releases", "GitHub"),
+        ("appimage", "AppImage"),
+        ("tarball", "Tarball"),
+        ("custom-mirror", "Source"),
+    ];
+    for (row, (provider, label)) in provider_rows.iter().zip(expected) {
+        assert!(
+            gtk::test_accessible_has_property(row, gtk::AccessibleProperty::Description),
+            "Configured Repositories provider row must expose accessible provider description"
+        );
+        let frame = find_all_matching(row, |c| c.has_css_class("rpmx-icon-frame"))
+            .into_iter()
+            .next()
+            .expect("provider row icon frame");
+        assert_eq!(
+            frame
+                .first_child()
+                .and_then(|w| w.tooltip_text())
+                .as_deref(),
+            Some(label),
+            "provider row logo tooltip must match expected provider label"
+        );
+        assert_eq!(
+            rpmx_gui::ui::pages::configured_source_a11y_description(provider),
+            format!("Provider: {label}")
+        );
+    }
+}
+
+/// Verifies priority and configured repository logos on `ViewTab::Sources` across reorders.
+fn verify_sources_tab_logos_and_reorder(base_dir: &Path) {
+    let mut ctrl = launch_sources_logo_app(base_dir);
+    let win = ctrl.widgets().window.clone();
+    let prio_root: gtk::Widget = ctrl
+        .widgets()
+        .sources_widgets
+        .priority_slot
+        .clone()
+        .upcast();
+    assert_priority_slot_logos_and_reorder(&prio_root);
+
+    let cfg_root: gtk::Widget = ctrl
+        .widgets()
+        .sources_widgets
+        .configured_slot
+        .clone()
+        .upcast();
+    let cfg_frames = find_all_matching(&cfg_root, |w| w.has_css_class("rpmx-icon-frame"));
+    assert_eq!(cfg_frames.len(), 9);
+    for frame in &cfg_frames {
+        let _ = assert_source_icon_frame(frame, 24, true);
+    }
+    let cfg_src_pills = find_all_matching(&cfg_root, |w| {
+        w.css_classes()
+            .iter()
+            .any(|c| c.as_str().starts_with("rpmx-src-"))
+    });
+    assert_eq!(cfg_src_pills, [] as [gtk::Widget; 0]);
+    assert_configured_provider_rows_a11y(&cfg_root);
+
+    win.close();
+    ctrl.detach_runtime();
+    flush_events(6);
+}
+
+/// Finds an [`adw::PreferencesGroup`] descendant whose title matches `title`.
+fn find_preferences_group_by_title(
+    root: &gtk::Widget,
+    title: &str,
+) -> Option<adw::PreferencesGroup> {
+    find_all_matching(root, glib::object::ObjectExt::is::<adw::PreferencesGroup>)
+        .into_iter()
+        .find_map(|w| {
+            w.downcast::<adw::PreferencesGroup>()
+                .ok()
+                .filter(|g| g.title() == title)
+        })
+}
+
+/// Asserts `Preferences` `Enabled Sources` and `Source Priority Order` groups render source logos.
+fn assert_preferences_sources_groups(prefs: &adw::PreferencesDialog) {
+    let prov_grp = find_preferences_group_by_title(prefs.upcast_ref(), "Enabled Sources")
+        .expect("Enabled Sources group");
+    let switch_frames = find_all_matching(prov_grp.upcast_ref(), |w| {
+        w.has_css_class("rpmx-icon-frame")
+    });
+    assert_eq!(switch_frames.len(), 8);
+    for frame in &switch_frames {
+        let _ = assert_source_icon_frame(frame, 24, true);
+    }
+
+    let prio_grp = find_preferences_group_by_title(prefs.upcast_ref(), "Source Priority Order")
+        .expect("Source Priority Order group");
+    assert_eq!(
+        find_all_matching(prio_grp.upcast_ref(), |w| w.has_css_class("rpmx-rank-pill")),
+        [] as [gtk::Widget; 0]
+    );
+    let prio_frames = find_all_matching(prio_grp.upcast_ref(), |w| {
+        w.has_css_class("rpmx-icon-frame")
+    });
+    assert_eq!(prio_frames.len(), 9);
+    for frame in &prio_frames {
+        let _ = assert_source_icon_frame(frame, 24, true);
+    }
+    let dn0 = find_widget_by_name(prio_grp.upcast_ref(), "prio-dn:0")
+        .and_downcast::<gtk::Button>()
+        .expect("prefs prio-dn:0");
+    dn0.emit_clicked();
+    flush_events(8);
+    let first_logo = find_all_matching(prio_grp.upcast_ref(), |w| {
+        w.has_css_class("rpmx-icon-frame")
+    })
+    .into_iter()
+    .next()
+    .and_then(|f| f.first_child())
+    .expect("first moved pref logo");
+    assert_eq!(first_logo.widget_name(), "prio-logo:flatpak");
+}
+
+/// Verifies `Preferences` `Sources` rows render provider logos and keep them on reorder.
+fn verify_preferences_sources_logos(base_dir: &Path) {
+    let win = adw::ApplicationWindow::builder()
+        .title("Prefs Logo Test")
+        .default_width(1024)
+        .default_height(720)
+        .build();
+    present_and_settle(&win);
+    let mut cfg = RpmxConfig::default();
+    cfg.priority.push("custom-mirror".to_owned());
+    let opensuse = sample_source_distro("opensuse-tumbleweed", DistroFamily::OpenSuse);
+    let prefs = dialogs::present_preferences_dialog_with_path(
+        &win,
+        &cfg,
+        Some(&opensuse),
+        Some(base_dir.join("prefs-logos.toml")),
+        |_| {},
+    );
+    prefs.set_visible_page_name("sources");
+    flush_events(12);
+    assert_preferences_sources_groups(&prefs);
+    prefs.close();
+    win.close();
+    flush_events(6);
+}
+
+/// Runs the `Sources` screen and `Preferences` provider logo widget verification suite.
+fn verify_sources_provider_logos(base_dir: &Path) {
+    verify_bundled_source_svgs_and_distro_variants();
+    verify_sources_tab_logos_and_reorder(base_dir);
+    verify_preferences_sources_logos(base_dir);
 }
 
 fn find_row_img_checked(img: &gtk::Image) -> &gtk::Image {

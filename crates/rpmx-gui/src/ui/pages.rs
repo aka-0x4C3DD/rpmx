@@ -13,6 +13,7 @@ use rpmx_core::config::ScopeSetting;
 use rpmx_core::distro::{DistroFamily, DistroInfo};
 use rpmx_core::scheduler::{ResourceLock, SchedulerSnapshot};
 
+use super::source_logos::source_logo_image;
 use crate::bridge::infer_locks_for_action;
 use crate::catalog::{AppStreamComponent, IconResolution, resolve_package_icon_with};
 use crate::model::{
@@ -211,6 +212,7 @@ fn build_dashboard_hero<C: PageCallbacks>(
     hero
 }
 
+/// Builds the status pill wrap box shown inside the `Dashboard` hero card.
 fn build_hero_status_badges(
     model: &GuiModel,
     immutable_text: &str,
@@ -221,7 +223,7 @@ fn build_hero_status_badges(
         .line_spacing(6)
         .build();
     badges.append(&pill_tag(immutable_text, immutable_cls));
-    badges.append(&pill_tag("System Mirrors", "rpmx-status-ok"));
+    badges.append(&pill_tag("System Mirrors", "rpmx-status-muted"));
     let upd_count = model.updates_items().len();
     let (upd_badge_txt, upd_badge_cls) =
         if model.is_updates_loading() && !model.has_queried_updates() {
@@ -1255,44 +1257,50 @@ pub fn populate_sources<C: PageCallbacks>(
         .append(&build_configured_sources_group(model, snap, cb));
 }
 
+/// Builds an accessible priority reorder button (`"up"` or `"dn"`) for a source `row`.
+fn priority_move_button(
+    direction: &str,
+    icon_name: &str,
+    idx: usize,
+    label: &str,
+    row: &adw::ActionRow,
+    sensitive: bool,
+) -> gtk::Button {
+    let btn = gtk::Button::from_icon_name(icon_name);
+    btn.add_css_class("rpmx-btn");
+    btn.set_widget_name(&format!("prio-{direction}:{idx}"));
+    btn.set_valign(gtk::Align::Center);
+    let dir_word = if direction == "up" { "up" } else { "down" };
+    btn.set_tooltip_text(Some(&format!("Move {label} {dir_word}")));
+    set_button_a11y_label(
+        &btn,
+        &format!("Move {label} {dir_word} in priority"),
+        Some(row.upcast_ref()),
+    );
+    btn.set_sensitive(sensitive);
+    btn
+}
+
+/// Builds a source priority row shell with its provider logo badge and reorder buttons.
 pub(super) fn build_priority_row_shell(
     idx: usize,
     len: usize,
     src_id: &str,
-    _compact: bool,
+    distro: Option<&DistroInfo>,
+    compact: bool,
 ) -> (adw::ActionRow, gtk::Button, gtk::Button) {
     let label = source_badge_label(src_id);
     let row = plain_row(label, None);
-    row.add_prefix(&pill_tag(&format!("{}", idx + 1), "rpmx-rank-pill"));
+    let logo = source_logo_image(src_id, distro, compact);
+    logo.set_widget_name(&format!("prio-logo:{src_id}"));
+    row.add_prefix(&icon_frame(&logo));
     let ctrl_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
         .valign(gtk::Align::Center)
         .build();
-    let up_btn = gtk::Button::from_icon_name("go-up-symbolic");
-    up_btn.add_css_class("rpmx-btn");
-    up_btn.set_widget_name(&format!("prio-up:{idx}"));
-    up_btn.set_valign(gtk::Align::Center);
-    up_btn.set_tooltip_text(Some(&format!("Move {label} up")));
-    set_button_a11y_label(
-        &up_btn,
-        &format!("Move {label} up in priority"),
-        Some(row.upcast_ref()),
-    );
-    up_btn.set_sensitive(idx > 0);
-
-    let dn_btn = gtk::Button::from_icon_name("go-down-symbolic");
-    dn_btn.add_css_class("rpmx-btn");
-    dn_btn.set_widget_name(&format!("prio-dn:{idx}"));
-    dn_btn.set_valign(gtk::Align::Center);
-    dn_btn.set_tooltip_text(Some(&format!("Move {label} down")));
-    set_button_a11y_label(
-        &dn_btn,
-        &format!("Move {label} down in priority"),
-        Some(row.upcast_ref()),
-    );
-    dn_btn.set_sensitive(idx + 1 < len);
-
+    let up_btn = priority_move_button("up", "go-up-symbolic", idx, label, &row, idx > 0);
+    let dn_btn = priority_move_button("dn", "go-down-symbolic", idx, label, &row, idx + 1 < len);
     ctrl_box.append(&up_btn);
     ctrl_box.append(&dn_btn);
     row.add_suffix(&ctrl_box);
@@ -1302,6 +1310,7 @@ pub(super) fn build_priority_row_shell(
     (row, up_btn, dn_btn)
 }
 
+/// Builds the `Source Priority Order` preferences group with reorder controls.
 fn build_priority_group<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::PreferencesGroup {
     let prio_group = adw::PreferencesGroup::builder()
         .title("Source Priority Order")
@@ -1310,7 +1319,8 @@ fn build_priority_group<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::Pref
     let prio_len = model.config().priority.len();
     let compact = model.layout() == LayoutMode::Compact;
     for (idx, src_id) in model.config().priority.iter().enumerate() {
-        let (row, up_btn, dn_btn) = build_priority_row_shell(idx, prio_len, src_id, compact);
+        let (row, up_btn, dn_btn) =
+            build_priority_row_shell(idx, prio_len, src_id, model.distro(), compact);
         {
             let c = cb.clone();
             up_btn.connect_clicked(move |_| c.on_move_priority(idx, -1));
@@ -1562,6 +1572,87 @@ fn build_configured_sources_group<C: PageCallbacks>(
     list_group
 }
 
+/// Computes resource locks for toggling or removing a configured repository.
+fn configured_source_locks(provider: &str, src_id: &str, model: &GuiModel) -> Vec<ResourceLock> {
+    if provider == "flatpak" {
+        infer_locks_for_action(
+            "flatpak",
+            model.config().flatpak_scope_setting,
+            model.config().tarball_scope_setting,
+            src_id,
+        )
+    } else {
+        vec![ResourceLock::NativeSystem]
+    }
+}
+
+/// Builds an accessible repository toggle or removal button with lock state applied.
+fn configured_source_btn(
+    title: &str,
+    a11y_label: &str,
+    suggested: bool,
+    avail: ActionAvailability,
+    row: &adw::ActionRow,
+    on_click: impl Fn() + 'static,
+) -> gtk::Button {
+    let btn = styled_button(title);
+    if suggested {
+        btn.add_css_class("suggested-action");
+    }
+    set_button_a11y_label(&btn, a11y_label, Some(row.upcast_ref()));
+    apply_lock_state(&btn, avail);
+    btn.connect_clicked(move |_| on_click());
+    btn
+}
+
+/// Builds the suffix action button box for a toggleable configured repository `row`.
+fn build_configured_source_actions<C: PageCallbacks>(
+    src: &rpmx_core::adapter::RepoSource,
+    provider: &str,
+    compact: bool,
+    avail: ActionAvailability,
+    row: &adw::ActionRow,
+    cb: &C,
+) -> gtk::Box {
+    let orientation = if compact {
+        gtk::Orientation::Vertical
+    } else {
+        gtk::Orientation::Horizontal
+    };
+    let act_box = gtk::Box::builder()
+        .orientation(orientation)
+        .spacing(if compact { 4 } else { 6 })
+        .valign(gtk::Align::Center)
+        .build();
+    let (c, id, prov) = (cb.clone(), src.id.clone(), provider.to_owned());
+    let state_btn = if src.enabled {
+        let a11y = format!("Disable source {}", src.name);
+        configured_source_btn("Disable", &a11y, false, avail, row, move || {
+            c.on_source_toggle(prov.clone(), id.clone(), false);
+        })
+    } else {
+        let a11y = format!("Enable source {}", src.name);
+        configured_source_btn("Enable", &a11y, true, avail, row, move || {
+            c.on_source_enable(prov.clone(), id.clone());
+        })
+    };
+    let (c, id, prov) = (cb.clone(), src.id.clone(), provider.to_owned());
+    let rm_a11y = format!("Remove source {}", src.name);
+    let rm_btn = configured_source_btn("Remove", &rm_a11y, false, avail, row, move || {
+        c.on_source_toggle(prov.clone(), id.clone(), true);
+    });
+    act_box.append(&state_btn);
+    act_box.append(&rm_btn);
+    act_box
+}
+
+/// Formats the accessible row description announcing a configured repository's provider.
+#[must_use]
+pub fn configured_source_a11y_description(provider: &str) -> String {
+    format!("Provider: {}", source_badge_label(provider))
+}
+
+/// Builds a `Configured Repositories` row with its provider logo, status pill, and action buttons.
 fn build_configured_source_row<C: PageCallbacks>(
     src: &rpmx_core::adapter::RepoSource,
     compact: bool,
@@ -1573,22 +1664,22 @@ fn build_configured_source_row<C: PageCallbacks>(
     let raw_sub = src.uri.as_deref().unwrap_or(&src.id);
     let sub = if compact {
         format!(
-            "{raw_sub} • {} • {}",
-            source_badge_label(provider),
+            "{raw_sub} • {}",
             if src.enabled { "Enabled" } else { "Disabled" }
         )
     } else {
         raw_sub.to_owned()
     };
     let row = plain_row(&src.name, Some(&sub));
+    row.upcast_ref::<gtk::Widget>()
+        .update_property(&[gtk::accessible::Property::Description(
+            &configured_source_a11y_description(provider),
+        )]);
     row.set_subtitle_lines(2);
-    let icon = gtk::Image::builder()
-        .icon_name(resolve_source_row_icon(source_icon_name(provider)))
-        .pixel_size(20)
-        .build();
-    row.add_prefix(&icon_frame(&icon));
+    let logo = source_logo_image(provider, model.distro(), compact);
+    logo.set_tooltip_text(Some(source_badge_label(provider)));
+    row.add_prefix(&icon_frame(&logo));
     if !compact {
-        row.add_suffix(&source_pill(provider));
         let status_pill = if src.enabled {
             pill_tag("Enabled", "rpmx-status-ok")
         } else {
@@ -1597,69 +1688,11 @@ fn build_configured_source_row<C: PageCallbacks>(
         row.add_suffix(&status_pill);
     }
     if source_supports_toggle(src) {
-        let act_box = gtk::Box::builder()
-            .orientation(if compact {
-                gtk::Orientation::Vertical
-            } else {
-                gtk::Orientation::Horizontal
-            })
-            .spacing(if compact { 4 } else { 6 })
-            .valign(gtk::Align::Center)
-            .build();
-        let lock_slice = if provider == "flatpak" {
-            infer_locks_for_action(
-                "flatpak",
-                model.config().flatpak_scope_setting,
-                model.config().tarball_scope_setting,
-                &src.id,
-            )
-        } else {
-            vec![ResourceLock::NativeSystem]
-        };
-        let state_btn = if src.enabled {
-            let b = styled_button("Disable");
-            set_button_a11y_label(
-                &b,
-                &format!("Disable source {}", src.name),
-                Some(row.upcast_ref()),
-            );
-            apply_lock_state(&b, action_availability_for_locks(snap, &lock_slice));
-            let c = cb.clone();
-            let id = src.id.clone();
-            let prov = provider.to_owned();
-            b.connect_clicked(move |_| c.on_source_toggle(prov.clone(), id.clone(), false));
-            b
-        } else {
-            let b = styled_button("Enable");
-            b.add_css_class("suggested-action");
-            set_button_a11y_label(
-                &b,
-                &format!("Enable source {}", src.name),
-                Some(row.upcast_ref()),
-            );
-            apply_lock_state(&b, action_availability_for_locks(snap, &lock_slice));
-            let c = cb.clone();
-            let id = src.id.clone();
-            let prov = provider.to_owned();
-            b.connect_clicked(move |_| c.on_source_enable(prov.clone(), id.clone()));
-            b
-        };
-        let rm_btn = styled_button("Remove");
-        set_button_a11y_label(
-            &rm_btn,
-            &format!("Remove source {}", src.name),
-            Some(row.upcast_ref()),
-        );
-        apply_lock_state(&rm_btn, action_availability_for_locks(snap, &lock_slice));
-        {
-            let c = cb.clone();
-            let id = src.id.clone();
-            let prov = provider.to_owned();
-            rm_btn.connect_clicked(move |_| c.on_source_toggle(prov.clone(), id.clone(), true));
-        }
-        act_box.append(&state_btn);
-        act_box.append(&rm_btn);
-        row.add_suffix(&act_box);
+        let locks = configured_source_locks(provider, &src.id, model);
+        let avail = action_availability_for_locks(snap, &locks);
+        row.add_suffix(&build_configured_source_actions(
+            src, provider, compact, avail, &row, cb,
+        ));
     } else {
         row.set_title_selectable(true);
     }
@@ -2484,7 +2517,8 @@ pub(super) fn verified_badge() -> gtk::Image {
     badge
 }
 
-fn icon_frame(img: &gtk::Image) -> gtk::Box {
+/// Wraps a decorative `gtk::Image` inside an `.rpmx-icon-frame` badge container.
+pub(super) fn icon_frame(img: &gtk::Image) -> gtk::Box {
     img.set_accessible_role(gtk::AccessibleRole::Presentation);
     let frame = gtk::Box::builder()
         .css_classes(["rpmx-icon-frame"])

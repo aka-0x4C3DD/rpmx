@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any
 
 from tests.e2e.harness import (
     PROJECT_ROOT,
@@ -825,6 +828,538 @@ class TestTier1Feature6ReadmeAndDynamicSvgs(unittest.TestCase):
         """Verify README config, CLI flags, and exit codes match live rpmx binaries."""
         res = validate_readme_and_svgs(PROJECT_ROOT, check_live_binaries=True)
         self.assertEqual(res["live_config"].get("ui.theme"), "system")
+
+
+_DEFAULT_MOCK_SOURCES: tuple[dict[str, object], ...] = (
+    {"id": "fedora", "name": "Fedora Linux", "enabled": True, "source": "native"},
+    {
+        "id": "flathub",
+        "name": "Flathub",
+        "enabled": True,
+        "uri": "https://dl.flathub.org/repo/",
+        "source": "flatpak",
+    },
+    {"id": "copr-atim", "name": "atim/lazygit", "enabled": True, "source": "copr"},
+    {"id": "obs-home", "name": "home:obs:demo", "enabled": True, "source": "obs"},
+    {"id": "cargo-user", "name": "crates.io", "enabled": True, "source": "cargo-binstall"},
+    {"id": "gh-user", "name": "GitHub Releases", "enabled": True, "source": "github-releases"},
+    {"id": "appimage-user", "name": "AppImage Directory", "enabled": True, "source": "appimage"},
+    {"id": "tarball-user", "name": "Local Tarballs", "enabled": True, "source": "tarball"},
+    {"id": "custom-repo", "name": "Custom Mirror", "enabled": True, "source": "custom-mirror"},
+)
+
+_SOURCES_MOCK_CLI_TEMPLATE = """#!/usr/bin/env python3
+import json
+import sys
+
+with open({payload_path!r}, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+argv = sys.argv[1:]
+cmd = ""
+for arg in argv:
+    if arg in ("detect", "list", "search", "sources", "history", "info"):
+        cmd = arg
+        break
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+
+
+emit({{"event": "v1", "ts": "2026-12-05T12:00:00Z", "type": "start", "command": cmd or "unknown", "dry_run": False, "elevated": False}})
+if cmd == "detect":
+    emit({{"event": "v1", "ts": "2026-12-05T12:00:00Z", "type": "item", "kind": "distro", "data": data["distro"]}})
+elif cmd == "sources":
+    for src in data["sources"]:
+        emit({{"event": "v1", "ts": "2026-12-05T12:00:00Z", "type": "item", "kind": "source", "data": src}})
+emit({{"event": "v1", "ts": "2026-12-05T12:00:01Z", "type": "done", "ok": True, "exit_code": 0, "staged": False, "reboot_required": False}})
+"""
+
+
+def _write_sources_mock_cli(
+    env: IsolatedEnv,
+    *,
+    distro_id: str = "fedora",
+    distro_family: str = "fedora",
+    distro_pm: str = "dnf5",
+    distro_logo: str | None = "fedora-logo-icon",
+    sources: tuple[dict[str, object], ...] = _DEFAULT_MOCK_SOURCES,
+) -> Path:
+    """Create a mock `rpmx` CLI emitting `detect` and `sources` NDJSON payloads."""
+    distro_obj: dict[str, object] = {
+        "id": distro_id,
+        "name": f"{distro_id.title()} Linux",
+        "pretty_name": f"{distro_id.title()} Linux",
+        "family": distro_family,
+        "package_manager": distro_pm,
+        "upgrade_mode": "dup" if distro_family == "opensuse" else "upgrade",
+        "is_immutable": False,
+        "supports_rollback": True,
+    }
+    if distro_logo is not None:
+        distro_obj["logo"] = distro_logo
+    payload_file = env.root / "gui_sources_mock_payload.json"
+    payload_file.write_text(
+        json.dumps({"distro": distro_obj, "sources": list(sources)}),
+        encoding="utf-8",
+    )
+    script = _SOURCES_MOCK_CLI_TEMPLATE.format(payload_path=str(payload_file))
+    return env.make_mock_rpmx(script, name="mock-rpmx-sources-cli")
+
+
+def _wait_for_sources_screen_ready(
+    testcase: unittest.TestCase, mcp: GtkMcpSession, expected_repo_label: str
+) -> None:
+    """Wait until Sources priority arrows and configured repository rows are visible."""
+    wf_dn = mcp.wait_for(
+        {
+            "target": {"automation_id": "prio-dn:0", "state": {"visible": True}},
+            "condition": "exists",
+            "timeout_ms": 8000,
+        }
+    )
+    testcase.assertTrue(wf_dn.get("satisfied", False), f"prio-dn:0 missing: {wf_dn!r}")
+    wf_repo = mcp.wait_for(
+        {
+            "target": {"type_name": "GtkLabel", "text": expected_repo_label, "state": {"visible": True}},
+            "condition": "exists",
+            "timeout_ms": 8000,
+        }
+    )
+    testcase.assertTrue(
+        wf_repo.get("satisfied", False), f"Configured repo {expected_repo_label!r} missing: {wf_repo!r}"
+    )
+    mcp.settle(0.25)
+
+
+def _find_preferences_group_ref(mcp: GtkMcpSession, title: str) -> str:
+    """Return the widget ref of the `AdwPreferencesGroup` with exact `title`."""
+    groups = mcp.query({"type_name": "AdwPreferencesGroup"}).get("matches", [])
+    for group in groups:
+        if mcp.get_property(group["ref"], "title") == title:
+            return str(group["ref"])
+    raise AssertionError(f"Missing AdwPreferencesGroup {title!r}: {groups!r}")
+
+
+_MONO_SOURCE_SVG_NAMES: tuple[str, ...] = (
+    "source-fedora.svg",
+    "source-opensuse.svg",
+    "source-native.svg",
+    "source-flatpak.svg",
+    "source-copr.svg",
+    "source-obs.svg",
+    "source-cargo.svg",
+    "source-github.svg",
+    "source-appimage.svg",
+    "source-tarball.svg",
+    "source-generic.svg",
+)
+
+_FORBIDDEN_SVG_TAGS: frozenset[str] = frozenset(
+    {"defs", "lineargradient", "radialgradient", "filter", "script"}
+)
+
+_PROVIDER_PILL_LABELS: frozenset[str] = frozenset(
+    {"Native", "Flatpak", "COPR", "OBS", "AppImage", "Tarball", "Cargo", "GitHub"}
+)
+
+_SVG_HEX_COLOR_RE = re.compile(
+    r"#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F])"
+)
+
+
+def _collect_snapshot_widgets(
+    root: dict[str, Any], widget_type: str | None = None
+) -> list[dict[str, Any]]:
+    """Collect all descendant snapshot nodes, optionally filtered by `widget_type`."""
+    found: list[dict[str, Any]] = []
+    stack: list[dict[str, Any]] = [root]
+    while stack:
+        cur = stack.pop()
+        if widget_type is None or cur.get("type") == widget_type:
+            found.append(cur)
+        children = cur.get("children", [])
+        if isinstance(children, list):
+            stack.extend(reversed(children))
+    return found
+
+
+def _snapshot_css_classes(node: dict[str, Any]) -> list[str]:
+    """Return the CSS class list from a snapshot node's `identity` dictionary."""
+    ident = node.get("identity")
+    if not isinstance(ident, dict):
+        return []
+    classes = ident.get("css_classes")
+    return [str(c) for c in classes] if isinstance(classes, list) else []
+
+
+def _has_css_class(node: dict[str, Any], css_class: str) -> bool:
+    """Return True if snapshot `node` carries `css_class` in its identity."""
+    return css_class in _snapshot_css_classes(node)
+
+
+def _find_icon_frame_images(row_node: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return `GtkImage` snapshot nodes nested inside `.rpmx-icon-frame` under `row_node`."""
+    frames: list[dict[str, Any]] = []
+    stack: list[dict[str, Any]] = [row_node]
+    while stack:
+        cur = stack.pop()
+        if _has_css_class(cur, "rpmx-icon-frame"):
+            frames.append(cur)
+        else:
+            stack.extend(reversed(cur.get("children", [])))
+    images: list[dict[str, Any]] = []
+    for frame in frames:
+        images.extend(_collect_snapshot_widgets(frame, "GtkImage"))
+    return images
+
+
+def _is_achromatic_hex(code: str) -> bool:
+    """Return True if a `#rgb`/`#rrggbb` (optionally with alpha) hex literal has `r == g == b`."""
+    digits = code.lstrip("#").lower()
+    if len(digits) in (3, 4):
+        return digits[0] == digits[1] == digits[2]
+    if len(digits) in (6, 8):
+        return digits[0:2] == digits[2:4] == digits[4:6]
+    return False
+
+
+def _assert_flat_mono_svg(testcase: unittest.TestCase, svg_path: Path) -> None:
+    """Verify `svg_path` is static `64x64` XML with zero gradients/filters/scripts and achromatic hexes."""
+    testcase.assertTrue(svg_path.is_file(), f"Missing bundled source SVG: {svg_path}")
+    txt = svg_path.read_text(encoding="utf-8")
+    root = ET.fromstring(txt)  # nosec B314
+    testcase.assertTrue(
+        root.tag.lower().endswith("svg"), f"Non-SVG root in {svg_path.name}: {root.tag!r}"
+    )
+    testcase.assertEqual(
+        (root.attrib.get("viewBox") or "").strip(),
+        "0 0 64 64",
+        f"Expected viewBox='0 0 64 64' in {svg_path.name}",
+    )
+    testcase.assertNotIn("onload=", txt.lower(), f"Forbidden onload= in {svg_path.name}")
+    for elem in root.iter():
+        local_tag = elem.tag.rsplit("}", 1)[-1].lower()
+        testcase.assertNotIn(local_tag, _FORBIDDEN_SVG_TAGS, f"Forbidden <{local_tag}> in {svg_path.name}")
+        attr_names = {k.rsplit("}", 1)[-1].lower() for k in elem.attrib}
+        testcase.assertNotIn("onload", attr_names, f"Forbidden onload attr in {svg_path.name}")
+    colors = _SVG_HEX_COLOR_RE.findall(txt)
+    testcase.assertTrue(bool(colors), f"Expected hex color literals in {svg_path.name}")
+    non_achromatic = [c for c in colors if not _is_achromatic_hex(c)]
+    testcase.assertEqual(
+        non_achromatic, [], f"Non-achromatic colors {non_achromatic!r} in {svg_path.name}"
+    )
+
+
+def _assert_non_blank_source_logo(
+    testcase: unittest.TestCase, row_label: str, props: dict[str, Any]
+) -> None:
+    """Assert a Sources `GtkImage` renders a bundled non-null `paintable` logo."""
+    testcase.assertEqual(
+        props.get("storage-type"),
+        "paintable",
+        f"Expected bundled paintable logo on {row_label!r}, got {props!r}",
+    )
+    testcase.assertIsNotNone(
+        props.get("paintable"), f"Blank paintable logo on {row_label!r}: {props!r}"
+    )
+
+
+def _query_icon_frame_refs(testcase: unittest.TestCase, mcp: GtkMcpSession) -> set[str]:
+    """Query all visible, mapped `GtkImage` refs inside `.rpmx-icon-frame`."""
+    res = mcp.query(
+        {
+            "type_name": "GtkImage",
+            "ancestor": {"css_class": "rpmx-icon-frame"},
+            "state": {"visible": True, "mapped": True},
+        }
+    )
+    testcase.assertFalse(res.get("truncated", False), f"Query truncated: {res!r}")
+    return {str(m["ref"]) for m in res.get("matches", [])}
+
+
+def _snapshot_preferences_group(
+    testcase: unittest.TestCase, mcp: GtkMcpSession, group_title: str
+) -> dict[str, Any]:
+    """Capture and validate a full JSON snapshot root for `group_title`."""
+    group_ref = _find_preferences_group_ref(mcp, group_title)
+    snap = mcp.call(
+        "snapshot",
+        {"target": group_ref, "view": "full", "format": "json", "max_depth": 25, "max_nodes": 800},
+    )
+    testcase.assertFalse(snap.get("truncated", False), f"Snapshot truncated for {group_title!r}")
+    testcase.assertTrue(snap.get("complete", True), f"Snapshot incomplete for {group_title!r}")
+    roots = snap.get("roots") or []
+    testcase.assertTrue(bool(roots), f"Missing snapshot root for {group_title!r}: {snap!r}")
+    return roots[0]
+
+
+def _verify_group_row_logos(
+    testcase: unittest.TestCase,
+    mcp: GtkMcpSession,
+    group_title: str,
+    expected_rows: int,
+    queried_refs: set[str],
+) -> list[tuple[str, dict[str, Any]]]:
+    """Verify every `AdwActionRow` in `group_title` renders a >=16px paintable `.rpmx-icon-frame` logo."""
+    group_root = _snapshot_preferences_group(testcase, mcp, group_title)
+    rows = _collect_snapshot_widgets(group_root, "AdwActionRow")
+    testcase.assertEqual(len(rows), expected_rows, f"Unexpected row count in {group_title!r}")
+    inspected: list[tuple[str, dict[str, Any]]] = []
+    for row in rows:
+        row_label = str(row.get("label") or row.get("ref"))
+        imgs = _find_icon_frame_images(row)
+        testcase.assertEqual(
+            len(imgs), 1, f"Expected 1 .rpmx-icon-frame GtkImage on {group_title}/{row_label!r}"
+        )
+        img_ref = str(imgs[0]["ref"])
+        testcase.assertIn(img_ref, queried_refs, f"Unmapped/invisible icon on {row_label!r}")
+        alloc = mcp.inspect_layout(img_ref).get("allocation", {})
+        testcase.assertGreaterEqual(alloc.get("width", 0), 16, f"Small logo width on {row_label!r}: {alloc!r}")
+        testcase.assertGreaterEqual(alloc.get("height", 0), 16, f"Small logo height on {row_label!r}: {alloc!r}")
+        props = mcp.get_property(img_ref, ["storage-type", "paintable", "icon-name", "file"])
+        _assert_non_blank_source_logo(testcase, row_label, props)
+        inspected.append((row_label, props))
+    return inspected
+
+
+def _find_rpmx_src_widgets(nodes: list[dict[str, Any]]) -> list[tuple[Any, list[str]]]:
+    """Return `(ref, classes)` for every snapshot node carrying an `rpmx-src-*` CSS class."""
+    found: list[tuple[Any, list[str]]] = []
+    for node in nodes:
+        matches = [c for c in _snapshot_css_classes(node) if c.startswith("rpmx-src-")]
+        if matches:
+            found.append((node.get("ref"), matches))
+    return found
+
+
+def _read_snapshot_label(mcp: GtkMcpSession, node: dict[str, Any]) -> str:
+    """Return stripped label text from a `GtkLabel` or `GtkButton` snapshot node."""
+    raw = str(node.get("label") or node.get("text") or "").strip()
+    if raw:
+        return raw
+    ref = node.get("ref")
+    if ref and node.get("type") in ("GtkLabel", "GtkButton"):
+        return str(mcp.get_property(str(ref), "label") or "").strip()
+    return ""
+
+
+_EXPECTED_CFG_PROVIDERS: dict[str, tuple[str, bool]] = {
+    "Fedora Linux": ("Native", True),
+    "Flathub": ("Flatpak", True),
+    "atim/lazygit": ("COPR", True),
+    "home:obs:demo": ("OBS", True),
+    "crates.io": ("Cargo", False),
+    "GitHub Releases": ("GitHub", False),
+    "AppImage Directory": ("AppImage", False),
+    "Local Tarballs": ("Tarball", False),
+    "Custom Mirror": ("Source", False),
+}
+
+
+def _assert_configured_rows_provider_a11y(
+    testcase: unittest.TestCase, mcp: GtkMcpSession, group_root: dict[str, Any]
+) -> None:
+    """Verify configured provider rows expose icon tooltips and live AT-SPI button descriptions."""
+    provider_rows = [
+        row
+        for row in _collect_snapshot_widgets(group_root, "AdwActionRow")
+        if _find_icon_frame_images(row)
+    ]
+    testcase.assertEqual(len(provider_rows), len(_EXPECTED_CFG_PROVIDERS))
+    for row in provider_rows:
+        title = str(row.get("label") or "").strip()
+        testcase.assertIn(title, _EXPECTED_CFG_PROVIDERS, f"Unexpected configured row {title!r}")
+        label, has_toggle_btns = _EXPECTED_CFG_PROVIDERS[title]
+        imgs = _find_icon_frame_images(row)
+        testcase.assertEqual(mcp.get_property(str(imgs[0]["ref"]), "tooltip-text"), label)
+        if has_toggle_btns:
+            btns = _collect_snapshot_widgets(row, "GtkButton")
+            testcase.assertTrue(bool(btns), f"Expected action buttons on {title!r}")
+            fields = mcp.inspect_accessible(str(btns[0]["ref"]), allow_atspi=True).get("fields", {})
+            desc = str((fields.get("description") or {}).get("value") or "").strip()
+            testcase.assertEqual(desc, f"Provider: {label}", f"Button a11y mismatch on {title!r}")
+
+
+def _assert_configured_repos_no_provider_pills(
+    testcase: unittest.TestCase, mcp: GtkMcpSession, expected_rows: int
+) -> None:
+    """Verify `Configured Repositories` omits provider pills while keeping status pills and buttons."""
+    group_root = _snapshot_preferences_group(testcase, mcp, "Configured Repositories")
+    _assert_configured_rows_provider_a11y(testcase, mcp, group_root)
+    nodes = _collect_snapshot_widgets(group_root)
+    bad_src = _find_rpmx_src_widgets(nodes)
+    testcase.assertEqual(
+        bad_src, [], f"Redundant rpmx-src-* classes in Configured Repositories: {bad_src!r}"
+    )
+    pill_nodes = [
+        n for n in nodes if _has_css_class(n, "rpmx-pill-tag") or _has_css_class(n, "rpmx-pill")
+    ]
+    pill_labels = [_read_snapshot_label(mcp, n) for n in pill_nodes]
+    for lbl in pill_labels:
+        testcase.assertNotIn(
+            lbl, _PROVIDER_PILL_LABELS, f"Redundant provider pill {lbl!r} in Configured Repositories"
+        )
+        testcase.assertIn(
+            lbl, ("Enabled", "Disabled"), f"Unexpected pill tag {lbl!r} in Configured Repositories"
+        )
+    testcase.assertEqual(
+        len(pill_labels), expected_rows, f"Expected 1 status pill per row, got {pill_labels!r}"
+    )
+    btn_labels = {
+        _read_snapshot_label(mcp, b) for b in _collect_snapshot_widgets(group_root, "GtkButton")
+    }
+    testcase.assertIn("Remove", btn_labels, f"Missing Remove action button: {btn_labels!r}")
+    testcase.assertTrue(
+        bool({"Enable", "Disable"} & btn_labels),
+        f"Missing Enable/Disable action buttons: {btn_labels!r}",
+    )
+
+
+def _assert_zero_rank_pills(testcase: unittest.TestCase, mcp: GtkMcpSession) -> None:
+    """Assert zero `.rpmx-rank-pill` widgets exist on the active screen."""
+    pills = mcp.query({"css_class": "rpmx-rank-pill"})
+    testcase.assertEqual(
+        pills.get("matches", []),
+        [],
+        f"Numeric .rpmx-rank-pill widgets must be absent: {pills!r}",
+    )
+
+
+def _dismiss_toast_if_present(mcp: GtkMcpSession) -> None:
+    """Dismiss any active `AdwToastWidget` and wait until it is absent."""
+    toast_btns = mcp.query(
+        {
+            "type_name": "GtkButton",
+            "ancestor": {"type_name": "AdwToastWidget"},
+            "state": {"visible": True},
+        }
+    ).get("matches", [])
+    if toast_btns:
+        mcp.interact({"target": toast_btns[-1]["ref"], "operation": "activate"})
+    mcp.wait_for({"target": {"type_name": "AdwToastWidget"}, "condition": "absent", "timeout_ms": 7000})
+
+
+def _assert_sources_layout_clean(testcase: unittest.TestCase, mcp: GtkMcpSession) -> None:
+    """Assert zero real overlap, clipping/ellipsization, or outside-parent layout issues."""
+    audit = mcp.audit_layout(
+        checks=["outside_parent", "overlapping_siblings", "ellipsized_label"]
+    )
+    testcase.assertEqual(
+        filter_real_layout_findings(audit), [], f"Sources layout audit findings: {audit!r}"
+    )
+
+
+def _verify_priority_reorder(
+    testcase: unittest.TestCase, mcp: GtkMcpSession, env: IsolatedEnv
+) -> None:
+    """Click `prio-dn:0` and verify UI order, tooltip, logos, and `config.toml` update cleanly."""
+    mcp.interact({"target": {"automation_id": "prio-dn:0"}, "operation": "activate"})
+    wf = mcp.wait_for(
+        {
+            "target": {"automation_id": "prio-dn:0"},
+            "condition": "property",
+            "name": "tooltip-text",
+            "equals": "Move Flatpak down",
+            "timeout_ms": 5000,
+        }
+    )
+    testcase.assertTrue(wf.get("satisfied", False), f"prio-dn:0 did not reorder: {wf!r}")
+    testcase.assertEqual(
+        mcp.get_property({"automation_id": "prio-dn:1"}, "tooltip-text"),
+        "Move Native down",
+    )
+    _assert_zero_rank_pills(testcase, mcp)
+    refs_after = _query_icon_frame_refs(testcase, mcp)
+    prio_after = _verify_group_row_logos(testcase, mcp, "Source Priority Order", 8, refs_after)
+    testcase.assertEqual([lbl for lbl, _ in prio_after[:2]], ["Flatpak", "Native"])
+    cfg_data = tomllib.loads(env.config_path.read_text(encoding="utf-8"))
+    testcase.assertEqual(cfg_data["sources"]["priority"][:2], ["flatpak", "native"])
+    _dismiss_toast_if_present(mcp)
+    _assert_sources_layout_clean(testcase, mcp)
+
+
+class TestTier1SourcesProviderLogos(unittest.TestCase):
+    """Sources tab flat monochrome provider SVGs, zero rank/provider pills, reorder, and layout audit."""
+
+    def test_bundled_source_svgs_are_flat_monochrome_black_grey_white(self) -> None:
+        """Verify all 11 source SVGs are flat 64x64 achromatic monochrome while distro logos stay colorful."""
+        assets_dir = PROJECT_ROOT / "assets"
+        self.assertEqual(len(_MONO_SOURCE_SVG_NAMES), 11)
+        for name in _MONO_SOURCE_SVG_NAMES:
+            _assert_flat_mono_svg(self, assets_dir / name)
+        for distro_name in ("distro-fedora.svg", "distro-opensuse.svg"):
+            distro_path = assets_dir / distro_name
+            self.assertTrue(distro_path.is_file(), f"Missing distro SVG: {distro_path}")
+            txt = distro_path.read_text(encoding="utf-8")
+            ET.fromstring(txt)  # nosec B314
+            colors = _SVG_HEX_COLOR_RE.findall(txt)
+            self.assertTrue(
+                any(not _is_achromatic_hex(c) for c in colors),
+                f"{distro_name} should remain a full-color OS logo, got {colors!r}",
+            )
+
+    def test_sources_tab_renders_provider_logos_without_rank_pills_and_reorders(self) -> None:
+        """Verify Sources rows render paintable logos, zero rank/provider pills, and reorder cleanly."""
+        if not GtkMcpSession.is_available():
+            self.skipTest("gtk-mcp / display unavailable")
+        with IsolatedEnv() as env:
+            cli = _write_sources_mock_cli(env)
+            with GtkMcpSession(
+                env, ["--offline", "--tab", "sources"], extra_env={"RPMX_CLI_BIN": str(cli)}
+            ) as mcp:
+                mcp.resize_window(1280, 800)
+                _wait_for_sources_screen_ready(self, mcp, "Custom Mirror")
+                _assert_zero_rank_pills(self, mcp)
+                refs = _query_icon_frame_refs(self, mcp)
+                self.assertEqual(len(refs), 8 + len(_DEFAULT_MOCK_SOURCES), f"Unexpected icons: {refs!r}")
+                prio_before = _verify_group_row_logos(self, mcp, "Source Priority Order", 8, refs)
+                self.assertEqual([lbl for lbl, _ in prio_before[:2]], ["Native", "Flatpak"])
+                cfg_rows = _verify_group_row_logos(
+                    self, mcp, "Configured Repositories", len(_DEFAULT_MOCK_SOURCES), refs
+                )
+                self.assertIn("Custom Mirror", dict(cfg_rows))
+                _assert_configured_repos_no_provider_pills(self, mcp, len(_DEFAULT_MOCK_SOURCES))
+                _assert_sources_layout_clean(self, mcp)
+                _verify_priority_reorder(self, mcp, env)
+
+    def test_sources_tab_opensuse_fallback_renders_paintable_logos(self) -> None:
+        """Verify openSUSE Sources screen renders bundled paintable logos with zero rank/provider pills."""
+        if not GtkMcpSession.is_available():
+            self.skipTest("gtk-mcp / display unavailable")
+        with IsolatedEnv("opensuse-tumbleweed") as env:
+            write_custom_gtk4_theme(
+                env,
+                accent_hex="#2ec27e",
+                bg_hex="#101815",
+                icon_theme_name="empty-suse-theme",
+                distro_logos=(),
+            )
+            cli = _write_sources_mock_cli(
+                env,
+                distro_id="opensuse-tumbleweed",
+                distro_family="opensuse",
+                distro_pm="zypper",
+                distro_logo="nonexistent-suse-logo",
+            )
+            with GtkMcpSession(
+                env,
+                ["--offline", "--tab", "sources"],
+                extra_env={"RPMX_CLI_BIN": str(cli)},
+                isolate_gsettings=True,
+            ) as mcp:
+                mcp.resize_window(1280, 800)
+                _wait_for_sources_screen_ready(self, mcp, "Custom Mirror")
+                _assert_zero_rank_pills(self, mcp)
+                refs = _query_icon_frame_refs(self, mcp)
+                self.assertEqual(len(refs), 8 + len(_DEFAULT_MOCK_SOURCES), f"Unexpected icons: {refs!r}")
+                _verify_group_row_logos(self, mcp, "Source Priority Order", 8, refs)
+                _verify_group_row_logos(
+                    self, mcp, "Configured Repositories", len(_DEFAULT_MOCK_SOURCES), refs
+                )
+                _assert_configured_repos_no_provider_pills(self, mcp, len(_DEFAULT_MOCK_SOURCES))
+                _assert_sources_layout_clean(self, mcp)
 
 
 if __name__ == "__main__":
