@@ -1,451 +1,362 @@
 <div align="center">
-  <img src="assets/icon.svg" width="96" alt="YAPA logo" />
+  <img src="assets/icon.svg" width="92" alt="YAPA logo" />
 
-  # YAPA
+  <h1>YAPA · <code>rpmx</code></h1>
 
-  *Yet Another Package management Application for Fedora and openSUSE*
+  <p><strong>Yet Another Package management Application for Fedora &amp; openSUSE</strong><br />
+  One policy-safe GTK4 / Libadwaita desktop app and headless NDJSON CLI spanning mutable, atomic, and user-space software sources.</p>
 
-  [![CI](https://img.shields.io/github/actions/workflow/status/aka-0x4C3DD/rpmx/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/aka-0x4C3DD/rpmx/actions/workflows/ci.yml)
-  [![Release](https://img.shields.io/github/v/release/aka-0x4C3DD/rpmx?include_prereleases&style=flat-square&label=Release)](https://github.com/aka-0x4C3DD/rpmx/releases)
-  ![Rust](https://img.shields.io/badge/Rust-1.93%2B-dea584?style=flat-square&logo=rust)
-  ![Safety](https://img.shields.io/badge/unsafe_code-forbid-2ec27e?style=flat-square)
-  [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-3584e4?style=flat-square)](LICENSE-MIT)
+  <p>
+    <a href="https://github.com/aka-0x4C3DD/rpmx/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/aka-0x4C3DD/rpmx/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
+    <a href="https://github.com/aka-0x4C3DD/rpmx/releases"><img src="https://img.shields.io/github/v/release/aka-0x4C3DD/rpmx?include_prereleases&style=flat-square&label=Release" alt="Release" /></a>
+    <img src="https://img.shields.io/badge/Rust-1.93%2B-dea584?style=flat-square&logo=rust" alt="Rust 1.93+" />
+    <img src="https://img.shields.io/badge/unsafe__code-forbid-2ec27e?style=flat-square" alt="unsafe_code forbid" />
+    <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-3584e4?style=flat-square" alt="MIT / Apache-2.0 License" /></a>
+  </p>
 
-  [Overview](#overview) • [Features](#features) • [Download & Installation](#download--installation) • [Getting started](#getting-started) • [Usage](#usage) • [Architecture](#architecture) • [Configuration](#configuration) • [Verification](#verification) • [Resources](#resources)
+  <p>
+    <a href="#why-yapa">Why YAPA</a> •
+    <a href="#host--source-support">Hosts &amp; Sources</a> •
+    <a href="#system-architecture">Architecture &amp; Diagrams</a> •
+    <a href="#installation">Installation</a> •
+    <a href="#quick-start--cli-reference">CLI &amp; GUI Reference</a> •
+    <a href="#configuration">Configuration</a> •
+    <a href="#documentation--contributing">Docs &amp; Contributing</a>
+  </p>
 
   <br />
-  <img src="assets/banner.svg" width="100%" alt="YAPA overview banner" />
+  <img src="assets/banner.svg" width="100%" alt="YAPA overview banner for Fedora and openSUSE" />
 </div>
 
-**YAPA** (`io.github.aka_0x4C3DD.rpmx`) is a native GTK4 / Libadwaita desktop software manager and headless CLI (`rpmx`) for **Fedora** and **openSUSE**. It unifies mutable package managers (`dnf5`, `dnf`, `zypper`), atomic/immutable systems (`rpm-ostree`, `transactional-update`), and seven optional software providers (`flatpak`, `copr`, `obs`, `cargo-binstall`, `github-releases`, `appimage`, `tarball`) behind one two-phase workflow.
-
-> [!TIP]
-> `rpmx-gui` never links package-manager libraries directly. Every query and transaction runs through the standalone `rpmx --output json` CLI (or `flatpak-spawn --host rpmx` inside Flatpak), so terminal automation and the desktop UI share the exact same behavior.
-
-## Overview
-
-Linux desktops split software across native repositories, OSTree/Btrfs deployments, Flatpaks, COPR/OBS community builds, AppImages, and release archives. YAPA exposes a clean three-crate workspace across all of them without weakening system boundaries:
-
-| Crate | Path | Role & Feature Flags |
-|---|---|---|
-| **`rpmx-core`** | [`crates/rpmx-core`](crates/rpmx-core) | OS & read-only root detection (`DistroInfo` + `LOGO=`), adapter/provider traits, split `rusqlite` state store, layered `config.toml` parser, resource-locked `ExecutionScheduler`, redacted diagnostics, and frozen `v1` NDJSON event schema. Default features enable all 7 optional providers; `--no-default-features` compiles native-only. |
-| **`rpmx`** | [`crates/rpmx`](crates/rpmx) | Single-binary headless CLI handling source priority routing, `[verified]` provenance output, two-phase confirmation (`exit 10` -> `--yes`), commit-stage `SIGINT`/`SIGTERM` deferral, and allowlisted `pkexec` elevation. |
-| **`rpmx-gui`** | [`crates/rpmx-gui`](crates/rpmx-gui) | Relm4 `0.11` + GTK4 / Libadwaita (`gnome_48`) desktop application enabled via `--features gtk`, AppStream/`.desktop`/theme/remote icon resolver (`catalog.rs`), and a display-free `--check-updates` worker for `systemd --user` timers. |
-
-## Features
-
-- **Mutable & Immutable Distro Support** — Automatic host detection for Fedora Workstation/Server (`dnf5`/`dnf`), Fedora Silverblue/Kinoite/CoreOS (`rpm-ostree`), openSUSE Tumbleweed/Leap (`zypper`), and openSUSE Aeon/MicroOS (`transactional-update` + Snapper).
-- **Priority-Ordered Multi-Source Routing** — Searches, installs, updates, and removes across `native`, `flatpak`, `copr`, `obs`, `cargo-binstall`, `github-releases`, `appimage`, and `tarball` (`--no-default-features` builds native-only).
-- **Two-Phase Transactions & Rollbacks** — Unprivileged dry-run/plan preview before every mutation (`exit 10`); explicit rollback across native deployments/snapshots, Flatpak commits (`--commit`), and SHA-256-verified backup blobs on `AppImage`/`tarball` overwrite or removal.
-- **Native-First Adaptive Libadwaita UI** — Defaults to `System` theme mode (strictly honoring host GTK4/Libadwaita theme & icon theme without overriding accents or surfaces), with 7 optional built-in presets (`distro`, `cobalt`, `sage`, `nord`, `catppuccin`, `sunset`, `graphite`), `subtle`/`vivid` surfaces, optional `#RRGGBB` accents, and `comfortable`/`compact` density.
-- **OS Branding, Full-Color App Icons & Provenance** — Displays the host OS logo on the Dashboard hero (host icon theme first -> bundled Fedora/openSUSE SVG -> generic fallback), full-color icons across Browse/Installed/Updates (AppStream XML/YAML, `.desktop` `Icon=`, non-symbolic theme icons, and on-demand remote icon caching), compact verified symbols beside package names (hover tooltip + accessible label), single-line desktop action buttons, `320px` drawer reflow, and `100`-row pagination tested up to `25k` packages.
-- **Privacy & Privilege Hardening** — `#![forbid(unsafe_code)]`, zero root writes inside `$HOME`, 100% distro-governed mirrors, `-`-prefix option-injection guards, tarball symlink/hardlink checks, and automatic `$USER`/`$HOME`/token redaction in exported logs (**Diagnostics & Feedback**).
-
-<div align="center">
-  <img src="assets/source-pipeline.svg" width="100%" alt="YAPA multi-source priority, icon enrichment, and privilege split pipeline" />
-</div>
-
-| Provider ID | Default Enabled? | Scope & Elevation | Capabilities / Rollback / `--delete-data` |
-|---|---|---|---|
-| `native` | Yes (`dnf5`, `dnf`, `zypper`, `rpm-ostree`, `transactional-update`) | System (`pkexec`) | Package & `--provides` file search, upgrades (`dup` on Tumbleweed, `up` on Leap), history, deployment/Snapper rollback. |
-| `flatpak` | Yes | `--user` (no root) / `--system` (`pkexec`) | AppStream metadata, remote management, previous-commit capture & rollback, `--delete-data` cleans `~/.var/app/<app-id>`. |
-| `appimage` | Yes | User (`~/.local/share/rpmx/appimages`) | Basic ELF or interpreter header check, automatic `.desktop` launcher creation, `AppImageUpdate` delta support, backup rollback and `--delete-data` cleanup. |
-| `tarball` | Yes | `--user` (`~/.local`) / `--system` (`/usr/local` via `--elevated-worker`) | Rejects hardlinks, device nodes and symlinks. Supports `--sha256`, a SQLite file manifest and backup rollback. |
-| `copr` | Opt-in (`sources` / `--from`) | System (`pkexec`) | Shorthand & browser-URL normalization (`owner/project`), guided GUI repository trust flow. |
-| `obs` | Opt-in (`sources` / `--from`) | System (`pkexec`) | Project/subproject normalization (`project:sub`), guided GUI repository trust flow. |
-| `cargo-binstall` | Opt-in (`--from` or `sources.enabled`) | User (`$CARGO_HOME`) | Queries `crates.io`, inspects `.crates2.json`, installs/updates via `cargo-binstall`, removes via `cargo uninstall`. |
-| `github-releases` | Opt-in (`--from` or `sources.enabled`) | User (`~/.local`) | Strict `github.com` / `objects.githubusercontent.com` HTTPS allowlist, host-arch asset selection, `--sha256` verification. |
-
-**Removing applications** keeps user data by default. Select a provider with `--from` and use `--user` or `--system` to specify which installation to remove. On supported user installations, `--delete-data` (alias `--purge-data`) also removes the scoped data described in the [cleanup rules](docs/uninstall-and-elevation-spec.md#22-provider-support-matrix). Package rollback cannot recover deleted user data. Back up anything you need first.
-
-For tarball installs, `security.require_sha256 = true` requires a digest at apply time. Compare it with a checksum from a trusted source. System snapshots depend on your distribution. The legacy `rollback.auto_snapshot` setting does not create one.
-
-## Download & Installation
-
-Download pre-built packages for `x86_64` (and portable `aarch64` archives) from [GitHub Releases](https://github.com/aka-0x4C3DD/rpmx/releases). GitHub Releases publish end-user installable packages and `SHA256SUMS.txt` (internal source archives, vendored crate bundles, and `.src.rpm` files stay inside CI, COPR, and OBS build pipelines).
-
-### Choosing between `yapa-gui` and `yapa-cli`
-
-| Package | Contents & Intended Use | Standalone CLI Included? |
-|---|---|---|
-| **`yapa-gui`** | Full **YAPA** GTK4 / Libadwaita desktop app (`rpmx-gui`), `.desktop` launcher, AppStream metainfo, SVG icon, Polkit policy, and `systemd --user` update-check units. | **Yes** in native `.rpm` and `.tar.gz` (`yapa-gui` `.rpm` sets `Provides: rpmx` and `Conflicts: yapa-cli`; no separate CLI install needed). **No** in `.flatpak` (sandbox invokes host `rpmx`). |
-| **`yapa-cli`** | Headless `rpmx` CLI + Polkit policy (`io.github.aka_0x4C3DD.rpmx.policy`) for terminal/automation (`--output json`) and serving as the host CLI for the Flatpak app. | Headless CLI only (`Conflicts: yapa-gui` on RPM). |
-
-### Release assets (`v0.1.5`)
-
-- **Portable archives (`x86_64`, `aarch64`):** `yapa-gui-v0.1.5-linux-x86_64.tar.gz`, `yapa-gui-v0.1.5-linux-aarch64.tar.gz`, `yapa-cli-v0.1.5-linux-x86_64.tar.gz`, `yapa-cli-v0.1.5-linux-aarch64.tar.gz`
-- **Fedora RPMs (`x86_64`):** `yapa-gui-0.1.5-1.fedora.x86_64.rpm`, `yapa-cli-0.1.5-1.fedora.x86_64.rpm`
-- **openSUSE RPMs (`x86_64`):** `yapa-gui-0.1.5-1.opensuse.x86_64.rpm`, `yapa-cli-0.1.5-1.opensuse.x86_64.rpm`
-- **Flatpak bundle (`x86_64`):** `yapa-gui-v0.1.5.flatpak`
-- **Checksums:** `SHA256SUMS.txt`
-
-> [!NOTE]
-> Pre-built `.rpm` and `.flatpak` release assets target `x86_64` only. ARM64 (`aarch64`) users should use the portable `yapa-gui-v0.1.5-linux-aarch64.tar.gz` / `yapa-cli-v0.1.5-linux-aarch64.tar.gz` archives (or build RPMs locally on `aarch64` via `rpmbuild` from [`dist/rpm/rpmx.spec`](dist/rpm/rpmx.spec)).
-
-### Verify checksums
-
-Before installing any downloaded release file, verify it against `SHA256SUMS.txt`:
-
-```bash
-sha256sum -c --ignore-missing SHA256SUMS.txt
-```
-
-### Fedora (`.rpm`)
-
-```bash
-# Desktop GUI + bundled rpmx CLI
-sudo dnf install ./yapa-gui-0.1.5-1.fedora.x86_64.rpm
-
-# Or headless CLI only
-sudo dnf install ./yapa-cli-0.1.5-1.fedora.x86_64.rpm
-
-# Fedora Atomic / Silverblue / Kinoite (then reboot)
-sudo rpm-ostree install ./yapa-gui-0.1.5-1.fedora.x86_64.rpm
-```
-
-### openSUSE (`.rpm`)
-
-GitHub Release RPMs are unsigned; pass `--no-gpg-checks` (or confirm interactively with `sudo zypper install ...`):
-
-```bash
-# Desktop GUI + bundled rpmx CLI
-sudo zypper --no-gpg-checks install ./yapa-gui-0.1.5-1.opensuse.x86_64.rpm
-
-# Or headless CLI only
-sudo zypper --no-gpg-checks install ./yapa-cli-0.1.5-1.opensuse.x86_64.rpm
-
-# openSUSE Aeon / MicroOS (then reboot)
-sudo transactional-update pkg install ./yapa-gui-0.1.5-1.opensuse.x86_64.rpm
-```
-
-### Portable `.tar.gz` (`x86_64` & `aarch64`)
-
-Extract `yapa-gui` and launch it directly (`rpmx-gui` automatically resolves the bundled sibling `./rpmx` binary in the same directory):
-
-```bash
-mkdir -p yapa-gui && tar -xzf yapa-gui-v0.1.5-linux-x86_64.tar.gz -C yapa-gui
-./yapa-gui/rpmx-gui
-```
-
-For headless CLI usage only:
-
-```bash
-mkdir -p yapa-cli && tar -xzf yapa-cli-v0.1.5-linux-x86_64.tar.gz -C yapa-cli
-./yapa-cli/rpmx --version
-```
-
-> [!NOTE]
-> Native distro backends (`dnf`, `dnf5`, `zypper`, `rpm-ostree`, `transactional-update`, `flatpak --system`) elevate directly via `/usr/bin/pkexec /usr/bin/<pm>`. System-scoped tarball operations (`rpmx --system install --from tarball ...`) use Polkit action `io.github.aka_0x4C3DD.rpmx.pkexec`, which requires `/usr/bin/rpmx` and `/usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy` to be installed at those fixed system paths (as done by the `.rpm` packages).
-
-### Flatpak (`.flatpak`)
-
-```bash
-flatpak install --user ./yapa-gui-v0.1.5.flatpak
-flatpak run io.github.aka_0x4C3DD.rpmx
-```
+**YAPA** (`io.github.aka_0x4C3DD.rpmx`) unifies native system packages, OSTree/Btrfs atomic deployments, and user-space software ecosystems (`Flatpak`, `Homebrew`, `COPR`, `OBS`, `cargo-binstall`, `GitHub Releases`, `AppImage`, and verified tarballs) exclusively for **Fedora** and **openSUSE**.
 
 > [!IMPORTANT]
-> Because Flatpak sandboxes cannot access `/etc/os-release`, host package managers, `/var/lib/rpmx`, or `/usr/bin/pkexec` directly, `io.github.aka_0x4C3DD.rpmx` requests `--talk-name=org.freedesktop.Flatpak` and executes `flatpak-spawn --host rpmx`. You must have `rpmx` installed on your **host `PATH`** before launching the Flatpak:
-> - Install the `yapa-cli` RPM (`sudo dnf install ./yapa-cli-0.1.5-1.fedora.x86_64.rpm` or `sudo zypper --no-gpg-checks install ./yapa-cli-0.1.5-1.opensuse.x86_64.rpm`), **or**
-> - Copy `rpmx` from the CLI tarball onto host `PATH`:
->   ```bash
->   mkdir -p yapa-cli && tar -xzf yapa-cli-v0.1.5-linux-x86_64.tar.gz -C yapa-cli
->   sudo install -m 0755 yapa-cli/rpmx /usr/local/bin/rpmx
->   ```
+> `rpmx-gui` never links package-manager libraries directly. Every query and mutation executes over the frozen `v1` NDJSON protocol via `rpmx --output json` (or `flatpak-spawn --host rpmx` when sandboxed), so terminal workflows, systemd timers, and the GTK4 UI share identical validation, locking, and rollback guarantees.
 
-## Getting started
+---
 
-<details open>
-<summary><h3>Build from source</h3></summary>
+## Why YAPA
 
-Install **Rust `1.93+`**, **`gcc`** (for bundled `rusqlite`), and GTK4 / Libadwaita development headers with `pkgconf` / `pkg-config` (`gtk4-devel libadwaita-devel pkgconf` on Fedora/openSUSE; `libgtk-4-dev libadwaita-1-dev pkg-config` on Debian/Ubuntu):
+- **Built specifically for Fedora & openSUSE** — Automatically detects `dnf5`, `dnf`, `rpm-ostree` (Silverblue, Kinoite, Sericea, CoreOS), `zypper` (Tumbleweed, Leap, Slowroll), and `transactional-update` (Aeon, Kalpa, MicroOS) while leaving system mirrors 100% distro-governed.
+- **Linux Homebrew out of the box** — First-class unprivileged support for **Homebrew on Linux** (`/home/linuxbrew/.linuxbrew` and `/var/home/linuxbrew/.linuxbrew` on Fedora Atomic) so CLI/developer tools install cleanly in user space without layering RPMs or touching Polkit.
+- **Strict Two-Phase Safety (`exit 10` -> `--yes`)** — Every mutation first plans unprivileged without changing state, checks for plan drift (`exit 15`), isolates privileged commits inside a single `pkexec` prompt or user-space executor, and journals state into split user/system SQLite databases.
+- **Adaptive Libadwaita Visual Craft** — Defaults to `System` theme mode respecting host GTK4/icon themes, paired with geometric monochrome `-symbolic` source icons that adapt automatically between Light and Dark surfaces, host OS badges on the Dashboard hero, full-color AppStream/`.desktop` app icons in Search/Installed/Updates, and inline publisher verification symbols.
+- **Memory & Privilege Hardening** — `#![forbid(unsafe_code)]`, zero root writes inside `$HOME`, `-`-prefixed flag injection rejection, tarball symlink/hardlink/size caps, SHA-256 verification & restore backups, and redacted **Diagnostics & Feedback** bundles.
 
-```bash
-git clone https://github.com/aka-0x4C3DD/rpmx.git
-cd rpmx
+---
 
-# Build headless CLI (all 7 providers) and YAPA GTK4 desktop app
-cargo build --release -p rpmx
-cargo build --release -p rpmx-gui --features gtk
+## Host & Source Support
 
-# Optional: native-only CLI without optional providers
-cargo build --release -p rpmx --no-default-features
-```
+### Fedora & openSUSE Backends
 
-</details>
+| Host Family | Editions & Variants | Native Adapter | Update Mode | Staged Reboot & Rollback |
+|---|---|---|---|---|
+| **Fedora Workstation / Server** | Mutable RPM hosts (`dnf5` / `dnf`) | `DnfAdapter` | `upgrade` | Live apply (`dnf history` transaction log) |
+| **Fedora Atomic Desktops** | Silverblue, Kinoite, Sericea, CoreOS (`rpm-ostree`) | `RpmOstreeAdapter` | `upgrade` | Staged deployment + `rpm-ostree rollback` |
+| **openSUSE Rolling / Stable** | Tumbleweed (`dup`), Slowroll (`dup`), Leap (`up`) | `ZypperAdapter` | `dup` / `up` | Live apply + Snapper rollback when configured |
+| **openSUSE Immutable** | Aeon, Kalpa, MicroOS (`transactional-update`) | `TransactionalUpdateAdapter` | `dup` / `up` | Staged Btrfs snapshot + `transactional-update rollback` |
 
-<details>
-<summary><h3>Build split Fedora / openSUSE RPMs</h3></summary>
+### 9 Unified Package Sources
 
-[`dist/rpm/rpmx.spec`](dist/rpm/rpmx.spec) (`Name: yapa`) builds two mutually exclusive subpackages from an offline vendored source archive: `yapa-cli` (`rpmx` CLI + Polkit policy) and standalone `yapa-gui` (YAPA desktop + bundled `rpmx` CLI + Polkit policy + `.desktop` + AppStream + hicolor icon + `systemd --user` `rpmx-update-check.{service,timer}`, with `Provides: rpmx` and `Conflicts: yapa-cli`):
+<div align="center">
+  <img src="assets/source-pipeline.svg" width="100%" alt="YAPA 9-source priority pipeline, icon enrichment, and privilege split" />
+</div>
 
-```bash
-sh dist/rpm/build-vendor-tarball.sh 0.1.5 /tmp/rpmx-rpm-out
-# Use --define "dist .fedora" for Fedora or --define "dist .opensuse" for openSUSE
-rpmbuild -ba dist/rpm/rpmx.spec --define "_sourcedir /tmp/rpmx-rpm-out" --define "dist .fedora"
-```
+| Priority | Provider ID | Default | Privilege Scope | Verification & Rollback Strategy |
+|---|---|---|---|---|
+| `1` | `native` | Enabled | System (`pkexec`) | Official RPM repos marked `verified: true`; deployment / Snapper rollback |
+| `2` | `flatpak` | Enabled | `--user` (no root) or `--system` | Flathub AppStream publisher verification (`verified: true`); `--commit` rollback |
+| `3` | `homebrew` | Opt-in | User (`/home/linuxbrew/.linuxbrew` / `/var/home/linuxbrew/.linuxbrew`, no `pkexec`) | Formulae API index + offline `Cellar` receipt scan; `--dry-run` plan + tap management |
+| `4` | `copr` | Opt-in | Fedora System (`pkexec`) | Community COPR third-party repos (`dnf copr`) + COPR API v3 package lookup |
+| `5` | `obs` | Opt-in | openSUSE System (`pkexec`) | Open Build Service (`zypper ar`) across Tumbleweed, Leap, Aeon, Kalpa, and MicroOS |
+| `6` | `cargo-binstall` | Opt-in | User (`$CARGO_HOME`, no `pkexec`) | Crates.io API search + `--dry-run` plan + `.crates2.json` installed inventory |
+| `7` | `github-releases` | Opt-in | User (`~/.local`, no `pkexec`) | Strict `github.com` / `objects.githubusercontent.com` HTTPS allowlist + optional `--sha256` + rollback |
+| `8` | `appimage` | Enabled | User (`$XDG_DATA_HOME/rpmx`, no `pkexec`) | Managed `.AppImage` + `.desktop` integration + overwrite SHA-256 backup restore |
+| `9` | `tarball` | Enabled | User (`~/.local`) or System (`pkexec --elevated-worker` `/usr/local`) | Strict FHS archive check, optional `--sha256`, per-file SQLite manifest + backup rollback |
 
-</details>
+---
 
-<details>
-<summary><h3>Flatpak sandbox</h3></summary>
-
-[`dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`](dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml) targets `org.gnome.Platform//51` and delegates host operations via `/app/bin/rpmx-via-host` (`flatpak-spawn --host rpmx`), so running the Flatpak requires `rpmx` on the host `PATH`. Run the local OSTree/Flatpak integration harness with:
-
-```bash
-sh scripts/flatpak-integration.sh /tmp/rpmx-fp-stage
-```
-
-</details>
-
-## Usage
-
-### CLI (`rpmx`)
-
-```bash
-# Detect host distribution, backend, upgrade mode, read-only root state, and OS logo hint
-rpmx --output json detect
-
-# List installed packages or pending updates
-rpmx list --installed
-rpmx list --updates
-
-# Inspect package metadata or search by name / file capability (prints [verified] when proven)
-rpmx info ripgrep
-rpmx search ripgrep
-rpmx search --provides /usr/bin/rg
-
-# Two-phase install: plan unprivileged (exit 10), then commit with --yes
-rpmx --output json install ripgrep
-rpmx --output json --yes install ripgrep
-
-# Remove a package, keeping user data
-rpmx --yes remove ripgrep
-
-# Preview removing a user Flatpak and its data, then confirm
-rpmx --user remove --from flatpak --delete-data org.gnome.Calculator
-rpmx --user --yes remove --from flatpak --delete-data org.gnome.Calculator
-
-# Update packages or run a full system upgrade (dnf upgrade / zypper dup|up / rpm-ostree upgrade)
-rpmx --yes update
-rpmx --yes upgrade
-
-# Opt-in unprivileged stretch providers
-rpmx --yes install --from cargo-binstall bat
-rpmx --yes install --from github-releases --sha256 <SHA256> sharkdp/fd
-
-# Manage repositories/sources and configuration
-rpmx sources list
-rpmx config list
-rpmx config set ui.theme system
-
-# View merged user + system history, roll back, or export redacted diagnostics (`--export -` writes to stdout)
-rpmx history
-rpmx --dry-run rollback --from flatpak
-rpmx diagnostics --export rpmx-diagnostics.md
-```
-
-> [!NOTE]
-> With `--output json`, `rpmx` streams newline-delimited `v1` events (`start`, `item`, `progress`, `confirm-required`, `warning`, `error`, `done`) on `stdout`, sends verbose logs strictly to `stderr`, and exits with deterministic codes (`0` OK, `1` error, `2` CLI usage, `10` confirm-required, `11` unsupported distro, `12` elevation failed, `13` backend error, `14` cancelled, `15` not found). Importantly, `done.ok` is **`true` for both exit `0` (`OK`) and exit `10` (`CONFIRM_REQUIRED`)**, `false` on errors/cancellation, and mutating atomic transactions (`rpm-ostree`, `transactional-update`) set `staged: true` and `reboot_required: true`. See [`docs/events.md`](docs/events.md) for the frozen schema.
-
-### Desktop GUI (`rpmx-gui`)
-
-```bash
-rpmx-gui                        # Launch YAPA desktop window
-rpmx-gui --tab updates          # Open directly to dashboard|browse|installed|updates|sources|activity
-rpmx-gui --settings             # Open Preferences dialog directly
-rpmx-gui --offline              # Start in transient Offline Mode without mutating config.toml
-rpmx-gui --reset-cache          # Clear cached update timestamps and downloaded AppStream icons on startup
-rpmx-gui --check-updates        # Display-free background update check (used by systemd --user)
-rpmx-gui --headless-smoke       # Realize GTK window inside Xvfb/Wayland smoke test and exit
-rpmx-gui ./example.rpm          # Open a local .rpm, .AppImage, .tar.*, or .flatpak file
-```
-
-Keyboard shortcuts inside the app: `Ctrl+F` search/filter, `Alt+1`–`Alt+6` switch section tab, `Ctrl+O` open local package file, `F5` / `Ctrl+R` refresh active view, `Ctrl+,` preferences, `Ctrl+?` / `Ctrl+Shift+/` keyboard shortcuts dialog, `Esc` dismiss dialog, `Ctrl+Q` quit. Copy or save redacted diagnostics (`Copy Redacted Bundle`, `Save Redacted Bundle…` -> `rpmx-diagnostics.md`) or open a pre-filled zero-auth GitHub issue (`Open on GitHub` with `Copy Issue URL` fallback) from Activity via **Diagnostics & Feedback**.
-
-## Architecture
+## System Architecture
 
 <div align="center">
   <img src="assets/architecture.svg" width="100%" alt="YAPA system architecture and privilege boundary" />
 </div>
 
-> [!IMPORTANT]
-> System state (`/var/lib/rpmx/state.db`) uses SQLite `DELETE` journal mode so unprivileged `rpmx` queries can open `0o555` root-owned directories read-only without creating `-wal` or `-shm` files, and privileged workers never write under a user's `$HOME`.
+### 1. System & Privilege Boundary Architecture (Mermaid)
 
-**Privilege & Polkit Boundary:** System mutations use a single `pkexec` invocation scoped by [`dist/polkit/io.github.aka_0x4C3DD.rpmx.policy`](dist/polkit/io.github.aka_0x4C3DD.rpmx.policy) (`io.github.aka_0x4C3DD.rpmx.pkexec`, requiring `auth_admin_keep` for active local sessions and pinning `/usr/bin/rpmx --elevated-worker`). See [`docs/uninstall-and-elevation-spec.md`](docs/uninstall-and-elevation-spec.md) for full path-safety, XDG cleanup, and worker validation rules.
+```mermaid
+flowchart LR
+  subgraph Clients["Clients and Automation"]
+    GUI["YAPA Desktop Shell (rpmx-gui · GTK4 / Libadwaita)"]
+    CLI["Terminal / systemd User Timer (rpmx CLI)"]
+  end
 
-### Two-phase execution & Polkit sequence
+  subgraph Core["Headless Engine (rpmx + rpmx-core)"]
+    Sched["ExecutionScheduler (Resource Locks · Single Auth Slot · Drift Guard)"]
+    Router["Multi-Source Priority Router (9 Providers)"]
+  end
+
+  subgraph UserScope["Unprivileged User Scope (No pkexec)"]
+    FpUser["flatpak --user"]
+    Brew["homebrew (Linuxbrew Cellar + Formulae API)"]
+    Cargo["cargo-binstall + github-releases"]
+    PortUser["appimage + tarball (~/.local)"]
+    UserDb[("SQLite User DB (~/.local/share/rpmx/state.db)")]
+  end
+
+  subgraph SysScope["Polkit Privilege Boundary (pkexec)"]
+    Native["dnf5 / dnf / rpm-ostree / zypper / transactional-update"]
+    RepoSys["copr + obs + flatpak --system"]
+    Worker["rpmx --elevated-worker (/usr/local tarballs)"]
+    SysDb[("SQLite System DB (/var/lib/rpmx/state.db)")]
+  end
+
+  GUI -->|"v1 NDJSON / flatpak-spawn --host"| Sched
+  CLI -->|"v1 NDJSON / text"| Sched
+  Sched --> Router
+  Router --> FpUser
+  Router --> Brew
+  Router --> Cargo
+  Router --> PortUser
+  FpUser --> UserDb
+  Brew --> UserDb
+  Cargo --> UserDb
+  PortUser --> UserDb
+  Router -->|"pkexec FIXED_SYSTEM_DIRS"| Native
+  Router -->|"pkexec FIXED_SYSTEM_DIRS"| RepoSys
+  Router -->|"io.github.aka_0x4C3DD.rpmx.pkexec"| Worker
+  Worker --> SysDb
+```
+
+### 2. Two-Phase Plan, Verification & Polkit Sequence (Mermaid)
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    actor User as User / YAPA GUI
-    participant Sched as ExecutionScheduler
-    participant CLI as rpmx CLI (Unprivileged)
-    participant Polkit as Polkit (pkexec)
-    participant Backend as Backend / Elevated Worker
-    participant DB as Split rusqlite State DB
+  autonumber
+  actor User
+  participant GUI as rpmx-gui (ExecutionScheduler)
+  participant CLI as rpmx CLI (Unprivileged)
+  participant Root as Polkit / pkexec Boundary
+  participant DB as Split SQLite StateStore
 
-    User->>Sched: Request install / update / remove / rollback
-    Sched->>CLI: Phase 1 — rpmx --output json install ripgrep
-    CLI-->>Sched: NDJSON start -> confirm-required -> done (ok=true, exit 10)
-    Sched-->>User: Present Review Sheet (package delta & scope)
-
-    User->>Sched: Approve transaction (Apply)
-    Sched->>CLI: Revalidate plan (detect drift before commit)
-    alt User-scoped provider (Flatpak --user, AppImage, Tarball ~/.local, Cargo, GitHub)
-        Sched->>CLI: Phase 2 — rpmx --output json --yes install ...
-        CLI->>Backend: Execute directly without root
-        Backend->>DB: Record manifest / tx_journal ($XDG_DATA_HOME/rpmx/state.db)
-        CLI-->>Sched: NDJSON progress -> done (exit 0)
-    else System-scoped backend (dnf5, zypper, rpm-ostree, transactional-update, /usr/local tarball)
-        Sched->>Sched: Acquire single Auth Slot + scoped resource lock
-        Sched->>CLI: Phase 2 — rpmx --output json --yes install ripgrep
-        CLI->>Polkit: Single pkexec call (allowlisted binary or --elevated-worker)
-        Polkit->>Backend: Execute transaction (cancellable=false during commit)
-        Backend->>DB: Record state / tx_journal (/var/lib/rpmx/state.db)
-        CLI-->>Sched: NDJSON progress -> done (exit 0 or staged reboot)
+  User->>GUI: Request Install / Update / Remove / Source Add
+  GUI->>CLI: Phase 1 dry-run plan (rpmx --output json)
+  CLI-->>GUI: Stream NDJSON PlannedChanges + exit 10 (confirm-required)
+  GUI-->>User: Present Review Sheet (Scope, Verification, Plan Delta)
+  User->>GUI: Confirm execution
+  GUI->>CLI: Phase 2 re-plan drift check
+  alt Plan Drift Detected
+    CLI-->>GUI: Emit PlanDelta diff + abort safely
+  else Plan Matches
+    GUI->>CLI: Execute Phase 2 with --yes
+    alt User-Scoped Source (Homebrew / Flatpak user / AppImage / Cargo / GitHub)
+      CLI->>CLI: Run direct unprivileged operation (zero pkexec)
+      CLI->>DB: Record manifest and history in user state.db
+    else System Source (native / COPR / OBS / Flatpak system / /usr/local tarball)
+      CLI->>Root: Single pkexec prompt (ALLOWLISTED backend or --elevated-worker)
+      Root-->>CLI: Commit package / OSTree deployment / Btrfs snapshot
+      CLI->>DB: Persist system manifest and history in /var/lib/rpmx/state.db
     end
+    CLI-->>GUI: Stream progress + exit 0 (or staged reboot banner)
+  end
 ```
 
-<details>
-<summary><strong>Target routing &amp; scheduler state machine diagrams</strong></summary>
+### 3. Deterministic Target & Priority Routing (Mermaid)
 
 ```mermaid
 flowchart TD
-    In["CLI / GUI Target Input"] --> FromCheck{"Explicit --from flag?"}
-    FromCheck -- "Yes" --> Direct["Dispatch to requested SourceProvider"]
-    FromCheck -- "No" --> ExtCheck{"File path or URL signature?"}
-
-    ExtCheck -- ".rpm or local path" --> Native["Native DistroAdapter"]
-    ExtCheck -- ".flatpak / .flatpakref" --> FP["FlatpakProvider"]
-    ExtCheck -- ".AppImage" --> AI["AppImageProvider"]
-    ExtCheck -- ".tar.gz / .tar.xz / .tar.zst / .tgz" --> TB["TarballProvider"]
-    ExtCheck -- "https://github.com/owner/repo" --> GH["GithubReleasesProvider"]
-    ExtCheck -- "Package identifier" --> Priority["Iterate ordered sources.priority ∩ sources.enabled"]
-    Priority --> Direct
+  Req["Incoming Request: pkg, URL, file path, or --from"] --> Explicit{"Explicit --from or typed target?"}
+  Explicit -->|".rpm or /local/path"| NativeP["Route to native (dnf / zypper / rpm-ostree)"]
+  Explicit -->|".flatpak or .flatpakref"| FlatpakP["Route to flatpak (--user / --system)"]
+  Explicit -->|".AppImage"| AppImgP["Route to appimage ($XDG_DATA_HOME/rpmx)"]
+  Explicit -->|".tar.* / .tgz / .txz / .tzst"| TarballP["Route to tarball (FHS + SHA-256)"]
+  Explicit -->|"https://github.com/owner/repo"| GithubP["Route to github-releases"]
+  Explicit -->|"--from homebrew or auto brew"| BrewP["Route to homebrew (/home/linuxbrew/.linuxbrew)"]
+  Explicit -->|"Package name without --from"| PrioLoop["Walk enabled sources by sources.priority"]
+  PrioLoop --> Resolve["Select first auto_usable provider matching plan()"]
 ```
 
-```mermaid
-stateDiagram-v2
-    [*] --> Queued: Enqueue task
-    Queued --> Cancelled: Cancelled before spawn
-    Queued --> ValidatingPlan: Locks acquired, run Phase 1 plan()
-    ValidatingPlan --> AwaitingConfirmation: Exit 10 (confirm-required)
-    ValidatingPlan --> Failed: Error
-    AwaitingConfirmation --> Cancelled: Dismissed
-    AwaitingConfirmation --> AwaitingAuthorization: Apply (requires_elevation=true)
-    AwaitingConfirmation --> Running: Apply (user scope)
-    AwaitingAuthorization --> ElevationDenied: Polkit dismissed (exit 12)
-    AwaitingAuthorization --> Running: Polkit authorized
-    Running --> Cancelling: Cancel while cancellable=true
-    Cancelling --> Cancelled: Reaped (exit 14)
-    Running --> RunningNonInterruptible: Commit stage (cancellable=false, signals deferred)
-    Running --> Succeeded: Exit 0
-    RunningNonInterruptible --> Succeeded: Exit 0 (live)
-    RunningNonInterruptible --> RebootRequired: Exit 0 (staged atomic)
-    Running --> Failed: Non-zero exit
-    RunningNonInterruptible --> Failed: Non-zero exit
+---
+
+## Installation
+
+### Native Packages & Bundles (Fedora & openSUSE)
+
+Download prebuilt artifacts from [GitHub Releases](https://github.com/aka-0x4C3DD/rpmx/releases) (the `yapa-gui` package bundles both `rpmx-gui` and `rpmx`; install `yapa-cli` alone for headless/server hosts):
+
+```bash
+# Fedora Workstation / Server (GUI + CLI bundled)
+sudo dnf install ./yapa-gui-*.rpm
+
+# Fedora Atomic (Silverblue / Kinoite / Sericea)
+rpm-ostree install ./yapa-gui-*.rpm
+
+# openSUSE Tumbleweed / Leap
+sudo zypper install ./yapa-gui-*.rpm
+
+# openSUSE Aeon / Kalpa / MicroOS
+sudo transactional-update pkg install ./yapa-gui-*.rpm
+
+# Headless servers (CLI only)
+sudo dnf install ./yapa-cli-*.rpm    # or: sudo zypper install ./yapa-cli-*.rpm
 ```
+
+<details>
+<summary>Alternative installation methods (Flatpak sandbox, portable tarball, build from source, and optional Linuxbrew)</summary>
+
+- **Flatpak bundle (`org.gnome.Platform//51`):**
+  ```bash
+  flatpak install --user ./io.github.aka_0x4C3DD.rpmx.flatpak
+  # Inside the `org.gnome.Platform//51` sandbox, YAPA calls `flatpak-spawn --host rpmx`.
+  # Install `yapa-cli` (or place `rpmx` in host PATH) on the host first.
+  ```
+- **Portable archive (`x86_64` / `aarch64`):**
+  ```bash
+  tar -xf yapa-*-linux-*.tar.gz && cd yapa-*/
+  ./rpmx detect
+  ./rpmx-gui
+  ```
+- **Build from source (Rust `1.93.0+`, GTK4 + Libadwaita dev headers):**
+  ```bash
+  cargo build --release -p rpmx
+  cargo build --release -p rpmx-gui --features gtk
+  # Optional minimal native-only CLI (no optional providers):
+  cargo build --release -p rpmx --no-default-features
+  ```
+- **Optional Homebrew on Linux setup:**
+  When [Homebrew on Linux](https://brew.sh) is installed under `/home/linuxbrew/.linuxbrew` (or `/var/home/linuxbrew/.linuxbrew` on Fedora Atomic) or `$HOME/.linuxbrew`, enable `"homebrew"` in `Sources` or `config.toml` to search, install, update, remove, and tap formulae directly without root privileges.
 
 </details>
 
+---
+
+## Quick Start & CLI Reference
+
+### Common Operations
+
+```bash
+# Inspect detected distro, immutability mode, and active backend
+rpmx detect
+
+# Search across enabled sources (shows [verified] tags on official distro / Flathub packages)
+rpmx search ripgrep
+rpmx search --provides /usr/bin/jq
+rpmx search --from homebrew jq
+
+# Two-phase install: preview plan first (exit 10), then confirm commit
+rpmx install --from homebrew jq
+rpmx --yes install --from homebrew jq
+
+# Inspect metadata, manage sources/taps, list installed/updates, and view merged history
+rpmx info --from flatpak org.mozilla.firefox
+rpmx sources list
+rpmx sources add --from copr atim/lazygit
+rpmx sources add --from homebrew oven-sh/bun
+rpmx list --installed
+rpmx list --updates
+rpmx history
+
+# Update, full system upgrade, and transaction rollback
+rpmx --yes update --from homebrew
+rpmx --yes upgrade
+rpmx --yes rollback --from native
+
+# Manage configuration & export redacted Diagnostics & Feedback bundles
+rpmx config list
+rpmx diagnostics --export -
+```
+
+### Workspace Crates & Entry Points
+
+| Crate | Path | Description |
+|---|---|---|
+| `rpmx-core` | [`crates/rpmx-core`](crates/rpmx-core) | Distro detection, adapters, 8 optional `SourceProvider` implementations, SQLite store, scheduler, diagnostics, and `v1` NDJSON schema |
+| `rpmx` | [`crates/rpmx`](crates/rpmx) | Headless CLI (`detect`, `list`, `info`, `search`, `install`, `remove`, `update`, `upgrade`, `sources`, `config`, `diagnostics`, `history`, `rollback`) and Polkit `--elevated-worker` |
+| `rpmx-gui` | [`crates/rpmx-gui`](crates/rpmx-gui) | Relm4 + GTK4 / Libadwaita desktop app (`YAPA`), AppStream/desktop icon cache, and **Diagnostics & Feedback** modal |
+
+### Desktop GUI Flags (`rpmx-gui`)
+
+| Flag | Behavior |
+|---|---|
+| `--tab <VIEW>` | Jump straight to `dashboard`, `browse`, `installed`, `updates`, `sources`, or `activity` |
+| `--settings` | Open the searchable 4-page Libadwaita `PreferencesDialog` on launch |
+| `--offline` | Start cleanly in transient offline mode without mutating `config.toml` |
+| `--reset-cache` | Wipe local AppStream/icon/update caches before startup |
+| `--check-updates` | Display-free update notifier worker for `systemd --user` timers |
+| `--headless-smoke` | Fast non-interactive GUI smoke verification flag |
+
+### Deterministic Exit Codes
+
+| Code | Name | Meaning |
+|---|---|---|
+| `0` | `Ok` | Query or transaction succeeded |
+| `1` | `GeneralError` | Unexpected runtime or unsupported operation error |
+| `2` | `CliUsage` | Invalid flags, malformed target, or invalid worker invocation |
+| `10` | `ConfirmRequired` | Phase 1 plan completed without `--yes`; zero mutations applied |
+| `11` | `CheckUpdatesFound` | Updates available (`--check-updates` signal) |
+| `12` | `ElevationFailed` | Polkit `pkexec` denied, dismissed, or unavailable |
+| `13` | `BackendError` | Underlying package manager or network command failed |
+| `14` | `Cancelled` | User interrupt (`SIGINT`/`SIGTERM`) outside critical commit |
+| `15` | `NotFound` | Requested package, file, source, or rollback ID not found |
+
+---
+
 ## Configuration
 
-Settings merge `/etc/rpmx/config.toml` beneath `$XDG_CONFIG_HOME/rpmx/config.toml` (overridable via `$RPMX_CONFIG`) and can be managed with `rpmx config list|get|set|reset|export|import` or **Preferences** (`Ctrl+,`). Defaults generated by `RpmxConfig::to_toml()`:
+`rpmx` layers `/etc/rpmx/config.toml` under `$XDG_CONFIG_HOME/rpmx/config.toml` (`~/.config/rpmx/config.toml`). Every key is editable from `Preferences` in the GUI or `rpmx config set`. Below are the exact built-in defaults:
 
 ```toml
+[ui]
+theme = "system"
+color_scheme = "system"
+surface = "subtle"
+density = "comfortable"
+startup_tab = "dashboard"
+browse_suggestions = true
+
 [sources]
-priority = ["native", "flatpak", "copr", "obs", "cargo-binstall", "github-releases", "appimage", "tarball"]
+priority = ["native", "flatpak", "homebrew", "copr", "obs", "cargo-binstall", "github-releases", "appimage", "tarball"]
 enabled = ["native", "flatpak", "appimage", "tarball"]
-
-[flatpak]
-scope = "user"                  # "user" | "system" | "ask"
-
-[tarball]
-scope = "user"                  # "user" | "system" | "ask"
-
-[updates]
-check_interval = 360            # Minutes between background update checks
-notifications = true
-ask_for_reboot = true
-check_on_startup = true
-ignored = []
 
 [behavior]
 offline = false
 
-[appimage]
-dir = ""                        # Custom AppImage directory (empty = $XDG_DATA_HOME/rpmx/appimages)
-desktop_entry = true
-auto_update = true
-
 [downloads]
-parallel = 5                    # 1..=20
-accelerator = "auto"            # "auto" | "curl" | "aria2c"
-icons = true                    # On-demand remote icon caching when online
-
-[security]
-require_sha256 = false
-confirm_third_party_repos = true
+parallel = 5
+accelerator = "auto"
+icons = true
 
 [rollback]
 backup_on_overwrite = true
 max_backups = 10
 auto_snapshot = true
-
-[network]
-timeout_secs = 120              # 5..=3600
-
-[cache]
-ttl_minutes = 60
-
-[logs]
-retention = 5
-verbose = false
-
-[ui]
-startup_tab = "dashboard"       # "dashboard" | "browse" | "installed" | "updates"
-density = "comfortable"         # "comfortable" | "compact"
-color_scheme = "system"         # "system" | "light" | "dark"
-theme = "system"                # "system" | "distro" | "cobalt" | "sage" | "nord" | "catppuccin" | "sunset" | "graphite"
-surface = "subtle"              # "subtle" | "vivid"
-# accent_color = "#3584e4"      # Optional #RRGGBB override (omitted by default)
-browse_suggestions = true
 ```
 
-## Verification
+---
 
-Workspace quality gates (verified against MSRV `1.93.0` and `stable`):
+## Verification & Safety
 
 ```bash
+# Formatting, strict workspace clippy (all features + minimal native-only), and Rust unit/integration tests
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo clippy -p rpmx --no-default-features -- -D warnings
-cargo clippy -p rpmx-gui --no-default-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features --message-format=short -- -D warnings
+cargo clippy -p rpmx --no-default-features --message-format=short -- -D warnings
 cargo test --workspace --all-features
 cargo test -p rpmx-core --no-default-features
-cargo-deny --offline --all-features check
+
+# Rebuild full feature binaries before running GTK widget & 4-tier E2E suites
+cargo build -p rpmx --all-features && cargo build -p rpmx-gui --features gtk
+./scripts/run-e2e-suite.sh
 ```
 
-Real-world & containerized verification harnesses under `scripts/`:
+> [!NOTE]
+> Running `--no-default-features` tests overwrites `target/debug/rpmx` with a native-only build; always run `cargo build -p rpmx --all-features` before running multi-source E2E suites.
 
-- [`scripts/offline-container-smoke.sh`](scripts/offline-container-smoke.sh) — Podman smoke across Fedora & openSUSE mutable images.
-- [`scripts/distro-container-integration.sh`](scripts/distro-container-integration.sh) — Live CLI + GTK4/Xvfb integration across Fedora & openSUSE containers.
-- [`scripts/verify-pkexec-container.sh`](scripts/verify-pkexec-container.sh) — Isolated `polkitd`/`pkexec` elevation verification.
-- [`scripts/flatpak-integration.sh`](scripts/flatpak-integration.sh) — Local OSTree/Flatpak sandbox verification.
-- [`scripts/vm-immutable-integration.sh`](scripts/vm-immutable-integration.sh) — 3-boot KVM tests for Fedora CoreOS & openSUSE MicroOS.
-- [`scripts/run-e2e-suite.sh`](scripts/run-e2e-suite.sh) — 4-tier opaque-box E2E test suite.
-- [`scripts/verify-realworld-e2e.sh`](scripts/verify-realworld-e2e.sh) — Live non-dry-run host CLI, isolated user transactions, Podman Fedora/openSUSE containers, and `gtk-mcp` GUI verification.
+---
 
-## Resources
+## Documentation & Contributing
 
-- [Architecture & Polkit Security Model](docs/architecture.md)
-- [Distro Adapters & Source Providers](docs/adapters.md)
-- [Frozen `v1` NDJSON Event Schema & Exit Codes](docs/events.md)
-- [Uninstall, Cleanup & Elevation Specification](docs/uninstall-and-elevation-spec.md)
-- [UI Design System & Accessibility (`DESIGN.md`)](DESIGN.md)
-- [Release & Host Verification Checklist](docs/release-checklist.md)
-- [Contributing Guide](CONTRIBUTING.md)
-- [Project Roadmap (`PLAN.md`)](PLAN.md)
-- Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+- **Architecture & Protocol:** [`docs/architecture.md`](docs/architecture.md) · [`docs/events.md`](docs/events.md) · [`docs/adapters.md`](docs/adapters.md) · [`docs/uninstall-and-elevation-spec.md`](docs/uninstall-and-elevation-spec.md)
+- **Planning & Engineering Notes:** [`PLAN.md`](PLAN.md) · [`DESIGN.md`](DESIGN.md) · [`docs/journal.md`](docs/journal.md) · [`docs/release-checklist.md`](docs/release-checklist.md)
+- **Contributors & Agents:** [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`AGENTS.md`](AGENTS.md) · [`GEMINI.md`](GEMINI.md)
+- **License:** Dual-licensed under [`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE).

@@ -839,6 +839,13 @@ _DEFAULT_MOCK_SOURCES: tuple[dict[str, object], ...] = (
         "uri": "https://dl.flathub.org/repo/",
         "source": "flatpak",
     },
+    {
+        "id": "homebrew/core",
+        "name": "homebrew/core",
+        "enabled": True,
+        "uri": "https://formulae.brew.sh",
+        "source": "homebrew",
+    },
     {"id": "copr-atim", "name": "atim/lazygit", "enabled": True, "source": "copr"},
     {"id": "obs-home", "name": "home:obs:demo", "enabled": True, "source": "obs"},
     {"id": "cargo-user", "name": "crates.io", "enabled": True, "source": "cargo-binstall"},
@@ -947,6 +954,7 @@ _MONO_SOURCE_SVG_NAMES: tuple[str, ...] = (
     "source-opensuse.svg",
     "source-native.svg",
     "source-flatpak.svg",
+    "source-homebrew.svg",
     "source-copr.svg",
     "source-obs.svg",
     "source-cargo.svg",
@@ -961,7 +969,7 @@ _FORBIDDEN_SVG_TAGS: frozenset[str] = frozenset(
 )
 
 _PROVIDER_PILL_LABELS: frozenset[str] = frozenset(
-    {"Native", "Flatpak", "COPR", "OBS", "AppImage", "Tarball", "Cargo", "GitHub"}
+    {"Native", "Flatpak", "Homebrew", "COPR", "OBS", "AppImage", "Tarball", "Cargo", "GitHub"}
 )
 
 _SVG_HEX_COLOR_RE = re.compile(
@@ -1026,9 +1034,10 @@ def _is_achromatic_hex(code: str) -> bool:
 
 
 def _assert_flat_mono_svg(testcase: unittest.TestCase, svg_path: Path) -> None:
-    """Verify `svg_path` is static `64x64` XML with zero gradients/filters/scripts and achromatic hexes."""
+    """Verify `svg_path` is transparent-canvas static `64x64` XML with zero gradients/filters/scripts and achromatic hexes."""
     testcase.assertTrue(svg_path.is_file(), f"Missing bundled source SVG: {svg_path}")
     txt = svg_path.read_text(encoding="utf-8")
+    testcase.assertNotIn('rx="13"', txt, f"Nested background tile forbidden in symbolic {svg_path.name}")
     root = ET.fromstring(txt)  # nosec B314
     testcase.assertTrue(
         root.tag.lower().endswith("svg"), f"Non-SVG root in {svg_path.name}: {root.tag!r}"
@@ -1148,6 +1157,7 @@ def _read_snapshot_label(mcp: GtkMcpSession, node: dict[str, Any]) -> str:
 _EXPECTED_CFG_PROVIDERS: dict[str, tuple[str, bool]] = {
     "Fedora Linux": ("Native", True),
     "Flathub": ("Flatpak", True),
+    "homebrew/core": ("Homebrew", False),
     "atim/lazygit": ("COPR", True),
     "home:obs:demo": ("OBS", True),
     "crates.io": ("Cargo", False),
@@ -1272,7 +1282,7 @@ def _verify_priority_reorder(
     )
     _assert_zero_rank_pills(testcase, mcp)
     refs_after = _query_icon_frame_refs(testcase, mcp)
-    prio_after = _verify_group_row_logos(testcase, mcp, "Source Priority Order", 8, refs_after)
+    prio_after = _verify_group_row_logos(testcase, mcp, "Source Priority Order", 9, refs_after)
     testcase.assertEqual([lbl for lbl, _ in prio_after[:2]], ["Flatpak", "Native"])
     cfg_data = tomllib.loads(env.config_path.read_text(encoding="utf-8"))
     testcase.assertEqual(cfg_data["sources"]["priority"][:2], ["flatpak", "native"])
@@ -1281,12 +1291,12 @@ def _verify_priority_reorder(
 
 
 class TestTier1SourcesProviderLogos(unittest.TestCase):
-    """Sources tab flat monochrome provider SVGs, zero rank/provider pills, reorder, and layout audit."""
+    """Sources tab geometric symbolic provider SVGs, Homebrew E2E, zero rank/provider pills, and layout audit."""
 
     def test_bundled_source_svgs_are_flat_monochrome_black_grey_white(self) -> None:
-        """Verify all 11 source SVGs are flat 64x64 achromatic monochrome while distro logos stay colorful."""
+        """Verify all 12 source SVGs are transparent-canvas 64x64 achromatic symbolics while distro logos stay colorful."""
         assets_dir = PROJECT_ROOT / "assets"
-        self.assertEqual(len(_MONO_SOURCE_SVG_NAMES), 11)
+        self.assertEqual(len(_MONO_SOURCE_SVG_NAMES), 12)
         for name in _MONO_SOURCE_SVG_NAMES:
             _assert_flat_mono_svg(self, assets_dir / name)
         for distro_name in ("distro-fedora.svg", "distro-opensuse.svg"):
@@ -1313,8 +1323,8 @@ class TestTier1SourcesProviderLogos(unittest.TestCase):
                 _wait_for_sources_screen_ready(self, mcp, "Custom Mirror")
                 _assert_zero_rank_pills(self, mcp)
                 refs = _query_icon_frame_refs(self, mcp)
-                self.assertEqual(len(refs), 8 + len(_DEFAULT_MOCK_SOURCES), f"Unexpected icons: {refs!r}")
-                prio_before = _verify_group_row_logos(self, mcp, "Source Priority Order", 8, refs)
+                self.assertEqual(len(refs), 9 + len(_DEFAULT_MOCK_SOURCES), f"Unexpected icons: {refs!r}")
+                prio_before = _verify_group_row_logos(self, mcp, "Source Priority Order", 9, refs)
                 self.assertEqual([lbl for lbl, _ in prio_before[:2]], ["Native", "Flatpak"])
                 cfg_rows = _verify_group_row_logos(
                     self, mcp, "Configured Repositories", len(_DEFAULT_MOCK_SOURCES), refs
@@ -1353,13 +1363,43 @@ class TestTier1SourcesProviderLogos(unittest.TestCase):
                 _wait_for_sources_screen_ready(self, mcp, "Custom Mirror")
                 _assert_zero_rank_pills(self, mcp)
                 refs = _query_icon_frame_refs(self, mcp)
-                self.assertEqual(len(refs), 8 + len(_DEFAULT_MOCK_SOURCES), f"Unexpected icons: {refs!r}")
-                _verify_group_row_logos(self, mcp, "Source Priority Order", 8, refs)
+                self.assertEqual(len(refs), 9 + len(_DEFAULT_MOCK_SOURCES), f"Unexpected icons: {refs!r}")
+                _verify_group_row_logos(self, mcp, "Source Priority Order", 9, refs)
                 _verify_group_row_logos(
                     self, mcp, "Configured Repositories", len(_DEFAULT_MOCK_SOURCES), refs
                 )
                 _assert_configured_repos_no_provider_pills(self, mcp, len(_DEFAULT_MOCK_SOURCES))
                 _assert_sources_layout_clean(self, mcp)
+
+    def test_homebrew_cli_works_across_fedora_and_opensuse_envs(self) -> None:
+        """Verify unprivileged Linuxbrew `--from homebrew` works cleanly on Fedora Atomic and openSUSE."""
+        for fixture in ("fedora-41-silverblue", "opensuse-tumbleweed"):
+            with IsolatedEnv(fixture) as env:
+                env.write_config('[sources]\nenabled = ["native", "homebrew"]\n')
+                env.write_mock(
+                    "brew",
+                    'case "$1" in\n'
+                    '  list) echo "bat 0.24.0" ;;\n'
+                    '  tap) echo "oven-sh/bun" ;;\n'
+                    '  install) echo "Installed $4" ;;\n'
+                    '  *) exit 0 ;;\n'
+                    "esac\n",
+                )
+                env.write_mock(
+                    "curl",
+                    'echo \'[{"name":"jq","versions":{"stable":"1.7.1"},"desc":"JSON CLI"}]\'\n',
+                )
+                extra = {"RPMX_HOMEBREW_API": "https://formulae.brew.sh/api"}
+                s_res = env.run_rpmx(
+                    ["--output", "json", "search", "--from", "homebrew", "jq"],
+                    extra_env=extra,
+                )
+                self.assertEqual(s_res.returncode, 0, s_res.stderr)
+                self.assertEqual(s_res.item_data("package")[0]["name"], "jq")
+                p_res = env.run_rpmx(["--output", "json", "install", "--from", "homebrew", "jq"])
+                self.assertEqual(p_res.returncode, 10)
+                a_res = env.run_rpmx(["--output", "json", "--yes", "install", "--from", "homebrew", "jq"])
+                self.assertEqual(a_res.returncode, 0, a_res.stderr)
 
 
 if __name__ == "__main__":

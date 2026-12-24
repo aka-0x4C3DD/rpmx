@@ -1,7 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Native RPM package source logo">
-  <rect x="6" y="6" width="52" height="52" rx="13" fill="#222222" stroke="#8a8a8a" stroke-width="1.6"/>
-  <rect x="15" y="16.5" width="34" height="7.5" rx="2.5" fill="#ffffff"/>
-  <rect x="17.5" y="26.5" width="29" height="21" rx="2.5" fill="#ffffff"/>
-  <rect x="28.5" y="16.5" width="7" height="16.5" rx="1.4" fill="#b0b0b0"/>
-  <rect x="33.5" y="38.5" width="9.5" height="5" rx="1.2" fill="#222222"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Native package symbolic source icon">
+  <polygon points="32,8 53,20 53,44 32,56 11,44 11,20"
+           fill="none" stroke="#2e2e2e" stroke-width="4.5" stroke-linejoin="round"/>
+  <path d="M11 20 L32 32 L53 20 M32 32 V56 M21.5 14 L42.5 26"
+        fill="none" stroke="#2e2e2e" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

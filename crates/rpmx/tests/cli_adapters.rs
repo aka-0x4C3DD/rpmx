@@ -4613,3 +4613,96 @@ fn cli_list_installed_queries_both_tarball_scopes_unless_flagged() {
         "{sys_items:?}"
     );
 }
+
+#[cfg(feature = "provider-homebrew")]
+/// Creates mock `brew` and `curl` executables plus enabled `homebrew` config inside a [`MockEnv`].
+fn setup_homebrew_cli_mock(fixture: &str) -> (MockEnv, PathBuf, PathBuf, PathBuf) {
+    let mock = MockEnv::new(fixture);
+    mock.write_script(
+        "brew",
+        "case \"$1\" in\n  list) echo \"bat 0.24.0\" ;;\n  outdated) echo '{\"formulae\":[{\"name\":\"bat\",\"installed_versions\":[\"0.24.0\"],\"current_version\":\"0.25.0\"}]}' ;;\n  tap) [ \"$#\" -gt 1 ] && echo \"tapped $2\" || echo \"oven-sh/bun\" ;;\n  install|upgrade|uninstall) echo \"ok $*\" ;;\n  search) echo \"jq\" ;;\n  *) exit 0 ;;\nesac",
+    );
+    mock.write_script(
+        "curl",
+        r#"echo '[{"name":"jq","versions":{"stable":"1.7.1"},"desc":"JSON CLI"}]'"#,
+    );
+    let cfg = mock.dir.join("cfg.toml");
+    fs::write(&cfg, "[sources]\nenabled = [\"native\", \"homebrew\"]\n").expect("write cfg");
+    let udb = mock.dir.join("user.db");
+    let sdb = mock.dir.join("sys.db");
+    (mock, cfg, udb, sdb)
+}
+
+#[cfg(feature = "provider-homebrew")]
+/// Asserts `--from homebrew` search, two-phase plan/apply, and tap listing on `fixture`.
+fn verify_homebrew_cli_on_fixture(fixture: &str) {
+    let (mock, cfg, udb, sdb) = setup_homebrew_cli_mock(fixture);
+    let (udb_s, sdb_s, cfg_s) = (
+        udb.to_string_lossy().into_owned(),
+        sdb.to_string_lossy().into_owned(),
+        cfg.to_string_lossy().into_owned(),
+    );
+    let ostree = if fixture.contains("silverblue") {
+        "1"
+    } else {
+        "0"
+    };
+    let env_vars = [
+        ("RPMX_CONFIG", cfg_s.as_str()),
+        ("RPMX_OSTREE_BOOTED", ostree),
+        ("RPMX_HOMEBREW_API", "https://formulae.brew.sh/api"),
+        ("RPMX_USER_STATE_DB", udb_s.as_str()),
+        ("RPMX_SYSTEM_STATE_DB", sdb_s.as_str()),
+    ];
+    let s_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "search", "--from", "homebrew", "jq"],
+    );
+    assert_eq!(s_out.status.code(), Some(0));
+    let s_ev = parse_ndjson(&s_out.stdout);
+    assert!(
+        s_ev.iter()
+            .any(|v| v["kind"] == "package" && v["data"]["name"] == "jq")
+    );
+    assert_eq!(
+        run_rpmx(
+            &mock.dir,
+            &env_vars,
+            &["--output", "json", "install", "--from", "homebrew", "jq"]
+        )
+        .status
+        .code(),
+        Some(10)
+    );
+    assert_eq!(
+        run_rpmx(
+            &mock.dir,
+            &env_vars,
+            &[
+                "--output", "json", "--yes", "install", "--from", "homebrew", "jq"
+            ]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let tap_out = run_rpmx(
+        &mock.dir,
+        &env_vars,
+        &["--output", "json", "sources", "list", "--from", "homebrew"],
+    );
+    assert!(
+        parse_ndjson(&tap_out.stdout)
+            .iter()
+            .any(|v| v["kind"] == "source" && v["data"]["id"] == "homebrew/core")
+    );
+}
+
+#[cfg(feature = "provider-homebrew")]
+/// Verifies `--from homebrew` works cleanly on both Fedora Atomic (`rpm-ostree`) and openSUSE Tumbleweed.
+#[test]
+fn homebrew_cli_round_trip_works_on_fedora_atomic_and_opensuse() {
+    verify_homebrew_cli_on_fixture("fedora-41-silverblue");
+    verify_homebrew_cli_on_fixture("opensuse-tumbleweed");
+}

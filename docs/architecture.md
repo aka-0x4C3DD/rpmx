@@ -12,7 +12,7 @@
 User / GUI ──▶ rpmx (unprivileged)
                  ├─ plan() / dry-run ──▶ exit 10 (confirm-required)
                  └─ --yes ──▶ apply()
-                               ├─ user scope (flatpak --user, appimage, tarball --user, cargo-binstall, github-releases)
+                               ├─ user scope (flatpak --user, homebrew, appimage, tarball --user, cargo-binstall, github-releases)
                                │    └─ runs directly without pkexec
                                ├─ system backend (dnf, zypper, rpm-ostree, transactional-update, flatpak --system)
                                │    └─ pkexec /usr/bin/<allowlisted-backend> ...

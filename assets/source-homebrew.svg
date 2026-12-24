@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Homebrew symbolic source icon">
+  <path d="M13 22 H41 V45 A9 9 0 0 1 32 54 H22 A9 9 0 0 1 13 45 Z"
+        fill="none" stroke="#2e2e2e" stroke-width="4.5" stroke-linejoin="round"/>
+  <path d="M41 26 H47 A6 6 0 0 1 53 32 V37 A6 6 0 0 1 47 43 H41"
+        fill="none" stroke="#2e2e2e" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M20 12 V16 M27 9 V16 M34 12 V16"
+        fill="none" stroke="#2e2e2e" stroke-width="4.2" stroke-linecap="round"/>
+</svg>

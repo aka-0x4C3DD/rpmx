@@ -531,7 +531,7 @@ pub const PREFERENCE_DESCRIPTORS: &[PreferenceDescriptor] = &[
     PreferenceDescriptor {
         key: "sources.enabled",
         title: "Enabled Sources",
-        subtitle: "Toggle native, Flatpak, COPR, OBS, AppImage, and tarball backends",
+        subtitle: "Toggle native, Flatpak, Homebrew, COPR, OBS, AppImage, and tarball backends",
         page: PreferencesPageId::Sources,
     },
     PreferenceDescriptor {
@@ -1180,6 +1180,7 @@ pub fn source_badge_label(source: &str) -> &'static str {
     match source.trim().to_ascii_lowercase().as_str() {
         "native" | "dnf" | "dnf5" | "rpm-ostree" | "zypper" | "transactional-update" => "Native",
         "flatpak" => "Flatpak",
+        "homebrew" | "brew" => "Homebrew",
         "copr" => "COPR",
         "obs" => "OBS",
         "appimage" => "AppImage",
@@ -1198,6 +1199,7 @@ pub fn source_css_class(source: &str) -> &'static str {
             "rpmx-src-native"
         }
         "flatpak" => "rpmx-src-flatpak",
+        "homebrew" | "brew" => "rpmx-src-homebrew",
         "copr" => "rpmx-src-copr",
         "obs" => "rpmx-src-obs",
         "appimage" => "rpmx-src-appimage",
@@ -1216,7 +1218,7 @@ pub fn source_icon_name(source: &str) -> &'static str {
         "obs" => "network-server-symbolic",
         "appimage" => "application-x-executable-symbolic",
         "tarball" => "package-x-generic-symbolic",
-        "cargo-binstall" => "utilities-terminal-symbolic",
+        "homebrew" | "brew" | "cargo-binstall" => "utilities-terminal-symbolic",
         "github-releases" => "folder-download-symbolic",
         _ => "system-software-install-symbolic",
     }

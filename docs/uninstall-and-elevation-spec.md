@@ -12,7 +12,7 @@ All mutating operations enforce two-phase planning (`ExitCode::ConfirmRequired` 
 
 ```text
 Unprivileged CLI / GUI
-  ├─ User-scoped sources (flatpak --user, appimage, tarball --user, cargo-binstall, github-releases)
+  ├─ User-scoped sources (flatpak --user, homebrew, appimage, tarball --user, cargo-binstall, github-releases)
   │    └─ Direct execution without pkexec
   ├─ System package managers (dnf, dnf5, zypper, rpm-ostree, transactional-update, flatpak --system)
   │    └─ /usr/bin/pkexec /usr/bin/<ELEVATED_BACKEND> ... (resolved strictly in FIXED_SYSTEM_DIRS)
@@ -94,7 +94,7 @@ Reproducibly automated via [`scripts/verify-pkexec-container.sh`](../scripts/ver
 | `appimage` | `true` | User only | `$XDG_DATA_HOME/<cand>`, `$XDG_CACHE_HOME/<cand>`, `<appimages_dir>/<id>.AppImage.{home,config}` (preserving shared stems of other installed AppImages) | `--system`, root / `PKEXEC_UID`, unsafe/relative/symlink XDG roots or symlinked sidecars |
 | `tarball` | `scope == User` | `--user` only | `$XDG_DATA_HOME/<cand>`, `$XDG_CACHE_HOME/<cand>` (from manifest name + `bin/*` names) | `--system`, root / `PKEXEC_UID`, `--elevated-worker` (exit `2`), unsafe/symlink XDG roots |
 | `github-releases` | `true` | User only | `$XDG_DATA_HOME/<repo>`, `$XDG_CACHE_HOME/<repo>` (never `<owner>`) | `--system`, root / `PKEXEC_UID`, unsafe/relative/symlink XDG roots |
-| `native`, `copr`, `obs`, `cargo-binstall` | `false` | N/A | None | Always rejected (`unsupported_operation`) |
+| `native`, `copr`, `obs`, `homebrew`, `cargo-binstall` | `false` | N/A | None | Always rejected (`unsupported_operation`) |
 
 ### 2.3 Validation, Preflight & GUI State Rules
 

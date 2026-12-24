@@ -48,6 +48,8 @@ use rpmx_core::source::FlatpakProvider;
 use rpmx_core::source::GithubReleasesProvider;
 #[cfg(feature = "provider-tarball")]
 use rpmx_core::source::TarballProvider;
+#[cfg(feature = "provider-homebrew")]
+use rpmx_core::source::{HomebrewProvider, resolve_brew_bin};
 use rpmx_core::source::{NativeSourceProvider, SourceProvider};
 #[cfg(feature = "provider-obs")]
 use rpmx_core::source::{ObsProvider, obs_distro_target};
@@ -142,7 +144,7 @@ enum Command {
     Info {
         /// Package name or identifier.
         pkg: String,
-        /// Override source routing (`native`, `flatpak`, `copr`, `obs`, `cargo-binstall`, `github-releases`, `appimage`, `tarball`).
+        /// Override source routing (`native`, `flatpak`, `homebrew`, `copr`, `obs`, `cargo-binstall`, `github-releases`, `appimage`, `tarball`).
         #[arg(long)]
         from: Option<String>,
     },
@@ -236,7 +238,7 @@ enum SourcesAction {
     Add {
         name: String,
         uri: Option<String>,
-        /// Target source provider (`native`, `flatpak`, `copr`, `obs`).
+        /// Target source provider (`native`, `flatpak`, `homebrew`, `copr`, `obs`).
         #[arg(long)]
         from: Option<String>,
     },
@@ -250,7 +252,7 @@ enum SourcesAction {
     /// Remove a repository/source.
     Remove {
         name: String,
-        /// Target source provider (`native`, `flatpak`, `copr`, `obs`).
+        /// Target source provider (`native`, `flatpak`, `homebrew`, `copr`, `obs`).
         #[arg(long)]
         from: Option<String>,
     },
@@ -541,6 +543,7 @@ fn format_distro_summary(info: &DistroInfo) -> String {
     )
 }
 
+/// Registers native and compile-time enabled `SourceProvider` adapters for the active host.
 fn build_registry<'a>(
     info: &'a DistroInfo,
     native_adapter: &'a dyn rpmx_core::adapter::DistroAdapter,
@@ -568,6 +571,11 @@ fn build_registry<'a>(
             auto_usable: is_binary_available("flatpak"),
         });
     }
+    #[cfg(feature = "provider-homebrew")]
+    entries.push(ProviderEntry {
+        provider: Box::new(HomebrewProvider::from_env(runner).with_offline(config.offline)),
+        auto_usable: resolve_brew_bin().is_some(),
+    });
     #[cfg(not(feature = "provider-flatpak"))]
     let _ = config;
 
@@ -1430,6 +1438,7 @@ fn collect_merged_history(
     collect_merged_history_with_store(ordered, &StateStore::from_env())
 }
 
+/// Merges native backend transaction history with user and system `SQLite` state stores without duplicates.
 fn collect_merged_history_with_store(
     ordered: &[&dyn SourceProvider],
     store: &StateStore,
@@ -1440,7 +1449,7 @@ fn collect_merged_history_with_store(
         .filter(|p| {
             !matches!(
                 p.id(),
-                "appimage" | "tarball" | "cargo-binstall" | "github-releases"
+                "homebrew" | "appimage" | "tarball" | "cargo-binstall" | "github-releases"
             )
         })
         .collect();

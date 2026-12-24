@@ -483,11 +483,13 @@ pub struct RpmxConfig {
 }
 
 impl Default for RpmxConfig {
+    /// Returns built-in configuration defaults across all providers, downloads, rollback, and `UI` keys.
     fn default() -> Self {
         Self {
             priority: vec![
                 "native".to_owned(),
                 "flatpak".to_owned(),
+                "homebrew".to_owned(),
                 "copr".to_owned(),
                 "obs".to_owned(),
                 "cargo-binstall".to_owned(),

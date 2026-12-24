@@ -366,9 +366,10 @@ fn append_accent_and_surface_tokens(
 fn append_semantic_tokens(css: &mut String, dark: bool) {
     use std::fmt::Write;
 
-    const SRC_TOKENS: [&str; 8] = [
+    const SRC_TOKENS: [&str; 9] = [
         "rpmx_src_native",
         "rpmx_src_flatpak",
+        "rpmx_src_homebrew",
         "rpmx_src_copr",
         "rpmx_src_obs",
         "rpmx_src_appimage",
@@ -762,6 +763,11 @@ button.rpmx-stat-cell:focus-visible {
   background-color: alpha(@rpmx_src_flatpak, 0.13);
   border-color: alpha(@rpmx_src_flatpak, 0.28);
   color: @rpmx_src_flatpak;
+}
+.rpmx-src-homebrew {
+  background-color: alpha(@rpmx_src_homebrew, 0.13);
+  border-color: alpha(@rpmx_src_homebrew, 0.28);
+  color: @rpmx_src_homebrew;
 }
 .rpmx-src-copr {
   background-color: alpha(@rpmx_src_copr, 0.13);

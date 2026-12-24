@@ -13,11 +13,12 @@ All package-manager integrations implement [`DistroAdapter`](../crates/rpmx-core
 
 ## 2. Optional Multi-Source Providers
 
-Each provider compiles behind an additive feature flag (`default` enables all seven; `--no-default-features` keeps `native` only):
+Each provider compiles behind an additive feature flag (`default` enables all eight; `--no-default-features` keeps `native` only):
 
 | Provider ID | Feature Flag | Scope & Elevation | Highlights |
 |---|---|---|---|
 | `flatpak` | `provider-flatpak` | `user` (no `pkexec`) / `system` (`pkexec`) | AppStream info fallback, `remote-ls` plan fallback, `remotes`, `history`, Flathub verification strictly gated on `flathub` remote/origin + `flathub` AppStream catalog path. |
+| `homebrew` | `provider-homebrew` | User-scoped (`brew --formula`, no `pkexec`, opt-in) | Auto-detects `brew` in `$RPMX_BREW_BIN`, `$PATH`, `/home/linuxbrew/.linuxbrew`, `/var/home/linuxbrew/.linuxbrew` (Fedora Atomic), and `~/.linuxbrew`; queries `formulae.brew.sh` API + local `Cellar`, lists `brew outdated`, plans with `--dry-run`, manages taps (`brew tap`/`untap`), and logs transactions to SQLite. |
 | `copr` | `provider-copr` | Fedora only (`auto_usable: false` on `rpm-ostree` when `dnf`/`dnf5` absent); `dnf copr` (`pkexec`) | Normalizes shorthand `owner/project`, `hub/owner/project`, and browser URLs (`/coprs/...`); fetches per-project packages via COPR API v3 on `info`. |
 | `obs` | `provider-obs` | openSUSE only; `zypper ar` (`pkexec`) | Accepts `project:sub` shorthand, `.repo`/baseurl URLs, and `build.opensuse.org/project/show/...` web links (mapping Tumbleweed, MicroOS, Aeon, and Kalpa to `openSUSE_Tumbleweed`). |
 | `appimage` | `provider-appimage` | User-scoped (no `pkexec`) | Stores executable `.AppImage` files in `$XDG_DATA_HOME/rpmx/appimages`, creates XDG `.desktop` launchers, integrates `AppImageUpdate` when present. |

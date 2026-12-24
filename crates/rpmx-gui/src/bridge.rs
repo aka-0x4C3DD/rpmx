@@ -175,6 +175,7 @@ pub fn infer_locks_for_action(
             ]
         }
         "cargo-binstall" => vec![ResourceLock::TarballTarget("cargo-binstall".to_owned())],
+        "homebrew" | "brew" => vec![ResourceLock::TarballTarget("homebrew".to_owned())],
         _ => vec![ResourceLock::NativeSystem],
     }
 }
@@ -286,6 +287,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Verifies `github-releases`, `cargo-binstall`, and `homebrew` map to unprivileged locks.
     #[test]
     fn infer_locks_maps_github_releases_and_cargo_binstall_to_unprivileged_locks() {
         let gh_locks = infer_locks_for_action(
@@ -308,6 +310,14 @@ mod tests {
         assert_eq!(
             cargo_locks,
             vec![ResourceLock::TarballTarget("cargo-binstall".to_owned())]
+        );
+
+        let brew_locks =
+            infer_locks_for_action("homebrew", ScopeSetting::System, ScopeSetting::System, "jq");
+        assert!(!brew_locks.contains(&ResourceLock::NativeSystem));
+        assert_eq!(
+            brew_locks,
+            vec![ResourceLock::TarballTarget("homebrew".to_owned())]
         );
     }
 }

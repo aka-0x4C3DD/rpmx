@@ -2011,94 +2011,75 @@ impl AppModel {
         );
     }
 
+    /// Dispatches one bulk `--from <src>` two-phase update request.
+    fn dispatch_bulk_source_update(&mut self, src: &str, label: &str) {
+        let locks = if src == "native" {
+            vec![ResourceLock::NativeSystem]
+        } else {
+            infer_locks_for_action(
+                src,
+                self.model.config().flatpak_scope_setting,
+                self.model.config().tarball_scope_setting,
+                src,
+            )
+        };
+        let _ = self.dispatch_two_phase(
+            label,
+            &["update".into(), "--from".into(), src.into()],
+            &["--yes".into(), "update".into(), "--from".into(), src.into()],
+            locks,
+        );
+    }
+
+    /// Dispatches a two-phase update for a single user-scoped package (`appimage` or `github-releases`).
+    fn dispatch_single_pkg_update(&mut self, pkg: &rpmx_core::adapter::PackageSummary) {
+        let locks = infer_locks_for_action(
+            &pkg.source,
+            self.model.config().flatpak_scope_setting,
+            self.model.config().tarball_scope_setting,
+            &pkg.name,
+        );
+        let _ = self.dispatch_two_phase(
+            &format!("Update {}", pkg.name),
+            &[
+                "update".into(),
+                "--from".into(),
+                pkg.source.clone(),
+                pkg.name.clone(),
+            ],
+            &[
+                "--yes".into(),
+                "update".into(),
+                "--from".into(),
+                pkg.source.clone(),
+                pkg.name.clone(),
+            ],
+            locks,
+        );
+    }
+
+    /// Updates all pending packages across bulk sources first, then single-item providers.
     fn handle_update_all(&mut self) {
+        const BULK_SOURCES: [(&str, &str); 4] = [
+            ("native", "Update all native packages"),
+            ("flatpak", "Update all Flatpaks"),
+            ("homebrew", "Update all Homebrew formulae"),
+            ("cargo-binstall", "Update all Cargo packages"),
+        ];
         let updates = self.model.updates_items().to_vec();
         if updates.is_empty() {
             return;
         }
-        let has_native = updates.iter().any(|u| u.source == "native");
-        let has_flatpak = updates.iter().any(|u| u.source == "flatpak");
-        let has_cargo = updates.iter().any(|u| u.source == "cargo-binstall");
-        if has_native {
-            let _ = self.dispatch_two_phase(
-                "Update all native packages",
-                &["update".into(), "--from".into(), "native".into()],
-                &[
-                    "--yes".into(),
-                    "update".into(),
-                    "--from".into(),
-                    "native".into(),
-                ],
-                vec![ResourceLock::NativeSystem],
-            );
-        }
-        if has_flatpak {
-            let locks = infer_locks_for_action(
-                "flatpak",
-                self.model.config().flatpak_scope_setting,
-                self.model.config().tarball_scope_setting,
-                "flatpak",
-            );
-            let _ = self.dispatch_two_phase(
-                "Update all Flatpaks",
-                &["update".into(), "--from".into(), "flatpak".into()],
-                &[
-                    "--yes".into(),
-                    "update".into(),
-                    "--from".into(),
-                    "flatpak".into(),
-                ],
-                locks,
-            );
-        }
-        if has_cargo {
-            let locks = infer_locks_for_action(
-                "cargo-binstall",
-                self.model.config().flatpak_scope_setting,
-                self.model.config().tarball_scope_setting,
-                "cargo-binstall",
-            );
-            let _ = self.dispatch_two_phase(
-                "Update all Cargo packages",
-                &["update".into(), "--from".into(), "cargo-binstall".into()],
-                &[
-                    "--yes".into(),
-                    "update".into(),
-                    "--from".into(),
-                    "cargo-binstall".into(),
-                ],
-                locks,
-            );
+        for (src, label) in BULK_SOURCES {
+            if updates.iter().any(|u| u.source == src) {
+                self.dispatch_bulk_source_update(src, label);
+            }
         }
         let mut skipped: Vec<String> = Vec::new();
         for pkg in updates {
             match pkg.source.as_str() {
-                "appimage" | "github-releases" => {
-                    let locks = infer_locks_for_action(
-                        &pkg.source,
-                        self.model.config().flatpak_scope_setting,
-                        self.model.config().tarball_scope_setting,
-                        &pkg.name,
-                    );
-                    let _ = self.dispatch_two_phase(
-                        &format!("Update {}", pkg.name),
-                        &[
-                            "update".into(),
-                            "--from".into(),
-                            pkg.source.clone(),
-                            pkg.name.clone(),
-                        ],
-                        &[
-                            "--yes".into(),
-                            "update".into(),
-                            "--from".into(),
-                            pkg.source,
-                            pkg.name,
-                        ],
-                        locks,
-                    );
-                }
-                "native" | "flatpak" | "cargo-binstall" => {}
+                "appimage" | "github-releases" => self.dispatch_single_pkg_update(&pkg),
+                "native" | "flatpak" | "homebrew" | "cargo-binstall" => {}
                 _ => skipped.push(pkg.name),
             }
         }
@@ -2202,6 +2183,7 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
     header_bar
 }
 
+/// Constructs header-bar search widgets (`SearchBar`, `SearchEntry`, capability toggle, and source filter).
 fn build_search_widgets() -> (
     gtk::SearchBar,
     gtk::Box,
@@ -2251,6 +2233,7 @@ fn build_search_widgets() -> (
         "Tarball",
         "Cargo",
         "GitHub",
+        "Homebrew",
     ];
     let source_model = gtk::StringList::new(&source_items);
     let source_dropdown = gtk::DropDown::new(Some(source_model), gtk::Expression::NONE);
@@ -3084,6 +3067,7 @@ fn sync_nav_badges(
     }
 }
 
+/// Resolves the selected source filter identifier from the browse source dropdown index.
 fn selected_source_filter(dd: &gtk::DropDown) -> Option<String> {
     match dd.selected() {
         1 => Some("native".to_owned()),
@@ -3094,6 +3078,7 @@ fn selected_source_filter(dd: &gtk::DropDown) -> Option<String> {
         6 => Some("tarball".to_owned()),
         7 => Some("cargo-binstall".to_owned()),
         8 => Some("github-releases".to_owned()),
+        9 => Some("homebrew".to_owned()),
         _ => None,
     }
 }

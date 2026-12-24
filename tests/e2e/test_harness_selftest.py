@@ -375,7 +375,7 @@ exit 15
             "## Configuration\n\n"
             "```toml\n"
             "[sources]\n"
-            'priority = ["native", "flatpak", "copr", "obs", "cargo-binstall", "github-releases", "appimage", "tarball"]\n'
+            'priority = ["native", "flatpak", "homebrew", "copr", "obs", "cargo-binstall", "github-releases", "appimage", "tarball"]\n'
             'enabled = ["native", "flatpak", "appimage", "tarball"]\n\n'
             "[behavior]\n"
             "offline = false\n\n"
@@ -395,7 +395,7 @@ if [ "$1" = "--help" ]; then
   exit 0
 fi
 echo '{{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"start","command":"config","dry_run":false,"elevated":false}}'
-echo '{{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"item","kind":"config-entry","data":{{"key":"sources.priority","value":"native,flatpak,copr,obs,cargo-binstall,github-releases,appimage,tarball"}}}}'
+echo '{{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"item","kind":"config-entry","data":{{"key":"sources.priority","value":"native,flatpak,homebrew,copr,obs,cargo-binstall,github-releases,appimage,tarball"}}}}'
 echo '{{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"item","kind":"config-entry","data":{{"key":"sources.enabled","value":"native,flatpak,appimage,tarball"}}}}'
 echo '{{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"item","kind":"config-entry","data":{{"key":"offline","value":"false"}}}}'
 echo '{{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"item","kind":"config-entry","data":{{"key":"downloads.icons","value":"true"}}}}'

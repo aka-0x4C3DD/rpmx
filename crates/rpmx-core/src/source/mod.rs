@@ -10,6 +10,8 @@ mod copr;
 mod flatpak;
 #[cfg(feature = "provider-github-releases")]
 mod github_releases;
+#[cfg(feature = "provider-homebrew")]
+mod homebrew;
 #[cfg(feature = "provider-obs")]
 mod obs;
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
@@ -27,6 +29,8 @@ pub use copr::{CoprProvider, normalize_copr_spec};
 pub use flatpak::FlatpakProvider;
 #[cfg(feature = "provider-github-releases")]
 pub use github_releases::{GithubReleasePaths, GithubReleasesProvider, normalize_github_repo};
+#[cfg(feature = "provider-homebrew")]
+pub use homebrew::{HomebrewPaths, HomebrewProvider, resolve_brew_bin, validate_formula_name};
 #[cfg(feature = "provider-obs")]
 pub use obs::{ObsProvider, obs_distro_target};
 #[cfg(feature = "provider-tarball")]
@@ -165,7 +169,8 @@ impl SourceProvider for NativeSourceProvider<'_> {
     feature = "provider-copr",
     feature = "provider-obs",
     feature = "provider-cargo-binstall",
-    feature = "provider-github-releases"
+    feature = "provider-github-releases",
+    feature = "provider-homebrew"
 ))]
 /// Percent-encodes `raw` for safe use inside a `URL` query component.
 pub(crate) fn encode_query_component(raw: &str) -> String {

@@ -1,10 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="openSUSE OBS source logo">
-  <rect x="6" y="6" width="52" height="52" rx="13" fill="#222222" stroke="#8a8a8a" stroke-width="1.6"/>
-  <path d="M32 20 L20 41 H44 Z" fill="none" stroke="#b0b0b0" stroke-width="3" stroke-linejoin="round"/>
-  <polygon points="32,13.5 37.6,16.75 37.6,23.25 32,26.5 26.4,23.25 26.4,16.75" fill="#ffffff"/>
-  <polygon points="20,34.5 25.6,37.75 25.6,44.25 20,47.5 14.4,44.25 14.4,37.75" fill="#ffffff"/>
-  <polygon points="44,34.5 49.6,37.75 49.6,44.25 44,47.5 38.4,44.25 38.4,37.75" fill="#ffffff"/>
-  <circle cx="32" cy="20" r="2.5" fill="#222222"/>
-  <circle cx="20" cy="41" r="2.5" fill="#222222"/>
-  <circle cx="44" cy="41" r="2.5" fill="#222222"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="openSUSE OBS symbolic source icon">
+  <circle cx="32" cy="14" r="6.5" fill="none" stroke="#2e2e2e" stroke-width="4.5"/>
+  <circle cx="15" cy="48" r="6.5" fill="none" stroke="#2e2e2e" stroke-width="4.5"/>
+  <circle cx="49" cy="48" r="6.5" fill="none" stroke="#2e2e2e" stroke-width="4.5"/>
+  <path d="M29 20 L18 42 M35 20 L46 42 M21.5 48 H42.5"
+        fill="none" stroke="#2e2e2e" stroke-width="4.2" stroke-linecap="round"/>
+  <circle cx="32" cy="36" r="3" fill="#2e2e2e"/>
 </svg>

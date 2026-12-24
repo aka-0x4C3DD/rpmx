@@ -4171,3 +4171,40 @@ fn stacked_immutable_reboot_warning_only_triggers_when_immutable_reboot_pending_
         .expect("mutable draft");
     assert_eq!(mut_draft.pending_reboot_warning, None);
 }
+
+/// Verifies `homebrew` badge labels, CSS class, resource locks, and default `priority` slot.
+#[test]
+fn homebrew_model_badges_locks_and_default_priority() {
+    assert_eq!(rpmx_gui::model::source_badge_label("homebrew"), "Homebrew");
+    assert_eq!(rpmx_gui::model::source_badge_label("brew"), "Homebrew");
+    assert_eq!(
+        rpmx_gui::model::source_css_class("homebrew"),
+        "rpmx-src-homebrew"
+    );
+    assert_eq!(
+        rpmx_gui::model::source_icon_name("homebrew"),
+        "utilities-terminal-symbolic"
+    );
+    assert!(
+        RpmxConfig::default()
+            .priority
+            .iter()
+            .any(|s| s == "homebrew")
+    );
+
+    let pkg = PackageSummary {
+        name: "jq".to_owned(),
+        version: Some("1.7 -> 1.7.1".to_owned()),
+        source: "homebrew".to_owned(),
+        installed: true,
+        summary: Some("JSON processor".to_owned()),
+        verified: Some(false),
+        scope: Some("user".to_owned()),
+    };
+    let locks = locks_for_updates(&[pkg], &RpmxConfig::default());
+    assert!(!locks.contains(&ResourceLock::NativeSystem));
+    assert_eq!(
+        locks,
+        vec![ResourceLock::TarballTarget("homebrew".to_owned())]
+    );
+}

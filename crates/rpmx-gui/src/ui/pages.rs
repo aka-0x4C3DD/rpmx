@@ -1334,6 +1334,7 @@ fn build_priority_group<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::Pref
     prio_group
 }
 
+/// Updates `Add Repository or Remote` hints and entry titles when the provider selection changes.
 fn apply_add_source_provider_copy(
     selected: u32,
     add_group: &adw::PreferencesGroup,
@@ -1356,6 +1357,11 @@ fn apply_add_source_provider_copy(
             "Repository Alias or Name",
             "Repository URL (.repo)",
         ),
+        4 => (
+            "Tap a Linux Homebrew repository (e.g., oven-sh/bun or homebrew/cask-fonts).",
+            "Homebrew Tap (owner/repo)",
+            "Optional Git HTTPS URL",
+        ),
         _ => (
             "Enable a Fedora COPR repository using owner/project (e.g., atim/lazygit).",
             "COPR Repository (owner/project)",
@@ -1367,11 +1373,13 @@ fn apply_add_source_provider_copy(
     uri_entry.set_title(uri_title);
 }
 
+/// Maps an `Add Repository or Remote` dropdown index to its backend provider identifier.
 const fn add_source_provider_id(selected: u32) -> &'static str {
     match selected {
         1 => "obs",
         2 => "flatpak",
         3 => "native",
+        4 => "homebrew",
         _ => "copr",
     }
 }
@@ -1388,6 +1396,7 @@ fn sync_add_source_btn_lock(
     apply_lock_state(btn, action_availability_for_locks(snap, &locks));
 }
 
+/// Builds the persistent `Add Repository or Remote` preferences group for adding repositories and taps.
 fn build_add_source_group<C: PageCallbacks>(
     cb: &C,
     lock_ctx: &SourcesLockContext,
@@ -1395,7 +1404,13 @@ fn build_add_source_group<C: PageCallbacks>(
     let add_group = adw::PreferencesGroup::builder()
         .title("Add Repository or Remote")
         .build();
-    let src_model = gtk::StringList::new(&["Fedora COPR", "openSUSE OBS", "Flatpak", "Native"]);
+    let src_model = gtk::StringList::new(&[
+        "Fedora COPR",
+        "openSUSE OBS",
+        "Flatpak",
+        "Native",
+        "Homebrew Tap",
+    ]);
     let src_combo = adw::ComboRow::builder()
         .title("Source Provider")
         .model(&src_model)
@@ -1465,6 +1480,7 @@ fn build_add_source_group<C: PageCallbacks>(
     (add_group, src_combo, add_btn)
 }
 
+/// Wires form validation, enter-key submission, and click handlers for adding a source.
 fn wire_add_source_form<C: PageCallbacks>(
     cb: &C,
     src_combo: &adw::ComboRow,
@@ -1500,13 +1516,7 @@ fn wire_add_source_form<C: PageCallbacks>(
             if !btn_ref.is_sensitive() {
                 return;
             }
-            let from = match sc.selected() {
-                1 => "obs",
-                2 => "flatpak",
-                3 => "native",
-                _ => "copr",
-            }
-            .to_owned();
+            let from = add_source_provider_id(sc.selected()).to_owned();
             let name = ne.text().trim().to_owned();
             if name.is_empty() {
                 err.set_text("Enter a repository name or URL before adding a source.");
@@ -1574,9 +1584,9 @@ fn build_configured_sources_group<C: PageCallbacks>(
 
 /// Computes resource locks for toggling or removing a configured repository.
 fn configured_source_locks(provider: &str, src_id: &str, model: &GuiModel) -> Vec<ResourceLock> {
-    if provider == "flatpak" {
+    if matches!(provider, "flatpak" | "homebrew") {
         infer_locks_for_action(
-            "flatpak",
+            provider,
             model.config().flatpak_scope_setting,
             model.config().tarball_scope_setting,
             src_id,

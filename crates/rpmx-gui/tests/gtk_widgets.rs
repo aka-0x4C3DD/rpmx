@@ -9288,12 +9288,14 @@ fn assert_source_icon_frame(
     img
 }
 
-/// Verifies all 11 bundled `SVG` badges decode cleanly to `64x64` textures.
+/// Verifies all 12 bundled symbolic `SVG` badges decode cleanly across light and dark foregrounds.
 fn verify_bundled_source_svg_decoding() {
     for variant in source_logos::BundledSourceSvg::ALL {
-        let tex = source_logos::decode_bundled_source_texture(variant)
-            .unwrap_or_else(|| panic!("decode {variant:?} texture"));
-        assert_eq!((tex.width(), tex.height()), (64, 64));
+        for dark in [false, true] {
+            let tex = source_logos::decode_bundled_source_texture_for_scheme(variant, dark)
+                .unwrap_or_else(|| panic!("decode {variant:?} (dark={dark}) texture"));
+            assert_eq!((tex.width(), tex.height()), (64, 64));
+        }
     }
 }
 
@@ -9310,6 +9312,10 @@ fn assert_distinct_copr_obs_and_distro_resolution(fedora: &DistroInfo, suse: &Di
     assert_eq!(
         source_logos::resolve_source_logo("flatpak", Some(fedora)),
         source_logos::BundledSourceSvg::Flatpak
+    );
+    assert_eq!(
+        source_logos::resolve_source_logo("homebrew", Some(suse)),
+        source_logos::BundledSourceSvg::Homebrew
     );
     assert_eq!(
         source_logos::resolve_source_logo("copr", Some(fedora)),
@@ -9335,6 +9341,7 @@ fn verify_bundled_source_svgs_and_distro_variants() {
     for src in [
         "native",
         "flatpak",
+        "homebrew",
         "copr",
         "obs",
         "cargo-binstall",
@@ -9359,6 +9366,7 @@ fn sample_repo_sources_events(src_id: TaskId) -> Vec<SchedulerEvent> {
     let providers = [
         ("native", "Fedora 42"),
         ("flatpak", "Flathub"),
+        ("homebrew", "homebrew/core"),
         ("copr", "COPR Repo"),
         ("obs", "OBS Repo"),
         ("cargo-binstall", "Cargo Binstall"),
@@ -9388,7 +9396,7 @@ fn sample_repo_sources_events(src_id: TaskId) -> Vec<SchedulerEvent> {
         exit_code: 0,
         staged: false,
         reboot_required: false,
-        summary: Some("Listed 9 sources".to_owned()),
+        summary: Some("Listed 10 sources".to_owned()),
     });
     evs
 }
@@ -9424,6 +9432,7 @@ fn launch_sources_logo_app(base_dir: &Path) -> relm4::Controller<AppModel> {
     let priority: Vec<String> = [
         "native",
         "flatpak",
+        "homebrew",
         "copr",
         "obs",
         "cargo-binstall",
@@ -9475,10 +9484,10 @@ fn assert_priority_slot_logos_and_reorder(prio_root: &gtk::Widget) {
     collect_all_labels(prio_root, &mut labels);
     assert!(!labels.iter().any(|l| matches!(
         l.as_str(),
-        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10"
     )));
     let frames = find_all_matching(prio_root, |w| w.has_css_class("rpmx-icon-frame"));
-    assert_eq!(frames.len(), 9);
+    assert_eq!(frames.len(), 10);
     for frame in &frames {
         let img = assert_source_icon_frame(frame, 24, true);
         assert!(img.widget_name().starts_with("prio-logo:"));
@@ -9524,12 +9533,13 @@ fn assert_configured_provider_rows_a11y(cfg_root: &gtk::Widget) {
     });
     assert_eq!(
         provider_rows.len(),
-        9,
-        "expected 9 configured provider rows in Configured Repositories"
+        10,
+        "expected 10 configured provider rows in Configured Repositories"
     );
     let expected = [
         ("native", "Native"),
         ("flatpak", "Flatpak"),
+        ("homebrew", "Homebrew"),
         ("copr", "COPR"),
         ("obs", "OBS"),
         ("cargo-binstall", "Cargo"),
@@ -9581,7 +9591,7 @@ fn verify_sources_tab_logos_and_reorder(base_dir: &Path) {
         .clone()
         .upcast();
     let cfg_frames = find_all_matching(&cfg_root, |w| w.has_css_class("rpmx-icon-frame"));
-    assert_eq!(cfg_frames.len(), 9);
+    assert_eq!(cfg_frames.len(), 10);
     for frame in &cfg_frames {
         let _ = assert_source_icon_frame(frame, 24, true);
     }
@@ -9619,7 +9629,7 @@ fn assert_preferences_sources_groups(prefs: &adw::PreferencesDialog) {
     let switch_frames = find_all_matching(prov_grp.upcast_ref(), |w| {
         w.has_css_class("rpmx-icon-frame")
     });
-    assert_eq!(switch_frames.len(), 8);
+    assert_eq!(switch_frames.len(), 9);
     for frame in &switch_frames {
         let _ = assert_source_icon_frame(frame, 24, true);
     }
@@ -9633,7 +9643,7 @@ fn assert_preferences_sources_groups(prefs: &adw::PreferencesDialog) {
     let prio_frames = find_all_matching(prio_grp.upcast_ref(), |w| {
         w.has_css_class("rpmx-icon-frame")
     });
-    assert_eq!(prio_frames.len(), 9);
+    assert_eq!(prio_frames.len(), 10);
     for frame in &prio_frames {
         let _ = assert_source_icon_frame(frame, 24, true);
     }

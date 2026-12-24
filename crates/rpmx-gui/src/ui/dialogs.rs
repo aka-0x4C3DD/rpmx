@@ -712,7 +712,7 @@ where
     actions
 }
 
-const KNOWN_PROVIDERS: [(&str, &str, &str); 8] = [
+const KNOWN_PROVIDERS: [(&str, &str, &str); 9] = [
     (
         "native",
         "System Native Packages",
@@ -722,6 +722,11 @@ const KNOWN_PROVIDERS: [(&str, &str, &str); 8] = [
         "flatpak",
         "Flatpak",
         "Flathub and configured Flatpak remotes",
+    ),
+    (
+        "homebrew",
+        "Homebrew (Linuxbrew)",
+        "User-scoped Linux CLI formulae on Fedora and openSUSE",
     ),
     (
         "copr",

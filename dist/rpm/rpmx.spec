@@ -28,8 +28,8 @@ BuildRequires:  systemd
 %description
 YAPA (powered by the headless rpmx CLI and its frozen v1 NDJSON contract)
 is a policy-safe software manager for Fedora and openSUSE supporting mutable
-and immutable host backends alongside Flatpak, COPR, OBS, AppImage, verified
-tarball, cargo-binstall, and GitHub Releases sources.
+and immutable host backends alongside Flatpak, Homebrew (Linuxbrew), COPR, OBS,
+AppImage, verified tarball, cargo-binstall, and GitHub Releases sources.
 
 %package -n yapa-cli
 Summary:        YAPA headless multi-source package manager CLI (rpmx) and Polkit worker
@@ -42,8 +42,8 @@ Conflicts:      yapa-gui
 
 %description -n yapa-cli
 Headless rpmx CLI and Polkit worker for YAPA supporting mutable and immutable
-Fedora/openSUSE host backends alongside Flatpak, COPR, OBS, AppImage, verified
-tarballs, cargo-binstall, and GitHub Releases sources with a frozen v1 NDJSON contract.
+Fedora/openSUSE host backends alongside Flatpak, Homebrew (Linuxbrew), COPR, OBS,
+AppImage, verified tarballs, cargo-binstall, and GitHub Releases sources with a frozen v1 NDJSON contract.
 
 %package -n yapa-gui
 Summary:        YAPA (Yet Another Package management Application) — GTK4/Libadwaita GUI
