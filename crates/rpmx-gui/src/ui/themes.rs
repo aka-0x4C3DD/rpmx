@@ -362,6 +362,7 @@ fn append_accent_and_surface_tokens(
     let _ = writeln!(css, "@define-color rpmx_terminal_fg @view_fg_color;");
 }
 
+/// Appends uniform neutral source pill tokens and semantic status tokens into `css`.
 fn append_semantic_tokens(css: &mut String, dark: bool) {
     use std::fmt::Write;
 
@@ -1036,6 +1037,7 @@ mod tests {
         }
     }
 
+    /// Parses `@define-color <tok> mix(<hex>, @window_fg_color, <frac>);` into RGB and mix fraction.
     fn parse_mix_token(css: &str, tok: &str) -> ((u8, u8, u8), f64) {
         let prefix = format!("@define-color {tok} mix(");
         let line = css
@@ -1053,6 +1055,7 @@ mod tests {
         (base, frac)
     }
 
+    /// Verifies all 8 source pill tokens emit identical neutral monochrome colors meeting `WCAG` `AA`.
     #[test]
     fn source_tokens_are_uniform_monochrome_and_meet_wcag_aa() {
         let src_tokens = [

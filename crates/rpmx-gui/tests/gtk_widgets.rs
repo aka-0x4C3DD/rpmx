@@ -4081,6 +4081,69 @@ fn rgba_contrast_ratio(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Verifies `Configured Repositories` row omits provider pills while exposing icon tooltip and ordering.
+fn assert_configured_copr_row_without_provider_pill(copr_row: &adw::ActionRow) {
+    let rm_btn = find_button_by_label(copr_row.upcast_ref(), "Remove").expect("Sources Remove");
+    assert!(
+        !rm_btn.has_css_class("destructive-action"),
+        "Gap 2: Sources per-row Remove button must not use .destructive-action"
+    );
+    let enable_btn = find_button_by_label(copr_row.upcast_ref(), "Enable").expect("Sources Enable");
+    let src_pills = find_all_matching(copr_row.upcast_ref(), |w| {
+        w.css_classes()
+            .iter()
+            .any(|c| c.as_str().starts_with("rpmx-src-"))
+    });
+    assert!(
+        src_pills.is_empty(),
+        "Configured Repositories row must have zero .rpmx-src-* provider pills"
+    );
+    let icon_frame = find_all_matching(copr_row.upcast_ref(), |w| {
+        w.has_css_class("rpmx-icon-frame")
+    })
+    .into_iter()
+    .next()
+    .expect("COPR logo icon frame");
+    assert_eq!(
+        icon_frame
+            .first_child()
+            .and_then(|w| w.tooltip_text())
+            .as_deref(),
+        Some("COPR"),
+        "Configured Repositories row logo must expose provider tooltip"
+    );
+    for _ in 0..25 {
+        if icon_frame.width() > 0 && rm_btn.width() > 0 {
+            break;
+        }
+        flush_events(2);
+    }
+    let status_pill = find_all_matching(copr_row.upcast_ref(), |w| {
+        w.has_css_class("rpmx-status-muted")
+    })
+    .into_iter()
+    .next()
+    .expect("Disabled status pill");
+    let x_icon = icon_frame
+        .compute_bounds(copr_row)
+        .expect("icon bounds")
+        .x();
+    let x_st = status_pill
+        .compute_bounds(copr_row)
+        .expect("status bounds")
+        .x();
+    let x_en = enable_btn
+        .compute_bounds(copr_row)
+        .expect("enable bounds")
+        .x();
+    let x_rm = rm_btn.compute_bounds(copr_row).expect("remove bounds").x();
+    assert!(
+        x_icon < x_st && x_st < x_en && x_en < x_rm,
+        "Sources row order must be [Icon] [Status] [Enable] [Remove] (got {x_icon} < {x_st} < {x_en} < {x_rm})"
+    );
+}
+
+/// Verifies M3 round-1 layout, focus, lock, and widget remediation contracts.
 #[allow(clippy::too_many_lines)]
 fn verify_m3_r1_remediations(base_dir: &Path) {
     use relm4::gtk::gdk;
@@ -4259,60 +4322,7 @@ fn verify_m3_r1_remediations(base_dir: &Path) {
         "Disabled COPR Repo",
     )
     .expect("Disabled COPR Repo row");
-    let src_rm_btn = find_button_by_label(copr_row.upcast_ref(), "Remove").expect("Sources Remove");
-    assert!(
-        !src_rm_btn.has_css_class("destructive-action"),
-        "Gap 2: Sources per-row Remove button must not use .destructive-action"
-    );
-    let src_enable_btn =
-        find_button_by_label(copr_row.upcast_ref(), "Enable").expect("Sources Enable");
-    let copr_src_pills = find_all_matching(copr_row.upcast_ref(), |w| {
-        w.css_classes()
-            .iter()
-            .any(|c| c.as_str().starts_with("rpmx-src-"))
-    });
-    assert!(
-        copr_src_pills.is_empty(),
-        "Configured Repositories row must have zero .rpmx-src-* provider pills"
-    );
-    let icon_frame = find_all_matching(copr_row.upcast_ref(), |w| {
-        w.has_css_class("rpmx-icon-frame")
-    })
-    .into_iter()
-    .next()
-    .expect("COPR logo icon frame");
-    for _ in 0..25 {
-        if icon_frame.width() > 0 && src_rm_btn.width() > 0 {
-            break;
-        }
-        flush_events(2);
-    }
-    let status_pill = find_all_matching(copr_row.upcast_ref(), |w| {
-        w.has_css_class("rpmx-status-muted")
-    })
-    .into_iter()
-    .next()
-    .expect("Disabled status pill");
-    let x_icon = icon_frame
-        .compute_bounds(&copr_row)
-        .expect("icon bounds")
-        .x();
-    let x_st = status_pill
-        .compute_bounds(&copr_row)
-        .expect("status bounds")
-        .x();
-    let x_en = src_enable_btn
-        .compute_bounds(&copr_row)
-        .expect("enable bounds")
-        .x();
-    let x_rm = src_rm_btn
-        .compute_bounds(&copr_row)
-        .expect("remove bounds")
-        .x();
-    assert!(
-        x_icon < x_st && x_st < x_en && x_en < x_rm,
-        "Sources row order must be [Icon] [Status] [Enable] [Remove] (got {x_icon} < {x_st} < {x_en} < {x_rm})"
-    );
+    assert_configured_copr_row_without_provider_pill(&copr_row);
 
     // Gap 2: Activity row suffix order [Source] [Rollback ready] [Roll Back]
     controller.emit(AppMsg::ViewportCollapsed(false));

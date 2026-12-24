@@ -380,10 +380,10 @@ mod tests {
         })
     }
 
-    /// Verifies `Fedora` and `openSUSE` source `SVG`s and sample fixtures pass flat monochrome checks.
+    /// Verifies all 11 source `SVG`s and sample fixtures pass flat monochrome checks.
     #[test]
-    fn bundled_fedora_and_opensuse_svgs_are_flat_monochrome() {
-        for variant in [BundledSourceSvg::Fedora, BundledSourceSvg::OpenSuse] {
+    fn bundled_source_svgs_are_all_flat_monochrome() {
+        for variant in BundledSourceSvg::ALL {
             let text = std::str::from_utf8(variant.svg_bytes()).expect("valid UTF-8 SVG");
             assert!(
                 is_flat_monochrome_svg(text),

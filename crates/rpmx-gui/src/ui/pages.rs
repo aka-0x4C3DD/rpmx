@@ -212,6 +212,7 @@ fn build_dashboard_hero<C: PageCallbacks>(
     hero
 }
 
+/// Builds the status pill wrap box shown inside the `Dashboard` hero card.
 fn build_hero_status_badges(
     model: &GuiModel,
     immutable_text: &str,
