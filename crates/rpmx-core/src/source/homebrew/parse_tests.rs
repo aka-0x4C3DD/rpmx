@@ -12,10 +12,10 @@ use crate::source::SourceProvider;
 use super::HomebrewProvider;
 use super::ops_tests::StubRunner;
 use super::parse::{
-    SEARCH_RESULT_LIMIT, filter_formula_index_json, formula_value_to_details, homebrew_summary,
-    merge_tap_search_hits, offline_formula_details, parse_brew_info_v2, parse_brew_list_versions,
-    parse_brew_outdated_v2, parse_brew_search_lines, parse_brew_taps,
-    parse_single_formula_api_json, tap_uri,
+    SEARCH_RESULT_LIMIT, build_installed_search_map, filter_formula_index_json,
+    find_installed_for_spec, formula_value_to_details, homebrew_summary, merge_tap_search_hits,
+    offline_formula_details, parse_brew_info_v2, parse_brew_list_versions, parse_brew_outdated_v2,
+    parse_brew_search_lines, parse_brew_taps, parse_single_formula_api_json, tap_uri,
 };
 use super::paths::{
     MAX_FORMULA_INDEX_BYTES, cmp_brew_versions, read_fresh_formula_index_cache,
@@ -149,16 +149,17 @@ fn parses_list_versions_search_lines_and_taps() {
     );
     let installed = HashMap::from([
         ("jq".to_owned(), "1.7.1".to_owned()),
-        ("bun".to_owned(), "1.2.0".to_owned()),
+        ("oven-sh/bun/bun".to_owned(), "1.2.0".to_owned()),
     ]);
     let search = parse_brew_search_lines(
-        "==> Formulae\n\njq (installed) bat ==> oven-sh/bun/bun\n",
+        "==> Formulae\n\njq (installed) bat ==> oven-sh/bun/bun oven-sh/bun/jq\n",
         &installed,
     );
-    assert_eq!(search.len(), 3);
+    assert_eq!(search.len(), 4);
     assert!(search[0].installed && search[0].version.as_deref() == Some("1.7.1"));
     assert!(!search[1].installed);
     assert!(search[2].installed && search[2].version.as_deref() == Some("1.2.0"));
+    assert!(!search[3].installed);
 
     let fifty_five = (0..55)
         .map(|i| format!("pkg{i}"))
@@ -166,16 +167,14 @@ fn parses_list_versions_search_lines_and_taps() {
         .join(" ");
     assert_eq!(parse_brew_search_lines(&fifty_five, &installed).len(), 50);
 
-    assert_eq!(tap_uri("homebrew/core"), "https://formulae.brew.sh");
+    let (core, gh) = ("https://formulae.brew.sh", "https://github.com");
+    assert_eq!(tap_uri("homebrew/core"), core);
     assert_eq!(
         tap_uri("owner/homebrew-foo"),
-        "https://github.com/owner/homebrew-foo"
+        format!("{gh}/owner/homebrew-foo")
     );
-    assert_eq!(
-        tap_uri("owner/foo"),
-        "https://github.com/owner/homebrew-foo"
-    );
-    assert_eq!(tap_uri("plain"), "https://formulae.brew.sh");
+    assert_eq!(tap_uri("owner/foo"), format!("{gh}/owner/homebrew-foo"));
+    assert_eq!(tap_uri("plain"), core);
 
     let taps = parse_brew_taps("\nHomebrew/Core\noven-sh/bun\nOVEN-SH/BUN\n");
     assert_eq!(taps.len(), 2);
@@ -187,25 +186,33 @@ fn parses_list_versions_search_lines_and_taps() {
     assert_eq!(taps[1].source.as_deref(), Some("homebrew"));
 }
 
-/// Verifies `merge_tap_search_hits` returns deduplicated full/leaf names case-insensitively up to the limit.
+/// Verifies `merge_tap_search_hits` returns deduplicated hits by canonical formula key up to the limit.
 #[test]
 fn merges_and_deduplicates_tap_search_hits_with_limit() {
-    let mut core = vec![homebrew_summary(
-        "jq".into(),
-        Some("1.7".into()),
-        false,
-        None,
-    )];
+    let mut core = vec![
+        homebrew_summary("jq".into(), Some("1.7".into()), false, None),
+        homebrew_summary("bun".into(), Some("1.0".into()), false, None),
+    ];
     let taps = vec![
         homebrew_summary("JQ".into(), None, false, None),
         homebrew_summary("homebrew/core/jq".into(), None, false, None),
         homebrew_summary("oven-sh/bun/bun".into(), None, false, None),
-        homebrew_summary("bun".into(), None, false, None),
+        homebrew_summary("oven-sh/homebrew-bun/jq".into(), None, false, None),
+        homebrew_summary("other/tap/jq".into(), None, false, None),
         homebrew_summary("OVEN-SH/BUN/BUN".into(), None, false, None),
     ];
     merge_tap_search_hits(&mut core, taps);
     let names: Vec<&str> = core.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(names, vec!["jq", "oven-sh/bun/bun"]);
+    assert_eq!(
+        names,
+        vec![
+            "jq",
+            "bun",
+            "oven-sh/bun/bun",
+            "oven-sh/homebrew-bun/jq",
+            "other/tap/jq",
+        ]
+    );
 
     let mut capped: Vec<_> = (0..(SEARCH_RESULT_LIMIT - 1))
         .map(|i| homebrew_summary(format!("core{i}"), None, false, None))
@@ -327,4 +334,53 @@ fn parses_brew_info_v2_single_api_and_outdated_v2() {
     assert_eq!(outdated[0].version.as_deref(), Some("2 -> 3"));
     assert_eq!(outdated[1].version.as_deref(), Some("4"));
     assert_eq!(outdated[2].version, None);
+}
+
+/// Verifies `build_installed_search_map` and `find_installed_for_spec` attribute taps via receipts.
+#[test]
+fn attributes_search_map_and_info_match_via_cellar_receipts() {
+    let (root, paths) = test_paths("receipt-attr", false);
+    let cellar = paths.cellar_dir.as_ref().unwrap();
+    let mk = |pkg: &str, ver: &str, tap: Option<&str>| {
+        let dir = cellar.join(pkg).join(ver);
+        fs::create_dir_all(&dir).unwrap();
+        if let Some(t) = tap {
+            let body = format!(r#"{{"source":{{"tap":"{t}"}}}}"#);
+            fs::write(dir.join("INSTALL_RECEIPT.json"), body).unwrap();
+        }
+    };
+    mk("jq", "1.7", Some("oven-sh/bun"));
+    mk("bat", "0.24", None);
+    mk("fd", "10.0", Some("homebrew/homebrew-core"));
+    let pairs = vec![
+        ("jq".into(), "1.7".into()),
+        ("bat".into(), "0.24".into()),
+        ("fd".into(), "10.0".into()),
+    ];
+    let map = build_installed_search_map(&pairs, Some(cellar));
+    assert!(!map.contains_key("jq"));
+    assert_eq!(map.get("oven-sh/bun/jq").map(String::as_str), Some("1.7"));
+    assert_eq!(map.get("bat").map(String::as_str), Some("0.24"));
+    assert_eq!(map.get("fd").map(String::as_str), Some("10.0"));
+    let no_cellar = build_installed_search_map(&pairs, None);
+    assert_eq!(no_cellar.get("jq").map(String::as_str), Some("1.7"));
+    for (spec, c, exp) in [
+        (
+            "oven-sh/homebrew-bun/jq",
+            Some(cellar.as_path()),
+            Some(("jq".into(), "1.7".into())),
+        ),
+        (
+            "homebrew/core/bat",
+            Some(cellar.as_path()),
+            Some(("bat".into(), "0.24".into())),
+        ),
+        ("jq", None, Some(("jq".into(), "1.7".into()))),
+        ("homebrew/core/jq", Some(cellar.as_path()), None),
+        ("oven-sh/bun/bat", Some(cellar.as_path()), None),
+        ("oven-sh/bun/jq", None, None),
+    ] {
+        assert_eq!(find_installed_for_spec(spec, &pairs, c), exp);
+    }
+    let _ = fs::remove_dir_all(&root);
 }

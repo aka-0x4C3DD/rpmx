@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::adapter::{BackendError, PackageDetails, PackageSummary, RepoSource};
 
 use super::paths::MAX_FORMULA_INDEX_BYTES;
-use super::validate::short_formula_name;
+use super::validate::{canonical_formula_key, canonical_tap_id, short_formula_name};
 
 /// Maximum formula candidates returned per `search` query.
 pub(super) const SEARCH_RESULT_LIMIT: usize = 50;
@@ -72,10 +72,7 @@ pub(super) fn parse_brew_search_lines(
     search_tokens(stdout)
         .take(SEARCH_RESULT_LIMIT)
         .map(|tok| {
-            let inst_ver = installed
-                .get(&tok.to_ascii_lowercase())
-                .or_else(|| installed.get(&short_formula_name(tok).to_ascii_lowercase()))
-                .cloned();
+            let inst_ver = installed.get(&canonical_formula_key(tok)).cloned();
             let is_inst = inst_ver.is_some();
             homebrew_summary(tok.to_owned(), inst_ver, is_inst, None)
         })
@@ -87,24 +84,59 @@ pub(super) fn merge_tap_search_hits(
     core_hits: &mut Vec<PackageSummary>,
     tap_hits: Vec<PackageSummary>,
 ) {
-    let mut seen: HashSet<String> = HashSet::new();
-    for pkg in core_hits.iter() {
-        seen.insert(pkg.name.to_ascii_lowercase());
-        seen.insert(short_formula_name(&pkg.name).to_ascii_lowercase());
-    }
+    let mut seen: HashSet<String> = core_hits
+        .iter()
+        .map(|pkg| canonical_formula_key(&pkg.name))
+        .collect();
     for hit in tap_hits {
         if core_hits.len() >= SEARCH_RESULT_LIMIT {
             break;
         }
-        let full = hit.name.to_ascii_lowercase();
-        let leaf = short_formula_name(&hit.name).to_ascii_lowercase();
-        if seen.contains(&full) || seen.contains(&leaf) {
-            continue;
+        if seen.insert(canonical_formula_key(&hit.name)) {
+            core_hits.push(hit);
         }
-        seen.insert(full);
-        seen.insert(leaf);
-        core_hits.push(hit);
     }
+}
+
+/// Builds a canonical formula-key to version lookup map from installed `(name, version)` pairs.
+pub(super) fn build_installed_search_map(
+    pairs: &[(String, String)],
+    cellar: Option<&Path>,
+) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(name, ver)| {
+            let lc_name = name.to_ascii_lowercase();
+            let tap = cellar
+                .and_then(|c| read_cellar_tap(&c.join(name).join(ver)))
+                .map(|t| canonical_tap_id(&t))
+                .filter(|t| !t.is_empty() && t != "homebrew/core");
+            let key = match tap {
+                Some(t) => format!("{t}/{lc_name}"),
+                None => lc_name,
+            };
+            (key, ver.clone())
+        })
+        .collect()
+}
+
+/// Matches `spec` against installed `(name, version)` pairs, verifying `Cellar` tap receipts when qualified.
+pub(super) fn find_installed_for_spec(
+    spec: &str,
+    pairs: &[(String, String)],
+    cellar: Option<&Path>,
+) -> Option<(String, String)> {
+    let short = short_formula_name(spec);
+    let (name, ver) = pairs.iter().find(|(n, _)| n.eq_ignore_ascii_case(short))?;
+    if let Some((want_tap, _)) = spec.rsplit_once('/') {
+        let c = cellar?;
+        let actual =
+            read_cellar_tap(&c.join(name).join(ver)).unwrap_or_else(|| "homebrew/core".to_owned());
+        if canonical_tap_id(&actual) != canonical_tap_id(want_tap) {
+            return None;
+        }
+    }
+    Some((name.clone(), ver.clone()))
 }
 
 /// Computes match rank (`0` = exact/empty, `1` = prefix, `2` = name or description substring).

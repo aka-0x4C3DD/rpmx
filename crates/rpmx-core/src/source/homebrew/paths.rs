@@ -152,6 +152,9 @@ pub(super) fn resolve_cellar_dir(
     if let Some(env_dir) = resolve_env_cellar_dir(env_get) {
         return Some(env_dir);
     }
+    if non_empty_env(env_get, "MOCK_BACKEND").is_some() {
+        return None;
+    }
     if let Some(bin) = brew_bin.filter(|b| Path::new(b).components().count() > 1) {
         return resolve_cellar_from_brew_bin(bin);
     }

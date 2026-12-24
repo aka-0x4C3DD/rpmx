@@ -28,6 +28,30 @@ pub(super) fn short_formula_name(spec: &str) -> &str {
     spec.rsplit('/').next().unwrap_or(spec)
 }
 
+/// Normalizes a `Homebrew` tap identifier by trimming, lowercasing, and stripping `homebrew-`.
+pub(super) fn canonical_tap_id(tap: &str) -> String {
+    let lc = tap.trim().to_ascii_lowercase();
+    let Some((owner, repo)) = lc.split_once('/') else {
+        return lc;
+    };
+    let short_repo = repo.strip_prefix("homebrew-").unwrap_or(repo);
+    format!("{owner}/{short_repo}")
+}
+
+/// Normalizes a formula identifier to `leaf` for `homebrew/core` or `{tap}/{leaf}` for taps.
+pub(super) fn canonical_formula_key(name: &str) -> String {
+    let lc = name.trim().to_ascii_lowercase();
+    let Some((tap, leaf)) = lc.rsplit_once('/') else {
+        return lc;
+    };
+    let norm_tap = canonical_tap_id(tap);
+    if norm_tap == "homebrew/core" {
+        leaf.to_owned()
+    } else {
+        format!("{norm_tap}/{leaf}")
+    }
+}
+
 /// Validates a `Homebrew` formula name (`formula`, `formula@ver`, or `owner/tap/formula`).
 ///
 /// # Errors
@@ -73,19 +97,32 @@ pub fn validate_tap_name(raw: &str) -> Result<String, BackendError> {
     ))
 }
 
+/// Returns `true` when `raw` is an `https://` `URL` with a valid host and no credentials.
+fn is_valid_https_tap_url(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if authority.starts_with('-') {
+        return false;
+    }
+    !raw.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Validates an optional custom tap git `HTTPS` `URL`.
 ///
 /// # Errors
-/// Returns [`BackendError::UnsupportedOp`] when a provided `URL` is empty or not `https://`.
+/// Returns [`BackendError::UnsupportedOp`] when a provided `URL` is empty, malformed, or uses credentials.
 pub fn validate_optional_tap_url(uri: Option<&str>) -> Result<Option<String>, BackendError> {
-    let Some(raw) = uri.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = uri.map(str::trim) else {
         return Ok(None);
     };
-    let rest = raw.strip_prefix("https://").unwrap_or("");
-    let has_bad_char = raw.chars().any(|c| c.is_whitespace() || c.is_control());
-    if rest.is_empty() || has_bad_char {
+    if !is_valid_https_tap_url(raw) {
         return Err(BackendError::UnsupportedOp(format!(
-            "invalid Homebrew tap URL `{raw}` (expected https:// URL)"
+            "invalid Homebrew tap URL `{raw}` (expected https:// URL without credentials)"
         )));
     }
     Ok(Some(raw.to_owned()))

@@ -112,6 +112,24 @@ pub fn resolve_bridge_with(probe: BridgeProbe) -> CliBridge {
     CliBridge::MissingHostCli
 }
 
+/// Returns `true` when running inside a Flatpak sandbox without `RPMX_CLI_BIN` and `probe_host` succeeds.
+fn is_flatpak_host_reachable(
+    flatpak_info_exists: bool,
+    env_cli_bin: Option<&str>,
+    probe_host: impl FnOnce() -> bool,
+) -> bool {
+    flatpak_info_exists && env_cli_bin.is_none() && probe_host()
+}
+
+/// Probes whether a `Command` exits successfully when given `--host rpmx --version`.
+fn probe_host_cli_cmd(cmd: &mut Command) -> bool {
+    cmd.args(["--host", "rpmx", "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Probes the live runtime environment (`$RPMX_CLI_BIN`, `/.flatpak-info`, sibling, `PATH`).
 #[must_use]
 pub fn detect_cli_bridge() -> CliBridge {
@@ -123,16 +141,10 @@ pub fn detect_cli_bridge() -> CliBridge {
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("rpmx")));
     let path_has_rpmx = find_in_path("rpmx").is_some();
-    let host_rpmx_reachable = if flatpak_info_exists && env_cli_bin.is_none() {
-        Command::new("flatpak-spawn")
-            .args(["--host", "rpmx", "--version"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    } else {
-        false
-    };
+    let host_rpmx_reachable =
+        is_flatpak_host_reachable(flatpak_info_exists, env_cli_bin.as_deref(), || {
+            probe_host_cli_cmd(&mut Command::new("flatpak-spawn"))
+        });
 
     resolve_bridge_with(BridgeProbe {
         env_cli_bin,
@@ -285,6 +297,24 @@ mod tests {
         assert!(native_missing.invocation(&["detect"]).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies `is_flatpak_host_reachable` and `probe_host_cli_cmd` short-circuit and exit-status checks.
+    #[test]
+    fn probes_flatpak_host_reachability_and_spawn_status() {
+        assert!(is_flatpak_host_reachable(true, None, || true));
+        assert!(!is_flatpak_host_reachable(true, None, || false));
+        assert!(!is_flatpak_host_reachable(false, None, || {
+            panic!("must not probe outside flatpak")
+        }));
+        assert!(!is_flatpak_host_reachable(true, Some("/bin/true"), || {
+            panic!("must not probe with RPMX_CLI_BIN")
+        }));
+        assert!(probe_host_cli_cmd(&mut Command::new("/bin/true")));
+        assert!(!probe_host_cli_cmd(&mut Command::new("/bin/false")));
+        assert!(!probe_host_cli_cmd(&mut Command::new(
+            "/nonexistent-rpmx-flatpak-spawn"
+        )));
     }
 
     /// Verifies `github-releases`, `cargo-binstall`, and `homebrew` map to unprivileged locks.

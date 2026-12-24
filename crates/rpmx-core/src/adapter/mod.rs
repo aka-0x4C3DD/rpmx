@@ -38,6 +38,15 @@ pub struct CommandRequest {
     pub elevate: bool,
 }
 
+/// Per-invocation execution options passed to [`CommandRunner::run_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandOptions {
+    /// Additional environment variable pairs injected when not running in `system_tarball_worker` mode.
+    pub extra_env: Vec<(String, String)>,
+    /// Allows `stdout` payloads without newline-delimited `1 MiB` line caps (up to `32 MiB` total).
+    pub allow_long_stdout_lines: bool,
+}
+
 /// Captured child-process output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
@@ -62,6 +71,19 @@ pub trait CommandRunner {
     /// # Errors
     /// Returns [`BackendError`] on spawn failure, cancellation, or elevation denial.
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError>;
+
+    /// Executes the requested command with explicit [`CommandOptions`].
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on spawn failure, cancellation, or elevation denial.
+    fn run_with_options(
+        &self,
+        req: &CommandRequest,
+        opts: &CommandOptions,
+    ) -> Result<CommandOutput, BackendError> {
+        let _ = opts;
+        self.run(req)
+    }
 
     /// Emits a structured progress update directly (used for in-process commit phases).
     fn emit_progress(
@@ -111,8 +133,17 @@ fn is_usable_ctype_locale(val: &std::ffi::OsStr) -> bool {
 }
 
 impl CommandRunner for SystemRunner {
-    /// Executes `req` via [`Command`], optionally elevating via `pkexec` or sandboxed worker mode.
+    /// Executes `req` via [`Command`] with default [`CommandOptions`].
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+        self.run_with_options(req, &CommandOptions::default())
+    }
+
+    /// Executes `req` via [`Command`], optionally elevating via `pkexec`, with explicit `opts`.
+    fn run_with_options(
+        &self,
+        req: &CommandRequest,
+        opts: &CommandOptions,
+    ) -> Result<CommandOutput, BackendError> {
         if self.is_cancelled() {
             return Err(BackendError::Cancelled("interrupted by signal".to_owned()));
         }
@@ -126,16 +157,14 @@ impl CommandRunner for SystemRunner {
 
         // nosemgrep: AIK_Rust-command-injection
         let mut command = Command::new(&exec_bin);
-        self.apply_runner_env(&mut command, req, &exec_bin);
+        self.apply_runner_env(&mut command, opts);
         let child = spawn_command_child(&exec_bin, &exec_args, command, via_pkexec)?;
         let out = collect_child_output(
             child,
-            req.program.clone(),
+            &req.program,
             via_pkexec,
-            self.cancel_flag.as_ref(),
-            self.timeout,
-            self.progress_sink.as_ref(),
-            self.raw_v1_sink.as_ref(),
+            self,
+            opts.allow_long_stdout_lines,
         )?;
         log_child_completion(self.log_sink.as_ref(), &req.program, &out);
         Ok(out)
@@ -209,8 +238,8 @@ impl SystemRunner {
         }
     }
 
-    /// Configures locale and privacy-safe subprocess environment variables (`HOMEBREW_NO_ANALYTICS=1`).
-    fn apply_runner_env(&self, command: &mut Command, req: &CommandRequest, exec_bin: &Path) {
+    /// Configures locale and caller-supplied subprocess environment variables.
+    fn apply_runner_env(&self, command: &mut Command, opts: &CommandOptions) {
         if self.system_tarball_worker {
             command
                 .env_clear()
@@ -231,16 +260,10 @@ impl SystemRunner {
             .env_remove("LC_ALL")
             .env("LC_MESSAGES", "C")
             .env("LANGUAGE", "C");
-        if is_homebrew_program(&req.program, exec_bin) {
-            command.env("HOMEBREW_NO_ANALYTICS", "1");
+        for (key, value) in &opts.extra_env {
+            command.env(key, value);
         }
     }
-}
-
-/// Returns `true` when `program` or `exec_bin` resolves to a `Homebrew` `brew` executable.
-fn is_homebrew_program(program: &str, exec_bin: &Path) -> bool {
-    Path::new(program).file_name().is_some_and(|n| n == "brew")
-        || exec_bin.file_name().is_some_and(|n| n == "brew")
 }
 
 /// Spawns `command` with piped stdout/stderr and maps `NotFound` or `I/O` errors to [`BackendError`].
@@ -471,79 +494,104 @@ fn spawn_stderr_reader(pipe: Option<std::process::ChildStderr>) -> thread::JoinH
     })
 }
 
-fn collect_child_output(
-    mut child: std::process::Child,
-    stage: String,
-    via_pkexec: bool,
+/// Reads at most `max_bytes` from `reader`, returning `(text, overflowed)`.
+fn read_bounded_blob<R: std::io::Read>(reader: R, max_bytes: usize) -> (String, bool) {
+    let mut raw = Vec::new();
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    if reader.take(limit).read_to_end(&mut raw).is_err() {
+        return (String::new(), false);
+    }
+    if raw.len() > max_bytes {
+        return (String::new(), true);
+    }
+    (String::from_utf8_lossy(&raw).into_owned(), false)
+}
+
+/// Spawns a thread draining `pipe` via [`read_bounded_blob`] up to `max_bytes`.
+fn spawn_blob_stdout_reader(
+    pipe: Option<std::process::ChildStdout>,
+    max_bytes: usize,
+) -> thread::JoinHandle<(String, bool)> {
+    thread::spawn(move || {
+        pipe.map_or_else(
+            || (String::new(), false),
+            |p| read_bounded_blob(p, max_bytes),
+        )
+    })
+}
+
+/// Result of polling a spawned child process until exit, cancellation, or timeout.
+enum ChildWaitStatus {
+    /// Process exited normally with optional exit status.
+    Exited(Option<std::process::ExitStatus>),
+    /// Process was terminated because `cancel_flag` triggered outside a critical commit.
+    Cancelled,
+    /// Process exceeded `timeout` outside a critical commit.
+    TimedOut(Duration),
+}
+
+/// Checks whether an unguarded child should abort due to cancellation or timeout.
+fn check_child_abort(
     cancel_flag: Option<&Arc<AtomicBool>>,
     timeout: Option<Duration>,
-    progress_sink: Option<&ProgressSink>,
-    raw_v1_sink: Option<&RawLineSink>,
-) -> Result<CommandOutput, BackendError> {
-    let in_critical_commit = Arc::new(AtomicBool::new(false));
-    let out_handle = spawn_stdout_reader(
-        child.stdout.take(),
-        stage.clone(),
-        cancel_flag.cloned(),
-        Arc::clone(&in_critical_commit),
-        progress_sink.cloned(),
-        raw_v1_sink.cloned(),
-    );
-    let err_handle = spawn_stderr_reader(child.stderr.take());
+    started: Instant,
+) -> Option<ChildWaitStatus> {
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Some(ChildWaitStatus::Cancelled);
+    }
+    timeout
+        .filter(|limit| started.elapsed() >= *limit)
+        .map(ChildWaitStatus::TimedOut)
+}
 
+/// Polls `child` until it exits, hits `timeout`, or observes `cancel_flag`.
+fn wait_child_exit(
+    child: &mut std::process::Child,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    timeout: Option<Duration>,
+    in_critical_commit: &Arc<AtomicBool>,
+) -> ChildWaitStatus {
     let started = Instant::now();
-    let mut was_cancelled = false;
-    let mut timed_out_limit: Option<Duration> = None;
-    let status = loop {
+    loop {
         match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
+            Ok(Some(st)) => return ChildWaitStatus::Exited(Some(st)),
             Ok(None) => {
-                let locked = in_critical_commit.load(Ordering::SeqCst);
-                if !locked && cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    was_cancelled = true;
-                    let _ = child.kill();
-                    break child.wait().ok();
-                }
-                if !locked
-                    && let Some(limit) = timeout
-                    && started.elapsed() >= limit
+                if !in_critical_commit.load(Ordering::SeqCst)
+                    && let Some(abort) = check_child_abort(cancel_flag, timeout, started)
                 {
-                    timed_out_limit = Some(limit);
                     let _ = child.kill();
-                    break child.wait().ok();
+                    let _ = child.wait();
+                    return abort;
                 }
                 thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
                 let _ = child.kill();
-                break child.wait().ok();
+                return ChildWaitStatus::Exited(child.wait().ok());
             }
         }
-    };
-
-    if let Some(limit) = timed_out_limit {
-        drop((out_handle, err_handle));
-        return Err(BackendError::CommandFailed {
-            program: stage,
-            exit_code: 124,
-            stderr: format!("operation timed out after {}s", limit.as_secs()),
-        });
     }
+}
 
-    if was_cancelled
-        || (!in_critical_commit.load(Ordering::SeqCst)
-            && cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)))
-    {
-        // Detach pipe readers on signal cancellation so orphaned child processes
-        // holding open stdout/stderr descriptors cannot delay shutdown.
-        drop((out_handle, err_handle));
-        return Err(BackendError::Cancelled(
-            "operation cancelled by signal".to_owned(),
-        ));
-    }
+/// Background reader handles capturing a child process's `stdout` and `stderr` pipes.
+struct ChildPipes {
+    /// Reader thread returning `(stdout, overflowed)`.
+    out: thread::JoinHandle<(String, bool)>,
+    /// Reader thread returning captured `stderr`.
+    err: thread::JoinHandle<String>,
+}
 
-    let (stdout, stdout_overflowed) = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+/// Joins reader threads and constructs [`CommandOutput`] or maps `pkexec` / overflow errors.
+fn build_command_output(
+    status: Option<std::process::ExitStatus>,
+    stage: &str,
+    via_pkexec: bool,
+    pipes: ChildPipes,
+) -> Result<CommandOutput, BackendError> {
+    let (stdout, stdout_overflowed) = pipes.out.join().unwrap_or_default();
+    let stderr = pipes.err.join().unwrap_or_default();
     let exit_code = status.and_then(|s| s.code()).unwrap_or(1);
     if via_pkexec && matches!(exit_code, 126 | 127) {
         let msg = if stderr.trim().is_empty() {
@@ -558,12 +606,89 @@ fn collect_child_output(
             "{stage} stdout exceeded bounded capture limit"
         )));
     }
-
     Ok(CommandOutput {
         exit_code,
         stdout,
         stderr,
     })
+}
+
+/// Finalizes child exit status, cancellation/timeout errors, and captured output bounds.
+fn finish_child_output(
+    wait_status: &ChildWaitStatus,
+    stage: &str,
+    via_pkexec: bool,
+    cancelled: bool,
+    pipes: ChildPipes,
+) -> Result<CommandOutput, BackendError> {
+    let status = match wait_status {
+        ChildWaitStatus::TimedOut(limit) => {
+            drop(pipes);
+            return Err(BackendError::CommandFailed {
+                program: stage.to_owned(),
+                exit_code: 124,
+                stderr: format!("operation timed out after {}s", limit.as_secs()),
+            });
+        }
+        ChildWaitStatus::Cancelled => {
+            drop(pipes);
+            return Err(BackendError::Cancelled(
+                "operation cancelled by signal".to_owned(),
+            ));
+        }
+        ChildWaitStatus::Exited(st) => *st,
+    };
+    if cancelled {
+        // Detach pipe readers on signal cancellation so orphaned child processes
+        // holding open stdout/stderr descriptors cannot delay shutdown.
+        drop(pipes);
+        return Err(BackendError::Cancelled(
+            "operation cancelled by signal".to_owned(),
+        ));
+    }
+    build_command_output(status, stage, via_pkexec, pipes)
+}
+
+/// Collects `stdout` and `stderr` from `child` while honoring cancellation, timeout, and output bounds.
+fn collect_child_output(
+    mut child: std::process::Child,
+    stage: &str,
+    via_pkexec: bool,
+    runner: &SystemRunner,
+    allow_long_stdout_lines: bool,
+) -> Result<CommandOutput, BackendError> {
+    let in_critical_commit = Arc::new(AtomicBool::new(false));
+    let out = if allow_long_stdout_lines {
+        spawn_blob_stdout_reader(child.stdout.take(), MAX_CAPTURED_OUTPUT_BYTES)
+    } else {
+        spawn_stdout_reader(
+            child.stdout.take(),
+            stage.to_owned(),
+            runner.cancel_flag.clone(),
+            Arc::clone(&in_critical_commit),
+            runner.progress_sink.clone(),
+            runner.raw_v1_sink.clone(),
+        )
+    };
+    let err = spawn_stderr_reader(child.stderr.take());
+    let wait_status = wait_child_exit(
+        &mut child,
+        runner.cancel_flag.as_ref(),
+        runner.timeout,
+        &in_critical_commit,
+    );
+    let cancelled = !in_critical_commit.load(Ordering::SeqCst)
+        && runner
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+    finish_child_output(
+        &wait_status,
+        stage,
+        via_pkexec,
+        cancelled,
+        ChildPipes { out, err },
+    )
 }
 
 /// Lightweight package item returned by `search` and `list`.
@@ -1038,17 +1163,22 @@ pub(crate) fn validate_op(op: &MutatingOp) -> Result<(), BackendError> {
     Ok(())
 }
 
-pub(crate) fn run_checked(
+/// Executes `program` with `opts` via `runner`, returning `stdout`/`stderr` or mapping non-zero exit codes.
+pub(crate) fn run_checked_with_options(
     runner: &dyn CommandRunner,
     program: &str,
     args: &[String],
     elevate: bool,
+    opts: &CommandOptions,
 ) -> Result<CommandOutput, BackendError> {
-    let out = runner.run(&CommandRequest {
-        program: program.to_owned(),
-        args: args.to_vec(),
-        elevate,
-    })?;
+    let out = runner.run_with_options(
+        &CommandRequest {
+            program: program.to_owned(),
+            args: args.to_vec(),
+            elevate,
+        },
+        opts,
+    )?;
     if out.exit_code == 0 {
         return Ok(out);
     }
@@ -1064,6 +1194,16 @@ pub(crate) fn run_checked(
         exit_code: out.exit_code,
         stderr: redacted_first_non_empty(&out.stderr, &out.stdout),
     })
+}
+
+/// Executes `program` with default [`CommandOptions`] via `runner` and validates a zero exit code.
+pub(crate) fn run_checked(
+    runner: &dyn CommandRunner,
+    program: &str,
+    args: &[String],
+    elevate: bool,
+) -> Result<CommandOutput, BackendError> {
+    run_checked_with_options(runner, program, args, elevate, &CommandOptions::default())
 }
 
 pub(crate) fn query_rpm_whatprovides(
@@ -1724,54 +1864,204 @@ mod tests {
         root
     }
 
-    /// Verifies [`SystemRunner`] sets `HOMEBREW_NO_ANALYTICS=1` exclusively for `brew` invocations.
+    /// Verifies [`SystemRunner`] applies caller-supplied `extra_env` unless `system_tarball_worker` is set.
     #[test]
-    fn system_runner_injects_homebrew_no_analytics_only_for_brew() {
+    fn system_runner_applies_extra_env_from_command_options() {
         use std::ffi::OsStr;
         use std::os::unix::fs::PermissionsExt;
 
-        assert!(is_homebrew_program("brew", Path::new("/usr/bin/env")));
-        assert!(is_homebrew_program("wrapper", Path::new("/opt/bin/brew")));
-        assert!(!is_homebrew_program(
-            "/usr/bin/dnf",
-            Path::new("/usr/bin/dnf")
-        ));
+        let brew_opts = CommandOptions {
+            extra_env: vec![("HOMEBREW_NO_ANALYTICS".to_owned(), "1".to_owned())],
+            allow_long_stdout_lines: false,
+        };
+        let has_analytics = |cmd: &Command| {
+            cmd.get_envs()
+                .any(|(k, v)| k == "HOMEBREW_NO_ANALYTICS" && v == Some(OsStr::new("1")))
+        };
         let runner = SystemRunner::default();
-        for (prog, bin, want) in [
-            ("brew", "/opt/wrapper", true),
-            ("wrapper", "/opt/bin/brew", true),
-            ("/usr/bin/dnf", "/usr/bin/dnf", false),
+        let worker = SystemRunner {
+            system_tarball_worker: true,
+            ..Default::default()
+        };
+        for (r, opts, want) in [
+            (&runner, &brew_opts, true),
+            (&runner, &CommandOptions::default(), false),
+            (&worker, &brew_opts, false),
         ] {
             let mut cmd = Command::new("/bin/true");
             cmd.env_remove("HOMEBREW_NO_ANALYTICS");
-            let req = CommandRequest {
-                program: prog.to_owned(),
-                args: Vec::new(),
-                elevate: false,
-            };
-            runner.apply_runner_env(&mut cmd, &req, Path::new(bin));
-            let has_no_analytics = cmd
-                .get_envs()
-                .any(|(k, v)| k == "HOMEBREW_NO_ANALYTICS" && v == Some(OsStr::new("1")));
-            assert_eq!(has_no_analytics, want, "program={prog}, bin={bin}");
+            r.apply_runner_env(&mut cmd, opts);
+            assert_eq!(has_analytics(&cmd), want);
         }
+
         let root = test_scratch_dir("brew-analytics");
-        let brew = root.join("brew");
+        let brew = root.join("homebrew-cli");
         fs::write(
             &brew,
             "#!/bin/sh\necho \"${HOMEBREW_NO_ANALYTICS:-unset}\"\n",
         )
         .unwrap();
         fs::set_permissions(&brew, fs::Permissions::from_mode(0o755)).unwrap();
-        let out = runner
-            .run(&CommandRequest {
-                program: brew.to_string_lossy().into_owned(),
-                args: Vec::new(),
-                elevate: false,
-            })
-            .expect("run brew script");
+        let req = CommandRequest {
+            program: brew.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            elevate: false,
+        };
+        let out_for = |opts| runner.run_with_options(&req, opts).unwrap().stdout;
+        assert_eq!(out_for(&brew_opts).trim(), "1");
+        assert_eq!(out_for(&CommandOptions::default()).trim(), "unset");
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(out.stdout.trim(), "1");
+    }
+
+    /// Verifies [`CommandRunner::run_with_options`] default implementation delegates to `run`.
+    #[test]
+    fn command_runner_default_run_with_options_delegates_to_run() {
+        struct RunOnlyStub;
+        impl CommandRunner for RunOnlyStub {
+            fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: req.program.clone(),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let req = CommandRequest {
+            program: "probe".to_owned(),
+            args: Vec::new(),
+            elevate: false,
+        };
+        let opts = CommandOptions {
+            extra_env: vec![("K".to_owned(), "V".to_owned())],
+            allow_long_stdout_lines: true,
+        };
+        let out = RunOnlyStub.run_with_options(&req, &opts).unwrap();
+        assert_eq!(out.stdout, "probe");
+    }
+
+    /// Verifies [`read_bounded_blob`] bounds and `allow_long_stdout_lines` for single-line `> 1 MiB` output.
+    #[test]
+    fn read_bounded_blob_and_long_stdout_lines_respect_limits() {
+        struct ErrReader;
+        impl std::io::Read for ErrReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+        }
+        assert_eq!(read_bounded_blob(&b""[..], 8), (String::new(), false));
+        assert_eq!(
+            read_bounded_blob(&b"12345678"[..], 8),
+            ("12345678".to_owned(), false)
+        );
+        assert_eq!(
+            read_bounded_blob(&b"123456789"[..], 8),
+            (String::new(), true)
+        );
+        assert_eq!(read_bounded_blob(ErrReader, 8), (String::new(), false));
+        assert_eq!(
+            spawn_blob_stdout_reader(None, 8).join().unwrap(),
+            (String::new(), false)
+        );
+
+        let opts = CommandOptions {
+            extra_env: Vec::new(),
+            allow_long_stdout_lines: true,
+        };
+        let out = SystemRunner::default()
+            .run_with_options(
+                &CommandRequest {
+                    program: "/bin/sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "head -c 1100000 /dev/zero | tr '\\0' a".to_owned(),
+                    ],
+                    elevate: false,
+                },
+                &opts,
+            )
+            .expect("long single-line stdout must succeed with allow_long_stdout_lines");
+        assert_eq!(out.stdout.len(), 1_100_000);
+    }
+
+    /// Verifies `run_checked_with_options` forwards options and maps exit status cleanly.
+    #[test]
+    fn run_checked_with_options_forwards_options_and_maps_exit_codes() {
+        struct OptStub(i32, &'static str);
+        impl CommandRunner for OptStub {
+            fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+                unreachable!()
+            }
+            fn run_with_options(
+                &self,
+                req: &CommandRequest,
+                opts: &CommandOptions,
+            ) -> Result<CommandOutput, BackendError> {
+                assert_eq!(req.program, "tool");
+                assert!(opts.allow_long_stdout_lines);
+                assert_eq!(opts.extra_env, vec![("A".to_owned(), "B".to_owned())]);
+                Ok(CommandOutput {
+                    exit_code: self.0,
+                    stdout: String::new(),
+                    stderr: self.1.to_owned(),
+                })
+            }
+        }
+        let opts = CommandOptions {
+            extra_env: vec![("A".to_owned(), "B".to_owned())],
+            allow_long_stdout_lines: true,
+        };
+        assert!(run_checked_with_options(&OptStub(0, ""), "tool", &[], false, &opts).is_ok());
+        assert!(matches!(
+            run_checked_with_options(&OptStub(1, "package not found"), "tool", &[], false, &opts),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            run_checked_with_options(&OptStub(22, "server error"), "tool", &[], false, &opts),
+            Err(BackendError::CommandFailed { exit_code: 22, .. })
+        ));
+    }
+
+    /// Verifies [`SystemRunner`] honors non-expired timeouts and ignores cancel/timeout inside critical commits.
+    #[test]
+    fn system_runner_honors_timeout_and_critical_commit_cancellation() {
+        let sh = |script: &str| CommandRequest {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            elevate: false,
+        };
+        let fast_ok = SystemRunner {
+            timeout: Some(Duration::from_secs(5)),
+            ..SystemRunner::default()
+        }
+        .run(&sh("exit 0"));
+        assert!(
+            fast_ok.is_ok(),
+            "fast command must not time out: {fast_ok:?}"
+        );
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let sink: ProgressSink = Arc::new({
+            let flag = Arc::clone(&cancel_flag);
+            move |_stage, msg, _pct, _canc| {
+                if msg.contains("Running transaction") || msg.contains("Downloading") {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+        let runner = SystemRunner {
+            cancel_flag: Some(Arc::clone(&cancel_flag)),
+            timeout: Some(Duration::from_millis(20)),
+            progress_sink: Some(sink),
+            ..SystemRunner::default()
+        };
+        let critical_ok = runner.run(&sh("printf 'Running transaction\\n'; sleep 0.06"));
+        assert!(
+            critical_ok.is_ok(),
+            "critical commit failed: {critical_ok:?}"
+        );
+        cancel_flag.store(false, Ordering::Relaxed);
+        let non_critical = runner.run(&sh("printf 'Downloading\\n'; sleep 2"));
+        assert!(matches!(non_critical, Err(BackendError::Cancelled(_))));
     }
 
     /// Verifies `system_tarball_worker` allows safe archive binaries and rejects elevation or other tools.

@@ -188,10 +188,22 @@ fn resolves_cellar_dir_env_overrides() {
     );
     assert_eq!(
         resolve_cellar_dir(&map_env(&[("RPMX_HOMEBREW_CELLAR", &c1_s)]), None, &[]),
+        Some(c1.clone())
+    );
+    assert_eq!(
+        resolve_cellar_dir(
+            &map_env(&[("RPMX_HOMEBREW_CELLAR", &c1_s), ("MOCK_BACKEND", "/tmp/m")]),
+            None,
+            &[],
+        ),
         Some(c1)
     );
     assert_eq!(
-        resolve_cellar_dir(&map_env(&[("HOMEBREW_CELLAR", &c2_s)]), None, &[]),
+        resolve_cellar_dir(
+            &map_env(&[("HOMEBREW_CELLAR", &c2_s), ("MOCK_BACKEND", "/tmp/m")]),
+            None,
+            &[],
+        ),
         Some(c2)
     );
     let _ = fs::remove_dir_all(&root);
@@ -262,6 +274,22 @@ fn resolves_cellar_dir_prefix_and_home_fallbacks() {
         Some(home_d.join(".linuxbrew/Cellar"))
     );
     assert_eq!(resolve_cellar_dir(&map_env(&[]), None, &[]), None);
+    assert_eq!(
+        resolve_cellar_dir(
+            &map_env(&[("HOME", &home_s), ("MOCK_BACKEND", "/tmp/m")]),
+            None,
+            &[&sys_s]
+        ),
+        None
+    );
+    assert_eq!(
+        resolve_cellar_dir(
+            &map_env(&[("HOME", &home_s), ("MOCK_BACKEND", "")]),
+            None,
+            &[&sys_s]
+        ),
+        Some(sys_p.join("Cellar"))
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -306,6 +334,7 @@ fn resolves_homebrew_paths_cache_toggle_and_path_cellar() {
     ];
     let mock_ov = resolve_homebrew_paths_with(&map_env(&mock_pairs), &[], paths.state);
     assert_eq!(mock_ov.formula_cache, None);
+    assert_eq!(mock_ov.cellar_dir, None);
     let _ = fs::remove_dir_all(&root);
 }
 

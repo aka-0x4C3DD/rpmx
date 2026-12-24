@@ -3,10 +3,15 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
-use crate::adapter::{BackendError, CommandOutput, CommandRequest, CommandRunner, MutatingOp};
+use crate::adapter::{
+    BackendError, CommandOptions, CommandOutput, CommandRequest, CommandRunner, MutatingOp,
+};
 
 use super::ops::prepare_homebrew_op;
-use super::validate::{validate_formula_name, validate_optional_tap_url, validate_tap_name};
+use super::validate::{
+    canonical_formula_key, canonical_tap_id, validate_formula_name, validate_optional_tap_url,
+    validate_tap_name,
+};
 
 /// Recorded stub subprocess response paired with its expected executable name.
 pub(super) struct MockCall {
@@ -22,6 +27,8 @@ pub(super) struct StubRunner {
     queue: RefCell<VecDeque<MockCall>>,
     /// Captured subprocess invocation descriptors.
     pub(super) calls: RefCell<Vec<CommandRequest>>,
+    /// Captured per-invocation [`CommandOptions`].
+    pub(super) options: RefCell<Vec<CommandOptions>>,
 }
 
 impl StubRunner {
@@ -30,15 +37,26 @@ impl StubRunner {
         Self {
             queue: RefCell::new(VecDeque::from(calls)),
             calls: RefCell::new(Vec::new()),
+            options: RefCell::new(Vec::new()),
         }
     }
 }
 
 impl CommandRunner for StubRunner {
-    /// Asserts zero elevation, records the call, and replays the next stubbed output.
+    /// Delegates to `run_with_options` with default [`CommandOptions`].
     fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+        self.run_with_options(req, &CommandOptions::default())
+    }
+
+    /// Asserts zero elevation, records call and options, and replays the next stubbed output.
+    fn run_with_options(
+        &self,
+        req: &CommandRequest,
+        opts: &CommandOptions,
+    ) -> Result<CommandOutput, BackendError> {
         assert!(!req.elevate, "Homebrew must never request pkexec elevation");
         self.calls.borrow_mut().push(req.clone());
+        self.options.borrow_mut().push(opts.clone());
         let next = self
             .queue
             .borrow_mut()
@@ -126,21 +144,64 @@ fn validates_tap_names() {
     assert!(bads.into_iter().all(|b| validate_tap_name(b).is_err()));
 }
 
-/// Verifies custom tap `HTTPS` `URL` validation rejects empty, insecure, control, and spaced inputs.
+/// Verifies custom tap `HTTPS` `URL` validation rejects empty, credentialed, malformed, and spaced inputs.
 #[test]
 fn validates_optional_tap_urls() {
     assert_eq!(validate_optional_tap_url(None).unwrap(), None);
-    assert_eq!(validate_optional_tap_url(Some("   ")).unwrap(), None);
-    assert!(validate_optional_tap_url(Some("https://")).is_err());
-    assert!(validate_optional_tap_url(Some("https://example.com/a b")).is_err());
-    assert!(validate_optional_tap_url(Some("https://example.com/a\x00b")).is_err());
-    assert!(validate_optional_tap_url(Some("http://insecure.invalid/repo")).is_err());
+    for bad in [
+        "",
+        "   ",
+        "https://",
+        "https:///repo",
+        "https://user:token@github.com/x/homebrew-y",
+        "https://-bad.host/repo",
+        "https://example.com/a b",
+        "https://example.com/a\x00b",
+        "http://insecure.invalid/repo",
+    ] {
+        assert!(validate_optional_tap_url(Some(bad)).is_err(), "{bad:?}");
+    }
+    assert!(
+        validate_optional_tap_url(Some("https://user@host/repo"))
+            .unwrap_err()
+            .to_string()
+            .contains("without credentials")
+    );
     assert_eq!(
         validate_optional_tap_url(Some("  https://github.com/oven-sh/homebrew-bun  "))
             .unwrap()
             .as_deref(),
         Some("https://github.com/oven-sh/homebrew-bun")
     );
+    assert_eq!(
+        validate_optional_tap_url(Some("https://github.com/owner/@tap/repo"))
+            .unwrap()
+            .as_deref(),
+        Some("https://github.com/owner/@tap/repo")
+    );
+    assert_eq!(
+        validate_optional_tap_url(Some("https://example.com/tap?q=@v#frag"))
+            .unwrap()
+            .as_deref(),
+        Some("https://example.com/tap?q=@v#frag")
+    );
+}
+
+/// Verifies canonical tap and formula key normalization strips `homebrew-` and `homebrew/core/`.
+#[test]
+fn normalizes_canonical_tap_ids_and_formula_keys() {
+    assert_eq!(canonical_tap_id("  Oven-Sh/Homebrew-Bun  "), "oven-sh/bun");
+    assert_eq!(canonical_tap_id("oven-sh/bun"), "oven-sh/bun");
+    assert_eq!(canonical_tap_id("homebrew/homebrew-core"), "homebrew/core");
+    assert_eq!(canonical_tap_id("plain"), "plain");
+    assert_eq!(canonical_formula_key("  JQ  "), "jq");
+    assert_eq!(canonical_formula_key("homebrew/core/JQ"), "jq");
+    assert_eq!(canonical_formula_key("homebrew/homebrew-core/jq"), "jq");
+    assert_eq!(
+        canonical_formula_key("oven-sh/homebrew-bun/JQ"),
+        "oven-sh/bun/jq"
+    );
+    assert_eq!(canonical_formula_key("oven-sh/bun/jq"), "oven-sh/bun/jq");
 }
 
 /// Verifies `prepare_homebrew_op` builds update args and enforces offline blocks.

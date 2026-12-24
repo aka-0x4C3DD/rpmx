@@ -25,19 +25,20 @@ mod provider_tests;
 use std::collections::HashMap;
 
 use crate::adapter::{
-    ActionOutcome, BackendError, CommandOutput, CommandRunner, HistoryRecord, ListFilter,
-    MutatingOp, PackageDetails, PackageSummary, RepoSource, run_checked, validate_op,
-    validate_query,
+    ActionOutcome, BackendError, CommandOptions, CommandOutput, CommandRunner, HistoryRecord,
+    ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, run_checked_with_options,
+    validate_op, validate_query,
 };
 use crate::events::unix_now_secs;
 use crate::source::{SourceProvider, encode_query_component};
 use crate::state::{StateScope, StateStore};
 
-use ops::{homebrew_outcome, prepare_homebrew_op, verify_tap_plan};
+use ops::{homebrew_outcome, prepare_homebrew_op, run_brew_checked, verify_tap_plan};
 use parse::{
-    filter_formula_index_json, homebrew_summary, is_curl_http_404, merge_tap_search_hits,
-    offline_formula_details, parse_brew_info_v2, parse_brew_list_versions, parse_brew_outdated_v2,
-    parse_brew_search_lines, parse_brew_taps, parse_single_formula_api_json,
+    build_installed_search_map, filter_formula_index_json, find_installed_for_spec,
+    homebrew_summary, is_curl_http_404, merge_tap_search_hits, offline_formula_details,
+    parse_brew_info_v2, parse_brew_list_versions, parse_brew_outdated_v2, parse_brew_search_lines,
+    parse_brew_taps, parse_single_formula_api_json,
 };
 use paths::{
     homebrew_api_base, read_fresh_formula_index_cache, scan_cellar_formulae,
@@ -48,6 +49,15 @@ use validate::short_formula_name;
 pub use paths::{HomebrewPaths, resolve_homebrew_paths};
 #[allow(unused_imports)] // Preserved public module re-exports per PR #14 API.
 pub use validate::{validate_formula_name, validate_optional_tap_url, validate_tap_name};
+
+/// Fetches a `Homebrew` `JSON` `API` endpoint via `curl` allowing long single-line payloads.
+fn run_curl_json(runner: &dyn CommandRunner, url: String) -> Result<CommandOutput, BackendError> {
+    let opts = CommandOptions {
+        extra_env: Vec::new(),
+        allow_long_stdout_lines: true,
+    };
+    run_checked_with_options(runner, "curl", &["-fsSL".to_owned(), url], false, &opts)
+}
 
 /// Origin of core search candidates before merging optional third-party tap matches.
 enum CoreSearchOutcome {
@@ -103,10 +113,10 @@ impl<'r> HomebrewProvider<'r> {
         )
     }
 
-    /// Invokes `brew` with `args` using unprivileged `run_checked`.
+    /// Invokes `brew` with `args` using `HOMEBREW_NO_ANALYTICS=1`.
     fn run_brew(&self, brew: &str, args: &[&str]) -> Result<CommandOutput, BackendError> {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-        run_checked(self.runner, brew, &owned, false)
+        run_brew_checked(self.runner, brew, &owned)
     }
 
     /// Returns the configured `brew` program or returns [`BackendError::NotFound`].
@@ -154,24 +164,24 @@ impl<'r> HomebrewProvider<'r> {
             .formula_cache
             .as_deref()
             .and_then(read_fresh_formula_index_cache)
+            && let Ok(hits) = filter_formula_index_json(&cached, query, installed)
         {
-            return filter_formula_index_json(&cached, query, installed)
-                .map(CoreSearchOutcome::Index);
+            return Ok(CoreSearchOutcome::Index(hits));
         }
         let url = format!("{}/formula.json", homebrew_api_base().trim_end_matches('/'));
-        let out = match run_checked(self.runner, "curl", &["-fsSL".to_owned(), url], false) {
-            Ok(out) => out,
-            Err(err) => {
-                return self
-                    .search_cli_fallback(err, query, installed)
-                    .map(CoreSearchOutcome::CliFallback);
+        match run_curl_json(self.runner, url).and_then(|out| {
+            filter_formula_index_json(&out.stdout, query, installed).map(|h| (out.stdout, h))
+        }) {
+            Ok((stdout, hits)) => {
+                if let Some(p) = self.paths.formula_cache.as_deref() {
+                    write_formula_index_cache(p, &stdout);
+                }
+                Ok(CoreSearchOutcome::Index(hits))
             }
-        };
-        let hits = filter_formula_index_json(&out.stdout, query, installed)?;
-        if let Some(cache_path) = self.paths.formula_cache.as_deref() {
-            write_formula_index_cache(cache_path, &out.stdout);
+            Err(err) => self
+                .search_cli_fallback(err, query, installed)
+                .map(CoreSearchOutcome::CliFallback),
         }
-        Ok(CoreSearchOutcome::Index(hits))
     }
 
     /// Merges third-party tap search results when `brew tap` lists any non-core repository.
@@ -250,7 +260,7 @@ impl<'r> HomebrewProvider<'r> {
             homebrew_api_base().trim_end_matches('/'),
             encode_query_component(short)
         );
-        let out = match run_checked(self.runner, "curl", &["-fsSL".to_owned(), url], false) {
+        let out = match run_curl_json(self.runner, url) {
             Ok(out) => out,
             Err(BackendError::CommandFailed {
                 exit_code: 22,
@@ -280,10 +290,6 @@ impl SourceProvider for HomebrewProvider<'_> {
     fn search(&self, query: &str) -> Result<Vec<PackageSummary>, BackendError> {
         validate_query(query)?;
         let installed_pairs = self.installed_formulae().unwrap_or_default();
-        let installed_map: HashMap<String, String> = installed_pairs
-            .iter()
-            .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
-            .collect();
         if self.offline {
             let needle = query.trim().to_ascii_lowercase();
             return Ok(installed_pairs
@@ -292,6 +298,8 @@ impl SourceProvider for HomebrewProvider<'_> {
                 .map(|(name, ver)| homebrew_summary(name, Some(ver), true, None))
                 .collect());
         }
+        let installed_map =
+            build_installed_search_map(&installed_pairs, self.paths.cellar_dir.as_deref());
         self.search_online(query, &installed_map)
     }
 
@@ -299,10 +307,9 @@ impl SourceProvider for HomebrewProvider<'_> {
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         let spec = validate_formula_name(pkg)?;
         let short = short_formula_name(&spec);
-        let installed_match = self
-            .installed_formulae()?
-            .into_iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(short));
+        let pairs = self.installed_formulae()?;
+        let installed_match =
+            find_installed_for_spec(&spec, &pairs, self.paths.cellar_dir.as_deref());
         if self.offline {
             return offline_formula_details(
                 &spec,
@@ -360,7 +367,7 @@ impl SourceProvider for HomebrewProvider<'_> {
         let brew = self.require_brew()?;
         let prepared = prepare_homebrew_op(op, self.offline, &self.installed_formulae()?)?;
         if let Some(args) = prepared.dry_run_args() {
-            let _ = run_checked(self.runner, brew, &args, false)?;
+            let _ = run_brew_checked(self.runner, brew, &args)?;
         } else {
             verify_tap_plan(self.runner, brew, &prepared.kind)?;
         }
@@ -372,7 +379,7 @@ impl SourceProvider for HomebrewProvider<'_> {
         validate_op(op)?;
         let brew = self.require_brew()?;
         let prepared = prepare_homebrew_op(op, self.offline, &self.installed_formulae()?)?;
-        let _ = run_checked(self.runner, brew, &prepared.apply_args(), false)?;
+        let _ = run_brew_checked(self.runner, brew, &prepared.apply_args())?;
         let _ = self.state_store().record_history(
             StateScope::User,
             "homebrew",

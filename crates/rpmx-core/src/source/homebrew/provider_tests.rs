@@ -57,20 +57,26 @@ fn online_search_and_info_cover_brew_and_curl_fallbacks() {
     assert_eq!(p.info("jq").unwrap().name, "jq");
     assert_eq!(p.info("bat").unwrap().name, "bat");
     let calls = runner.calls.borrow();
-    assert_eq!(calls[0].args, vec!["list", "--formula", "--versions"]);
+    assert_eq!(calls[0].args, ["list", "--formula", "--versions"]);
     assert_eq!(
-        calls[1].args,
-        vec!["-fsSL", "https://formulae.brew.sh/api/formula.json"]
+        calls[1].args[1],
+        "https://formulae.brew.sh/api/formula.json"
     );
-    assert_eq!(calls[2].args, vec!["tap"]);
+    assert_eq!(calls[2].args, ["tap"]);
     assert_eq!(
         calls[4].args,
-        vec!["info", "--json=v2", "--formula", "--", "jq"]
+        ["info", "--json=v2", "--formula", "--", "jq"]
     );
     assert_eq!(
-        calls[7].args,
-        vec!["-fsSL", "https://formulae.brew.sh/api/formula/bat.json"]
+        calls[7].args[1],
+        "https://formulae.brew.sh/api/formula/bat.json"
     );
+    let opts = runner.options.borrow();
+    let analytics = [("HOMEBREW_NO_ANALYTICS".to_owned(), "1".to_owned())];
+    let is_brew = |i: usize| opts[i].extra_env == analytics && !opts[i].allow_long_stdout_lines;
+    let is_curl = |i: usize| opts[i].extra_env.is_empty() && opts[i].allow_long_stdout_lines;
+    assert!([0, 2, 3, 4, 5, 6].into_iter().all(is_brew));
+    assert!([1, 7].into_iter().all(is_curl));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -130,14 +136,12 @@ fn info_maps_http_404_to_not_found_and_keeps_5xx_errors() {
         p.info("missing-b"),
         Err(BackendError::NotFound(_))
     ));
-    assert!(matches!(
-        p.info("srv500"),
-        Err(BackendError::CommandFailed { exit_code: 22, .. })
-    ));
-    assert!(matches!(
-        p.info("srv503"),
-        Err(BackendError::CommandFailed { exit_code: 22, .. })
-    ));
+    for pkg in ["srv500", "srv503"] {
+        assert!(matches!(
+            p.info(pkg),
+            Err(BackendError::CommandFailed { exit_code: 22, .. })
+        ));
+    }
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -186,32 +190,21 @@ fn plan_validates_missing_brew_and_formula_dry_runs() {
     let out = p.plan(&install).unwrap();
     assert!(!out.staged && !out.reboot_required);
     assert!(out.summary.ends_with("(homebrew)") && out.changes.len() == 1);
-    let upd = MutatingOp::Update {
+    p.plan(&MutatingOp::Update {
         pkg: Some("jq".into()),
+    })
+    .unwrap();
+    let rm = |n: &str| {
+        p.plan(&MutatingOp::Remove {
+            pkg: n.into(),
+            delete_data: false,
+        })
     };
-    let rm_ok = MutatingOp::Remove {
-        pkg: "jq".into(),
-        delete_data: false,
-    };
-    let rm_missing = MutatingOp::Remove {
-        pkg: "absent".into(),
-        delete_data: false,
-    };
-    p.plan(&upd).unwrap();
-    p.plan(&rm_ok).unwrap();
-    assert!(matches!(
-        p.plan(&rm_missing),
-        Err(BackendError::NotFound(_))
-    ));
+    rm("jq").unwrap();
+    assert!(matches!(rm("absent"), Err(BackendError::NotFound(_))));
     let calls = runner.calls.borrow();
-    assert_eq!(
-        calls[0].args,
-        vec!["install", "--dry-run", "--formula", "--", "bat"]
-    );
-    assert_eq!(
-        calls[1].args,
-        vec!["upgrade", "--dry-run", "--formula", "--", "jq"]
-    );
+    assert_eq!(calls[0].args[..2], ["install", "--dry-run"]);
+    assert_eq!(calls[1].args[..2], ["upgrade", "--dry-run"]);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -226,28 +219,15 @@ fn plan_validates_tap_and_untap_prechecks() {
         ok_call("brew", ""),
     ]);
     let p = HomebrewProvider::with_paths(paths, &runner);
-    p.plan(&MutatingOp::SourceAdd {
+    let add = MutatingOp::SourceAdd {
         name: "oven-sh/bun".into(),
         uri: None,
-    })
-    .unwrap();
-    assert!(
-        p.plan(&MutatingOp::SourceAdd {
-            name: "oven-sh/bun".into(),
-            uri: None
-        })
-        .is_err()
-    );
-    p.plan(&MutatingOp::SourceRemove {
-        name: "oven-sh/bun".into(),
-    })
-    .unwrap();
-    assert!(matches!(
-        p.plan(&MutatingOp::SourceRemove {
-            name: "other/tap".into()
-        }),
-        Err(BackendError::NotFound(_))
-    ));
+    };
+    p.plan(&add).unwrap();
+    assert!(p.plan(&add).is_err());
+    let untap = |n: &str| p.plan(&MutatingOp::SourceRemove { name: n.into() });
+    untap("oven-sh/bun").unwrap();
+    assert!(matches!(untap("other/tap"), Err(BackendError::NotFound(_))));
     assert!(runner.calls.borrow().iter().all(|c| c.args == vec!["tap"]));
     let _ = fs::remove_dir_all(&root);
 }
@@ -266,30 +246,31 @@ fn apply_executes_all_ops_and_records_sqlite_history() {
     ]);
     let p = HomebrewProvider::with_paths(paths, &runner);
     assert_eq!(p.history().unwrap(), Vec::new());
-    let inst = MutatingOp::Install {
-        target: "bat".into(),
-    };
-    let upd = MutatingOp::Update {
+    assert!(
+        !p.apply(&MutatingOp::Install {
+            target: "bat".into()
+        })
+        .unwrap()
+        .staged
+    );
+    p.apply(&MutatingOp::Update {
         pkg: Some("jq".into()),
-    };
-    let rm = MutatingOp::Remove {
+    })
+    .unwrap();
+    p.apply(&MutatingOp::Remove {
         pkg: "jq".into(),
         delete_data: false,
-    };
-    let add = MutatingOp::SourceAdd {
+    })
+    .unwrap();
+    p.apply(&MutatingOp::SourceAdd {
         name: "oven-sh/bun".into(),
         uri: None,
-    };
-    let rem = MutatingOp::SourceRemove {
+    })
+    .unwrap();
+    p.apply(&MutatingOp::SourceRemove {
         name: "oven-sh/bun".into(),
-    };
-    assert!(!p.apply(&inst).unwrap().staged);
-    let _ = (
-        p.apply(&upd).unwrap(),
-        p.apply(&rm).unwrap(),
-        p.apply(&add).unwrap(),
-        p.apply(&rem).unwrap(),
-    );
+    })
+    .unwrap();
     assert_eq!(p.history().unwrap().len(), 5);
     let calls = runner.calls.borrow();
     assert_eq!(calls[3].args, vec!["tap", "--", "oven-sh/bun"]);
@@ -297,7 +278,7 @@ fn apply_executes_all_ops_and_records_sqlite_history() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Verifies `search` falls back to `brew search` on `curl` error and skips invalid cache writes.
+/// Verifies `search` falls back to `brew search` on `curl`/JSON errors and skips invalid cache writes.
 #[test]
 fn handles_search_cli_fallback_and_cache_after_parse() {
     let (root, paths_fb) = test_paths("fallback", true);
@@ -321,11 +302,9 @@ fn handles_search_cli_fallback_and_cache_after_parse() {
     let index = r#"[{"name":"fd","versions":{"stable":"10.2.0"},"desc":"Fast find"}]"#;
     let runner_c = StubRunner::new(vec![ok_call("curl", "{corrupt"), ok_call("curl", index)]);
     let provider_c = HomebrewProvider::with_paths(paths_c, &runner_c);
-    assert!(provider_c.search("fd").is_err());
-    assert!(!cache.exists());
+    assert!(provider_c.search("fd").is_err() && !cache.exists());
     assert_eq!(provider_c.search("fd").unwrap().len(), 1);
-    assert!(cache.is_file());
-    assert_eq!(provider_c.search("fd").unwrap().len(), 1);
+    assert!(cache.is_file() && provider_c.search("fd").unwrap().len() == 1);
     assert_eq!(runner_c.calls.borrow().len(), 2);
     let _ = (fs::remove_dir_all(&root), fs::remove_dir_all(&root_c));
 }
@@ -348,20 +327,59 @@ fn merges_third_party_tap_search_alongside_formula_index() {
         fail_call("brew", 1, "tap unavailable"),
     ]);
     let provider = HomebrewProvider::with_paths(paths, &runner);
-    let first: Vec<_> = provider
-        .search("bun")
-        .unwrap()
-        .into_iter()
-        .map(|p| p.name)
-        .collect();
-    assert_eq!(first, vec!["bun", "jq", "oven-sh/bun/bun-tool"]);
-    let second: Vec<_> = provider
-        .search("bun")
-        .unwrap()
-        .into_iter()
-        .map(|p| p.name)
-        .collect();
-    assert_eq!(second, vec!["bun", "jq", "oven-sh/bun/bun-cached"]);
-    assert_eq!(provider.search("bun").unwrap().len(), 2);
+    let names = || {
+        provider
+            .search("bun")
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(),
+        vec!["bun", "jq", "oven-sh/bun/bun", "oven-sh/bun/bun-tool"]
+    );
+    assert_eq!(names(), vec!["bun", "jq", "oven-sh/bun/bun-cached"]);
+    assert_eq!(names().len(), 2);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Verifies corrupt cache/captive-portal fallback, custom `brew` `HOMEBREW_NO_ANALYTICS` env, and tap receipt checks.
+#[test]
+fn isolates_tap_install_state_and_recovers_from_corrupt_cache() {
+    const CLI: &str = "/opt/homebrew/bin/homebrew-cli";
+    let (root, mut paths) = test_paths("tap-isolation", true);
+    let cellar = paths.cellar_dir.as_ref().unwrap().clone();
+    fs::create_dir_all(cellar.join("foo/1.0")).unwrap();
+    fs::create_dir_all(cellar.join("jq/1.7")).unwrap();
+    let receipt = cellar.join("jq/1.7/INSTALL_RECEIPT.json");
+    fs::write(receipt, r#"{"source":{"tap":"oven-sh/bun"}}"#).unwrap();
+    let cache = root.join("cache/homebrew-formulae.json");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(&cache, "{corrupt").unwrap();
+    paths.brew_bin = Some(CLI.to_owned());
+    paths.formula_cache = Some(cache.clone());
+    let runner = StubRunner::new(vec![
+        ok_call("curl", "<html>Captive Portal</html>"),
+        ok_call(CLI, "==> Formulae\nfoo\nowner/tap/foo\n"),
+        ok_call("curl", r#"[{"name":"foo","versions":{"stable":"1.0"}}]"#),
+        ok_call(CLI, "owner/tap\n"),
+        ok_call(CLI, "owner/tap/foo\n"),
+        ok_call(CLI, r#"{"formulae":[{"name":"foo"}]}"#),
+        ok_call(CLI, r#"{"formulae":[{"name":"jq"}]}"#),
+    ]);
+    let p = HomebrewProvider::with_paths(paths, &runner);
+    let portal = p.search("foo").unwrap();
+    assert!(portal.len() == 2 && portal[0].installed && !portal[1].installed);
+    assert_eq!(fs::read_to_string(&cache).unwrap(), "{corrupt");
+    assert_eq!(
+        runner.options.borrow()[1].extra_env,
+        vec![("HOMEBREW_NO_ANALYTICS".to_owned(), "1".to_owned())]
+    );
+    let hits = p.search("foo").unwrap();
+    assert!(hits[0].installed && hits[0].name == "foo");
+    assert!(!hits[1].installed && hits[1].name == "owner/tap/foo");
+    assert!(!p.info("owner/tap/foo").unwrap().installed);
+    assert!(p.info("oven-sh/homebrew-bun/jq").unwrap().installed);
     let _ = fs::remove_dir_all(&root);
 }

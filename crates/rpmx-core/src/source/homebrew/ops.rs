@@ -1,7 +1,8 @@
 //! Mutating operation translation and argument construction for `Homebrew`.
 
 use crate::adapter::{
-    ActionOutcome, BackendError, CommandRunner, MutatingOp, op_action_and_changes, run_checked,
+    ActionOutcome, BackendError, CommandOptions, CommandOutput, CommandRunner, MutatingOp,
+    op_action_and_changes, run_checked_with_options,
 };
 
 use super::parse::parse_brew_taps;
@@ -271,6 +272,19 @@ fn prepare_untap(name: &str) -> Result<PreparedAction, BackendError> {
     })
 }
 
+/// Executes `brew` with `HOMEBREW_NO_ANALYTICS=1` via [`run_checked_with_options`].
+pub(super) fn run_brew_checked(
+    runner: &dyn CommandRunner,
+    brew: &str,
+    args: &[String],
+) -> Result<CommandOutput, BackendError> {
+    let opts = CommandOptions {
+        extra_env: vec![("HOMEBREW_NO_ANALYTICS".to_owned(), "1".to_owned())],
+        allow_long_stdout_lines: false,
+    };
+    run_checked_with_options(runner, brew, args, false, &opts)
+}
+
 /// Verifies tap existence or `brew tap` availability for Phase-1 `plan()` calls without `--dry-run`.
 pub(super) fn verify_tap_plan(
     runner: &dyn CommandRunner,
@@ -280,11 +294,11 @@ pub(super) fn verify_tap_plan(
     let tap_args = ["tap".to_owned()];
     match kind {
         PreparedOp::Tap { .. } => {
-            let _ = run_checked(runner, brew, &tap_args, false)?;
+            let _ = run_brew_checked(runner, brew, &tap_args)?;
             Ok(())
         }
         PreparedOp::Untap(tap) => {
-            let out = run_checked(runner, brew, &tap_args, false)?;
+            let out = run_brew_checked(runner, brew, &tap_args)?;
             if !parse_brew_taps(&out.stdout)
                 .iter()
                 .any(|t| t.id.eq_ignore_ascii_case(tap))
