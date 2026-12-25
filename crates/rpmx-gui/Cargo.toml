@@ -21,6 +21,11 @@ rpmx-core = { path = "../rpmx-core", version = "0.1.5", default-features = false
 serde_json.workspace = true
 
 [[test]]
+name = "gui_model"
+path = "tests/headless/gui_model.rs"
+
+[[test]]
 name = "gtk_widgets"
+path = "tests/gtk/gtk_widgets.rs"
 harness = false
 required-features = ["gtk"]

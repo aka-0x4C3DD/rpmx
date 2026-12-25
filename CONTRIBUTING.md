@@ -17,7 +17,7 @@ Thank you for helping build rpmX (`io.github.aka_0x4C3DD.rpmx`)! Both human cont
    - Never write root-owned files inside `$HOME` (`PKEXEC_UID` is only read via `/etc/passwd`; root state stays in `/var/lib/rpmx/state.db` and root logs in `/var/log/rpmx`).
    - Validate all user/package arguments via [`validate_non_flag`](crates/rpmx-core/src/adapter/mod.rs) / [`validate_query`](crates/rpmx-core/src/adapter/mod.rs) to prevent `-` option injection.
    - Keep Polkit actions, `--elevated-worker`, and `ELEVATED_BACKENDS` restricted to their allowlists.
-   - Never silently transmit telemetry or store GitHub tokens; all log exports pass through [`redact_text`](crates/rpmx-core/src/diagnostics.rs).
+   - Never silently transmit telemetry or store GitHub tokens; all log exports pass through [`redact_text`](crates/rpmx-core/src/platform/diagnostics.rs).
 
 ## Running Checks Locally
 
@@ -37,12 +37,12 @@ cargo-deny --offline --all-features check
 For headless Wayland tests on Linux, install Mutter with headless support, `dbus-run-session`, and Python 3 with PyGObject (`gi.repository.Gio`). The helper starts a private D-Bus session and a fresh Wayland compositor with X11 disabled. It creates a virtual keyboard so the window can receive focus during Tab traversal.
 
 ```bash
-scripts/test-wayland.sh
+scripts/e2e/test-wayland.sh
 ```
 
-The helper runs the GTK widget suite by default. To run another command in the same environment, pass it as arguments, for example `scripts/test-wayland.sh cargo test --workspace --all-features`.
+The helper runs the GTK widget suite by default. To run another command in the same environment, pass it as arguments, for example `scripts/e2e/test-wayland.sh cargo test --workspace --all-features`.
 
-`scripts/flatpak-integration.sh` checks both the sandbox and host bridge. Local runs without a document portal or FUSE device report that the portal mount is unverified. CI and `RPMX_REAL_FLATPAK_SYSTEMD_TEST=1` require the mount. The script uses a temporary Flatpak installation when the runtime is available system-wide and refuses to replace an existing copy of the app in the selected user installation.
+`scripts/integration/flatpak-integration.sh` checks both the sandbox and host bridge. Local runs without a document portal or FUSE device report that the portal mount is unverified. CI and `RPMX_REAL_FLATPAK_SYSTEMD_TEST=1` require the mount. The script uses a temporary Flatpak installation when the runtime is available system-wide and refuses to replace an existing copy of the app in the selected user installation.
 
 For headless X11 tests on Linux, run the same GTK suite under Xvfb.
 
@@ -51,11 +51,11 @@ GDK_BACKEND=x11 RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-scree
   dbus-run-session -- cargo test -p rpmx-gui --features gtk --test gtk_widgets
 ```
 
-Most tests set `MOCK_BACKEND=<dir>` to prepend mock backend executables on `PATH` and use temporary XDG/state paths so they run fast, offline, and root-free. For opaque-box E2E and live container/host harnesses, see [`tests/e2e/`](tests/e2e/) ([`scripts/run-e2e-suite.sh`](scripts/run-e2e-suite.sh) and [`scripts/verify-realworld-e2e.sh`](scripts/verify-realworld-e2e.sh)). Never edit `/etc/os-release` or run mutating host tests directly against your workstation unless explicitly following [`docs/release-checklist.md`](docs/release-checklist.md).
+Most tests set `MOCK_BACKEND=<dir>` to prepend mock backend executables on `PATH` and use temporary XDG/state paths so they run fast, offline, and root-free. For opaque-box E2E and live container/host harnesses, see [`tests/e2e/`](tests/e2e/) ([`scripts/e2e/run-e2e-suite.sh`](scripts/e2e/run-e2e-suite.sh) and [`scripts/e2e/verify-realworld-e2e.sh`](scripts/e2e/verify-realworld-e2e.sh)). Never edit `/etc/os-release` or run mutating host tests directly against your workstation unless explicitly following [`docs/operations/release-checklist.md`](docs/operations/release-checklist.md).
 
 ## Pull Requests & Commits
 
 - Open a focused branch off `main` (never commit or push directly to `main`; AI contributors should also follow [`AGENTS.md`](AGENTS.md) and [`GEMINI.md`](GEMINI.md)).
 - Follow Conventional Commits matching [`cliff.toml`](cliff.toml) and [`CHANGELOG.md`](CHANGELOG.md) (`feat(scope): ...`, `fix(scope): ...`, `refactor(scope): ...`, `perf(scope): ...`, `test(scope): ...`, `docs(scope): ...`, `build(scope): ...`, `ci(scope): ...`).
-- Follow [`DESIGN.md`](DESIGN.md) for GUI changes, append a concise `Before / During / End` milestone entry to [`docs/journal.md`](docs/journal.md), and use the [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md).
+- Follow [`docs/design/DESIGN.md`](docs/design/DESIGN.md) for GUI changes, append a concise `Before / During / End` milestone entry to [`docs/operations/journal.md`](docs/operations/journal.md), and use the [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md).
 - Attach redacted diagnostics when reporting or fixing bugs: in `rpmx-gui` open Activity -> **Diagnostics & Feedback** (`Copy Redacted Bundle`, `Save Redacted Bundle…` saving `rpmx-diagnostics.md`, or `Open on GitHub` zero-auth flow with `Copy Issue URL` fallback), or run `rpmx diagnostics --export rpmx-diagnostics.md` (or `--export -` for stdout). Report security vulnerabilities privately per [`SECURITY.md`](SECURITY.md) (never in public issues).

@@ -13,9 +13,9 @@ on:
       - ".aikido"
       - "codecov.yml"
       - ".codacy.yml"
-      - "dist/flatpak/**"
-      - "scripts/check-upstream-drift.sh"
-      - "scripts/flatpak-integration.sh"
+      - "packaging/flatpak/**"
+      - "scripts/ci/check-upstream-drift.sh"
+      - "scripts/integration/flatpak-integration.sh"
 
 permissions:
   contents: read
@@ -42,7 +42,7 @@ jobs:
         id: drift
         run: |
           rc=0
-          bash scripts/check-upstream-drift.sh --online --report-json "${RUNNER_TEMP}/drift-report.json" || rc=$?
+          bash scripts/ci/check-upstream-drift.sh --online --report-json "${RUNNER_TEMP}/drift-report.json" || rc=$?
           echo "drift_rc=${rc}" >> "$GITHUB_OUTPUT"
 
       - name: Publish step summary
@@ -150,9 +150,9 @@ jobs:
                   f"- EOL detected: `True` (`{r.get('eol_reason') or 'none'}`)",
                   "",
                   "### Remediation",
-                  "1. Update `runtime-version` (and `sdk` if needed) in `dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`.",
+                  "1. Update `runtime-version` (and `sdk` if needed) in `packaging/flatpak/io.github.aka_0x4C3DD.rpmx.yml`.",
                   "2. Update `README.md` Flatpak section to match the new `runtime//runtime-version`.",
-                  "3. Run `bash scripts/check-upstream-drift.sh --online` and the Flatpak integration suite before merging.",
+                  "3. Run `bash scripts/ci/check-upstream-drift.sh --online` and the Flatpak integration suite before merging.",
               ]
               if r.get("static_errors"):
                   body_lines.extend(["", "### Additional Check Errors", *[f"- {err}" for err in r["static_errors"]]])
@@ -186,9 +186,9 @@ jobs:
                   "- EOL detected: `False` (`none`)",
                   "",
                   "### Remediation",
-                  "1. Update `runtime-version` (and `sdk` if needed) in `dist/flatpak/io.github.aka_0x4C3DD.rpmx.yml`.",
+                  "1. Update `runtime-version` (and `sdk` if needed) in `packaging/flatpak/io.github.aka_0x4C3DD.rpmx.yml`.",
                   "2. Update `README.md` Flatpak section to match the new `runtime//runtime-version`.",
-                  "3. Run `bash scripts/check-upstream-drift.sh --online` and the Flatpak integration suite before merging.",
+                  "3. Run `bash scripts/ci/check-upstream-drift.sh --online` and the Flatpak integration suite before merging.",
               ])
               upsert_issue(drift_issues, title, body)
               close_issues(error_issues, "Closing automatically: weekly upstream drift check completed cleanly.")

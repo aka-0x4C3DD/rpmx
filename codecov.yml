@@ -40,5 +40,5 @@ component_management:
 ignore:
   - "crates/**/tests/**"
   - "tests/**"
-  - "dist/**"
+  - "packaging/**"
   - "scripts/**"

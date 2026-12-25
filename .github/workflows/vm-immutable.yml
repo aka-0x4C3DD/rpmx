@@ -9,8 +9,8 @@ on:
       - "crates/rpmx-core/**"
       - "crates/rpmx/**"
       - "crates/rpmx-gui/**"
-      - "scripts/offline-container-smoke.sh"
-      - "scripts/vm-immutable-integration.sh"
+      - "scripts/integration/offline-container-smoke.sh"
+      - "scripts/integration/vm-immutable-integration.sh"
       - ".github/workflows/vm-immutable.yml"
   push:
     branches: [main]
@@ -21,8 +21,8 @@ on:
       - "crates/rpmx-core/**"
       - "crates/rpmx/**"
       - "crates/rpmx-gui/**"
-      - "scripts/offline-container-smoke.sh"
-      - "scripts/vm-immutable-integration.sh"
+      - "scripts/integration/offline-container-smoke.sh"
+      - "scripts/integration/vm-immutable-integration.sh"
       - ".github/workflows/vm-immutable.yml"
   workflow_dispatch:
 
@@ -160,4 +160,4 @@ jobs:
           RUNNER_TEMP_DIR: ${{ runner.temp }}
           RPMX_VM_CACHE_DIR: ${{ runner.temp }}/rpmx-vm-cache
           RPMX_VM_WORK_DIR: ${{ runner.temp }}/rpmx-vm-work
-        run: sh scripts/vm-immutable-integration.sh "$MATRIX_VM" "${RUNNER_TEMP_DIR}/rpmx-vm-stage"
+        run: sh scripts/integration/vm-immutable-integration.sh "$MATRIX_VM" "${RUNNER_TEMP_DIR}/rpmx-vm-stage"

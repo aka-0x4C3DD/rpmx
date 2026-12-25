@@ -2,9 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "infra/bridge.rs"]
 pub mod bridge;
+#[path = "infra/catalog.rs"]
 pub mod catalog;
+#[path = "state/model.rs"]
 pub mod model;
+#[path = "infra/systemd.rs"]
 pub mod systemd;
 #[cfg(feature = "gtk")]
 pub mod ui;

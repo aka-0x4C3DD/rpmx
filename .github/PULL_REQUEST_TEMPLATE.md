@@ -20,4 +20,4 @@
 - [ ] `cargo test -p rpmx-core --no-default-features`
 - [ ] `cargo-deny --offline --all-features check`
 - [ ] Verified on MSRV `1.93.0` (or CI MSRV `1.93.0` job passes)
-- [ ] Appended Run Journal entry (`docs/journal.md`) if applicable
+- [ ] Appended Run Journal entry (`docs/operations/journal.md`) if applicable
