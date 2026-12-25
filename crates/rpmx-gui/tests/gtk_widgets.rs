@@ -24,9 +24,13 @@ use rpmx_core::scheduler::{
 use rpmx_gui::bridge::CliBridge;
 use rpmx_gui::catalog::{AppStreamCatalog, AppStreamComponent};
 use rpmx_gui::model::{
-    ConfirmationDraft, GuiModel, LayoutMode, UiBanner, ViewTab, parse_diagnostics_ndjson_output,
+    ConfirmationDraft, GuiModel, LayoutMode, PackageSortOrder, UiBanner, ViewTab,
+    parse_diagnostics_ndjson_output,
 };
-use rpmx_gui::ui::{AppInit, AppModel, AppMsg, dialogs, source_logos};
+use rpmx_gui::ui::{
+    AppInit, AppModel, AppMsg, dialogs,
+    source_logos::{self, BundledSourceSvg},
+};
 
 struct ScriptedDummyHandle(i32);
 
@@ -472,6 +476,7 @@ fn run_widget_checks() {
     fs::create_dir_all(&icon_dir).expect("mkdir icon_dir");
 
     verify_f3_system_theme_and_icon_adherence(&dir);
+    verify_distro_calm_typography_and_startup_icon(&dir);
 
     let scheduler = Arc::new(ExecutionScheduler::new(
         Arc::new(MockUiExecutor),
@@ -1003,6 +1008,7 @@ fn run_widget_checks() {
     verify_dual_scope_installed_and_reboot_warning(&dir);
     verify_real_gtk_drop_target(&dir);
     verify_sources_provider_logos(&dir);
+    verify_app_model_dispatch_and_source_logos(&dir);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -8174,6 +8180,114 @@ fn verify_f3_system_theme_and_icon_adherence(base_dir: &Path) {
 }
 
 #[allow(clippy::too_many_lines)]
+fn verify_distro_calm_typography_and_startup_icon(base_dir: &Path) {
+    struct SearchPathResetGuard(gtk::IconTheme, Vec<PathBuf>);
+    impl Drop for SearchPathResetGuard {
+        fn drop(&mut self) {
+            let refs: Vec<&Path> = self.1.iter().map(PathBuf::as_path).collect();
+            self.0.set_search_path(&refs);
+        }
+    }
+
+    let icon_dir = base_dir.join("icons-distro-startup");
+    let _ = fs::create_dir_all(&icon_dir);
+    let cache_dir = base_dir.join("distro-startup-cache");
+    let display = gtk::gdk::Display::default().expect("gdk display");
+    let theme = gtk::IconTheme::for_display(&display);
+    let orig_paths = theme.search_path();
+    let _search_guard = SearchPathResetGuard(theme.clone(), orig_paths);
+
+    let mut model = seed_demo_model(&icon_dir);
+    let mut suse_cfg = model.config().clone();
+    suse_cfg.ui.theme = rpmx_core::config::UiTheme::Distro;
+    suse_cfg.ui.accent_color = None;
+    model.apply_config(suse_cfg);
+    let detect_id = TaskId(19);
+    model.set_active_detect_task(Some(detect_id));
+    model.ingest_events(&[SchedulerEvent::Item {
+        task_id: detect_id,
+        kind: "distro".to_owned(),
+        data: serde_json::to_value(DistroInfo {
+            id: "opensuse-tumbleweed".to_owned(),
+            family: DistroFamily::OpenSuse,
+            variant: None,
+            version_id: Some("20261224".to_owned()),
+            pretty_name: "openSUSE Tumbleweed".to_owned(),
+            logo: None,
+            is_immutable: false,
+            package_manager: PackageManager::Zypper,
+            upgrade_mode: UpgradeMode::Dup,
+            supports_rollback: true,
+        })
+        .expect("suse distro"),
+    }]);
+
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let ctrl = AppModel::builder().launch(AppInit {
+        headless_smoke: false,
+        model: Some(model),
+        scheduler: Some(scheduler),
+        icon_cache_dirs: Some(vec![icon_dir]),
+        skip_startup_queries: true,
+        config_path: Some(base_dir.join("suse-config.toml")),
+        cache_dir: Some(cache_dir),
+        ..Default::default()
+    });
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1280, 800);
+    present_and_settle(&win);
+    flush_events(12);
+
+    assert!(
+        win.has_css_class("rpmx-distro-theme"),
+        "openSUSE Distro mode must attach .rpmx-distro-theme"
+    );
+    assert_eq!(
+        win.icon_name().as_deref(),
+        Some(rpmx_core::APP_ID),
+        "window icon name must be registered at startup for taskbar/dock display"
+    );
+    assert!(
+        theme.has_icon(rpmx_core::APP_ID),
+        "bundled app icon must be registered in IconTheme at startup without opening About"
+    );
+
+    let accent_stat = find_all_matching(ctrl.widgets().content_box.upcast_ref(), |w| {
+        w.has_css_class("rpmx-stat-value-accent")
+    })
+    .into_iter()
+    .next()
+    .expect("suse stat value accent");
+    let fg = accent_stat.color();
+    assert!(
+        (fg.green() - fg.red()).abs() < 0.08 && (fg.green() - fg.blue()).abs() < 0.08,
+        "Tumbleweed Distro mode .rpmx-stat-value-accent text must stay neutral instead of green, got {:?}",
+        (fg.red(), fg.green(), fg.blue())
+    );
+
+    let mut explicit_cfg = ctrl.model().state().config().clone();
+    explicit_cfg.ui.theme = rpmx_core::config::UiTheme::Catppuccin;
+    ctrl.emit(AppMsg::ApplySavedConfig(Box::new(explicit_cfg)));
+    flush_events(10);
+    assert!(
+        !win.has_css_class("rpmx-distro-theme"),
+        "explicit preset must remove .rpmx-distro-theme"
+    );
+
+    let mut sys_cfg = ctrl.model().state().config().clone();
+    sys_cfg.ui.theme = rpmx_core::config::UiTheme::System;
+    ctrl.emit(AppMsg::ApplySavedConfig(Box::new(sys_cfg)));
+    flush_events(6);
+
+    win.close();
+    drop(ctrl);
+    flush_events(6);
+}
+
+#[allow(clippy::too_many_lines)]
 fn verify_f4_dashboard_os_logo(base_dir: &Path) {
     struct DistroMockExecutor(DistroInfo);
     impl CommandExecutor for DistroMockExecutor {
@@ -8805,7 +8919,7 @@ fn verify_r2_r3_feedback_and_about_dialog(base_dir: &Path) {
     );
     assert!(
         !preview_text.contains("super_secret_pw")
-            && !preview_text.contains("ghp_1234567890abcdef0123")
+            && !preview_text.contains(&fake_tok)
             && !preview_text.contains(&user_home),
         "Preview must not leak raw credentials or $HOME: {preview_text}"
     );
@@ -9288,12 +9402,14 @@ fn assert_source_icon_frame(
     img
 }
 
-/// Verifies all 11 bundled `SVG` badges decode cleanly to `64x64` textures.
+/// Verifies all 12 bundled symbolic `SVG` badges decode cleanly across light and dark foregrounds.
 fn verify_bundled_source_svg_decoding() {
     for variant in source_logos::BundledSourceSvg::ALL {
-        let tex = source_logos::decode_bundled_source_texture(variant)
-            .unwrap_or_else(|| panic!("decode {variant:?} texture"));
-        assert_eq!((tex.width(), tex.height()), (64, 64));
+        for dark in [false, true] {
+            let tex = source_logos::decode_bundled_source_texture_for_scheme(variant, dark)
+                .unwrap_or_else(|| panic!("decode {variant:?} (dark={dark}) texture"));
+            assert_eq!((tex.width(), tex.height()), (64, 64));
+        }
     }
 }
 
@@ -9310,6 +9426,10 @@ fn assert_distinct_copr_obs_and_distro_resolution(fedora: &DistroInfo, suse: &Di
     assert_eq!(
         source_logos::resolve_source_logo("flatpak", Some(fedora)),
         source_logos::BundledSourceSvg::Flatpak
+    );
+    assert_eq!(
+        source_logos::resolve_source_logo("homebrew", Some(suse)),
+        source_logos::BundledSourceSvg::Homebrew
     );
     assert_eq!(
         source_logos::resolve_source_logo("copr", Some(fedora)),
@@ -9335,6 +9455,7 @@ fn verify_bundled_source_svgs_and_distro_variants() {
     for src in [
         "native",
         "flatpak",
+        "homebrew",
         "copr",
         "obs",
         "cargo-binstall",
@@ -9359,6 +9480,7 @@ fn sample_repo_sources_events(src_id: TaskId) -> Vec<SchedulerEvent> {
     let providers = [
         ("native", "Fedora 42"),
         ("flatpak", "Flathub"),
+        ("homebrew", "homebrew/core"),
         ("copr", "COPR Repo"),
         ("obs", "OBS Repo"),
         ("cargo-binstall", "Cargo Binstall"),
@@ -9388,7 +9510,7 @@ fn sample_repo_sources_events(src_id: TaskId) -> Vec<SchedulerEvent> {
         exit_code: 0,
         staged: false,
         reboot_required: false,
-        summary: Some("Listed 9 sources".to_owned()),
+        summary: Some("Listed 10 sources".to_owned()),
     });
     evs
 }
@@ -9424,6 +9546,7 @@ fn launch_sources_logo_app(base_dir: &Path) -> relm4::Controller<AppModel> {
     let priority: Vec<String> = [
         "native",
         "flatpak",
+        "homebrew",
         "copr",
         "obs",
         "cargo-binstall",
@@ -9475,10 +9598,10 @@ fn assert_priority_slot_logos_and_reorder(prio_root: &gtk::Widget) {
     collect_all_labels(prio_root, &mut labels);
     assert!(!labels.iter().any(|l| matches!(
         l.as_str(),
-        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10"
     )));
     let frames = find_all_matching(prio_root, |w| w.has_css_class("rpmx-icon-frame"));
-    assert_eq!(frames.len(), 9);
+    assert_eq!(frames.len(), 10);
     for frame in &frames {
         let img = assert_source_icon_frame(frame, 24, true);
         assert!(img.widget_name().starts_with("prio-logo:"));
@@ -9524,12 +9647,13 @@ fn assert_configured_provider_rows_a11y(cfg_root: &gtk::Widget) {
     });
     assert_eq!(
         provider_rows.len(),
-        9,
-        "expected 9 configured provider rows in Configured Repositories"
+        10,
+        "expected 10 configured provider rows in Configured Repositories"
     );
     let expected = [
         ("native", "Native"),
         ("flatpak", "Flatpak"),
+        ("homebrew", "Homebrew"),
         ("copr", "COPR"),
         ("obs", "OBS"),
         ("cargo-binstall", "Cargo"),
@@ -9581,7 +9705,7 @@ fn verify_sources_tab_logos_and_reorder(base_dir: &Path) {
         .clone()
         .upcast();
     let cfg_frames = find_all_matching(&cfg_root, |w| w.has_css_class("rpmx-icon-frame"));
-    assert_eq!(cfg_frames.len(), 9);
+    assert_eq!(cfg_frames.len(), 10);
     for frame in &cfg_frames {
         let _ = assert_source_icon_frame(frame, 24, true);
     }
@@ -9619,7 +9743,7 @@ fn assert_preferences_sources_groups(prefs: &adw::PreferencesDialog) {
     let switch_frames = find_all_matching(prov_grp.upcast_ref(), |w| {
         w.has_css_class("rpmx-icon-frame")
     });
-    assert_eq!(switch_frames.len(), 8);
+    assert_eq!(switch_frames.len(), 9);
     for frame in &switch_frames {
         let _ = assert_source_icon_frame(frame, 24, true);
     }
@@ -9633,7 +9757,7 @@ fn assert_preferences_sources_groups(prefs: &adw::PreferencesDialog) {
     let prio_frames = find_all_matching(prio_grp.upcast_ref(), |w| {
         w.has_css_class("rpmx-icon-frame")
     });
-    assert_eq!(prio_frames.len(), 9);
+    assert_eq!(prio_frames.len(), 10);
     for frame in &prio_frames {
         let _ = assert_source_icon_frame(frame, 24, true);
     }
@@ -9685,6 +9809,141 @@ fn verify_sources_provider_logos(base_dir: &Path) {
     verify_preferences_sources_logos(base_dir);
 }
 
+fn seed_ignored_updates_model(
+    cfg: &RpmxConfig,
+    direct_cli: CliBridge,
+    ignored_names: &[String],
+) -> GuiModel {
+    let mut model = GuiModel::new(cfg.clone(), direct_cli);
+    model.set_tab(ViewTab::Updates);
+    let upd_id = TaskId(91);
+    model.set_active_updates_task(Some(upd_id));
+    let mut upd_events: Vec<SchedulerEvent> = ignored_names
+        .iter()
+        .map(|name| SchedulerEvent::Item {
+            task_id: upd_id,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: name.clone(),
+                version: Some("2.0.0".to_owned()),
+                source: "native".to_owned(),
+                installed: true,
+                summary: Some("Ignored update".to_owned()),
+                verified: None,
+                scope: None,
+            })
+            .expect("upd"),
+        })
+        .collect();
+    upd_events.push(SchedulerEvent::Finished {
+        task_id: upd_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Checked".to_owned()),
+    });
+    model.ingest_events(&upd_events);
+    model
+}
+
+fn verify_app_model_dispatch_and_source_logos(base_dir: &Path) {
+    assert!(source_logos::decode_bundled_source_texture(BundledSourceSvg::Copr).is_some());
+    assert!(source_logos::decode_bundled_source_texture(BundledSourceSvg::Homebrew).is_some());
+    let tex_win = adw::ApplicationWindow::builder()
+        .default_width(320)
+        .default_height(200)
+        .build();
+    let logo_img = source_logos::source_logo_image_sized("copr", None, 24);
+    tex_win.set_content(Some(&logo_img));
+    present_and_settle(&tex_win);
+    assert!(logo_img.paintable().is_some());
+    set_test_color_scheme(&tex_win, true);
+    flush_events(4);
+    set_test_color_scheme(&tex_win, false);
+    flush_events(4);
+    tex_win.close();
+    flush_events(4);
+
+    let mock_cli = base_dir.join("dispatch-mock-rpmx");
+    fs::write(&mock_cli, "#!/bin/sh\nexit 0\n").expect("write mock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_cli, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+    }
+    let icon_dir = base_dir.join("dispatch-icons");
+    fs::create_dir_all(&icon_dir).expect("mkdir icon");
+    let direct_cli = CliBridge::Direct {
+        program: mock_cli.to_string_lossy().into_owned(),
+    };
+
+    for ignored_names in [
+        vec!["pkg1".to_owned()],
+        vec!["pkg1".to_owned(), "pkg2".to_owned()],
+    ] {
+        let mut cfg = RpmxConfig::default();
+        cfg.updates.ignored.clone_from(&ignored_names);
+        let scheduler = Arc::new(ExecutionScheduler::new(
+            Arc::new(MockUiExecutor),
+            SchedulerConfig::default(),
+        ));
+        let model = seed_ignored_updates_model(&cfg, direct_cli.clone(), &ignored_names);
+
+        let mut ctrl = AppModel::builder()
+            .launch(AppInit {
+                headless_smoke: false,
+                model: Some(model),
+                scheduler: Some(scheduler),
+                icon_cache_dirs: Some(vec![icon_dir.clone()]),
+                skip_startup_queries: true,
+                config_path: Some(base_dir.join("dispatch-cfg.toml")),
+                cache_dir: Some(base_dir.join("dispatch-cache")),
+                ..Default::default()
+            })
+            .detach();
+        let win = ctrl.widgets().window.clone();
+        win.set_default_size(1024, 720);
+        present_and_settle(&win);
+        assert!(find_button_by_label(win.upcast_ref(), "Manage Ignored").is_some());
+
+        if ignored_names.len() == 2 {
+            for msg in [
+                AppMsg::ViewportCollapsed(true),
+                AppMsg::StatStripCompact(true),
+                AppMsg::SelectTab(ViewTab::Installed),
+                AppMsg::ListFilterInput("ripgrep".to_owned()),
+                AppMsg::ListSortInput(PackageSortOrder::SourceThenName),
+                AppMsg::FocusSearch,
+                AppMsg::Search {
+                    query: "ripgrep".to_owned(),
+                    provides: false,
+                    source: Some("homebrew".to_owned()),
+                },
+                AppMsg::ClearSearchIfSearched,
+                AppMsg::CheckUpdates,
+                AppMsg::RefreshInstalled,
+                AppMsg::RefreshSources,
+                AppMsg::RefreshHistory,
+                AppMsg::MoveSourcePriority { index: 0, delta: 1 },
+                AppMsg::ThemeAppearanceChanged,
+            ] {
+                ctrl.emit(msg);
+                flush_events(3);
+            }
+        }
+
+        let mut reset = cfg;
+        reset.ui.theme = rpmx_core::config::UiTheme::System;
+        ctrl.emit(AppMsg::ApplySavedConfig(Box::new(reset)));
+        flush_events(4);
+        set_test_color_scheme(&win, false);
+        win.close();
+        ctrl.detach_runtime();
+        flush_events(6);
+    }
+}
+
 fn find_row_img_checked(img: &gtk::Image) -> &gtk::Image {
     assert!(
         img.storage_type() != gtk::ImageType::Empty
@@ -9713,6 +9972,12 @@ fn acquire_display_test_lock() -> Option<fs::File> {
 }
 
 fn main() {
+    if env::args().any(|a| a == "--list") {
+        if !env::args().any(|a| a == "--ignored") {
+            println!("run_widget_checks: test");
+        }
+        return;
+    }
     if env::var_os("RPMX_GTK_TEST_ISOLATED").is_none() {
         let _display_lock = acquire_display_test_lock();
         let iso_dir = env::temp_dir().join(format!("rpmx-gtk-iso-{}", std::process::id()));

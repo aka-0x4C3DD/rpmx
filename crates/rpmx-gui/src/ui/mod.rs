@@ -1,5 +1,6 @@
 //! Relm4 `0.11.0` + GTK4 + libadwaita (`gnome_48`) graphical shell for `rpmx-gui`.
 
+pub mod desktop_icon;
 pub mod dialogs;
 pub mod pages;
 pub mod source_logos;
@@ -404,6 +405,8 @@ pub fn launch_gtk_with(opts: GuiLaunchOptions) -> i32 {
         eprintln!("failed to initialize libadwaita runtime");
         return 1;
     }
+    desktop_icon::ensure_runtime_desktop_icon_fallback();
+    gtk::Window::set_default_icon_name(APP_ID);
 
     let adw_app = adw::Application::builder()
         .application_id(APP_ID)
@@ -420,6 +423,18 @@ pub fn launch_gtk_with(opts: GuiLaunchOptions) -> i32 {
         ..Default::default()
     });
     0
+}
+
+fn register_startup_app_icon(
+    root: &adw::ApplicationWindow,
+    cache_dir: Option<&Path>,
+) -> gtk::gdk::Display {
+    let display = gtk::prelude::WidgetExt::display(root);
+    let cache_root = cache_dir.map_or_else(local_cache_root, Path::to_path_buf);
+    desktop_icon::ensure_bundled_app_icon_at(&gtk::IconTheme::for_display(&display), &cache_root);
+    gtk::Window::set_default_icon_name(APP_ID);
+    root.set_icon_name(Some(APP_ID));
+    display
 }
 
 impl Component for AppModel {
@@ -443,8 +458,8 @@ impl Component for AppModel {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let theme_css =
-            themes::ThemeCssController::install(&gtk::prelude::WidgetExt::display(&root));
+        let display = register_startup_app_icon(&root, init.cache_dir.as_deref());
+        let theme_css = themes::ThemeCssController::install(&display);
         let dark_tx = sender.input_sender().clone();
         adw::StyleManager::default().connect_dark_notify(move |_| {
             let _ = dark_tx.send(AppMsg::ThemeAppearanceChanged);
@@ -1020,16 +1035,52 @@ impl AppModel {
         );
     }
 
-    fn maybe_fetch_remote_icons(&mut self) {
-        if self.model.is_effective_offline() || !self.model.config().downloads.icons {
-            return;
+    fn clear_stale_icon_file(path: &Path) {
+        if path.is_file() && !pages::can_load_icon_file(path) {
+            let _ = std::fs::remove_file(path);
         }
-        let visible = match self.model.tab() {
-            ViewTab::Browse => self.model.browse_visible_page(),
-            ViewTab::Installed => self.model.installed_visible_page(),
-            ViewTab::Updates => self.model.updates_visible_page(),
-            _ => return,
-        };
+    }
+
+    fn collect_single_pending_icon(
+        &mut self,
+        pkg: &rpmx_core::adapter::PackageSummary,
+        display_theme: Option<&gtk::IconTheme>,
+        pixel_size: i32,
+        user_cache: &Path,
+    ) -> (Option<String>, Option<String>) {
+        match resolve_package_icon_with(
+            self.model.catalog(),
+            &pkg.name,
+            &pkg.source,
+            &self.icon_cache_dirs,
+            self.model.config(),
+            false,
+            pages::can_load_icon_file,
+            |name| pages::resolve_full_color_theme_icon(display_theme, name, pixel_size),
+        ) {
+            IconResolution::RemoteDownload(url) if self.in_flight_icon_urls.insert(url.clone()) => {
+                Self::clear_stale_icon_file(&user_cache.join(cached_icon_filename(&url)));
+                (Some(url), None)
+            }
+            IconResolution::FallbackIcon(_) if pkg.source.eq_ignore_ascii_case("flatpak") => {
+                if is_valid_flatpak_app_id(&pkg.name)
+                    && self.attempted_flathub_ids.insert(pkg.name.clone())
+                {
+                    for cached in cached_flathub_icon_candidates(user_cache, &pkg.name) {
+                        Self::clear_stale_icon_file(&cached);
+                    }
+                    return (None, Some(pkg.name.clone()));
+                }
+                (None, None)
+            }
+            _ => (None, None),
+        }
+    }
+
+    fn collect_pending_icon_fetches(
+        &mut self,
+        visible: &[rpmx_core::adapter::PackageSummary],
+    ) -> (Vec<String>, Vec<String>) {
         let display_theme = gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
         let pixel_size = if self.model.layout() == LayoutMode::Compact {
             24
@@ -1043,42 +1094,34 @@ impl AppModel {
             if urls.len() + flathub_ids.len() >= 32 {
                 break;
             }
-            match resolve_package_icon_with(
-                self.model.catalog(),
-                &pkg.name,
-                &pkg.source,
-                &self.icon_cache_dirs,
-                self.model.config(),
-                false,
-                pages::can_load_icon_file,
-                |name| {
-                    pages::resolve_full_color_theme_icon(display_theme.as_ref(), name, pixel_size)
-                },
-            ) {
-                IconResolution::RemoteDownload(url) => {
-                    if self.in_flight_icon_urls.insert(url.clone()) {
-                        let cached = user_cache.join(cached_icon_filename(&url));
-                        if cached.is_file() && !pages::can_load_icon_file(&cached) {
-                            let _ = std::fs::remove_file(&cached);
-                        }
-                        urls.push(url);
-                    }
-                }
-                IconResolution::FallbackIcon(_)
-                    if pkg.source.eq_ignore_ascii_case("flatpak")
-                        && is_valid_flatpak_app_id(&pkg.name)
-                        && self.attempted_flathub_ids.insert(pkg.name.clone()) =>
-                {
-                    for cached in cached_flathub_icon_candidates(&user_cache, &pkg.name) {
-                        if cached.is_file() && !pages::can_load_icon_file(&cached) {
-                            let _ = std::fs::remove_file(&cached);
-                        }
-                    }
-                    flathub_ids.push(pkg.name.clone());
-                }
-                _ => {}
+            let (url_hit, fb_hit) = self.collect_single_pending_icon(
+                pkg,
+                display_theme.as_ref(),
+                pixel_size,
+                &user_cache,
+            );
+            if let Some(url) = url_hit {
+                urls.push(url);
+            }
+            if let Some(fb) = fb_hit {
+                flathub_ids.push(fb);
             }
         }
+        (urls, flathub_ids)
+    }
+
+    fn maybe_fetch_remote_icons(&mut self) {
+        if self.model.is_effective_offline() || !self.model.config().downloads.icons {
+            return;
+        }
+        let visible = match self.model.tab() {
+            ViewTab::Browse => self.model.browse_visible_page(),
+            ViewTab::Installed => self.model.installed_visible_page(),
+            ViewTab::Updates => self.model.updates_visible_page(),
+            _ => return,
+        }
+        .to_vec();
+        let (urls, flathub_ids) = self.collect_pending_icon_fetches(&visible);
         if urls.is_empty() && flathub_ids.is_empty() {
             return;
         }
@@ -1095,21 +1138,9 @@ impl AppModel {
     }
 
     fn handle_scheduler_batch(&mut self, batch: &[SchedulerEvent], root: &adw::ApplicationWindow) {
-        let mut completed_mutations: Vec<TaskId> = Vec::new();
-        let mut mutation_toast: Option<String> = None;
-        let mut finished_list_tab = false;
-        let mut saw_structural_change = false;
-        let mut saw_distro = false;
-
+        let mut summary = SchedulerBatchSummary::default();
         for ev in batch {
-            self.classify_scheduler_event(
-                ev,
-                &mut completed_mutations,
-                &mut mutation_toast,
-                &mut finished_list_tab,
-                &mut saw_structural_change,
-                &mut saw_distro,
-            );
+            self.classify_scheduler_event(ev, &mut summary);
         }
 
         self.model.ingest_events(batch);
@@ -1117,14 +1148,14 @@ impl AppModel {
         let locks_changed = snap.held_locks != self.prev_held_locks;
         self.prev_held_locks = snap.held_locks;
 
-        if saw_distro {
+        if summary.saw_distro {
             self.theme_css
                 .apply(root, self.model.config(), self.model.distro(), false);
         }
-        if saw_structural_change || locks_changed {
+        if summary.saw_structural_change || locks_changed {
             self.content_dirty = true;
         }
-        if let Some(toast_msg) = mutation_toast {
+        if let Some(toast_msg) = summary.mutation_toast {
             self.toast_queue.push(ToastItem::plain(toast_msg));
             if matches!(self.model.banner(), UiBanner::Success { .. }) {
                 self.model.dismiss_banner();
@@ -1132,22 +1163,66 @@ impl AppModel {
         }
 
         self.maybe_present_next_confirmation(root);
-        self.process_completed_mutations(completed_mutations);
+        self.process_completed_mutations(summary.completed_mutations);
 
-        if finished_list_tab {
+        if summary.finished_list_tab {
             self.maybe_fetch_remote_icons();
         }
     }
 
-    fn classify_scheduler_event(
-        &self,
-        ev: &SchedulerEvent,
-        completed_mutations: &mut Vec<TaskId>,
-        mutation_toast: &mut Option<String>,
-        finished_list_tab: &mut bool,
-        saw_structural_change: &mut bool,
-        saw_distro: &mut bool,
+    fn is_active_list_tab_task(&self, task_id: TaskId, tab: ViewTab) -> bool {
+        matches!(
+            tab,
+            ViewTab::Browse if self.model.is_browse_task(task_id)
+        ) || matches!(
+            tab,
+            ViewTab::Installed if self.model.is_installed_task(task_id)
+        ) || matches!(
+            tab,
+            ViewTab::Updates if self.model.is_updates_task(task_id)
+        )
+    }
+
+    fn maybe_mark_mutation_completed(
+        summary_txt: Option<&str>,
+        task_id: TaskId,
+        state: TaskState,
+        out: &mut SchedulerBatchSummary,
     ) {
+        if matches!(state, TaskState::Succeeded | TaskState::RebootRequired) {
+            out.completed_mutations.push(task_id);
+        }
+        if state == TaskState::Succeeded {
+            out.mutation_toast =
+                Some(summary_txt.map_or_else(|| "Operation completed.".to_owned(), str::to_owned));
+        }
+    }
+
+    fn classify_finished_event(
+        &self,
+        task_id: TaskId,
+        state: TaskState,
+        summary_txt: Option<&str>,
+        tab: ViewTab,
+        out: &mut SchedulerBatchSummary,
+    ) {
+        if self.is_active_list_tab_task(task_id, tab) {
+            out.finished_list_tab = true;
+        }
+        if self.model.is_updates_task(task_id) && state == TaskState::Succeeded {
+            record_updates_cache_now_at(&self.effective_cache_root());
+        }
+        if self.model.is_query_task(task_id) {
+            if tab == ViewTab::Dashboard || self.task_matches_tab(task_id, tab) {
+                out.saw_structural_change = true;
+            }
+            return;
+        }
+        out.saw_structural_change = true;
+        Self::maybe_mark_mutation_completed(summary_txt, task_id, state, out);
+    }
+
+    fn classify_scheduler_event(&self, ev: &SchedulerEvent, out: &mut SchedulerBatchSummary) {
         let tab = self.model.tab();
         match ev {
             SchedulerEvent::TaskSubmitted { .. }
@@ -1157,15 +1232,15 @@ impl AppModel {
             | SchedulerEvent::Warning { .. } => {}
             SchedulerEvent::Error { task_id, .. } => {
                 if tab == ViewTab::Dashboard || self.task_matches_tab(*task_id, tab) {
-                    *saw_structural_change = true;
+                    out.saw_structural_change = true;
                 }
             }
             SchedulerEvent::Item { task_id, kind, .. } => {
                 if kind == "distro" {
-                    *saw_distro = true;
+                    out.saw_distro = true;
                 }
                 if self.item_matches_tab(*task_id, kind, tab) {
-                    *saw_structural_change = true;
+                    out.saw_structural_change = true;
                 }
             }
             SchedulerEvent::Finished {
@@ -1173,34 +1248,7 @@ impl AppModel {
                 state,
                 summary,
                 ..
-            } => {
-                if (self.model.is_browse_task(*task_id) && tab == ViewTab::Browse)
-                    || (self.model.is_installed_task(*task_id) && tab == ViewTab::Installed)
-                    || (self.model.is_updates_task(*task_id) && tab == ViewTab::Updates)
-                {
-                    *finished_list_tab = true;
-                }
-                if self.model.is_updates_task(*task_id) && *state == TaskState::Succeeded {
-                    record_updates_cache_now_at(&self.effective_cache_root());
-                }
-                if self.model.is_query_task(*task_id) {
-                    if tab == ViewTab::Dashboard || self.task_matches_tab(*task_id, tab) {
-                        *saw_structural_change = true;
-                    }
-                } else {
-                    *saw_structural_change = true;
-                    if matches!(state, TaskState::Succeeded | TaskState::RebootRequired) {
-                        completed_mutations.push(*task_id);
-                        if *state == TaskState::Succeeded {
-                            *mutation_toast = Some(
-                                summary
-                                    .clone()
-                                    .unwrap_or_else(|| "Operation completed.".to_owned()),
-                            );
-                        }
-                    }
-                }
-            }
+            } => self.classify_finished_event(*task_id, *state, summary.as_deref(), tab, out),
         }
     }
 
@@ -1307,502 +1355,426 @@ impl AppModel {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn handle_input(&mut self, msg: AppMsg, root: &adw::ApplicationWindow) {
+    const fn is_tab_query_unstarted(is_loading: bool, has_queried: bool, has_error: bool) -> bool {
+        !is_loading && !has_queried && !has_error
+    }
+
+    fn can_run_initial_updates_query(&self) -> bool {
+        let model = &self.model;
+        !self.skip_startup_queries
+            && !model.is_effective_offline()
+            && Self::is_tab_query_unstarted(
+                model.is_updates_loading(),
+                model.has_queried_updates(),
+                model.updates_error().is_some(),
+            )
+    }
+
+    fn is_tab_initial_query_ready(&self, tab: ViewTab) -> bool {
+        let model = &self.model;
+        match tab {
+            ViewTab::Installed => Self::is_tab_query_unstarted(
+                model.is_installed_loading(),
+                model.has_queried_installed(),
+                model.installed_error().is_some(),
+            ),
+            ViewTab::Sources => Self::is_tab_query_unstarted(
+                model.is_sources_loading(),
+                model.has_queried_sources(),
+                model.sources_error().is_some(),
+            ),
+            ViewTab::Updates => self.can_run_initial_updates_query(),
+            ViewTab::Activity => Self::is_tab_query_unstarted(
+                model.is_history_loading(),
+                model.has_queried_history(),
+                model.history_error().is_some(),
+            ),
+            ViewTab::Dashboard | ViewTab::Browse => false,
+        }
+    }
+
+    fn tab_initial_query_spec(
+        &self,
+        tab: ViewTab,
+    ) -> Option<(&'static str, &'static [&'static str], QueryKind)> {
+        if !self.is_tab_initial_query_ready(tab) {
+            return None;
+        }
+        match tab {
+            ViewTab::Installed => Some((
+                "List installed",
+                &["list", "--installed"],
+                QueryKind::Installed,
+            )),
+            ViewTab::Sources => Some(("List sources", &["sources", "list"], QueryKind::Sources)),
+            ViewTab::Updates => Some(("Check updates", &["list", "--updates"], QueryKind::Updates)),
+            ViewTab::Activity => Some(("Load history", &["history"], QueryKind::History)),
+            ViewTab::Dashboard | ViewTab::Browse => None,
+        }
+    }
+
+    fn dispatch_tab_initial_query(&mut self, tab: ViewTab) {
+        if let Some((title, args, kind)) = self.tab_initial_query_spec(tab) {
+            self.dispatch_query(title, args, kind);
+        }
+    }
+
+    fn handle_select_tab(&mut self, tab: ViewTab) {
+        let changed = self.model.tab() != tab;
+        self.pending_show_content = true;
+        self.model.set_tab(tab);
+        self.dispatch_tab_initial_query(tab);
+        if changed {
+            self.content_dirty = true;
+            self.maybe_fetch_remote_icons();
+        }
+    }
+
+    fn handle_banner_action(&mut self, root: &adw::ApplicationWindow) {
+        match self.model.banner().clone() {
+            UiBanner::MissingHostCli => self.present_feedback(root),
+            UiBanner::Offline if self.model.is_transient_offline() => {
+                self.model.clear_transient_offline();
+                self.in_flight_icon_urls.clear();
+                self.attempted_flathub_ids.clear();
+                self.toast_queue.push(ToastItem::plain(
+                    "Returned online for this session.".to_owned(),
+                ));
+                self.content_dirty = true;
+                self.maybe_fetch_remote_icons();
+            }
+            UiBanner::Offline => self.open_preferences_dialog(root, None),
+            _ => {
+                self.model.dismiss_banner();
+                self.content_dirty = true;
+            }
+        }
+    }
+
+    fn present_feedback(&self, root: &adw::ApplicationWindow) {
+        let logs: Vec<String> = self.model.activity_logs().iter().cloned().collect();
+        dialogs::present_feedback_dialog_with_context(
+            root,
+            self.model.config(),
+            self.model.bridge(),
+            self.model.distro(),
+            &logs,
+        );
+    }
+
+    fn handle_search_msg(&mut self, query: &str, provides: bool, source: Option<String>) {
+        let q = query.trim().to_owned();
+        if q.is_empty() {
+            return;
+        }
+        let mut args = vec!["search".to_owned()];
+        if provides {
+            args.push("--provides".to_owned());
+        }
+        if let Some(ref src) = source {
+            args.push("--from".to_owned());
+            args.push(src.clone());
+        }
+        args.push(q.clone());
+        let Some(inv) = self
+            .model
+            .invocation_strings_with_cache_root(&args, &self.effective_cache_root())
+        else {
+            return;
+        };
+        if let Some(prev_id) = self.model.active_browse_task() {
+            let _ = self.scheduler.cancel(prev_id);
+        }
+        let id = self.scheduler.submit(TaskRequest::direct(
+            format!("Search {q}"),
+            inv,
+            Vec::new(),
+            false,
+        ));
+        self.model
+            .begin_browse_search_with_opts(&q, provides, source, Some(id));
+        self.content_dirty = true;
+    }
+
+    fn dispatch_query_if_idle(
+        &mut self,
+        loading: bool,
+        title: &str,
+        args: &[&str],
+        kind: QueryKind,
+    ) {
+        if !loading {
+            self.dispatch_query(title, args, kind);
+        }
+    }
+
+    fn handle_refresh_active_tab(&mut self) {
+        match self.model.tab() {
+            ViewTab::Dashboard | ViewTab::Updates => self.dispatch_query_if_idle(
+                self.model.is_updates_loading(),
+                "Check updates",
+                &["list", "--updates"],
+                QueryKind::Updates,
+            ),
+            ViewTab::Installed => self.dispatch_query_if_idle(
+                self.model.is_installed_loading(),
+                "List installed",
+                &["list", "--installed"],
+                QueryKind::Installed,
+            ),
+            ViewTab::Sources => self.dispatch_query_if_idle(
+                self.model.is_sources_loading(),
+                "List sources",
+                &["sources", "list"],
+                QueryKind::Sources,
+            ),
+            ViewTab::Activity => self.dispatch_query_if_idle(
+                self.model.is_history_loading(),
+                "Load history",
+                &["history"],
+                QueryKind::History,
+            ),
+            ViewTab::Browse => self.refresh_or_retry_browse(),
+        }
+    }
+
+    fn dispatch_scoped_pkg_action(
+        &mut self,
+        title_verb: &str,
+        subcmd: &str,
+        source: String,
+        pkg: String,
+    ) {
+        let cfg = self.model.config();
+        let locks = infer_locks_for_action(
+            &source,
+            cfg.flatpak_scope_setting,
+            cfg.tarball_scope_setting,
+            &pkg,
+        );
+        let _ = self.dispatch_two_phase(
+            &format!("{title_verb} {pkg}"),
+            &[subcmd.into(), "--from".into(), source.clone(), pkg.clone()],
+            &["--yes".into(), subcmd.into(), "--from".into(), source, pkg],
+            locks,
+        );
+    }
+
+    fn dispatch_source_verb(&mut self, title_verb: &str, verb: &str, from: &str, source_id: &str) {
+        let plan = vec![
+            "sources".into(),
+            verb.into(),
+            "--from".into(),
+            from.into(),
+            source_id.into(),
+        ];
+        let mut apply = vec!["--yes".into()];
+        apply.extend(plan.iter().cloned());
+        let locks = pages::configured_source_locks(from, source_id, &self.model);
+        let _ = self.dispatch_two_phase(&format!("{title_verb} {source_id}"), &plan, &apply, locks);
+    }
+
+    fn handle_remove_msg(&mut self, source: String, pkg: String, scope: Option<&str>) {
+        let cfg = self.model.config();
+        let explicit_scope = match scope.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("user") => Some(ScopeSetting::User),
+            Some(s) if s.eq_ignore_ascii_case("system") => Some(ScopeSetting::System),
+            _ => None,
+        };
+        let locks = infer_locks_for_action(
+            &source,
+            explicit_scope.unwrap_or(cfg.flatpak_scope_setting),
+            explicit_scope.unwrap_or(cfg.tarball_scope_setting),
+            &pkg,
+        );
+        let label = format!("Remove {pkg}");
+        let mut plan_args: Vec<String> = Vec::with_capacity(5);
+        let mut apply_args: Vec<String> = Vec::with_capacity(6);
+        if let Some(sc) = explicit_scope {
+            let flag = match sc {
+                ScopeSetting::User => "--user",
+                ScopeSetting::System => "--system",
+                ScopeSetting::Ask => unreachable!("explicit_scope is User or System"),
+            };
+            plan_args.push(flag.into());
+            apply_args.push(flag.into());
+        }
+        plan_args.extend([
+            "remove".into(),
+            "--from".into(),
+            source.clone(),
+            pkg.clone(),
+        ]);
+        apply_args.extend([
+            "--yes".into(),
+            "remove".into(),
+            "--from".into(),
+            source,
+            pkg,
+        ]);
+        let _ = self.dispatch_two_phase(&label, &plan_args, &apply_args, locks);
+    }
+
+    fn open_local_file_chooser(&self, root: &adw::ApplicationWindow) {
+        let chooser = gtk::FileDialog::builder()
+            .title("Open Local Package")
+            .build();
+        let input_tx = self.sender.input_sender().clone();
+        chooser.open(Some(root), gio::Cancellable::NONE, move |res| {
+            if let Ok(file) = res
+                && let Some(path) = file.path()
+            {
+                let _ = input_tx.send(AppMsg::DropLocalFile(path));
+            }
+        });
+    }
+
+    fn handle_clear_search(&mut self, only_if_active: bool) {
+        let should_clear = !only_if_active
+            || self.model.browse_has_searched()
+            || self.model.is_browse_loading()
+            || self.model.browse_error().is_some();
+        if !should_clear {
+            return;
+        }
+        if let Some(tid) = self.model.active_browse_task() {
+            let _ = self.scheduler.cancel(tid);
+        }
+        self.model.clear_browse_search();
+        self.content_dirty = true;
+    }
+
+    fn apply_active_list_filter(&mut self, query: &str) -> bool {
+        match self.model.tab() {
+            ViewTab::Installed => self.model.set_installed_filter(query),
+            ViewTab::Updates => self.model.set_updates_filter(query),
+            _ => return false,
+        }
+        true
+    }
+
+    fn apply_active_list_sort(&mut self, sort_order: PackageSortOrder) -> bool {
+        match self.model.tab() {
+            ViewTab::Installed => self.model.set_installed_sort(sort_order),
+            ViewTab::Updates => self.model.set_updates_sort(sort_order),
+            _ => return false,
+        }
+        true
+    }
+
+    fn apply_direct_list_bar_state(&mut self, msg: AppMsg) -> Result<(), AppMsg> {
         match msg {
-            AppMsg::SelectTab(tab) => {
-                let changed = self.model.tab() != tab;
-                self.pending_show_content = true;
-                self.model.set_tab(tab);
-                match tab {
-                    ViewTab::Installed
-                        if !self.model.is_installed_loading()
-                            && !self.model.has_queried_installed()
-                            && self.model.installed_error().is_none() =>
-                    {
-                        self.dispatch_query(
-                            "List installed",
-                            &["list", "--installed"],
-                            QueryKind::Installed,
-                        );
-                    }
-                    ViewTab::Sources
-                        if !self.model.is_sources_loading()
-                            && !self.model.has_queried_sources()
-                            && self.model.sources_error().is_none() =>
-                    {
-                        self.dispatch_query(
-                            "List sources",
-                            &["sources", "list"],
-                            QueryKind::Sources,
-                        );
-                    }
-                    ViewTab::Updates
-                        if !self.skip_startup_queries
-                            && !self.model.is_updates_loading()
-                            && !self.model.has_queried_updates()
-                            && self.model.updates_error().is_none()
-                            && !self.model.is_effective_offline() =>
-                    {
-                        self.dispatch_query(
-                            "Check updates",
-                            &["list", "--updates"],
-                            QueryKind::Updates,
-                        );
-                    }
-                    ViewTab::Activity
-                        if !self.model.is_history_loading()
-                            && !self.model.has_queried_history()
-                            && self.model.history_error().is_none() =>
-                    {
-                        self.dispatch_query("Load history", &["history"], QueryKind::History);
-                    }
-                    _ => {}
-                }
-                if changed {
-                    self.content_dirty = true;
-                    self.maybe_fetch_remote_icons();
-                }
+            AppMsg::BrowsePage(page) => self.model.set_browse_page(page),
+            AppMsg::InstalledPage(page) => self.model.set_installed_page(page),
+            AppMsg::UpdatesPage(page) => self.model.set_updates_page(page),
+            AppMsg::InstalledFilter(query) => self.model.set_installed_filter(&query),
+            AppMsg::InstalledSort(sort_order) => self.model.set_installed_sort(sort_order),
+            unhandled_msg => return Err(unhandled_msg),
+        }
+        Ok(())
+    }
+
+    fn apply_active_or_updates_list_bar_state(&mut self, msg: AppMsg) -> Result<bool, AppMsg> {
+        let changed = match msg {
+            AppMsg::UpdatesFilter(query) => {
+                self.model.set_updates_filter(&query);
+                true
             }
-            AppMsg::OpenPreferences => {
-                self.open_preferences_dialog(root, None);
+            AppMsg::UpdatesSort(sort_order) => {
+                self.model.set_updates_sort(sort_order);
+                true
             }
-            AppMsg::OpenPreferencesPage(page) => {
-                self.open_preferences_dialog(root, Some(page));
-            }
-            AppMsg::OpenAbout => dialogs::present_about_dialog(root),
-            AppMsg::OpenShortcuts => dialogs::present_shortcuts_dialog(root),
-            AppMsg::OpenTaskCentre => dialogs::present_task_centre_dialog(root, &self.scheduler),
-            AppMsg::OpenFeedback => {
-                let logs: Vec<String> = self.model.activity_logs().iter().cloned().collect();
-                dialogs::present_feedback_dialog_with_context(
-                    root,
-                    self.model.config(),
-                    self.model.bridge(),
-                    self.model.distro(),
-                    &logs,
-                );
-            }
-            AppMsg::BannerAction => match self.model.banner().clone() {
-                UiBanner::MissingHostCli => {
-                    let logs: Vec<String> = self.model.activity_logs().iter().cloned().collect();
-                    dialogs::present_feedback_dialog_with_context(
-                        root,
-                        self.model.config(),
-                        self.model.bridge(),
-                        self.model.distro(),
-                        &logs,
-                    );
-                }
-                UiBanner::Offline => {
-                    if self.model.is_transient_offline() {
-                        self.model.clear_transient_offline();
-                        self.in_flight_icon_urls.clear();
-                        self.attempted_flathub_ids.clear();
-                        self.toast_queue.push(ToastItem::plain(
-                            "Returned online for this session.".to_owned(),
-                        ));
-                        self.content_dirty = true;
-                        self.maybe_fetch_remote_icons();
-                    } else {
-                        let cfg = self.model.config().clone();
-                        let input_tx = self.sender.input_sender().clone();
-                        dialogs::present_preferences_dialog_with_path(
-                            root,
-                            &cfg,
-                            self.model.distro(),
-                            self.config_path.clone(),
-                            move |new_cfg| {
-                                let _ = input_tx.send(AppMsg::ApplySavedConfig(Box::new(new_cfg)));
-                            },
-                        );
-                    }
-                }
-                _ => {
-                    self.model.dismiss_banner();
-                    self.content_dirty = true;
+            AppMsg::ListFilterInput(query) => self.apply_active_list_filter(&query),
+            AppMsg::ListSortInput(sort_order) => self.apply_active_list_sort(sort_order),
+            unhandled_msg => return Err(unhandled_msg),
+        };
+        Ok(changed)
+    }
+
+    fn handle_list_bar_msg(&mut self, msg: AppMsg) -> Option<AppMsg> {
+        let changed = match self.apply_direct_list_bar_state(msg) {
+            Ok(()) => true,
+            Err(next_msg) => match self.apply_active_or_updates_list_bar_state(next_msg) {
+                Ok(applied) => applied,
+                Err(unhandled_msg) => return Some(unhandled_msg),
+            },
+        };
+        if changed {
+            self.content_dirty = true;
+            self.maybe_fetch_remote_icons();
+        }
+        None
+    }
+
+    fn handle_ignore_update_msg(&mut self, pkg: String, ignore: bool) {
+        let pkg_cb = pkg.clone();
+        self.commit_config_change(
+            move |cfg| {
+                if ignore {
+                    ignore_update_package(cfg, &pkg)
+                } else {
+                    unignore_update_package(cfg, &pkg)
                 }
             },
-            AppMsg::CheckUpdates => {
-                if !self.model.is_updates_loading() {
-                    self.dispatch_query(
-                        "Check updates",
-                        &["list", "--updates"],
-                        QueryKind::Updates,
-                    );
-                }
-            }
-            AppMsg::SystemUpgrade => {
-                let _ = self.dispatch_two_phase(
-                    "System upgrade",
-                    &["upgrade".into()],
-                    &["--yes".into(), "upgrade".into()],
-                    vec![ResourceLock::NativeSystem],
-                );
-            }
-            AppMsg::OpenLocalFileChooser => {
-                let chooser = gtk::FileDialog::builder()
-                    .title("Open Local Package")
-                    .build();
-                let input_tx = self.sender.input_sender().clone();
-                chooser.open(Some(root), gio::Cancellable::NONE, move |res| {
-                    if let Ok(file) = res
-                        && let Some(path) = file.path()
-                    {
-                        let _ = input_tx.send(AppMsg::DropLocalFile(path));
-                    }
-                });
-            }
-            AppMsg::DropLocalFile(path) => self.handle_local_file(&path),
-            AppMsg::Search {
-                query,
-                provides,
-                source,
-            } => {
-                let q = query.trim().to_owned();
-                if q.is_empty() {
-                    return;
-                }
-                let mut args = vec!["search".to_owned()];
-                if provides {
-                    args.push("--provides".to_owned());
-                }
-                if let Some(ref src) = source {
-                    args.push("--from".to_owned());
-                    args.push(src.clone());
-                }
-                args.push(q.clone());
-                if let Some(inv) = self
-                    .model
-                    .invocation_strings_with_cache_root(&args, &self.effective_cache_root())
-                {
-                    if let Some(prev_id) = self.model.active_browse_task() {
-                        let _ = self.scheduler.cancel(prev_id);
-                    }
-                    let id = self.scheduler.submit(TaskRequest::direct(
-                        format!("Search {q}"),
-                        inv,
-                        Vec::new(),
-                        false,
-                    ));
-                    self.model
-                        .begin_browse_search_with_opts(&q, provides, source, Some(id));
-                    self.content_dirty = true;
-                }
-            }
-            AppMsg::SelectBrowseCategory(category) => {
-                if let Some(prev_id) = self.model.active_browse_task() {
-                    let _ = self.scheduler.cancel(prev_id);
-                }
-                self.pending_show_content = true;
-                self.model.select_browse_category(&category);
-                self.content_dirty = true;
-                self.maybe_fetch_remote_icons();
-            }
-            AppMsg::ClearSearch => {
-                if let Some(tid) = self.model.active_browse_task() {
-                    let _ = self.scheduler.cancel(tid);
-                }
-                self.model.clear_browse_search();
-                self.content_dirty = true;
-            }
-            AppMsg::ClearSearchIfSearched => {
-                if self.model.browse_has_searched()
-                    || self.model.is_browse_loading()
-                    || self.model.browse_error().is_some()
-                {
-                    if let Some(tid) = self.model.active_browse_task() {
-                        let _ = self.scheduler.cancel(tid);
-                    }
-                    self.model.clear_browse_search();
-                    self.content_dirty = true;
-                }
-            }
-            AppMsg::RetryBrowse => {
-                self.refresh_or_retry_browse();
-            }
-            AppMsg::BrowsePage(p) => {
-                self.model.set_browse_page(p);
-                self.content_dirty = true;
-                self.maybe_fetch_remote_icons();
-            }
-            AppMsg::InstalledPage(p) => {
-                self.model.set_installed_page(p);
-                self.content_dirty = true;
-                self.maybe_fetch_remote_icons();
-            }
-            AppMsg::UpdatesPage(p) => {
-                self.model.set_updates_page(p);
-                self.content_dirty = true;
-                self.maybe_fetch_remote_icons();
-            }
-            AppMsg::InstalledFilter(q) => {
-                self.model.set_installed_filter(&q);
-                self.content_dirty = true;
-                self.maybe_fetch_remote_icons();
-            }
-            AppMsg::InstalledSort(s) => {
-                self.model.set_installed_sort(s);
-                self.content_dirty = true;
-                self.maybe_fetch_remote_icons();
-            }
-            AppMsg::UpdatesFilter(q) => {
-                self.model.set_updates_filter(&q);
-                self.content_dirty = true;
-                self.maybe_fetch_remote_icons();
-            }
-            AppMsg::UpdatesSort(s) => {
-                self.model.set_updates_sort(s);
-                self.content_dirty = true;
-                self.maybe_fetch_remote_icons();
-            }
-            AppMsg::ListFilterInput(q) => {
-                match self.model.tab() {
-                    ViewTab::Installed => self.model.set_installed_filter(&q),
-                    ViewTab::Updates => self.model.set_updates_filter(&q),
-                    _ => return,
-                }
-                self.content_dirty = true;
-                self.maybe_fetch_remote_icons();
-            }
-            AppMsg::ListSortInput(s) => {
-                match self.model.tab() {
-                    ViewTab::Installed => self.model.set_installed_sort(s),
-                    ViewTab::Updates => self.model.set_updates_sort(s),
-                    _ => return,
-                }
-                self.content_dirty = true;
-                self.maybe_fetch_remote_icons();
-            }
-            AppMsg::RefreshInstalled => {
-                if !self.model.is_installed_loading() {
-                    self.dispatch_query(
-                        "List installed",
-                        &["list", "--installed"],
-                        QueryKind::Installed,
-                    );
-                }
-            }
-            AppMsg::RefreshSources => {
-                if !self.model.is_sources_loading() {
-                    self.dispatch_query("List sources", &["sources", "list"], QueryKind::Sources);
-                }
-            }
-            AppMsg::RefreshHistory => {
-                if !self.model.is_history_loading() {
-                    self.dispatch_query("Load history", &["history"], QueryKind::History);
-                }
-            }
-            AppMsg::RefreshActiveTab => match self.model.tab() {
-                ViewTab::Dashboard | ViewTab::Updates => {
-                    if !self.model.is_updates_loading() {
-                        self.dispatch_query(
-                            "Check updates",
-                            &["list", "--updates"],
-                            QueryKind::Updates,
-                        );
-                    }
-                }
-                ViewTab::Installed => {
-                    if !self.model.is_installed_loading() {
-                        self.dispatch_query(
-                            "List installed",
-                            &["list", "--installed"],
-                            QueryKind::Installed,
-                        );
-                    }
-                }
-                ViewTab::Sources => {
-                    if !self.model.is_sources_loading() {
-                        self.dispatch_query(
-                            "List sources",
-                            &["sources", "list"],
-                            QueryKind::Sources,
-                        );
-                    }
-                }
-                ViewTab::Activity => {
-                    if !self.model.is_history_loading() {
-                        self.dispatch_query("Load history", &["history"], QueryKind::History);
-                    }
-                }
-                ViewTab::Browse => {
-                    self.refresh_or_retry_browse();
-                }
+            move |app| {
+                app.model.drop_ignored_update(&pkg_cb);
+                let toast = if ignore {
+                    ToastItem::with_undo(format!("Ignored updates for {pkg_cb}."), pkg_cb)
+                } else {
+                    ToastItem::plain(format!("Restored updates for {pkg_cb}."))
+                };
+                app.toast_queue.push(toast);
             },
-            AppMsg::Install { source, pkg, repo } => {
-                self.handle_install(source, pkg, repo.as_deref());
-            }
-            AppMsg::Remove { source, pkg, scope } => {
-                let cfg = self.model.config();
-                let explicit_scope = match scope.as_deref().map(str::trim) {
-                    Some(s) if s.eq_ignore_ascii_case("user") => Some(ScopeSetting::User),
-                    Some(s) if s.eq_ignore_ascii_case("system") => Some(ScopeSetting::System),
-                    _ => None,
-                };
-                let locks = infer_locks_for_action(
-                    &source,
-                    explicit_scope.unwrap_or(cfg.flatpak_scope_setting),
-                    explicit_scope.unwrap_or(cfg.tarball_scope_setting),
-                    &pkg,
-                );
-                let label = format!("Remove {pkg}");
-                let mut plan_args: Vec<String> = Vec::with_capacity(5);
-                let mut apply_args: Vec<String> = Vec::with_capacity(6);
-                if let Some(sc) = explicit_scope {
-                    let flag = match sc {
-                        ScopeSetting::User => "--user",
-                        ScopeSetting::System => "--system",
-                        ScopeSetting::Ask => unreachable!("explicit_scope is User or System"),
-                    };
-                    plan_args.push(flag.into());
-                    apply_args.push(flag.into());
-                }
-                plan_args.extend([
-                    "remove".into(),
-                    "--from".into(),
-                    source.clone(),
-                    pkg.clone(),
-                ]);
-                apply_args.extend([
-                    "--yes".into(),
-                    "remove".into(),
-                    "--from".into(),
-                    source,
-                    pkg,
-                ]);
-                let _ = self.dispatch_two_phase(&label, &plan_args, &apply_args, locks);
-            }
-            AppMsg::UpdatePkg { source, pkg } => {
-                let cfg = self.model.config();
-                let locks = infer_locks_for_action(
-                    &source,
-                    cfg.flatpak_scope_setting,
-                    cfg.tarball_scope_setting,
-                    &pkg,
-                );
-                let _ = self.dispatch_two_phase(
-                    &format!("Update {pkg}"),
-                    &[
-                        "update".into(),
-                        "--from".into(),
-                        source.clone(),
-                        pkg.clone(),
-                    ],
-                    &[
-                        "--yes".into(),
-                        "update".into(),
-                        "--from".into(),
-                        source,
-                        pkg,
-                    ],
-                    locks,
-                );
-            }
-            AppMsg::UpdateAll => self.handle_update_all(),
-            AppMsg::IgnoreUpdate(pkg) => {
-                let pkg_cb = pkg.clone();
-                self.commit_config_change(
-                    |cfg| ignore_update_package(cfg, &pkg),
-                    move |app| {
-                        app.model.drop_ignored_update(&pkg_cb);
-                        app.toast_queue.push(ToastItem::with_undo(
-                            format!("Ignored updates for {pkg_cb}."),
-                            pkg_cb,
-                        ));
-                    },
-                );
-            }
-            AppMsg::UnignoreUpdate(pkg) => {
-                let pkg_cb = pkg.clone();
-                self.commit_config_change(
-                    |cfg| unignore_update_package(cfg, &pkg),
-                    move |app| {
-                        app.model.drop_ignored_update(&pkg_cb);
-                        app.toast_queue
-                            .push(ToastItem::plain(format!("Restored updates for {pkg_cb}.")));
-                    },
-                );
-            }
-            AppMsg::SourceAdd { from, name, uri } => {
-                let mut plan = vec![
-                    "sources".into(),
-                    "add".into(),
-                    "--from".into(),
-                    from.clone(),
-                    name.clone(),
-                ];
-                if let Some(u) = uri {
-                    plan.push(u);
-                }
-                let mut apply = vec!["--yes".into()];
-                apply.extend(plan.iter().cloned());
-                let locks = infer_locks_for_action(
-                    &from,
-                    self.model.config().flatpak_scope_setting,
-                    self.model.config().tarball_scope_setting,
-                    &name,
-                );
-                let _ =
-                    self.dispatch_two_phase(&format!("Add source {name}"), &plan, &apply, locks);
-            }
-            AppMsg::SourceEnable { from, id } => {
-                let plan = vec![
-                    "sources".into(),
-                    "add".into(),
-                    "--from".into(),
-                    from.clone(),
-                    id.clone(),
-                ];
-                let mut apply = vec!["--yes".into()];
-                apply.extend(plan.iter().cloned());
-                let locks = if from == "flatpak" {
-                    infer_locks_for_action(
-                        "flatpak",
-                        self.model.config().flatpak_scope_setting,
-                        self.model.config().tarball_scope_setting,
-                        &id,
-                    )
-                } else {
-                    vec![ResourceLock::NativeSystem]
-                };
-                let _ =
-                    self.dispatch_two_phase(&format!("Enable source {id}"), &plan, &apply, locks);
-            }
-            AppMsg::SourceToggle { from, id, remove } => {
-                let verb = if remove { "remove" } else { "disable" };
-                let plan = vec![
-                    "sources".into(),
-                    verb.into(),
-                    "--from".into(),
-                    from.clone(),
-                    id.clone(),
-                ];
-                let mut apply = vec!["--yes".into()];
-                apply.extend(plan.iter().cloned());
-                let locks = if from == "flatpak" {
-                    infer_locks_for_action(
-                        "flatpak",
-                        self.model.config().flatpak_scope_setting,
-                        self.model.config().tarball_scope_setting,
-                        &id,
-                    )
-                } else {
-                    vec![ResourceLock::NativeSystem]
-                };
-                let _ =
-                    self.dispatch_two_phase(&format!("Source {verb} {id}"), &plan, &apply, locks);
-            }
-            AppMsg::MoveSourcePriority { index, delta } => {
-                self.commit_config_change(
-                    |cfg| move_source_priority(cfg, index, delta),
-                    |app| {
-                        app.toast_queue
-                            .push(ToastItem::plain("Saved source priority order.".to_owned()));
-                    },
-                );
-            }
-            AppMsg::Rollback { source, tx_id } => self.handle_rollback(&source, &tx_id),
+        );
+    }
+
+    fn handle_source_add_msg(&mut self, from: &str, name: &str, uri: Option<&str>) {
+        let mut plan = vec![
+            "sources".into(),
+            "add".into(),
+            "--from".into(),
+            from.into(),
+            name.into(),
+        ];
+        if let Some(u) = uri {
+            plan.push(u.into());
+        }
+        let mut apply = vec!["--yes".into()];
+        apply.extend(plan.iter().cloned());
+        let locks = infer_locks_for_action(
+            from,
+            self.model.config().flatpak_scope_setting,
+            self.model.config().tarball_scope_setting,
+            name,
+        );
+        let _ = self.dispatch_two_phase(&format!("Add source {name}"), &plan, &apply, locks);
+    }
+
+    fn handle_viewport_collapsed(&mut self, collapsed: bool) {
+        let prev = self.model.layout();
+        let prev_stats = self.model.is_stat_strip_compact();
+        self.model.set_layout_collapsed(collapsed);
+        if self.model.layout() != prev || self.model.is_stat_strip_compact() != prev_stats {
+            self.content_dirty = true;
+        }
+    }
+
+    fn handle_focus_search_msg(&mut self) {
+        let keep_list_filter = matches!(self.model.tab(), ViewTab::Installed | ViewTab::Updates)
+            && should_show_list_filter(&self.model);
+        self.pending_show_content = true;
+        if !keep_list_filter {
+            self.model.set_tab(ViewTab::Browse);
+            self.content_dirty = true;
+        }
+    }
+
+    fn handle_ui_layout_msg(
+        &mut self,
+        msg: AppMsg,
+        root: &adw::ApplicationWindow,
+    ) -> Option<AppMsg> {
+        match msg {
             AppMsg::ApplySavedConfig(cfg) => {
                 self.model.apply_config(*cfg);
                 self.theme_css
@@ -1813,14 +1785,7 @@ impl AppModel {
                 self.theme_css
                     .apply(root, self.model.config(), self.model.distro(), false);
             }
-            AppMsg::ViewportCollapsed(collapsed) => {
-                let prev = self.model.layout();
-                let prev_stats = self.model.is_stat_strip_compact();
-                self.model.set_layout_collapsed(collapsed);
-                if self.model.layout() != prev || self.model.is_stat_strip_compact() != prev_stats {
-                    self.content_dirty = true;
-                }
-            }
+            AppMsg::ViewportCollapsed(collapsed) => self.handle_viewport_collapsed(collapsed),
             AppMsg::StatStripCompact(compact) => {
                 let prev = self.model.is_stat_strip_compact();
                 self.model.set_stat_strip_compact(compact);
@@ -1832,18 +1797,183 @@ impl AppModel {
                 self.content_dirty = true;
                 self.maybe_present_next_confirmation(root);
             }
-            AppMsg::FocusSearch => {
-                let keep_list_filter =
-                    matches!(self.model.tab(), ViewTab::Installed | ViewTab::Updates)
-                        && should_show_list_filter(&self.model);
-                self.pending_show_content = true;
-                if !keep_list_filter {
-                    self.model.set_tab(ViewTab::Browse);
-                    self.content_dirty = true;
-                }
-            }
-            AppMsg::QuitApp => root.close(),
+            AppMsg::FocusSearch => self.handle_focus_search_msg(),
+            other => return Some(other),
         }
+        None
+    }
+
+    fn handle_select_browse_category_msg(&mut self, category: &str) {
+        if let Some(prev_id) = self.model.active_browse_task() {
+            let _ = self.scheduler.cancel(prev_id);
+        }
+        self.pending_show_content = true;
+        self.model.select_browse_category(category);
+        self.content_dirty = true;
+        self.maybe_fetch_remote_icons();
+    }
+
+    fn handle_refresh_query_msg(&mut self, msg: &AppMsg) -> bool {
+        match msg {
+            AppMsg::CheckUpdates => self.dispatch_query_if_idle(
+                self.model.is_updates_loading(),
+                "Check updates",
+                &["list", "--updates"],
+                QueryKind::Updates,
+            ),
+            AppMsg::RefreshInstalled => self.dispatch_query_if_idle(
+                self.model.is_installed_loading(),
+                "List installed",
+                &["list", "--installed"],
+                QueryKind::Installed,
+            ),
+            AppMsg::RefreshSources => self.dispatch_query_if_idle(
+                self.model.is_sources_loading(),
+                "List sources",
+                &["sources", "list"],
+                QueryKind::Sources,
+            ),
+            AppMsg::RefreshHistory => self.dispatch_query_if_idle(
+                self.model.is_history_loading(),
+                "Load history",
+                &["history"],
+                QueryKind::History,
+            ),
+            AppMsg::RefreshActiveTab => self.handle_refresh_active_tab(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn handle_modal_dialog_msg(
+        &mut self,
+        msg: AppMsg,
+        root: &adw::ApplicationWindow,
+    ) -> Option<AppMsg> {
+        match msg {
+            AppMsg::OpenPreferences => self.open_preferences_dialog(root, None),
+            AppMsg::OpenPreferencesPage(page_name) => {
+                self.open_preferences_dialog(root, Some(page_name));
+            }
+            AppMsg::OpenAbout => dialogs::present_about_dialog(root),
+            AppMsg::OpenShortcuts => dialogs::present_shortcuts_dialog(root),
+            AppMsg::OpenTaskCentre => dialogs::present_task_centre_dialog(root, &self.scheduler),
+            AppMsg::OpenFeedback => self.present_feedback(root),
+            unhandled_msg => return Some(unhandled_msg),
+        }
+        None
+    }
+
+    fn handle_window_or_dialog_msg(
+        &mut self,
+        msg: AppMsg,
+        root: &adw::ApplicationWindow,
+    ) -> Option<AppMsg> {
+        let next_msg = self.handle_modal_dialog_msg(msg, root)?;
+        match next_msg {
+            AppMsg::SelectTab(tab) => self.handle_select_tab(tab),
+            AppMsg::BannerAction => self.handle_banner_action(root),
+            AppMsg::QuitApp => root.close(),
+            unhandled_msg => return Some(unhandled_msg),
+        }
+        None
+    }
+
+    fn handle_browse_or_file_msg(
+        &mut self,
+        msg: AppMsg,
+        root: &adw::ApplicationWindow,
+    ) -> Option<AppMsg> {
+        match msg {
+            AppMsg::OpenLocalFileChooser => self.open_local_file_chooser(root),
+            AppMsg::DropLocalFile(path) => self.handle_local_file(&path),
+            AppMsg::Search {
+                query,
+                provides,
+                source,
+            } => self.handle_search_msg(&query, provides, source),
+            AppMsg::SelectBrowseCategory(category) => {
+                self.handle_select_browse_category_msg(&category);
+            }
+            AppMsg::ClearSearch => self.handle_clear_search(false),
+            AppMsg::ClearSearchIfSearched => self.handle_clear_search(true),
+            AppMsg::RetryBrowse => self.refresh_or_retry_browse(),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn handle_pkg_mutation_msg(&mut self, msg: AppMsg) -> Option<AppMsg> {
+        match msg {
+            AppMsg::SystemUpgrade => {
+                let _ = self.dispatch_two_phase(
+                    "System upgrade",
+                    &["upgrade".into()],
+                    &["--yes".into(), "upgrade".into()],
+                    vec![ResourceLock::NativeSystem],
+                );
+            }
+            AppMsg::Install { source, pkg, repo } => {
+                self.handle_install(source, pkg, repo.as_deref());
+            }
+            AppMsg::Remove { source, pkg, scope } => {
+                self.handle_remove_msg(source, pkg, scope.as_deref());
+            }
+            AppMsg::UpdatePkg { source, pkg } => {
+                self.dispatch_scoped_pkg_action("Update", "update", source, pkg);
+            }
+            AppMsg::UpdateAll => self.handle_update_all(),
+            AppMsg::IgnoreUpdate(pkg) => self.handle_ignore_update_msg(pkg, true),
+            AppMsg::UnignoreUpdate(pkg) => self.handle_ignore_update_msg(pkg, false),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn handle_source_or_rollback_msg(&mut self, msg: AppMsg) {
+        match msg {
+            AppMsg::SourceAdd { from, name, uri } => {
+                self.handle_source_add_msg(&from, &name, uri.as_deref());
+            }
+            AppMsg::SourceEnable { from, id } => {
+                self.dispatch_source_verb("Enable source", "add", &from, &id);
+            }
+            AppMsg::SourceToggle { from, id, remove } => {
+                let verb = if remove { "remove" } else { "disable" };
+                self.dispatch_source_verb("Source", verb, &from, &id);
+            }
+            AppMsg::MoveSourcePriority { index, delta } => self.commit_config_change(
+                |cfg| move_source_priority(cfg, index, delta),
+                |app| {
+                    app.toast_queue
+                        .push(ToastItem::plain("Saved source priority order.".to_owned()));
+                },
+            ),
+            AppMsg::Rollback { source, tx_id } => self.handle_rollback(&source, &tx_id),
+            _ => {}
+        }
+    }
+
+    fn handle_input(&mut self, msg: AppMsg, root: &adw::ApplicationWindow) {
+        if self.handle_refresh_query_msg(&msg) {
+            return;
+        }
+        let Some(msg) = self.handle_window_or_dialog_msg(msg, root) else {
+            return;
+        };
+        let Some(msg) = self.handle_browse_or_file_msg(msg, root) else {
+            return;
+        };
+        let Some(msg) = self.handle_pkg_mutation_msg(msg) else {
+            return;
+        };
+        let Some(msg) = self.handle_list_bar_msg(msg) else {
+            return;
+        };
+        let Some(msg) = self.handle_ui_layout_msg(msg, root) else {
+            return;
+        };
+        self.handle_source_or_rollback_msg(msg);
     }
 
     /// Returns an immutable reference to the underlying pure-Rust [`GuiModel`].
@@ -1949,29 +2079,7 @@ impl AppModel {
         } else {
             source
         };
-        let locks = infer_locks_for_action(
-            &effective_source,
-            cfg.flatpak_scope_setting,
-            cfg.tarball_scope_setting,
-            &pkg,
-        );
-        let _ = self.dispatch_two_phase(
-            &format!("Install {pkg}"),
-            &[
-                "install".into(),
-                "--from".into(),
-                effective_source.clone(),
-                pkg.clone(),
-            ],
-            &[
-                "--yes".into(),
-                "install".into(),
-                "--from".into(),
-                effective_source,
-                pkg,
-            ],
-            locks,
-        );
+        self.dispatch_scoped_pkg_action("Install", "install", effective_source, pkg);
     }
 
     fn handle_rollback(&mut self, source: &str, tx_id: &str) {
@@ -2011,94 +2119,75 @@ impl AppModel {
         );
     }
 
+    /// Dispatches one bulk `--from <src>` two-phase update request.
+    fn dispatch_bulk_source_update(&mut self, src: &str, label: &str) {
+        let locks = if src == "native" {
+            vec![ResourceLock::NativeSystem]
+        } else {
+            infer_locks_for_action(
+                src,
+                self.model.config().flatpak_scope_setting,
+                self.model.config().tarball_scope_setting,
+                src,
+            )
+        };
+        let _ = self.dispatch_two_phase(
+            label,
+            &["update".into(), "--from".into(), src.into()],
+            &["--yes".into(), "update".into(), "--from".into(), src.into()],
+            locks,
+        );
+    }
+
+    /// Dispatches a two-phase update for a single user-scoped package (`appimage` or `github-releases`).
+    fn dispatch_single_pkg_update(&mut self, pkg: &rpmx_core::adapter::PackageSummary) {
+        let locks = infer_locks_for_action(
+            &pkg.source,
+            self.model.config().flatpak_scope_setting,
+            self.model.config().tarball_scope_setting,
+            &pkg.name,
+        );
+        let _ = self.dispatch_two_phase(
+            &format!("Update {}", pkg.name),
+            &[
+                "update".into(),
+                "--from".into(),
+                pkg.source.clone(),
+                pkg.name.clone(),
+            ],
+            &[
+                "--yes".into(),
+                "update".into(),
+                "--from".into(),
+                pkg.source.clone(),
+                pkg.name.clone(),
+            ],
+            locks,
+        );
+    }
+
+    /// Updates all pending packages across bulk sources first, then single-item providers.
     fn handle_update_all(&mut self) {
+        const BULK_SOURCES: [(&str, &str); 4] = [
+            ("native", "Update all native packages"),
+            ("flatpak", "Update all Flatpaks"),
+            ("homebrew", "Update all Homebrew formulae"),
+            ("cargo-binstall", "Update all Cargo packages"),
+        ];
         let updates = self.model.updates_items().to_vec();
         if updates.is_empty() {
             return;
         }
-        let has_native = updates.iter().any(|u| u.source == "native");
-        let has_flatpak = updates.iter().any(|u| u.source == "flatpak");
-        let has_cargo = updates.iter().any(|u| u.source == "cargo-binstall");
-        if has_native {
-            let _ = self.dispatch_two_phase(
-                "Update all native packages",
-                &["update".into(), "--from".into(), "native".into()],
-                &[
-                    "--yes".into(),
-                    "update".into(),
-                    "--from".into(),
-                    "native".into(),
-                ],
-                vec![ResourceLock::NativeSystem],
-            );
-        }
-        if has_flatpak {
-            let locks = infer_locks_for_action(
-                "flatpak",
-                self.model.config().flatpak_scope_setting,
-                self.model.config().tarball_scope_setting,
-                "flatpak",
-            );
-            let _ = self.dispatch_two_phase(
-                "Update all Flatpaks",
-                &["update".into(), "--from".into(), "flatpak".into()],
-                &[
-                    "--yes".into(),
-                    "update".into(),
-                    "--from".into(),
-                    "flatpak".into(),
-                ],
-                locks,
-            );
-        }
-        if has_cargo {
-            let locks = infer_locks_for_action(
-                "cargo-binstall",
-                self.model.config().flatpak_scope_setting,
-                self.model.config().tarball_scope_setting,
-                "cargo-binstall",
-            );
-            let _ = self.dispatch_two_phase(
-                "Update all Cargo packages",
-                &["update".into(), "--from".into(), "cargo-binstall".into()],
-                &[
-                    "--yes".into(),
-                    "update".into(),
-                    "--from".into(),
-                    "cargo-binstall".into(),
-                ],
-                locks,
-            );
+        for (src, label) in BULK_SOURCES {
+            if updates.iter().any(|u| u.source == src) {
+                self.dispatch_bulk_source_update(src, label);
+            }
         }
         let mut skipped: Vec<String> = Vec::new();
         for pkg in updates {
             match pkg.source.as_str() {
-                "appimage" | "github-releases" => {
-                    let locks = infer_locks_for_action(
-                        &pkg.source,
-                        self.model.config().flatpak_scope_setting,
-                        self.model.config().tarball_scope_setting,
-                        &pkg.name,
-                    );
-                    let _ = self.dispatch_two_phase(
-                        &format!("Update {}", pkg.name),
-                        &[
-                            "update".into(),
-                            "--from".into(),
-                            pkg.source.clone(),
-                            pkg.name.clone(),
-                        ],
-                        &[
-                            "--yes".into(),
-                            "update".into(),
-                            "--from".into(),
-                            pkg.source,
-                            pkg.name,
-                        ],
-                        locks,
-                    );
-                }
-                "native" | "flatpak" | "cargo-binstall" => {}
+                "appimage" | "github-releases" => self.dispatch_single_pkg_update(&pkg),
+                "native" | "flatpak" | "homebrew" | "cargo-binstall" => {}
                 _ => skipped.push(pkg.name),
             }
         }
@@ -2202,6 +2291,7 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
     header_bar
 }
 
+/// Constructs header-bar search widgets (`SearchBar`, `SearchEntry`, capability toggle, and source filter).
 fn build_search_widgets() -> (
     gtk::SearchBar,
     gtk::Box,
@@ -2251,6 +2341,7 @@ fn build_search_widgets() -> (
         "Tarball",
         "Cargo",
         "GitHub",
+        "Homebrew",
     ];
     let source_model = gtk::StringList::new(&source_items);
     let source_dropdown = gtk::DropDown::new(Some(source_model), gtk::Expression::NONE);
@@ -2587,22 +2678,24 @@ fn build_shell_widgets(
     ensure_back_button_a11y(split_view.upcast_ref());
     root.set_content(Some(&split_view));
 
-    wire_shell_events(
+    wire_shell_events(&ShellEventBindings {
         root,
-        &split_view,
-        &nav_list,
-        &syncing_nav_list,
-        &search_entry,
-        &syncing_search_entry,
-        &provides_toggle,
-        &source_dropdown,
-        &list_filter_entry,
-        &list_sort_dropdown,
-        &syncing_list_bar,
-        &banner,
-        &pill_btn,
-        sender.input_sender(),
-    );
+        split_view: &split_view,
+        nav_list: &nav_list,
+        syncing_nav_list: &syncing_nav_list,
+        filters: ShellFilterWidgets {
+            search_entry: &search_entry,
+            syncing_search_entry: &syncing_search_entry,
+            provides_toggle: &provides_toggle,
+            source_dropdown: &source_dropdown,
+            list_filter_entry: &list_filter_entry,
+            list_sort_dropdown: &list_sort_dropdown,
+            syncing_list_bar: &syncing_list_bar,
+        },
+        banner: &banner,
+        pill_btn: &pill_btn,
+        tx: sender.input_sender(),
+    });
     install_shortcuts(root, sender.input_sender());
 
     AppWidgets {
@@ -2677,27 +2770,41 @@ fn build_progress_pill() -> (
     (pill_revealer, pill_btn, pill_row, pill_label, pill_progress)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn wire_shell_events(
-    root: &adw::ApplicationWindow,
-    split_view: &adw::NavigationSplitView,
-    nav_list: &gtk::ListBox,
-    syncing_nav_list: &Rc<Cell<bool>>,
-    search_entry: &gtk::SearchEntry,
-    syncing_search_entry: &Rc<Cell<bool>>,
-    provides_toggle: &gtk::ToggleButton,
-    source_dropdown: &gtk::DropDown,
-    list_filter_entry: &gtk::SearchEntry,
-    list_sort_dropdown: &gtk::DropDown,
-    syncing_list_bar: &Rc<Cell<bool>>,
-    banner: &adw::Banner,
-    pill_btn: &gtk::Button,
-    tx: &Sender<AppMsg>,
-) {
-    let nav_tx = tx.clone();
-    let sv_sel = split_view.clone();
-    let nav_sync = Rc::clone(syncing_nav_list);
-    nav_list.connect_row_selected(move |_, row| {
+#[derive(Default)]
+struct SchedulerBatchSummary {
+    completed_mutations: Vec<TaskId>,
+    mutation_toast: Option<String>,
+    finished_list_tab: bool,
+    saw_structural_change: bool,
+    saw_distro: bool,
+}
+
+struct ShellFilterWidgets<'a> {
+    search_entry: &'a gtk::SearchEntry,
+    syncing_search_entry: &'a Rc<Cell<bool>>,
+    provides_toggle: &'a gtk::ToggleButton,
+    source_dropdown: &'a gtk::DropDown,
+    list_filter_entry: &'a gtk::SearchEntry,
+    list_sort_dropdown: &'a gtk::DropDown,
+    syncing_list_bar: &'a Rc<Cell<bool>>,
+}
+
+struct ShellEventBindings<'a> {
+    root: &'a adw::ApplicationWindow,
+    split_view: &'a adw::NavigationSplitView,
+    nav_list: &'a gtk::ListBox,
+    syncing_nav_list: &'a Rc<Cell<bool>>,
+    filters: ShellFilterWidgets<'a>,
+    banner: &'a adw::Banner,
+    pill_btn: &'a gtk::Button,
+    tx: &'a Sender<AppMsg>,
+}
+
+fn wire_nav_selection_events(bindings: &ShellEventBindings<'_>) {
+    let nav_tx = bindings.tx.clone();
+    let sv_sel = bindings.split_view.clone();
+    let nav_sync = Rc::clone(bindings.syncing_nav_list);
+    bindings.nav_list.connect_row_selected(move |_, row| {
         if nav_sync.get() || sv_sel.is_collapsed() {
             return;
         }
@@ -2709,9 +2816,9 @@ fn wire_shell_events(
         }
     });
 
-    let act_tx = tx.clone();
-    let sv_act = split_view.clone();
-    nav_list.connect_row_activated(move |_, row| {
+    let act_tx = bindings.tx.clone();
+    let sv_act = bindings.split_view.clone();
+    bindings.nav_list.connect_row_activated(move |_, row| {
         sv_act.set_show_content(true);
         if let Ok(idx) = usize::try_from(row.index())
             && let Some((_, _, tab)) = TABS.get(idx)
@@ -2719,35 +2826,9 @@ fn wire_shell_events(
             let _ = act_tx.send(AppMsg::SelectTab(*tab));
         }
     });
+}
 
-    let dlg_tx = tx.clone();
-    root.connect_visible_dialog_notify(move |win| {
-        if win.visible_dialog().is_none() {
-            let _ = dlg_tx.send(AppMsg::RefreshAfterConfirm);
-        }
-    });
-
-    wire_search_and_filter_events(
-        search_entry,
-        syncing_search_entry,
-        provides_toggle,
-        source_dropdown,
-        list_filter_entry,
-        list_sort_dropdown,
-        syncing_list_bar,
-        tx,
-    );
-
-    let b_tx = tx.clone();
-    banner.connect_button_clicked(move |_| {
-        let _ = b_tx.send(AppMsg::BannerAction);
-    });
-
-    let p_tx = tx.clone();
-    pill_btn.connect_clicked(move |_| {
-        let _ = p_tx.send(AppMsg::OpenTaskCentre);
-    });
-
+fn wire_shell_drop_target(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) {
     let drop_target = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
     let d_tx = tx.clone();
     drop_target.connect_drop(move |_, value, _, _| {
@@ -2762,117 +2843,127 @@ fn wire_shell_events(
     root.add_controller(drop_target);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn wire_search_and_filter_events(
-    search_entry: &gtk::SearchEntry,
-    syncing_search_entry: &Rc<Cell<bool>>,
-    provides_toggle: &gtk::ToggleButton,
-    source_dropdown: &gtk::DropDown,
-    list_filter_entry: &gtk::SearchEntry,
-    list_sort_dropdown: &gtk::DropDown,
-    syncing_list_bar: &Rc<Cell<bool>>,
-    tx: &Sender<AppMsg>,
-) {
+fn wire_shell_events(bindings: &ShellEventBindings<'_>) {
+    wire_nav_selection_events(bindings);
+
+    let dlg_tx = bindings.tx.clone();
+    bindings.root.connect_visible_dialog_notify(move |win| {
+        if win.visible_dialog().is_none() {
+            let _ = dlg_tx.send(AppMsg::RefreshAfterConfirm);
+        }
+    });
+
+    wire_search_and_filter_events(&bindings.filters, bindings.tx);
+
+    let b_tx = bindings.tx.clone();
+    bindings.banner.connect_button_clicked(move |_| {
+        let _ = b_tx.send(AppMsg::BannerAction);
+    });
+
+    let p_tx = bindings.tx.clone();
+    bindings.pill_btn.connect_clicked(move |_| {
+        let _ = p_tx.send(AppMsg::OpenTaskCentre);
+    });
+
+    wire_shell_drop_target(bindings.root, bindings.tx);
+}
+
+fn wire_browse_search_widgets(filters: &ShellFilterWidgets<'_>, tx: &Sender<AppMsg>) {
     let search_tx = tx.clone();
-    let pt = provides_toggle.clone();
-    let sd = source_dropdown.clone();
-    search_entry.connect_activate(move |entry| {
-        let query = entry.text().to_string();
-        let src = selected_source_filter(&sd);
+    let pt = filters.provides_toggle.clone();
+    let sd = filters.source_dropdown.clone();
+    filters.search_entry.connect_activate(move |entry| {
         let _ = search_tx.send(AppMsg::Search {
-            query,
+            query: entry.text().to_string(),
             provides: pt.is_active(),
-            source: src,
+            source: selected_source_filter(&sd),
         });
     });
 
-    {
-        let toggle_tx = tx.clone();
-        let entry_ref = search_entry.clone();
-        let dropdown_ref = source_dropdown.clone();
-        let sync_flag = Rc::clone(syncing_search_entry);
-        provides_toggle.connect_toggled(move |btn| {
-            if sync_flag.get() {
-                return;
-            }
-            let query = entry_ref.text().trim().to_owned();
-            if !query.is_empty() {
-                let _ = toggle_tx.send(AppMsg::Search {
-                    query,
-                    provides: btn.is_active(),
-                    source: selected_source_filter(&dropdown_ref),
-                });
-            }
-        });
-    }
-    {
-        let drop_tx = tx.clone();
-        let entry_ref = search_entry.clone();
-        let toggle_ref = provides_toggle.clone();
-        let sync_flag = Rc::clone(syncing_search_entry);
-        source_dropdown.connect_selected_notify(move |dd| {
-            if sync_flag.get() {
-                return;
-            }
-            let query = entry_ref.text().trim().to_owned();
-            if !query.is_empty() {
-                let _ = drop_tx.send(AppMsg::Search {
-                    query,
-                    provides: toggle_ref.is_active(),
-                    source: selected_source_filter(dd),
-                });
-            }
-        });
-    }
-
-    let sc_tx = tx.clone();
-    let sc_sync = Rc::clone(syncing_search_entry);
-    search_entry.connect_search_changed(move |entry| {
-        if sc_sync.get() {
-            return;
+    let toggle_tx = tx.clone();
+    let entry_ref = filters.search_entry.clone();
+    let dropdown_ref = filters.source_dropdown.clone();
+    let sync_toggle = Rc::clone(filters.syncing_search_entry);
+    filters.provides_toggle.connect_toggled(move |btn| {
+        let query = entry_ref.text().trim().to_owned();
+        if !sync_toggle.get() && !query.is_empty() {
+            let _ = toggle_tx.send(AppMsg::Search {
+                query,
+                provides: btn.is_active(),
+                source: selected_source_filter(&dropdown_ref),
+            });
         }
-        if entry.text().trim().is_empty() {
+    });
+
+    let drop_tx = tx.clone();
+    let entry_ref2 = filters.search_entry.clone();
+    let toggle_ref = filters.provides_toggle.clone();
+    let sync_drop = Rc::clone(filters.syncing_search_entry);
+    filters.source_dropdown.connect_selected_notify(move |dd| {
+        let query = entry_ref2.text().trim().to_owned();
+        if !sync_drop.get() && !query.is_empty() {
+            let _ = drop_tx.send(AppMsg::Search {
+                query,
+                provides: toggle_ref.is_active(),
+                source: selected_source_filter(dd),
+            });
+        }
+    });
+}
+
+fn wire_list_bar_widgets(filters: &ShellFilterWidgets<'_>, tx: &Sender<AppMsg>) {
+    let sc_tx = tx.clone();
+    let sc_sync = Rc::clone(filters.syncing_search_entry);
+    filters.search_entry.connect_search_changed(move |entry| {
+        if !sc_sync.get() && entry.text().trim().is_empty() {
             let _ = sc_tx.send(AppMsg::ClearSearchIfSearched);
         }
     });
 
     let stop_search_tx = tx.clone();
-    search_entry.connect_stop_search(move |entry| {
+    filters.search_entry.connect_stop_search(move |entry| {
         if !entry.text().is_empty() {
             entry.set_text("");
         }
         let _ = stop_search_tx.send(AppMsg::ClearSearchIfSearched);
     });
-    install_escape_stop_search_guard(search_entry);
+    install_escape_stop_search_guard(filters.search_entry);
 
     let lf_tx = tx.clone();
-    let filter_sync = Rc::clone(syncing_list_bar);
-    list_filter_entry.connect_search_changed(move |entry| {
-        if filter_sync.get() {
-            return;
-        }
-        let _ = lf_tx.send(AppMsg::ListFilterInput(entry.text().to_string()));
-    });
-    list_filter_entry.connect_stop_search(|entry| {
+    let filter_sync = Rc::clone(filters.syncing_list_bar);
+    filters
+        .list_filter_entry
+        .connect_search_changed(move |entry| {
+            if !filter_sync.get() {
+                let _ = lf_tx.send(AppMsg::ListFilterInput(entry.text().to_string()));
+            }
+        });
+    filters.list_filter_entry.connect_stop_search(|entry| {
         if !entry.text().is_empty() {
             entry.set_text("");
         }
     });
-    install_escape_stop_search_guard(list_filter_entry);
+    install_escape_stop_search_guard(filters.list_filter_entry);
 
     let ls_tx = tx.clone();
-    let sort_sync = Rc::clone(syncing_list_bar);
-    list_sort_dropdown.connect_selected_notify(move |dd| {
-        if sort_sync.get() {
-            return;
-        }
-        let order = if dd.selected() == 1 {
-            PackageSortOrder::SourceThenName
-        } else {
-            PackageSortOrder::NameAsc
-        };
-        let _ = ls_tx.send(AppMsg::ListSortInput(order));
-    });
+    let sort_sync = Rc::clone(filters.syncing_list_bar);
+    filters
+        .list_sort_dropdown
+        .connect_selected_notify(move |dd| {
+            if !sort_sync.get() {
+                let order = if dd.selected() == 1 {
+                    PackageSortOrder::SourceThenName
+                } else {
+                    PackageSortOrder::NameAsc
+                };
+                let _ = ls_tx.send(AppMsg::ListSortInput(order));
+            }
+        });
+}
+
+fn wire_search_and_filter_events(filters: &ShellFilterWidgets<'_>, tx: &Sender<AppMsg>) {
+    wire_browse_search_widgets(filters, tx);
+    wire_list_bar_widgets(filters, tx);
 }
 
 fn install_escape_stop_search_guard(entry: &gtk::SearchEntry) {
@@ -3040,6 +3131,30 @@ const fn tab_title(tab: ViewTab) -> &'static str {
     }
 }
 
+fn sync_single_nav_badge(
+    nav_list: &gtk::ListBox,
+    badge: &gtk::Label,
+    row_index: i32,
+    count: usize,
+    labels: (&str, &str, &str, &str),
+) {
+    let (tab_title, state_adj, singular, plural) = labels;
+    badge.set_visible(count > 0);
+    if count > 0 {
+        let noun = if count == 1 { singular } else { plural };
+        let detail = format!("{count} {state_adj} {noun}");
+        badge.set_text(&count.to_string());
+        badge.update_property(&[gtk::accessible::Property::Label(&detail)]);
+        if let Some(row) = nav_list.row_at_index(row_index) {
+            row.update_property(&[gtk::accessible::Property::Label(&format!(
+                "{tab_title}, {detail}"
+            ))]);
+        }
+    } else if let Some(row) = nav_list.row_at_index(row_index) {
+        row.update_property(&[gtk::accessible::Property::Label(tab_title)]);
+    }
+}
+
 fn sync_nav_badges(
     nav_list: &gtk::ListBox,
     updates_badge: &gtk::Label,
@@ -3048,42 +3163,25 @@ fn sync_nav_badges(
     snap: &rpmx_core::scheduler::SchedulerSnapshot,
 ) {
     let upd_count = model.updates_items().len();
-    updates_badge.set_visible(upd_count > 0);
-    if upd_count > 0 {
-        let pending_txt = format!(
-            "{upd_count} pending {}",
-            if upd_count == 1 { "update" } else { "updates" }
-        );
-        updates_badge.set_text(&upd_count.to_string());
-        updates_badge.update_property(&[gtk::accessible::Property::Label(&pending_txt)]);
-        if let Some(row) = nav_list.row_at_index(3) {
-            row.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Updates, {pending_txt}"
-            ))]);
-        }
-    } else if let Some(row) = nav_list.row_at_index(3) {
-        row.update_property(&[gtk::accessible::Property::Label("Updates")]);
-    }
+    sync_single_nav_badge(
+        nav_list,
+        updates_badge,
+        3,
+        upd_count,
+        ("Updates", "pending", "update", "updates"),
+    );
 
     let active_tasks = snap.tasks.iter().filter(|t| !t.state.is_terminal()).count();
-    activity_badge.set_visible(active_tasks > 0);
-    if active_tasks > 0 {
-        let active_txt = format!(
-            "{active_tasks} active {}",
-            if active_tasks == 1 { "task" } else { "tasks" }
-        );
-        activity_badge.set_text(&active_tasks.to_string());
-        activity_badge.update_property(&[gtk::accessible::Property::Label(&active_txt)]);
-        if let Some(row) = nav_list.row_at_index(5) {
-            row.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Activity, {active_txt}"
-            ))]);
-        }
-    } else if let Some(row) = nav_list.row_at_index(5) {
-        row.update_property(&[gtk::accessible::Property::Label("Activity")]);
-    }
+    sync_single_nav_badge(
+        nav_list,
+        activity_badge,
+        5,
+        active_tasks,
+        ("Activity", "active", "task", "tasks"),
+    );
 }
 
+/// Resolves the selected source filter identifier from the browse source dropdown index.
 fn selected_source_filter(dd: &gtk::DropDown) -> Option<String> {
     match dd.selected() {
         1 => Some("native".to_owned()),
@@ -3094,6 +3192,7 @@ fn selected_source_filter(dd: &gtk::DropDown) -> Option<String> {
         6 => Some("tarball".to_owned()),
         7 => Some("cargo-binstall".to_owned()),
         8 => Some("github-releases".to_owned()),
+        9 => Some("homebrew".to_owned()),
         _ => None,
     }
 }

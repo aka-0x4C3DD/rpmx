@@ -352,43 +352,41 @@ fn find_next_bounded(
     None
 }
 
-fn emit_quoted_secret(out: &mut String, rest: &str, quote: char, check_scheme: bool) -> usize {
-    let inner = &rest[1..];
+fn find_quoted_secret_end(inner: &str, quote: char) -> (usize, bool) {
     let mut escaped = false;
-    let mut end_rel = inner.len();
-    let mut has_close = false;
     for (idx, ch) in inner.char_indices() {
         if ch == '\r' || ch == '\n' {
-            end_rel = idx;
-            break;
+            return (idx, false);
         }
         if escaped {
             escaped = false;
-            continue;
-        }
-        if ch == '\\' {
+        } else if ch == '\\' {
             escaped = true;
-            continue;
-        }
-        if ch == quote {
-            end_rel = idx;
-            has_close = true;
-            break;
+        } else if ch == quote {
+            return (idx, true);
         }
     }
+    (inner.len(), false)
+}
+
+fn matching_auth_scheme(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    ["bearer ", "basic ", "token "]
+        .into_iter()
+        .find(|scheme| lower.starts_with(scheme))
+}
+
+fn emit_quoted_secret(out: &mut String, rest: &str, quote: char, check_scheme: bool) -> usize {
+    let inner = &rest[1..];
+    let (end_rel, has_close) = find_quoted_secret_end(inner, quote);
     let quoted_body = &inner[..end_rel];
     out.push(quote);
-    let mut inner_consumed = 0usize;
-    if check_scheme {
-        let body_lower = quoted_body.to_ascii_lowercase();
-        for scheme in ["bearer ", "basic ", "token "] {
-            if body_lower.starts_with(scheme) {
-                out.push_str(&quoted_body[..scheme.len()]);
-                inner_consumed = scheme.len();
-                break;
-            }
-        }
-    }
+    let inner_consumed = if check_scheme && let Some(scheme) = matching_auth_scheme(quoted_body) {
+        out.push_str(&quoted_body[..scheme.len()]);
+        scheme.len()
+    } else {
+        0
+    };
     if end_rel > inner_consumed {
         out.push_str("<REDACTED>");
     }
@@ -406,13 +404,10 @@ fn scan_cookie_value_end(token_tail: &str, outer_quote: Option<char>) -> usize {
         if ch == '\r' || ch == '\n' {
             return idx;
         }
-        if escaped {
-            escaped = false;
-            prev_ch = Some(ch);
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
+        let next_escaped = !escaped && ch == '\\';
+        let was_escaped = escaped;
+        escaped = next_escaped;
+        if was_escaped || next_escaped {
             prev_ch = Some(ch);
             continue;
         }
@@ -420,10 +415,7 @@ fn scan_cookie_value_end(token_tail: &str, outer_quote: Option<char>) -> usize {
             if ch == q {
                 in_quote = None;
             }
-            prev_ch = Some(ch);
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
+        } else if ch == '"' || ch == '\'' {
             if prev_ch == Some('=') && outer_quote != Some(ch) {
                 in_quote = Some(ch);
             } else {
@@ -460,6 +452,70 @@ fn auth_header_colon_len(haystack: &str, abs: usize, name: &str) -> Option<(usiz
     (after_quote.as_bytes().get(ws) == Some(&b':')).then_some((name.len() + 1 + ws + 1, true))
 }
 
+fn next_auth_header_match<'a>(
+    lower: &str,
+    cursor: usize,
+    headers: &[&'a str],
+) -> Option<(usize, &'a str, usize, bool)> {
+    headers
+        .iter()
+        .filter_map(|header| {
+            let abs = find_next_bounded(lower, cursor, header, |haystack, pos| {
+                auth_header_colon_len(haystack, pos, header).is_some()
+            })?;
+            let (hlen, key_quoted) = auth_header_colon_len(lower, abs, header)?;
+            Some((abs, *header, hlen, key_quoted))
+        })
+        .min_by_key(|m| m.0)
+}
+
+fn emit_unquoted_header_secret(
+    out: &mut String,
+    token_tail: &str,
+    is_cookie: bool,
+    outer_quote: Option<char>,
+) -> usize {
+    let end_rel = if is_cookie {
+        scan_cookie_value_end(token_tail, outer_quote)
+    } else {
+        token_tail
+            .find(|c: char| matches!(c, '\r' | '\n' | '\'' | '"' | ';' | ',') || c.is_whitespace())
+            .unwrap_or(token_tail.len())
+    };
+    if end_rel > 0 {
+        out.push_str("<REDACTED>");
+    }
+    end_rel
+}
+
+fn emit_scrubbed_header_value(
+    out: &mut String,
+    val_slice: &str,
+    is_cookie: bool,
+    outer_quote: Option<char>,
+) -> usize {
+    if let Some(quote) = val_slice.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        return emit_quoted_secret(out, val_slice, quote, !is_cookie);
+    }
+    let consumed = if is_cookie {
+        0
+    } else {
+        matching_auth_scheme(val_slice).map_or(0, |scheme| {
+            out.push_str(&val_slice[..scheme.len()]);
+            scheme.len()
+        })
+    };
+    let token_tail = &val_slice[consumed..];
+    if let Some(quote) = token_tail
+        .chars()
+        .next()
+        .filter(|c| *c == '"' || *c == '\'')
+    {
+        return consumed + emit_quoted_secret(out, token_tail, quote, false);
+    }
+    consumed + emit_unquoted_header_secret(out, token_tail, is_cookie, outer_quote)
+}
+
 fn scrub_auth_headers(input: &str) -> String {
     const HEADERS: &[&str] = &[
         "authorization",
@@ -470,88 +526,41 @@ fn scrub_auth_headers(input: &str) -> String {
         "cookie",
         "set-cookie",
     ];
-    let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-
-    while cursor < input.len() {
-        let mut next_match: Option<(usize, &str, usize, bool)> = None;
-        for header in HEADERS {
-            if let Some(abs) = find_next_bounded(&lower, cursor, header, |haystack, abs| {
-                auth_header_colon_len(haystack, abs, header).is_some()
-            }) && let Some((hlen, key_quoted)) = auth_header_colon_len(&lower, abs, header)
-                && next_match.is_none_or(|(best, _, _, _)| abs < best)
-            {
-                next_match = Some((abs, *header, hlen, key_quoted));
-            }
-        }
-        let Some((pos, header, hlen, key_quoted)) = next_match else {
-            out.push_str(&input[cursor..]);
+    let lower_buf = input.to_ascii_lowercase();
+    let mut lower_rest = lower_buf.as_str();
+    let mut rest = input;
+    for _ in 0..=input.len() {
+        let Some((pos, header, hlen, key_quoted)) = next_auth_header_match(lower_rest, 0, HEADERS)
+        else {
             break;
         };
         let is_cookie = matches!(header, "cookie" | "set-cookie");
-        let outer_quote = if key_quoted {
-            None
-        } else {
-            input[..pos]
-                .chars()
-                .next_back()
-                .filter(|c| *c == '"' || *c == '\'')
-        };
-
-        out.push_str(&input[cursor..pos + hlen]);
-        let after_colon = &input[pos + hlen..];
-        let ws_len = after_colon
-            .char_indices()
-            .take_while(|(_, c)| *c == ' ' || *c == '\t')
-            .map(|(i, c)| i + c.len_utf8())
-            .last()
-            .unwrap_or(0);
-        out.push_str(&after_colon[..ws_len]);
-
-        let val_slice = &after_colon[ws_len..];
-        if let Some(quote) = val_slice.chars().next().filter(|c| *c == '"' || *c == '\'') {
-            let qlen = emit_quoted_secret(&mut out, val_slice, quote, !is_cookie);
-            cursor = pos + hlen + ws_len + qlen;
-            continue;
-        }
-
-        let mut consumed = 0usize;
-        if !is_cookie {
-            let val_lower = val_slice.to_ascii_lowercase();
-            for scheme in ["bearer ", "basic ", "token "] {
-                if val_lower.starts_with(scheme) {
-                    out.push_str(&val_slice[..scheme.len()]);
-                    consumed = scheme.len();
-                    break;
-                }
-            }
-        }
-        let token_tail = &val_slice[consumed..];
-        if let Some(quote) = token_tail
-            .chars()
-            .next()
-            .filter(|c| *c == '"' || *c == '\'')
-        {
-            let qlen = emit_quoted_secret(&mut out, token_tail, quote, false);
-            cursor = pos + hlen + ws_len + consumed + qlen;
-            continue;
-        }
-
-        let end_rel = if is_cookie {
-            scan_cookie_value_end(token_tail, outer_quote)
-        } else {
-            token_tail
-                .find(|c: char| {
-                    matches!(c, '\r' | '\n' | '\'' | '"' | ';' | ',') || c.is_whitespace()
-                })
-                .unwrap_or(token_tail.len())
-        };
-        if end_rel > 0 {
-            out.push_str("<REDACTED>");
-        }
-        cursor = pos + hlen + ws_len + consumed + end_rel;
+        let (prefix, from_header) = rest.split_at(pos);
+        let (_, lower_from_header) = lower_rest.split_at(pos);
+        let outer_quote = (!key_quoted)
+            .then(|| {
+                prefix
+                    .chars()
+                    .next_back()
+                    .filter(|c| matches!(*c, '"' | '\''))
+            })
+            .flatten();
+        let (header_and_colon, after_colon) = from_header.split_at(hlen);
+        let (_, lower_after_colon) = lower_from_header.split_at(hlen);
+        let ws_end = after_colon
+            .find(|c: char| c != ' ' && c != '\t')
+            .unwrap_or(after_colon.len());
+        let (ws, val_slice) = after_colon.split_at(ws_end);
+        let (_, lower_val) = lower_after_colon.split_at(ws_end);
+        out.push_str(prefix);
+        out.push_str(header_and_colon);
+        out.push_str(ws);
+        let val_consumed = emit_scrubbed_header_value(&mut out, val_slice, is_cookie, outer_quote);
+        rest = &val_slice[val_consumed..];
+        lower_rest = &lower_val[val_consumed..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -1199,13 +1208,11 @@ pub fn export_report(path: &Path, report: &DiagnosticReport) -> Result<(), Strin
     })
 }
 
-/// Builds a browser-safe (`<= 4096` byte) pre-filled GitHub new-issue URL for the selected template.
-#[must_use]
-pub fn build_github_issue_url(
+fn build_github_base_url(
     repo_url: &str,
     template: IssueTemplate,
     report: &DiagnosticReport,
-) -> String {
+) -> Option<String> {
     let base_prefix = format!(
         "{}/issues/new?template={}&labels={}&rpmx_version={}&distro=",
         repo_url.trim_end_matches('/'),
@@ -1214,17 +1221,80 @@ pub fn build_github_issue_url(
         url_encode(&report.app_version),
     );
     let encoded_distro = url_encode(&report.distro);
-    let base = if base_prefix.len() + encoded_distro.len() <= MAX_GITHUB_URL_LEN {
-        format!("{base_prefix}{encoded_distro}")
+    if base_prefix.len() + encoded_distro.len() <= MAX_GITHUB_URL_LEN {
+        Some(format!("{base_prefix}{encoded_distro}"))
     } else if base_prefix.len() <= MAX_GITHUB_URL_LEN {
         let distro_budget = MAX_GITHUB_URL_LEN - base_prefix.len();
-        format!(
+        Some(format!(
             "{base_prefix}{}",
             encode_up_to(&report.distro, distro_budget)
-        )
+        ))
     } else {
-        return clamp_percent_encoded_len(&base_prefix, MAX_GITHUB_URL_LEN);
-    };
+        None
+    }
+    .or_else(|| Some(clamp_percent_encoded_len(&base_prefix, MAX_GITHUB_URL_LEN)))
+}
+
+fn encode_bounded_tail_logs(recent_logs: &[String], rem_budget: usize) -> String {
+    let mut tail_lines: Vec<&str> = recent_logs
+        .iter()
+        .rev()
+        .take(20)
+        .map(String::as_str)
+        .collect();
+    tail_lines.reverse();
+
+    let encoded_lines: Vec<String> = tail_lines
+        .iter()
+        .map(|line| url_encode(&format!("{line}\n")))
+        .collect();
+    if encoded_lines.iter().map(String::len).sum::<usize>() <= rem_budget {
+        return encoded_lines.concat();
+    }
+
+    let marker = url_encode("...[truncated]\n");
+    if marker.len() >= rem_budget {
+        return String::new();
+    }
+    let lines_budget = rem_budget - marker.len();
+    let mut kept_rev = Vec::new();
+    let mut used = 0usize;
+    for enc in encoded_lines.iter().rev() {
+        if used + enc.len() > lines_budget {
+            break;
+        }
+        used += enc.len();
+        kept_rev.push(enc.as_str());
+    }
+    if !kept_rev.is_empty() {
+        kept_rev.reverse();
+        return format!("{marker}{}", kept_rev.concat());
+    }
+
+    let newest = tail_lines.last().copied().unwrap_or("");
+    let mut tail_rev = Vec::new();
+    let mut tail_used = 0usize;
+    for ch in newest.chars().rev() {
+        let mut buf = [0u8; 4];
+        let enc = url_encode(ch.encode_utf8(&mut buf));
+        if tail_used + enc.len() > lines_budget {
+            break;
+        }
+        tail_used += enc.len();
+        tail_rev.push(enc);
+    }
+    tail_rev.reverse();
+    format!("{marker}{}", tail_rev.concat())
+}
+
+/// Builds a browser-safe (`<= 4096` byte) pre-filled GitHub new-issue URL for the selected template.
+#[must_use]
+pub fn build_github_issue_url(
+    repo_url: &str,
+    template: IssueTemplate,
+    report: &DiagnosticReport,
+) -> String {
+    let base = build_github_base_url(repo_url, template, report).unwrap_or_default();
     if !matches!(template, IssueTemplate::BugReport) {
         return base;
     }
@@ -1246,71 +1316,12 @@ pub fn build_github_issue_url(
     );
     let encoded_header = url_encode(&header);
     if encoded_header.len() >= budget {
-        let encoded_diag = encode_up_to(&header, budget);
-        return format!("{base}{snippet_header}{encoded_diag}");
+        return format!("{base}{snippet_header}{}", encode_up_to(&header, budget));
     }
-
-    let mut tail_lines: Vec<&str> = report
-        .recent_logs
-        .iter()
-        .rev()
-        .take(20)
-        .map(String::as_str)
-        .collect();
-    tail_lines.reverse();
 
     let rem_budget = budget - encoded_header.len();
-    let encoded_lines: Vec<String> = tail_lines
-        .iter()
-        .map(|line| url_encode(&format!("{line}\n")))
-        .collect();
-    let total_lines_len: usize = encoded_lines.iter().map(String::len).sum();
-    if total_lines_len <= rem_budget {
-        return format!(
-            "{base}{snippet_header}{encoded_header}{}",
-            encoded_lines.concat()
-        );
-    }
-
-    let marker = url_encode("...[truncated]\n");
-    if marker.len() >= rem_budget {
-        return format!("{base}{snippet_header}{encoded_header}");
-    }
-    let lines_budget = rem_budget - marker.len();
-    let mut kept_rev = Vec::new();
-    let mut used = 0usize;
-    for enc in encoded_lines.iter().rev() {
-        if used + enc.len() > lines_budget {
-            break;
-        }
-        used += enc.len();
-        kept_rev.push(enc.as_str());
-    }
-    if !kept_rev.is_empty() {
-        kept_rev.reverse();
-        return format!(
-            "{base}{snippet_header}{encoded_header}{marker}{}",
-            kept_rev.concat()
-        );
-    }
-
-    let newest = tail_lines.last().copied().unwrap_or("");
-    let mut tail_rev = Vec::new();
-    let mut tail_used = 0usize;
-    for ch in newest.chars().rev() {
-        let mut buf = [0u8; 4];
-        let enc = url_encode(ch.encode_utf8(&mut buf));
-        if tail_used + enc.len() > lines_budget {
-            break;
-        }
-        tail_used += enc.len();
-        tail_rev.push(enc);
-    }
-    tail_rev.reverse();
-    format!(
-        "{base}{snippet_header}{encoded_header}{marker}{}",
-        tail_rev.concat()
-    )
+    let tail_encoded = encode_bounded_tail_logs(&report.recent_logs, rem_budget);
+    format!("{base}{snippet_header}{encoded_header}{tail_encoded}")
 }
 
 fn clamp_percent_encoded_len(s: &str, max_bytes: usize) -> String {
@@ -1387,5 +1398,125 @@ const fn hex_digit(nibble: u8) -> char {
         0..=9 => (b'0' + nibble) as char,
         10..=15 => (b'A' + (nibble - 10)) as char,
         _ => '0',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_auth_headers_handles_quotes_schemes_newlines_and_match_ordering() {
+        let multiline = "Set-Cookie: a=1\nAuthorization: Bearer \"sec\\\"ret\"\nX-Api-Key: 'unclosed\nX-Next: visible\nAuthorization: \n'Cookie': s=2";
+        let scrubbed = scrub_auth_headers(multiline);
+        assert!(scrubbed.contains("Set-Cookie: <REDACTED>"));
+        assert!(scrubbed.contains("Authorization: Bearer \"<REDACTED>\""));
+        assert!(scrubbed.contains("X-Api-Key: '<REDACTED>\nX-Next: visible"));
+        assert!(scrubbed.contains("Authorization: \n"));
+        assert!(scrubbed.contains("'Cookie': <REDACTED>"));
+        assert!(!scrubbed.contains("sec"));
+        assert!(!scrubbed.contains("unclosed"));
+        assert!(!scrubbed.contains("s=2"));
+
+        let empty_quoted = "Authorization: Bearer \"\"";
+        assert_eq!(
+            scrub_auth_headers(empty_quoted),
+            "Authorization: Bearer \"\""
+        );
+        assert_eq!(
+            scrub_auth_headers("curl -H \"Cookie: sid=123; a=b\" tail"),
+            "curl -H \"Cookie: <REDACTED>\" tail"
+        );
+        assert_eq!(
+            scrub_auth_headers("curl -H 'Cookie: sid=123; a=b' tail"),
+            "curl -H 'Cookie: <REDACTED>' tail"
+        );
+        assert_eq!(
+            scrub_auth_headers("\"Cookie\": s=\"a b\"\nend"),
+            "\"Cookie\": <REDACTED>\nend"
+        );
+        assert_eq!(
+            scrub_auth_headers("\"Cookie\": s=\"a b\"'end"),
+            "\"Cookie\": <REDACTED>'end"
+        );
+    }
+
+    fn sample_github_issue_report(distro: &str) -> DiagnosticReport {
+        DiagnosticReport {
+            app_version: "0.1.5".to_owned(),
+            distro: distro.to_owned(),
+            package_manager: "dnf5".to_owned(),
+            upgrade_mode: "Transactional".to_owned(),
+            is_immutable: false,
+            enabled_sources: Vec::new(),
+            priority: Vec::new(),
+            parallel_downloads: 4,
+            download_accelerator: "None".to_owned(),
+            zypp_max_concurrent_connections: None,
+            log_dir: "/tmp/logs".to_owned(),
+            log_files: Vec::new(),
+            recent_logs: Vec::new(),
+            redacted_config: "ok".to_owned(),
+        }
+    }
+
+    #[test]
+    fn build_github_issue_url_respects_len_bounds_on_extreme_distro_and_repo() {
+        let report = sample_github_issue_report(&"Fedora-".repeat(900));
+        let url_long_distro = build_github_issue_url(
+            "https://github.com/example/rpmx",
+            IssueTemplate::BugReport,
+            &report,
+        );
+        assert!(url_long_distro.len() > 4000 && url_long_distro.len() <= MAX_GITHUB_URL_LEN);
+
+        let report_med =
+            sample_github_issue_report("Fedora Linux 42 Workstation Edition x86_64 Desktop");
+        let url_med = build_github_issue_url(
+            "https://github.com/example/rpmx",
+            IssueTemplate::BugReport,
+            &report_med,
+        );
+        assert!(
+            url_med.contains("Workstation%20Edition%20x86_64%20Desktop")
+                && url_med.len() <= MAX_GITHUB_URL_LEN
+        );
+    }
+
+    #[test]
+    fn build_github_issue_url_covers_long_repo_feature_template_and_exact_fit() {
+        let report = sample_github_issue_report("");
+        let url_long_repo = build_github_issue_url(
+            &format!("https://github.com/{}/rpmx", "o".repeat(4200)),
+            IssueTemplate::BugReport,
+            &report,
+        );
+        assert!(url_long_repo.len() <= MAX_GITHUB_URL_LEN);
+
+        let feat = build_github_issue_url(
+            "https://github.com/example/rpmx",
+            IssueTemplate::FeatureRequest,
+            &report,
+        );
+        assert!(feat.contains("template=feature_request.yml"));
+        assert!(!feat.contains("&diagnostics="));
+
+        let mut report_empty_distro = report;
+        let prefix_len = build_github_base_url(
+            "https://github.com/example/rpmx",
+            IssueTemplate::BugReport,
+            &report_empty_distro,
+        )
+        .unwrap()
+        .len();
+        report_empty_distro.distro = "a".repeat(MAX_GITHUB_URL_LEN - prefix_len);
+        let exact_fit = build_github_base_url(
+            "https://github.com/example/rpmx",
+            IssueTemplate::BugReport,
+            &report_empty_distro,
+        )
+        .unwrap();
+        assert_eq!(exact_fit.len(), MAX_GITHUB_URL_LEN);
+        assert!(exact_fit.ends_with(&"a".repeat(64)));
     }
 }

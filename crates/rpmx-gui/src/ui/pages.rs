@@ -9,7 +9,7 @@ use std::rc::Rc;
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk;
-use rpmx_core::config::ScopeSetting;
+use rpmx_core::config::{RpmxConfig, ScopeSetting};
 use rpmx_core::distro::{DistroFamily, DistroInfo};
 use rpmx_core::scheduler::{ResourceLock, SchedulerSnapshot};
 
@@ -1334,6 +1334,7 @@ fn build_priority_group<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::Pref
     prio_group
 }
 
+/// Updates `Add Repository or Remote` hints and entry titles when the provider selection changes.
 fn apply_add_source_provider_copy(
     selected: u32,
     add_group: &adw::PreferencesGroup,
@@ -1356,6 +1357,11 @@ fn apply_add_source_provider_copy(
             "Repository Alias or Name",
             "Repository URL (.repo)",
         ),
+        4 => (
+            "Tap a Linux Homebrew repository (e.g., oven-sh/bun or homebrew/cask-fonts).",
+            "Homebrew Tap (owner/repo)",
+            "Optional Git HTTPS URL",
+        ),
         _ => (
             "Enable a Fedora COPR repository using owner/project (e.g., atim/lazygit).",
             "COPR Repository (owner/project)",
@@ -1367,11 +1373,13 @@ fn apply_add_source_provider_copy(
     uri_entry.set_title(uri_title);
 }
 
+/// Maps an `Add Repository or Remote` dropdown index to its backend provider identifier.
 const fn add_source_provider_id(selected: u32) -> &'static str {
     match selected {
         1 => "obs",
         2 => "flatpak",
         3 => "native",
+        4 => "homebrew",
         _ => "copr",
     }
 }
@@ -1388,6 +1396,7 @@ fn sync_add_source_btn_lock(
     apply_lock_state(btn, action_availability_for_locks(snap, &locks));
 }
 
+/// Builds the persistent `Add Repository or Remote` preferences group for adding repositories and taps.
 fn build_add_source_group<C: PageCallbacks>(
     cb: &C,
     lock_ctx: &SourcesLockContext,
@@ -1395,7 +1404,13 @@ fn build_add_source_group<C: PageCallbacks>(
     let add_group = adw::PreferencesGroup::builder()
         .title("Add Repository or Remote")
         .build();
-    let src_model = gtk::StringList::new(&["Fedora COPR", "openSUSE OBS", "Flatpak", "Native"]);
+    let src_model = gtk::StringList::new(&[
+        "Fedora COPR",
+        "openSUSE OBS",
+        "Flatpak",
+        "Native",
+        "Homebrew Tap",
+    ]);
     let src_combo = adw::ComboRow::builder()
         .title("Source Provider")
         .model(&src_model)
@@ -1465,6 +1480,7 @@ fn build_add_source_group<C: PageCallbacks>(
     (add_group, src_combo, add_btn)
 }
 
+/// Wires form validation, enter-key submission, and click handlers for adding a source.
 fn wire_add_source_form<C: PageCallbacks>(
     cb: &C,
     src_combo: &adw::ComboRow,
@@ -1500,13 +1516,7 @@ fn wire_add_source_form<C: PageCallbacks>(
             if !btn_ref.is_sensitive() {
                 return;
             }
-            let from = match sc.selected() {
-                1 => "obs",
-                2 => "flatpak",
-                3 => "native",
-                _ => "copr",
-            }
-            .to_owned();
+            let from = add_source_provider_id(sc.selected()).to_owned();
             let name = ne.text().trim().to_owned();
             if name.is_empty() {
                 err.set_text("Enter a repository name or URL before adding a source.");
@@ -1573,17 +1583,30 @@ fn build_configured_sources_group<C: PageCallbacks>(
 }
 
 /// Computes resource locks for toggling or removing a configured repository.
-fn configured_source_locks(provider: &str, src_id: &str, model: &GuiModel) -> Vec<ResourceLock> {
-    if provider == "flatpak" {
+pub(crate) fn configured_source_locks_for_config(
+    provider: &str,
+    source_id: &str,
+    config: &RpmxConfig,
+) -> Vec<ResourceLock> {
+    if provider.eq_ignore_ascii_case("flatpak") || provider.eq_ignore_ascii_case("homebrew") {
         infer_locks_for_action(
-            "flatpak",
-            model.config().flatpak_scope_setting,
-            model.config().tarball_scope_setting,
-            src_id,
+            provider,
+            config.flatpak_scope_setting,
+            config.tarball_scope_setting,
+            source_id,
         )
     } else {
         vec![ResourceLock::NativeSystem]
     }
+}
+
+/// Computes resource locks for toggling or removing a configured repository against `model`.
+pub(crate) fn configured_source_locks(
+    provider: &str,
+    source_id: &str,
+    model: &GuiModel,
+) -> Vec<ResourceLock> {
+    configured_source_locks_for_config(provider, source_id, model.config())
 }
 
 /// Builds an accessible repository toggle or removal button with lock state applied.
@@ -2150,6 +2173,57 @@ fn is_opensuse_distro(info: &DistroInfo) -> bool {
     matches!(info.family, DistroFamily::OpenSuse)
 }
 
+fn push_unique_trimmed_candidate(candidates: &mut Vec<String>, cand: &str) {
+    let trimmed = cand.trim();
+    if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
+        candidates.push(trimmed.to_owned());
+    }
+}
+
+fn distro_family_logo_extras(info: &DistroInfo) -> &'static [&'static str] {
+    if is_fedora_distro(info) {
+        &[
+            "fedora-logo-icon",
+            "distributor-logo-fedora",
+            "org.fedoraproject.Fedora",
+        ]
+    } else if is_opensuse_distro(info) {
+        &["distributor-logo-opensuse", "opensuse-logo", "opensuse"]
+    } else {
+        &[]
+    }
+}
+
+fn collect_distro_logo_candidates(info: &DistroInfo) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(ref logo) = info.logo {
+        push_unique_trimmed_candidate(&mut candidates, logo);
+    }
+    if !info.id.is_empty() && !info.id.eq_ignore_ascii_case("generic-linux") {
+        push_unique_trimmed_candidate(&mut candidates, &format!("distributor-logo-{}", info.id));
+    }
+    for name in distro_family_logo_extras(info) {
+        push_unique_trimmed_candidate(&mut candidates, name);
+    }
+    candidates
+}
+
+fn resolve_generic_distro_fallback(
+    theme_has_full_color: impl Fn(&str) -> bool,
+    theme_has_any: impl Fn(&str) -> bool,
+) -> DistroLogoResolution {
+    if theme_has_full_color("distributor-logo") {
+        return DistroLogoResolution::ThemeIcon("distributor-logo".to_owned());
+    }
+    if theme_has_any("computer-symbolic") {
+        return DistroLogoResolution::GenericFallback("computer-symbolic");
+    }
+    if theme_has_any("application-x-appliance-symbolic") {
+        return DistroLogoResolution::GenericFallback("application-x-appliance-symbolic");
+    }
+    DistroLogoResolution::GenericFallback("computer-symbolic")
+}
+
 /// Resolves the Dashboard OS logo in priority order: host theme full-color icon -> bundled SVG -> generic icon.
 pub fn resolve_distro_logo_with(
     distro: Option<&DistroInfo>,
@@ -2157,33 +2231,7 @@ pub fn resolve_distro_logo_with(
     theme_has_any: impl Fn(&str) -> bool,
 ) -> DistroLogoResolution {
     if let Some(info) = distro {
-        let mut candidates: Vec<String> = Vec::new();
-        let mut push_unique = |cand: &str| {
-            let trimmed = cand.trim();
-            if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
-                candidates.push(trimmed.to_owned());
-            }
-        };
-        if let Some(ref logo) = info.logo {
-            push_unique(logo);
-        }
-        if !info.id.is_empty() && !info.id.eq_ignore_ascii_case("generic-linux") {
-            push_unique(&format!("distributor-logo-{}", info.id));
-        }
-        if is_fedora_distro(info) {
-            for name in [
-                "fedora-logo-icon",
-                "distributor-logo-fedora",
-                "org.fedoraproject.Fedora",
-            ] {
-                push_unique(name);
-            }
-        } else if is_opensuse_distro(info) {
-            for name in ["distributor-logo-opensuse", "opensuse-logo", "opensuse"] {
-                push_unique(name);
-            }
-        }
-        for candidate in candidates {
+        for candidate in collect_distro_logo_candidates(info) {
             if theme_has_full_color(&candidate) {
                 return DistroLogoResolution::ThemeIcon(candidate);
             }
@@ -2195,17 +2243,7 @@ pub fn resolve_distro_logo_with(
             return DistroLogoResolution::BundledSvg(BundledDistroSvg::OpenSuse);
         }
     }
-
-    if theme_has_full_color("distributor-logo") {
-        return DistroLogoResolution::ThemeIcon("distributor-logo".to_owned());
-    }
-    if theme_has_any("computer-symbolic") {
-        return DistroLogoResolution::GenericFallback("computer-symbolic");
-    }
-    if theme_has_any("application-x-appliance-symbolic") {
-        return DistroLogoResolution::GenericFallback("application-x-appliance-symbolic");
-    }
-    DistroLogoResolution::GenericFallback("computer-symbolic")
+    resolve_generic_distro_fallback(theme_has_full_color, theme_has_any)
 }
 
 /// Checks whether `theme` resolves `name` to a genuine non-symbolic icon at `pixel_size`.
@@ -2695,6 +2733,29 @@ mod tests {
         assert_eq!(
             resolve_distro_logo_with(None, |_| false, |_| false),
             DistroLogoResolution::GenericFallback("computer-symbolic")
+        );
+    }
+
+    #[test]
+    fn configured_source_locks_routes_homebrew_flatpak_and_native_locks() {
+        let mut config = super::RpmxConfig::default();
+        assert_eq!(
+            super::configured_source_locks_for_config("homebrew", "homebrew/cask", &config),
+            vec![super::ResourceLock::TarballTarget("homebrew".to_owned())]
+        );
+        config.flatpak_scope_setting = super::ScopeSetting::User;
+        assert_eq!(
+            super::configured_source_locks_for_config("flatpak", "flathub", &config),
+            vec![super::ResourceLock::FlatpakUser]
+        );
+        config.flatpak_scope_setting = super::ScopeSetting::System;
+        assert_eq!(
+            super::configured_source_locks_for_config("flatpak", "flathub", &config),
+            vec![super::ResourceLock::NativeSystem]
+        );
+        assert_eq!(
+            super::configured_source_locks_for_config("copr", "atim/starship", &config),
+            vec![super::ResourceLock::NativeSystem]
         );
     }
 }

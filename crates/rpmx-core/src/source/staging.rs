@@ -115,3 +115,76 @@ impl Drop for ArchiveStage {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_stage_new_copies_regular_file_and_drops_directory() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("rpmx-stage-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("app.tar.gz");
+        fs::write(&src, b"payload-bytes").expect("write src");
+
+        let stage_path = {
+            let stage = ArchiveStage::new(StateScope::User).expect("stage user");
+            assert!(stage.path.is_dir());
+            assert_eq!(stage.payload(), stage.path.join("payload"));
+            stage.copy_local(&src).expect("copy local");
+            assert_eq!(
+                fs::read(stage.payload()).expect("read payload"),
+                b"payload-bytes"
+            );
+            stage.path.clone()
+        };
+        assert!(!stage_path.exists());
+
+        let sys_stage = ArchiveStage::new(StateScope::System).expect("stage system");
+        assert!(sys_stage.path.starts_with("/tmp"));
+        drop(sys_stage);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_stage_rejects_missing_directory_hardlink_and_symlink() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("rpmx-stage-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        assert!(matches!(
+            regular_archive_metadata(&dir.join("missing.tar.gz")),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            regular_archive_metadata(&dir),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+
+        let orig = dir.join("orig.bin");
+        let link = dir.join("hard.bin");
+        fs::write(&orig, b"abc").expect("write orig");
+        fs::hard_link(&orig, &link).expect("hard link");
+        assert!(matches!(
+            regular_archive_metadata(&orig),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let sym = dir.join("sym.bin");
+            std::os::unix::fs::symlink(&orig, &sym).expect("symlink");
+            assert!(matches!(
+                regular_archive_metadata(&sym),
+                Err(BackendError::UnsupportedOp(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

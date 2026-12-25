@@ -1,35 +1,44 @@
-//! Source provider logo resolution and bundled `SVG` badge decoding for `rpmx-gui`.
+//! Source provider logo resolution and bundled symbolic `SVG` decoding for `rpmx-gui`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use relm4::adw;
 use relm4::gtk;
 use relm4::gtk::prelude::*;
 use rpmx_core::distro::{DistroFamily, DistroInfo};
 
 use crate::model::source_icon_name;
 
-/// Embedded `Fedora` native source `SVG` bytes.
+/// Base stroke/fill hex color encoded in bundled light-foreground symbolic `SVG`s.
+pub const LIGHT_SYMBOLIC_HEX: &str = "#2e2e2e";
+/// Target stroke/fill hex color substituted when rendering symbolic `SVG`s on dark surfaces.
+pub const DARK_SYMBOLIC_HEX: &str = "#ededed";
+
+/// Embedded `Fedora` native source symbolic `SVG` bytes.
 const SOURCE_FEDORA_SVG: &[u8] = include_bytes!("../../../../assets/source-fedora.svg");
-/// Embedded `openSUSE` native source `SVG` bytes.
+/// Embedded `openSUSE` native source symbolic `SVG` bytes.
 const SOURCE_OPENSUSE_SVG: &[u8] = include_bytes!("../../../../assets/source-opensuse.svg");
-/// Embedded native `RPM` source `SVG` bytes.
+/// Embedded native `RPM` source symbolic `SVG` bytes.
 const SOURCE_NATIVE_SVG: &[u8] = include_bytes!("../../../../assets/source-native.svg");
-/// Embedded `Flatpak` source `SVG` bytes.
+/// Embedded `Flatpak` source symbolic `SVG` bytes.
 const SOURCE_FLATPAK_SVG: &[u8] = include_bytes!("../../../../assets/source-flatpak.svg");
-/// Embedded `COPR` source `SVG` bytes.
+/// Embedded `Homebrew` source symbolic `SVG` bytes.
+const SOURCE_HOMEBREW_SVG: &[u8] = include_bytes!("../../../../assets/source-homebrew.svg");
+/// Embedded `COPR` source symbolic `SVG` bytes.
 const SOURCE_COPR_SVG: &[u8] = include_bytes!("../../../../assets/source-copr.svg");
-/// Embedded `OBS` source `SVG` bytes.
+/// Embedded `OBS` source symbolic `SVG` bytes.
 const SOURCE_OBS_SVG: &[u8] = include_bytes!("../../../../assets/source-obs.svg");
-/// Embedded `Cargo` source `SVG` bytes.
+/// Embedded `Cargo` source symbolic `SVG` bytes.
 const SOURCE_CARGO_SVG: &[u8] = include_bytes!("../../../../assets/source-cargo.svg");
-/// Embedded `GitHub` source `SVG` bytes.
+/// Embedded `GitHub` source symbolic `SVG` bytes.
 const SOURCE_GITHUB_SVG: &[u8] = include_bytes!("../../../../assets/source-github.svg");
-/// Embedded `AppImage` source `SVG` bytes.
+/// Embedded `AppImage` source symbolic `SVG` bytes.
 const SOURCE_APPIMAGE_SVG: &[u8] = include_bytes!("../../../../assets/source-appimage.svg");
-/// Embedded tarball source `SVG` bytes.
+/// Embedded tarball source symbolic `SVG` bytes.
 const SOURCE_TARBALL_SVG: &[u8] = include_bytes!("../../../../assets/source-tarball.svg");
-/// Embedded generic fallback source `SVG` bytes.
+/// Embedded generic fallback source symbolic `SVG` bytes.
 const SOURCE_GENERIC_SVG: &[u8] = include_bytes!("../../../../assets/source-generic.svg");
 
 /// Normalized native package manager backend aliases mapped to host distro or `RPM` branding.
@@ -42,9 +51,10 @@ const NATIVE_SOURCE_ALIASES: [&str; 6] = [
     "transactional-update",
 ];
 
-/// Mapping from static provider IDs to their bundled vector badge variants.
-const STATIC_SOURCE_BADGES: [(&str, BundledSourceSvg); 7] = [
+/// Mapping from static provider IDs to their bundled geometric symbolic badge variants.
+const STATIC_SOURCE_BADGES: [(&str, BundledSourceSvg); 8] = [
     ("flatpak", BundledSourceSvg::Flatpak),
+    ("homebrew", BundledSourceSvg::Homebrew),
     ("copr", BundledSourceSvg::Copr),
     ("obs", BundledSourceSvg::Obs),
     ("cargo-binstall", BundledSourceSvg::Cargo),
@@ -54,11 +64,12 @@ const STATIC_SOURCE_BADGES: [(&str, BundledSourceSvg); 7] = [
 ];
 
 /// Lookup table pairing every [`BundledSourceSvg`] variant with its embedded `SVG` slice.
-const BUNDLED_SVG_BYTES: [(BundledSourceSvg, &[u8]); 11] = [
+const BUNDLED_SVG_BYTES: [(BundledSourceSvg, &[u8]); 12] = [
     (BundledSourceSvg::Fedora, SOURCE_FEDORA_SVG),
     (BundledSourceSvg::OpenSuse, SOURCE_OPENSUSE_SVG),
     (BundledSourceSvg::NativeRpm, SOURCE_NATIVE_SVG),
     (BundledSourceSvg::Flatpak, SOURCE_FLATPAK_SVG),
+    (BundledSourceSvg::Homebrew, SOURCE_HOMEBREW_SVG),
     (BundledSourceSvg::Copr, SOURCE_COPR_SVG),
     (BundledSourceSvg::Obs, SOURCE_OBS_SVG),
     (BundledSourceSvg::Cargo, SOURCE_CARGO_SVG),
@@ -69,45 +80,48 @@ const BUNDLED_SVG_BYTES: [(BundledSourceSvg, &[u8]); 11] = [
 ];
 
 thread_local! {
-    /// Main-thread cache of decoded bundled `64x64` source textures.
-    static SOURCE_TEXTURE_CACHE: RefCell<HashMap<BundledSourceSvg, gtk::gdk::Texture>> =
+    /// Main-thread cache of decoded `(variant, dark_fg)` `64x64` symbolic source textures.
+    static SOURCE_TEXTURE_CACHE: RefCell<HashMap<(BundledSourceSvg, bool), gtk::gdk::Texture>> =
         RefCell::new(HashMap::new());
 }
 
-/// Bundled monochrome `SVG` badges for built-in package and repository source providers.
+/// Bundled geometric monochrome symbolic `SVG` badges for package and repository sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BundledSourceSvg {
-    /// Monochrome `Fedora` badge for native `RPM` sources.
+    /// Monochrome symbolic `Fedora` speech-bubble infinity-loop `f` badge for native `RPM` sources.
     Fedora,
-    /// Monochrome `openSUSE` badge for native `RPM` sources.
+    /// Monochrome symbolic `openSUSE` Geeko chameleon badge for native `RPM` sources.
     OpenSuse,
-    /// Monochrome `RPM` package badge used when no host distro variant applies.
+    /// Geometric symbolic `RPM` cube icon used when no host distro variant applies.
     NativeRpm,
-    /// Monochrome isometric cube badge for `Flatpak` remotes.
+    /// Monochrome symbolic `Flatpak` isometric box mark for `Flatpak` remotes.
     Flatpak,
-    /// Monochrome build-gear badge for `Fedora` `COPR` repositories.
+    /// Monochrome symbolic `Homebrew` frothy beer mug silhouette for `Homebrew` on Linux formulas.
+    Homebrew,
+    /// Monochrome symbolic `Fedora` `COPR` copper ring and dual-arc sphere mark.
     Copr,
-    /// Monochrome interconnected-nodes badge for `openSUSE` `OBS` projects.
+    /// Monochrome symbolic `openSUSE` `OBS` three-tower architectural mark.
     Obs,
-    /// Monochrome crate-and-cog badge for `cargo-binstall` tools.
+    /// Monochrome symbolic `Cargo` isometric crate bearing the `Rust` cog seal for `cargo-binstall`.
     Cargo,
-    /// Monochrome branch-and-tag badge for `GitHub` `Releases` sources.
+    /// Monochrome symbolic `GitHub` Octocat silhouette for `GitHub` `Releases` sources.
     GitHub,
-    /// Monochrome disc-and-arrow badge for portable `AppImage` bundles.
+    /// Monochrome symbolic `AppImage` downward arrow over cogwheel mark.
     AppImage,
-    /// Monochrome archive-and-zipper badge for prebuilt tarball sources.
+    /// Geometric symbolic archive-box icon for prebuilt tarball sources.
     Tarball,
-    /// Monochrome server-stack badge for custom or unrecognized sources.
+    /// Geometric symbolic server-stack icon for custom or unrecognized sources.
     Generic,
 }
 
 impl BundledSourceSvg {
-    /// Ordered list of all 11 bundled source `SVG` badge variants.
-    pub const ALL: [Self; 11] = [
+    /// Ordered list of all 12 bundled symbolic source `SVG` badge variants.
+    pub const ALL: [Self; 12] = [
         Self::Fedora,
         Self::OpenSuse,
         Self::NativeRpm,
         Self::Flatpak,
+        Self::Homebrew,
         Self::Copr,
         Self::Obs,
         Self::Cargo,
@@ -117,7 +131,7 @@ impl BundledSourceSvg {
         Self::Generic,
     ];
 
-    /// Returns the embedded static `SVG` bytes for this badge variant.
+    /// Returns the embedded static `SVG` bytes for this symbolic badge variant.
     #[must_use]
     pub fn svg_bytes(self) -> &'static [u8] {
         BUNDLED_SVG_BYTES
@@ -138,12 +152,15 @@ fn resolve_native_source_logo(distro: Option<&DistroInfo>) -> BundledSourceSvg {
     }
 }
 
-/// Resolves the bundled monochrome `SVG` badge for a package or repository `source`.
+/// Resolves the bundled geometric symbolic `SVG` badge for a package or repository `source`.
 #[must_use]
 pub fn resolve_source_logo(source: &str, distro: Option<&DistroInfo>) -> BundledSourceSvg {
     let normalized = source.trim().to_ascii_lowercase();
     if NATIVE_SOURCE_ALIASES.contains(&normalized.as_str()) {
         return resolve_native_source_logo(distro);
+    }
+    if normalized == "brew" {
+        return BundledSourceSvg::Homebrew;
     }
     STATIC_SOURCE_BADGES
         .iter()
@@ -151,10 +168,25 @@ pub fn resolve_source_logo(source: &str, distro: Option<&DistroInfo>) -> Bundled
         .unwrap_or(BundledSourceSvg::Generic)
 }
 
+/// Rewrites bundled light-mode symbolic `SVG` hex literals to match light (`false`) or dark (`true`) foregrounds.
+#[must_use]
+pub fn symbolic_svg_bytes_for_scheme(svg: BundledSourceSvg, dark: bool) -> Cow<'static, [u8]> {
+    let raw = svg.svg_bytes();
+    if !dark {
+        return Cow::Borrowed(raw);
+    }
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Cow::Borrowed(raw);
+    };
+    Cow::Owned(
+        text.replace(LIGHT_SYMBOLIC_HEX, DARK_SYMBOLIC_HEX)
+            .into_bytes(),
+    )
+}
+
 /// Decodes raw `SVG` bytes into a `64x64` `GTK` texture without reading or updating the cache.
-fn decode_svg_texture_uncached(svg: BundledSourceSvg) -> Option<gtk::gdk::Texture> {
-    let bytes = svg.svg_bytes();
-    if let Ok(tex) = gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from_static(bytes)) {
+fn decode_svg_texture_uncached(bytes: &[u8]) -> Option<gtk::gdk::Texture> {
+    if let Ok(tex) = gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from(bytes)) {
         return Some(tex);
     }
     let loader = gtk::gdk_pixbuf::PixbufLoader::with_type("svg").ok()?;
@@ -165,20 +197,49 @@ fn decode_svg_texture_uncached(svg: BundledSourceSvg) -> Option<gtk::gdk::Textur
     Some(gtk::gdk::Texture::for_pixbuf(&pixbuf))
 }
 
-/// Decodes and caches a bundled `64x64` source badge texture on the main `GTK` thread.
+/// Decodes and caches a `64x64` symbolic source texture for an explicit light (`false`) or dark (`true`) scheme.
 #[must_use]
-pub fn decode_bundled_source_texture(svg: BundledSourceSvg) -> Option<gtk::gdk::Texture> {
-    if let Some(cached) = SOURCE_TEXTURE_CACHE.with(|cache| cache.borrow().get(&svg).cloned()) {
+pub fn decode_bundled_source_texture_for_scheme(
+    svg: BundledSourceSvg,
+    dark: bool,
+) -> Option<gtk::gdk::Texture> {
+    if let Some(cached) =
+        SOURCE_TEXTURE_CACHE.with(|cache| cache.borrow().get(&(svg, dark)).cloned())
+    {
         return Some(cached);
     }
-    let decoded = decode_svg_texture_uncached(svg)?;
+    let rendered = symbolic_svg_bytes_for_scheme(svg, dark);
+    let decoded = decode_svg_texture_uncached(rendered.as_ref())?;
     SOURCE_TEXTURE_CACHE.with(|cache| {
-        cache.borrow_mut().insert(svg, decoded.clone());
+        cache.borrow_mut().insert((svg, dark), decoded.clone());
     });
     Some(decoded)
 }
 
-/// Builds a decorative source logo `gtk::Image` at `pixel_size` from bundled monochrome `SVG` assets.
+/// Decodes and caches a `64x64` symbolic source texture using the active `Libadwaita` color scheme.
+#[must_use]
+pub fn decode_bundled_source_texture(svg: BundledSourceSvg) -> Option<gtk::gdk::Texture> {
+    let dark = adw::StyleManager::default().is_dark();
+    decode_bundled_source_texture_for_scheme(svg, dark)
+}
+
+/// Syncs `img` paintable to match `dark` light/dark foreground polarity when cached decoding succeeds.
+fn apply_symbolic_paintable(img: &gtk::Image, svg: BundledSourceSvg, dark: bool) {
+    if let Some(tex) = decode_bundled_source_texture_for_scheme(svg, dark) {
+        img.set_paintable(Some(&tex));
+    }
+}
+
+/// Computes whether the resolved `GTK` foreground color on `widget` targets a dark surface (`lum > 0.5`).
+fn widget_foreground_is_dark_surface(widget: &impl WidgetExt) -> bool {
+    let fg = widget.color();
+    let lum = 0.2126 * f64::from(fg.red())
+        + 0.7152 * f64::from(fg.green())
+        + 0.0722 * f64::from(fg.blue());
+    lum > 0.5
+}
+
+/// Builds a decorative symbolic source logo `gtk::Image` at `pixel_size` synced to the theme foreground.
 #[must_use]
 pub fn source_logo_image_sized(
     source: &str,
@@ -186,17 +247,43 @@ pub fn source_logo_image_sized(
     pixel_size: i32,
 ) -> gtk::Image {
     let svg = resolve_source_logo(source, distro);
-    let img = decode_bundled_source_texture(svg).map_or_else(
+    let style_mgr = adw::StyleManager::default();
+    let img = decode_bundled_source_texture_for_scheme(svg, style_mgr.is_dark()).map_or_else(
         || gtk::Image::from_icon_name(source_icon_name(source)),
         |tex| gtk::Image::from_paintable(Some(&tex)),
     );
     img.set_pixel_size(pixel_size);
     img.set_valign(gtk::Align::Center);
     img.set_accessible_role(gtk::AccessibleRole::Presentation);
+
+    let weak_realize = img.downgrade();
+    img.connect_realize(move |_| {
+        let Some(widget) = weak_realize.upgrade() else {
+            return;
+        };
+        let dark_surface = widget_foreground_is_dark_surface(&widget);
+        apply_symbolic_paintable(&widget, svg, dark_surface);
+    });
+
+    let weak_scheme = img.downgrade();
+    let handler = style_mgr.connect_dark_notify(move |mgr| {
+        let Some(widget) = weak_scheme.upgrade() else {
+            return;
+        };
+        let dark = mgr.is_dark() || widget_foreground_is_dark_surface(&widget);
+        apply_symbolic_paintable(&widget, svg, dark);
+    });
+    let mgr_for_destroy = style_mgr;
+    let handler_cell = std::cell::Cell::new(Some(handler));
+    img.connect_destroy(move |_| {
+        if let Some(id) = handler_cell.take() {
+            mgr_for_destroy.disconnect(id);
+        }
+    });
     img
 }
 
-/// Builds a decorative source logo `gtk::Image` sized for standard (`24px`) or `compact` (`20px`) rows.
+/// Builds a decorative symbolic source logo `gtk::Image` sized for standard (`24px`) or `compact` (`20px`) rows.
 #[must_use]
 pub fn source_logo_image(source: &str, distro: Option<&DistroInfo>, compact: bool) -> gtk::Image {
     let pixel_size = if compact { 20 } else { 24 };
@@ -209,7 +296,11 @@ mod tests {
 
     use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
 
-    use super::{BundledSourceSvg, resolve_source_logo};
+    use super::gtk::prelude::*;
+    use super::{
+        BundledSourceSvg, DARK_SYMBOLIC_HEX, LIGHT_SYMBOLIC_HEX, resolve_source_logo,
+        symbolic_svg_bytes_for_scheme,
+    };
 
     /// Builds a minimal [`DistroInfo`] fixture for source logo resolution tests.
     fn sample_distro(id: &str, family: DistroFamily, logo: Option<&str>) -> DistroInfo {
@@ -261,9 +352,9 @@ mod tests {
         }
     }
 
-    /// Verifies `Flatpak` always resolves to its bundled monochrome `SVG` badge.
+    /// Verifies `Flatpak` and `Homebrew` resolve to their dedicated bundled symbolic `SVG` badges.
     #[test]
-    fn flatpak_always_resolves_to_bundled_svg() {
+    fn flatpak_and_homebrew_resolve_to_bundled_svgs() {
         assert_eq!(
             resolve_source_logo("flatpak", None),
             BundledSourceSvg::Flatpak
@@ -271,6 +362,14 @@ mod tests {
         assert_eq!(
             resolve_source_logo(" FLATPAK ", None),
             BundledSourceSvg::Flatpak
+        );
+        assert_eq!(
+            resolve_source_logo("homebrew", None),
+            BundledSourceSvg::Homebrew
+        );
+        assert_eq!(
+            resolve_source_logo(" brew ", None),
+            BundledSourceSvg::Homebrew
         );
     }
 
@@ -299,11 +398,11 @@ mod tests {
         }
     }
 
-    /// Verifies all 11 bundled `SVG` assets are distinct, non-empty, static `64x64` vector documents.
+    /// Verifies all 12 bundled `SVG` assets are distinct, non-empty, transparent-canvas `64x64` geometric vectors.
     #[test]
-    fn bundled_svg_assets_are_non_empty_valid_static_vectors() {
+    fn bundled_svg_assets_are_non_empty_valid_geometric_symbolics() {
         let unique: HashSet<BundledSourceSvg> = BundledSourceSvg::ALL.into_iter().collect();
-        assert_eq!(unique.len(), 11);
+        assert_eq!(unique.len(), 12);
 
         for variant in BundledSourceSvg::ALL {
             let text = std::str::from_utf8(variant.svg_bytes()).expect("valid UTF-8 SVG");
@@ -313,6 +412,25 @@ mod tests {
             assert!(text.contains("</svg>"));
             assert!(!text.contains("<script"));
             assert!(!text.contains("onload="));
+            assert!(
+                !text.contains("rx=\"13\""),
+                "{variant:?} must use transparent canvas rather than nested rounded-square tile"
+            );
+        }
+    }
+
+    /// Verifies dark-scheme rewriting swaps the light symbolic hex for the high-contrast dark foreground hex.
+    #[test]
+    fn dark_scheme_rewrites_symbolic_foreground_hex() {
+        for variant in BundledSourceSvg::ALL {
+            let light =
+                String::from_utf8(symbolic_svg_bytes_for_scheme(variant, false).into_owned())
+                    .expect("light utf8");
+            let dark = String::from_utf8(symbolic_svg_bytes_for_scheme(variant, true).into_owned())
+                .expect("dark utf8");
+            assert!(light.contains(LIGHT_SYMBOLIC_HEX));
+            assert!(!dark.contains(LIGHT_SYMBOLIC_HEX));
+            assert!(dark.contains(DARK_SYMBOLIC_HEX));
         }
     }
 
@@ -350,7 +468,7 @@ mod tests {
         })
     }
 
-    /// Verifies all 11 source `SVG`s and sample fixtures pass flat monochrome checks.
+    /// Verifies all 12 source `SVG`s and sample fixtures pass flat monochrome checks.
     #[test]
     fn bundled_source_svgs_are_all_flat_monochrome() {
         for variant in BundledSourceSvg::ALL {
@@ -363,6 +481,13 @@ mod tests {
 
         let positive = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect fill="#1a1a1a" stroke="#fff"/><circle fill="#d4d4d4"/></svg>"##;
         assert!(is_flat_monochrome_svg(positive));
+
+        assert!(!is_flat_monochrome_svg(
+            r##"<svg><rect fill="#12345"/></svg>"##
+        ));
+        assert!(is_flat_monochrome_svg(
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><text>&#x2022;</text><rect fill="#fff"/></svg>"##
+        ));
 
         for negative in [
             r##"<svg><defs><rect fill="#111111"/></defs></svg>"##,
@@ -377,5 +502,40 @@ mod tests {
                 "expected failure for {negative}"
             );
         }
+    }
+
+    /// Verifies all 12 source `SVG`s are pairwise distinct and rasterize with non-zero alpha in light and dark schemes.
+    #[test]
+    fn all_bundled_source_svgs_are_distinct_and_rasterize_in_both_schemes() {
+        let mut seen: HashSet<&'static [u8]> = HashSet::new();
+        for variant in BundledSourceSvg::ALL {
+            assert!(
+                seen.insert(variant.svg_bytes()),
+                "duplicate bundled SVG bytes detected for {variant:?}"
+            );
+            for dark in [false, true] {
+                let raw = symbolic_svg_bytes_for_scheme(variant, dark);
+                let loader =
+                    super::gtk::gdk_pixbuf::PixbufLoader::with_type("svg").expect("svg loader");
+                loader.set_size(64, 64);
+                loader.write(raw.as_ref()).expect("write svg bytes");
+                loader.close().expect("close svg loader");
+                let pixbuf = loader.pixbuf().expect("decoded pixbuf");
+                assert_eq!(pixbuf.width(), 64);
+                assert_eq!(pixbuf.height(), 64);
+                assert!(pixbuf.has_alpha());
+                let pixels = pixbuf.read_pixel_bytes();
+                assert!(
+                    pixels
+                        .as_ref()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|px| px[3] > 0),
+                    "{variant:?} (dark={dark}) rendered completely transparent"
+                );
+            }
+        }
+        assert_eq!(seen.len(), BundledSourceSvg::ALL.len());
     }
 }

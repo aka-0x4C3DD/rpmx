@@ -1,4 +1,5 @@
-additional_cargo_test_args = ["--all-features"]
+all_features = true
+test_tool = "nextest"
 exclude_globs = [
     "crates/rpmx-gui/src/ui/**",
     "crates/rpmx-gui/src/main.rs",

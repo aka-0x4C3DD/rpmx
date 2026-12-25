@@ -21,6 +21,7 @@ pub struct CoprProvider<'r> {
 }
 
 impl<'r> CoprProvider<'r> {
+    /// Creates a new COPR source provider backed by `runner`.
     #[must_use]
     pub const fn new(use_dnf5: bool, runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -414,4 +415,97 @@ fn parse_copr_search_json(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::ScriptedRunner;
+
+    #[test]
+    fn normalize_copr_spec_and_parsers_cover_hub_group_and_error_cases() {
+        assert_eq!(
+            normalize_copr_spec("https://copr.fedorainfracloud.org/coprs/g/sig/proj/").unwrap(),
+            "@sig/proj"
+        );
+        assert_eq!(
+            normalize_copr_spec("https://my.copr.example/coprs/owner/pkg/?foo=1").unwrap(),
+            "my.copr.example/owner/pkg"
+        );
+        assert!(normalize_copr_spec("http://copr.fedorainfracloud.org/coprs/a/b").is_err());
+        assert!(normalize_copr_spec("https://copr.fedorainfracloud.org").is_err());
+        assert!(normalize_copr_spec("https://copr.fedorainfracloud.org/about").is_err());
+        assert!(normalize_copr_spec("https://copr.fedorainfracloud.org/coprs/onlyone").is_err());
+        assert!(normalize_copr_spec("owner/..").is_err());
+
+        let repos = parse_copr_list("\nmy.hub.org/alice/tool (disabled)\nshort-slug\n");
+        assert_eq!(repos.len(), 2);
+        assert!(!repos[0].enabled);
+        assert_eq!(
+            repos[0].uri.as_deref(),
+            Some("https://my.hub.org/coprs/alice/tool/")
+        );
+        assert_eq!(repos[1].id, "short-slug");
+        assert!(repos[1].uri.is_none());
+
+        assert!(parse_copr_search_json("not-json", &HashSet::new()).is_err());
+        assert_eq!(
+            parse_copr_search_json("{}", &HashSet::new()).unwrap(),
+            Vec::new()
+        );
+        let parsed = parse_copr_search_json(
+            r#"{"items":[{"ownername":"bob","name":"app","description":""},{}]}"#,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "bob/app");
+        assert_eq!(parsed[0].summary, None);
+    }
+
+    #[test]
+    fn copr_provider_handles_disabled_info_fallback_search_list_history_and_plan() {
+        let runner = ScriptedRunner::from_ok(&[
+            "copr.fedorainfracloud.org/alice/tool (disabled)\n",
+            r#"{"items":[{"name":"tool-bin"}]}"#,
+        ]);
+        let provider = CoprProvider::new(false, &runner);
+        assert!(provider.requires_elevation_for(&MutatingOp::SourceDisable {
+            name: "alice/tool".into(),
+        }));
+        assert!(matches!(
+            provider.list(ListFilter::Installed),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(matches!(
+            provider.history(),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+
+        let info = provider.info("alice/tool").expect("disabled repo info");
+        assert_eq!(info.version, "disabled");
+        assert!(!info.installed);
+        assert!(info.description.unwrap_or_default().contains("tool-bin"));
+
+        let offline = CoprProvider::new(true, &runner).with_offline(true);
+        assert_eq!(
+            offline.search("alice").expect("offline search empty"),
+            Vec::new()
+        );
+
+        let runner_plan = ScriptedRunner::from_ok(&["", ""]);
+        let p2 = CoprProvider::new(true, &runner_plan);
+        let dis = p2
+            .plan(&MutatingOp::SourceDisable {
+                name: "alice/tool".into(),
+            })
+            .expect("plan disable");
+        assert!(dis.summary.contains("Disable"));
+        let rem = p2
+            .plan(&MutatingOp::SourceRemove {
+                name: "alice/tool".into(),
+            })
+            .expect("plan remove");
+        assert!(rem.summary.contains("Remove"));
+    }
 }

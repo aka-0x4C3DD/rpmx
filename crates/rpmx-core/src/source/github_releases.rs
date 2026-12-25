@@ -93,7 +93,7 @@ pub fn normalize_github_repo(raw: &str) -> Result<String, BackendError> {
 }
 
 /// User-scoped GitHub Releases binary provider delegating installs cleanly to verified
-/// [`TarballProvider`] and [`AppImageProvider`] handlers.
+/// [`crate::source::tarball::TarballProvider`] and [`crate::source::appimage::AppImageProvider`] handlers.
 pub struct GithubReleasesProvider<'r> {
     paths: GithubReleasePaths,
     xdg_dirs: UserXdgDirs,
@@ -427,48 +427,8 @@ impl SourceProvider for GithubReleasesProvider<'_> {
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         match op {
-            MutatingOp::Install { target } => {
-                if let Some(ref hex) = self.expected_sha256 {
-                    validate_sha256_hex(hex)?;
-                }
-                let repo = normalize_github_repo(target)?;
-                let release = self.fetch_latest_release(&repo)?;
-                let (_action, _, mut changes) = op_action_and_changes(op, "github-releases");
-                if let Some(first) = changes.first_mut() {
-                    first.name.clone_from(&repo);
-                    first.version = Some(release.tag_name.clone());
-                }
-                Ok(ActionOutcome {
-                    staged: false,
-                    reboot_required: false,
-                    summary: format!(
-                        "Install GitHub release {repo} {} ({})",
-                        release.tag_name, release.asset_name
-                    ),
-                    changes,
-                })
-            }
-            MutatingOp::Update { pkg: Some(pkg) } => {
-                if let Some(ref hex) = self.expected_sha256 {
-                    validate_sha256_hex(hex)?;
-                }
-                let repo = normalize_github_repo(pkg)?;
-                let release = self.fetch_latest_release(&repo)?;
-                let (_action, _, mut changes) = op_action_and_changes(op, "github-releases");
-                if let Some(first) = changes.first_mut() {
-                    first.name.clone_from(&repo);
-                    first.version = Some(release.tag_name.clone());
-                }
-                Ok(ActionOutcome {
-                    staged: false,
-                    reboot_required: false,
-                    summary: format!(
-                        "Update GitHub release {repo} to {} ({})",
-                        release.tag_name, release.asset_name
-                    ),
-                    changes,
-                })
-            }
+            MutatingOp::Install { target } => self.plan_release_mutation(op, target, "Install"),
+            MutatingOp::Update { pkg: Some(pkg) } => self.plan_release_mutation(op, pkg, "Update"),
             MutatingOp::Remove { pkg, delete_data } => {
                 let repo = normalize_github_repo(pkg)?;
                 self.tarball_delegate().plan(&MutatingOp::Remove {
@@ -560,6 +520,38 @@ impl SourceProvider for GithubReleasesProvider<'_> {
 }
 
 impl GithubReleasesProvider<'_> {
+    fn plan_release_mutation(
+        &self,
+        op: &MutatingOp,
+        raw_target: &str,
+        action_verb: &str,
+    ) -> Result<ActionOutcome, BackendError> {
+        if let Some(ref hex) = self.expected_sha256 {
+            validate_sha256_hex(hex)?;
+        }
+        let repo = normalize_github_repo(raw_target)?;
+        let release = self.fetch_latest_release(&repo)?;
+        let (_action, _, mut changes) = op_action_and_changes(op, "github-releases");
+        if let Some(first) = changes.first_mut() {
+            first.name.clone_from(&repo);
+            first.version = Some(release.tag_name.clone());
+        }
+        let prep = if action_verb == "Update" {
+            format!("to {}", release.tag_name)
+        } else {
+            release.tag_name
+        };
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!(
+                "{action_verb} GitHub release {repo} {prep} ({})",
+                release.asset_name
+            ),
+            changes,
+        })
+    }
+
     fn install_release(
         &self,
         repo: &str,
@@ -884,56 +876,57 @@ fn parse_release_json(stdout: &str, repo: &str) -> Result<ReleaseMeta, BackendEr
     })
 }
 
+fn contains_any_substr(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn score_asset_extension(lower: &str, ext: Option<&str>) -> Option<u8> {
+    if contains_any_substr(lower, &["windows", "darwin", "macos"]) {
+        return None;
+    }
+    if lower.ends_with(".tar.zst") {
+        Some(40)
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".tar.gz") || ext == Some("tgz") {
+        Some(35)
+    } else if ext == Some("appimage") {
+        Some(30)
+    } else {
+        None
+    }
+}
+
+fn score_asset_arch(lower: &str) -> Option<u8> {
+    score_asset_arch_for(lower, env::consts::ARCH)
+}
+
+fn score_asset_arch_for(lower: &str, host_arch: &str) -> Option<u8> {
+    let (disallowed, preferred): (&[&str], &[&str]) = if host_arch == "aarch64" {
+        (&["x86_64", "amd64"], &["aarch64", "arm64"])
+    } else {
+        (&["aarch64", "arm64", "i686"], &["x86_64", "amd64"])
+    };
+    if contains_any_substr(lower, disallowed) {
+        return None;
+    }
+    Some(if contains_any_substr(lower, preferred) {
+        20
+    } else {
+        5
+    })
+}
+
 fn score_linux_asset(name: &str) -> u8 {
     let lower = name.to_ascii_lowercase();
     let ext = std::path::Path::new(name)
         .extension()
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase);
-    if lower.contains("windows")
-        || lower.contains("darwin")
-        || lower.contains("macos")
-        || matches!(
-            ext.as_deref(),
-            Some("sha256" | "sig" | "asc" | "zip" | "exe" | "msi" | "dmg")
-        )
-    {
-        return 0;
-    }
-
-    let ext_score: u8 = if lower.ends_with(".tar.zst") {
-        40
-    } else if lower.ends_with(".tar.xz")
-        || lower.ends_with(".tar.gz")
-        || ext.as_deref() == Some("tgz")
-    {
-        35
-    } else if ext.as_deref() == Some("appimage") {
-        30
-    } else {
+    let Some(ext_score) = score_asset_extension(&lower, ext.as_deref()) else {
         return 0;
     };
-
-    let arch_score: u8 = if env::consts::ARCH == "aarch64" {
-        if lower.contains("x86_64") || lower.contains("amd64") {
-            return 0;
-        }
-        if lower.contains("aarch64") || lower.contains("arm64") {
-            20
-        } else {
-            5
-        }
-    } else {
-        if lower.contains("aarch64") || lower.contains("arm64") || lower.contains("i686") {
-            return 0;
-        }
-        if lower.contains("x86_64") || lower.contains("amd64") {
-            20
-        } else {
-            5
-        }
+    let Some(arch_score) = score_asset_arch(&lower) else {
+        return 0;
     };
-
     let os_bonus: u8 = if lower.contains("linux") { 10 } else { 0 };
     ext_score + arch_score + os_bonus
 }
@@ -980,4 +973,74 @@ fn with_appimage_config_rejects_relative_and_parent_dirs() {
     let ok = GithubReleasesProvider::with_paths(default_paths, None, &runner)
         .with_appimage_config(Some("/tmp/custom-apps"), false);
     assert_eq!(ok.paths.appimages_dir, PathBuf::from("/tmp/custom-apps"));
+}
+
+#[cfg(test)]
+#[test]
+fn release_asset_scoring_and_update_plan_prefer_native_linux_formats() {
+    assert_eq!(score_linux_asset("app-x86_64.exe"), 0);
+    assert_eq!(score_linux_asset("app-darwin.tar.gz"), 0);
+    assert_eq!(score_linux_asset("app-macos.dmg"), 0);
+    assert_eq!(score_linux_asset("app-windows.zip"), 0);
+    assert_eq!(score_linux_asset("app-linux.sha256"), 0);
+    assert_eq!(score_linux_asset("app-linux-i686.tar.gz"), 0);
+
+    let zst = score_linux_asset("app-linux.tar.zst");
+    let txz = score_linux_asset("app-linux.tar.xz");
+    let tgz = score_linux_asset("app-linux.tgz");
+    let appimg = score_linux_asset("app-linux.AppImage");
+    assert!(zst > txz && txz == tgz && tgz > appimg && appimg > 0);
+    assert!(score_linux_asset("app-linux.AppImage") > score_linux_asset("app.AppImage"));
+
+    if cfg!(target_arch = "x86_64") {
+        assert!(
+            score_asset_arch("app-amd64").expect("amd64")
+                > score_asset_arch("app-generic").expect("gen")
+        );
+        assert!(score_asset_arch("app-aarch64").is_none());
+        assert!(score_asset_arch("app-arm64").is_none());
+    }
+    assert_eq!(score_asset_arch_for("app-x86_64", "x86_64"), Some(20));
+    assert_eq!(score_asset_arch_for("app-amd64", "x86_64"), Some(20));
+    assert_eq!(score_asset_arch_for("app-aarch64", "x86_64"), None);
+    assert_eq!(score_asset_arch_for("app-arm64", "x86_64"), None);
+    assert_eq!(score_asset_arch_for("app-i686", "x86_64"), None);
+    assert_eq!(score_asset_arch_for("app-generic", "x86_64"), Some(5));
+    assert_eq!(score_asset_arch_for("app-aarch64", "aarch64"), Some(20));
+    assert_eq!(score_asset_arch_for("app-arm64", "aarch64"), Some(20));
+    assert_eq!(score_asset_arch_for("app-x86_64", "aarch64"), None);
+    assert_eq!(score_asset_arch_for("app-amd64", "aarch64"), None);
+    assert_eq!(score_asset_arch_for("app-generic", "aarch64"), Some(5));
+}
+
+#[cfg(test)]
+#[test]
+fn github_release_update_plan_selects_tar_zst_asset() {
+    use crate::source::ScriptedRunner;
+
+    let runner = ScriptedRunner::from_ok(&[
+        r#"{"tag_name":"v1.2.3","assets":[{"name":"demo-linux-x86_64.tar.zst","browser_download_url":"https://github.com/acme/demo/releases/download/v1.2.3/demo-linux-x86_64.tar.zst"}]}"#,
+    ]);
+    let paths = GithubReleasePaths {
+        tarball: TarballPaths {
+            prefix: PathBuf::from("/tmp/ghp"),
+            state: crate::state::StatePaths {
+                user_db: PathBuf::from("/tmp/ghu.db"),
+                system_db: PathBuf::from("/tmp/ghs.db"),
+            },
+        },
+        appimages_dir: PathBuf::from("/tmp/ghapps"),
+        applications_dir: PathBuf::from("/tmp/ghdesk"),
+    };
+    let provider = GithubReleasesProvider::with_paths(paths, None, &runner);
+    let outcome = provider
+        .plan(&MutatingOp::Update {
+            pkg: Some("acme/demo".to_owned()),
+        })
+        .expect("plan update");
+    assert!(
+        outcome
+            .summary
+            .contains("Update GitHub release acme/demo to v1.2.3")
+    );
 }

@@ -180,8 +180,8 @@
     <rect class="chip-green" x="788" y="76" width="166" height="22" rx="6" fill="#0f3328"/>
     <text class="chip-green-text" x="871" y="91" text-anchor="middle" fill="#6ee7b7" font-family="'DejaVu Sans Mono', ui-monospace, monospace" font-size="11" font-weight="700">USER SCOPE · NO PKEXEC</text>
     <text class="user-title" x="788" y="121" fill="#ecfdf5" font-size="15.5" font-weight="700">Direct Unprivileged Providers</text>
-    <text class="user-body" x="788" y="144" fill="#a7f3d0" font-size="12.5">• Flatpak (--user)   • AppImage (~/.local/share/rpmx)</text>
-    <text class="user-body" x="788" y="164" fill="#a7f3d0" font-size="12.5">• Tarball (~/.local) • cargo-binstall · GitHub Releases</text>
+    <text class="user-body" x="788" y="144" fill="#a7f3d0" font-size="12.2">• Flatpak (--user) · Homebrew · AppImage (~/.local)</text>
+    <text class="user-body" x="788" y="164" fill="#a7f3d0" font-size="12.2">• Tarball (~/.local) · cargo-binstall · GitHub Releases</text>
     <text class="user-sub" x="788" y="185" fill="#6ee7b7" font-size="11.5">SHA-256 verification &amp; overwrite/remove rollback blobs</text>
 
     <!-- COLUMN 3 BOTTOM: Polkit Privileged Scope -->

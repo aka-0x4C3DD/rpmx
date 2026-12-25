@@ -5,7 +5,7 @@ All package-manager integrations implement [`DistroAdapter`](../crates/rpmx-core
 ## 1. Native Distro Adapters
 
 | Distro / Mode | Adapter | Query Commands | Mutating Commands | Immutable / Reboot |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | Fedora Workstation / Server | `DnfAdapter` (`dnf5` / `dnf`) | `search -q`, `provides -q`, `info -q`, `list`, `check-upgrade`, `repolist --all`, `history list` | `install`, `remove`, `upgrade` (`--assumeno` for `plan`, `-y` for `apply`, optional `--setopt=max_parallel_downloads=N`) | `staged: false`, `reboot_required: false` |
 | Fedora Atomic (Silverblue / Kinoite / Sericea / CoreOS) | `RpmOstreeAdapter` (`rpm-ostree`) | `status --json` (also used by `info` + Phase-1 `Remove`/`Rollback`), `rpm -q` (base package `info`/`--provides`), `upgrade [-C] --preview` / `--check` (`77` tolerated) | `install [-C]`, `uninstall` (maps `"not currently requested"` -> `NotFound` exit `15`), `upgrade [-C]` (including synthetic `ostree-deployment` update target), `rollback` (validates `history()` `rollback_id`) | `staged: true`, `reboot_required: true` |
 | openSUSE Leap / Tumbleweed | `ZypperAdapter` (`zypper --non-interactive`) | `--xmlout se -s`, `--xmlout se --provides --match-exact` (tolerates exit `106` with valid `<solvable-list>`), `info`, `--xmlout lr`, `snapper --csvout list` or `/var/log/zypp/history` fallback | `in`/`rm`/`up`/`dup` (`--dry-run` for `plan`, propagating `--no-refresh` when `offline`, `-y` for `apply`, exit `104` mapped to `NotFound` exit `15`), `ar`/`mr`/`rr`, `snapper undochange <pre>..<post>` | `staged: false`, `reboot_required: false` |
@@ -13,11 +13,12 @@ All package-manager integrations implement [`DistroAdapter`](../crates/rpmx-core
 
 ## 2. Optional Multi-Source Providers
 
-Each provider compiles behind an additive feature flag (`default` enables all seven; `--no-default-features` keeps `native` only):
+Each provider compiles behind an additive feature flag (`default` enables all eight; `--no-default-features` keeps `native` only):
 
 | Provider ID | Feature Flag | Scope & Elevation | Highlights |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `flatpak` | `provider-flatpak` | `user` (no `pkexec`) / `system` (`pkexec`) | AppStream info fallback, `remote-ls` plan fallback, `remotes`, `history`, Flathub verification strictly gated on `flathub` remote/origin + `flathub` AppStream catalog path. |
+| `homebrew` | `provider-homebrew` | User-scoped (`brew --formula`, no `pkexec`, opt-in) | Auto-detects `brew` in `$RPMX_BREW_BIN`, `$PATH`, `/home/linuxbrew/.linuxbrew`, `/var/home/linuxbrew/.linuxbrew` (Fedora Atomic), and `~/.linuxbrew`; queries `formulae.brew.sh` API + local `Cellar`, lists `brew outdated`, plans with `--dry-run`, manages taps (`brew tap`/`untap`), and logs transactions to SQLite. |
 | `copr` | `provider-copr` | Fedora only (`auto_usable: false` on `rpm-ostree` when `dnf`/`dnf5` absent); `dnf copr` (`pkexec`) | Normalizes shorthand `owner/project`, `hub/owner/project`, and browser URLs (`/coprs/...`); fetches per-project packages via COPR API v3 on `info`. |
 | `obs` | `provider-obs` | openSUSE only; `zypper ar` (`pkexec`) | Accepts `project:sub` shorthand, `.repo`/baseurl URLs, and `build.opensuse.org/project/show/...` web links (mapping Tumbleweed, MicroOS, Aeon, and Kalpa to `openSUSE_Tumbleweed`). |
 | `appimage` | `provider-appimage` | User-scoped (no `pkexec`) | Stores executable `.AppImage` files in `$XDG_DATA_HOME/rpmx/appimages`, creates XDG `.desktop` launchers, integrates `AppImageUpdate` when present. |

@@ -112,6 +112,24 @@ pub fn resolve_bridge_with(probe: BridgeProbe) -> CliBridge {
     CliBridge::MissingHostCli
 }
 
+/// Returns `true` when running inside a Flatpak sandbox without `RPMX_CLI_BIN` and `probe_host` succeeds.
+fn is_flatpak_host_reachable(
+    flatpak_info_exists: bool,
+    env_cli_bin: Option<&str>,
+    probe_host: impl FnOnce() -> bool,
+) -> bool {
+    flatpak_info_exists && env_cli_bin.is_none() && probe_host()
+}
+
+/// Probes whether a `Command` exits successfully when given `--host rpmx --version`.
+fn probe_host_cli_cmd(cmd: &mut Command) -> bool {
+    cmd.args(["--host", "rpmx", "--version"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Probes the live runtime environment (`$RPMX_CLI_BIN`, `/.flatpak-info`, sibling, `PATH`).
 #[must_use]
 pub fn detect_cli_bridge() -> CliBridge {
@@ -123,16 +141,10 @@ pub fn detect_cli_bridge() -> CliBridge {
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("rpmx")));
     let path_has_rpmx = find_in_path("rpmx").is_some();
-    let host_rpmx_reachable = if flatpak_info_exists && env_cli_bin.is_none() {
-        Command::new("flatpak-spawn")
-            .args(["--host", "rpmx", "--version"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    } else {
-        false
-    };
+    let host_rpmx_reachable =
+        is_flatpak_host_reachable(flatpak_info_exists, env_cli_bin.as_deref(), || {
+            probe_host_cli_cmd(&mut Command::new("flatpak-spawn"))
+        });
 
     resolve_bridge_with(BridgeProbe {
         env_cli_bin,
@@ -175,6 +187,7 @@ pub fn infer_locks_for_action(
             ]
         }
         "cargo-binstall" => vec![ResourceLock::TarballTarget("cargo-binstall".to_owned())],
+        "homebrew" | "brew" => vec![ResourceLock::TarballTarget("homebrew".to_owned())],
         _ => vec![ResourceLock::NativeSystem],
     }
 }
@@ -187,8 +200,12 @@ fn normalize_target_key(target: &str) -> String {
 }
 
 fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+    find_in_path_in(binary, env::var_os("PATH").as_deref())
+}
+
+fn find_in_path_in(binary: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in env::split_paths(path_var) {
         let candidate = dir.join(binary);
         if is_executable_file(&candidate) {
             return Some(candidate);
@@ -197,7 +214,8 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
-fn is_executable_file(path: &Path) -> bool {
+/// Returns `true` when `path` is a regular file with any executable permission bit set on Unix.
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
@@ -286,6 +304,25 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Verifies `is_flatpak_host_reachable` and `probe_host_cli_cmd` short-circuit and exit-status checks.
+    #[test]
+    fn probes_flatpak_host_reachability_and_spawn_status() {
+        assert!(is_flatpak_host_reachable(true, None, || true));
+        assert!(!is_flatpak_host_reachable(true, None, || false));
+        assert!(!is_flatpak_host_reachable(false, None, || {
+            panic!("must not probe outside flatpak")
+        }));
+        assert!(!is_flatpak_host_reachable(true, Some("/bin/true"), || {
+            panic!("must not probe with RPMX_CLI_BIN")
+        }));
+        assert!(probe_host_cli_cmd(&mut Command::new("/bin/true")));
+        assert!(!probe_host_cli_cmd(&mut Command::new("/bin/false")));
+        assert!(!probe_host_cli_cmd(&mut Command::new(
+            "/nonexistent-rpmx-flatpak-spawn"
+        )));
+    }
+
+    /// Verifies `github-releases`, `cargo-binstall`, and `homebrew` map to unprivileged locks.
     #[test]
     fn infer_locks_maps_github_releases_and_cargo_binstall_to_unprivileged_locks() {
         let gh_locks = infer_locks_for_action(
@@ -309,5 +346,32 @@ mod tests {
             cargo_locks,
             vec![ResourceLock::TarballTarget("cargo-binstall".to_owned())]
         );
+
+        let brew_locks =
+            infer_locks_for_action("homebrew", ScopeSetting::System, ScopeSetting::System, "jq");
+        assert!(!brew_locks.contains(&ResourceLock::NativeSystem));
+        assert_eq!(
+            brew_locks,
+            vec![ResourceLock::TarballTarget("homebrew".to_owned())]
+        );
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("rpmx-bridge-path-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir path");
+        let exec_bin = dir.join("fake-rpmx");
+        fs::write(&exec_bin, "#!/bin/sh\n").expect("write fake bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exec_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let joined = env::join_paths([&dir]).expect("join paths");
+        assert_eq!(find_in_path_in("fake-rpmx", Some(&joined)), Some(exec_bin));
+        assert_eq!(find_in_path_in("missing-rpmx", Some(&joined)), None);
+        assert!(find_in_path("sh").is_some_and(|p| p.is_file()));
+        assert_eq!(find_in_path("__rpmx_nonexistent_test_bin__"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

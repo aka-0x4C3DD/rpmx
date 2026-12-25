@@ -10,6 +10,8 @@ mod copr;
 mod flatpak;
 #[cfg(feature = "provider-github-releases")]
 mod github_releases;
+#[cfg(feature = "provider-homebrew")]
+mod homebrew;
 #[cfg(feature = "provider-obs")]
 mod obs;
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
@@ -27,6 +29,10 @@ pub use copr::{CoprProvider, normalize_copr_spec};
 pub use flatpak::FlatpakProvider;
 #[cfg(feature = "provider-github-releases")]
 pub use github_releases::{GithubReleasePaths, GithubReleasesProvider, normalize_github_repo};
+#[cfg(feature = "provider-homebrew")]
+pub use homebrew::{
+    HomebrewPaths, HomebrewProvider, resolve_homebrew_paths, validate_formula_name,
+};
 #[cfg(feature = "provider-obs")]
 pub use obs::{ObsProvider, obs_distro_target};
 #[cfg(feature = "provider-tarball")]
@@ -165,7 +171,8 @@ impl SourceProvider for NativeSourceProvider<'_> {
     feature = "provider-copr",
     feature = "provider-obs",
     feature = "provider-cargo-binstall",
-    feature = "provider-github-releases"
+    feature = "provider-github-releases",
+    feature = "provider-homebrew"
 ))]
 /// Percent-encodes `raw` for safe use inside a `URL` query component.
 pub(crate) fn encode_query_component(raw: &str) -> String {
@@ -714,6 +721,103 @@ fn validate_xdg_base_root(
     Ok(())
 }
 
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn resolve_verified_xdg_base_canon(
+    base_dir: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, BackendError> {
+    validate_xdg_base_root(base_dir, None)?;
+    let base_meta = match std::fs::symlink_metadata(base_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(BackendError::Io(format!(
+                "failed inspecting XDG base `{}`: {err}",
+                base_dir.display()
+            )));
+        }
+    };
+    if !base_meta.file_type().is_dir() {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing symlinked or non-directory XDG base `{}`",
+            base_dir.display()
+        )));
+    }
+    let canon_base = std::fs::canonicalize(base_dir).map_err(|err| {
+        BackendError::Io(format!(
+            "failed canonicalizing XDG base `{}`: {err}",
+            base_dir.display()
+        ))
+    })?;
+    validate_xdg_base_root(base_dir, Some(&canon_base))?;
+    Ok(Some(canon_base))
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn resolve_verified_xdg_child_target(
+    base_dir: &std::path::Path,
+    canon_base: &std::path::Path,
+    cand: &str,
+) -> Result<Option<std::path::PathBuf>, BackendError> {
+    let target = base_dir.join(cand);
+    if target.parent() != Some(base_dir) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "XDG target `{}` escapes `{}`",
+            target.display(),
+            base_dir.display()
+        )));
+    }
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(BackendError::Io(format!(
+                "failed inspecting XDG target `{}`: {err}",
+                target.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_dir() {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing symlinked or non-directory XDG path `{}`",
+            target.display()
+        )));
+    }
+    let canon_target = std::fs::canonicalize(&target).map_err(|err| {
+        BackendError::Io(format!(
+            "failed canonicalizing XDG target `{}`: {err}",
+            target.display()
+        ))
+    })?;
+    if canon_target.parent() != Some(canon_base) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "XDG target `{}` escapes `{}`",
+            canon_target.display(),
+            canon_base.display()
+        )));
+    }
+    Ok(Some(target))
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn collect_verified_targets_under_base(
+    base_dir: &std::path::Path,
+    candidates: &[String],
+    targets: &mut Vec<std::path::PathBuf>,
+) -> Result<(), BackendError> {
+    let Some(canon_base) = resolve_verified_xdg_base_canon(base_dir)? else {
+        return Ok(());
+    };
+    for cand in candidates {
+        if !is_safe_xdg_app_dir_name(cand) {
+            continue;
+        }
+        if let Some(target) = resolve_verified_xdg_child_target(base_dir, &canon_base, cand)? {
+            targets.push(target);
+        }
+    }
+    Ok(())
+}
+
 /// Collects verified non-symlink `XDG` data/cache directories matching `candidates`.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 fn collect_verified_xdg_targets(
@@ -728,75 +832,7 @@ fn collect_verified_xdg_targets(
         .into_iter()
         .flatten()
     {
-        validate_xdg_base_root(base_dir, None)?;
-        let base_meta = match std::fs::symlink_metadata(base_dir) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(BackendError::Io(format!(
-                    "failed inspecting XDG base `{}`: {err}",
-                    base_dir.display()
-                )));
-            }
-        };
-        if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
-            return Err(BackendError::UnsupportedOp(format!(
-                "refusing symlinked or non-directory XDG base `{}`",
-                base_dir.display()
-            )));
-        }
-        let canon_base = std::fs::canonicalize(base_dir).map_err(|err| {
-            BackendError::Io(format!(
-                "failed canonicalizing XDG base `{}`: {err}",
-                base_dir.display()
-            ))
-        })?;
-        validate_xdg_base_root(base_dir, Some(&canon_base))?;
-        for cand in candidates {
-            if !is_safe_xdg_app_dir_name(cand) {
-                continue;
-            }
-            let target = base_dir.join(cand);
-            if target.parent() != Some(base_dir.as_path()) {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "XDG target `{}` escapes `{}`",
-                    target.display(),
-                    base_dir.display()
-                )));
-            }
-            let meta = match std::fs::symlink_metadata(&target) {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    return Err(BackendError::Io(format!(
-                        "failed inspecting XDG target `{}`: {err}",
-                        target.display()
-                    )));
-                }
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "refusing symlinked or non-directory XDG path `{}`",
-                    target.display()
-                )));
-            }
-            let canon_target = std::fs::canonicalize(&target).map_err(|err| {
-                BackendError::Io(format!(
-                    "failed canonicalizing XDG target `{}`: {err}",
-                    target.display()
-                ))
-            })?;
-            if canon_target.parent() != Some(canon_base.as_path())
-                || !canon_target.starts_with(&canon_base)
-            {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "XDG target `{}` escapes `{}`",
-                    canon_target.display(),
-                    canon_base.display()
-                )));
-            }
-            targets.push(target);
-        }
+        collect_verified_targets_under_base(base_dir, candidates, &mut targets)?;
     }
     Ok(targets)
 }
@@ -827,4 +863,245 @@ pub(crate) fn cleanup_user_xdg_dirs(
         })?;
     }
     Ok(targets.len())
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "provider-appimage",
+        feature = "provider-tarball",
+        feature = "provider-copr",
+        feature = "provider-obs"
+    )
+))]
+pub(super) struct ScriptedRunner {
+    replies: std::sync::Mutex<
+        std::collections::VecDeque<Result<crate::adapter::CommandOutput, BackendError>>,
+    >,
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "provider-appimage",
+        feature = "provider-tarball",
+        feature = "provider-copr",
+        feature = "provider-obs"
+    )
+))]
+impl ScriptedRunner {
+    #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+    pub(super) fn from_outputs(
+        items: Vec<Result<crate::adapter::CommandOutput, BackendError>>,
+    ) -> Self {
+        Self {
+            replies: std::sync::Mutex::new(std::collections::VecDeque::from(items)),
+        }
+    }
+
+    #[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+    pub(super) fn from_ok(stdouts: &[&str]) -> Self {
+        let replies = stdouts
+            .iter()
+            .map(|stdout| {
+                Ok(crate::adapter::CommandOutput {
+                    exit_code: 0,
+                    stdout: (*stdout).to_owned(),
+                    stderr: String::new(),
+                })
+            })
+            .collect();
+        Self {
+            replies: std::sync::Mutex::new(replies),
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "provider-appimage",
+        feature = "provider-tarball",
+        feature = "provider-copr",
+        feature = "provider-obs"
+    )
+))]
+impl crate::adapter::CommandRunner for ScriptedRunner {
+    fn run(
+        &self,
+        _req: &crate::adapter::CommandRequest,
+    ) -> Result<crate::adapter::CommandOutput, BackendError> {
+        self.replies
+            .lock()
+            .expect("lock scripted runner")
+            .pop_front()
+            .unwrap_or_else(|| {
+                Err(BackendError::Io(
+                    "no scripted command response left".to_owned(),
+                ))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(
+        feature = "provider-copr",
+        feature = "provider-obs",
+        feature = "provider-cargo-binstall",
+        feature = "provider-github-releases",
+        feature = "provider-homebrew"
+    ))]
+    #[test]
+    fn encode_query_component_encodes_spaces_slashes_and_pluses() {
+        assert_eq!(
+            encode_query_component("hello world/c++"),
+            "hello%20world%2Fc%2B%2B"
+        );
+    }
+
+    #[test]
+    fn sha256_validation_handles_case_and_length_edge_cases() {
+        assert!(validate_sha256_hex(&"A".repeat(64)).is_ok());
+        assert!(validate_sha256_hex("short").is_err());
+        assert!(validate_sha256_hex(&format!("{}z", "a".repeat(63))).is_err());
+    }
+
+    #[cfg(any(
+        feature = "provider-flatpak",
+        feature = "provider-appimage",
+        feature = "provider-tarball"
+    ))]
+    #[test]
+    fn parse_rollback_id_validates_positive_integers() {
+        assert_eq!(parse_rollback_id(None, "tarball").unwrap(), None);
+        assert_eq!(
+            parse_rollback_id(Some(" 42 "), "tarball").unwrap(),
+            Some(42)
+        );
+        assert!(parse_rollback_id(Some("0"), "tarball").is_err());
+        assert!(parse_rollback_id(Some("-5"), "tarball").is_err());
+        assert!(parse_rollback_id(Some("abc"), "tarball").is_err());
+    }
+
+    #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+    fn srcmod_scratch_dir(tag: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root")
+            .join("target/rpmx-test-tmp")
+            .join(format!("rpmx-{tag}-{}", std::process::id()))
+    }
+
+    #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+    #[test]
+    fn metadata_uri_file_checks_and_sha256_helpers_cover_error_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(metadata_uri("/tmp/local.tar.gz"), "/tmp/local.tar.gz");
+        assert_eq!(
+            metadata_uri("ftp://example.com/a.tar"),
+            "ftp://example.com/a.tar"
+        );
+        assert_eq!(
+            metadata_uri("HTTPS://user:pass@example.com/a/b?sig=1#top"),
+            "HTTPS://example.com/a/b"
+        );
+
+        let non_utf8 = std::path::PathBuf::from(OsStr::from_bytes(b"/tmp/\xff"));
+        let empty_runner = ScriptedRunner::from_outputs(vec![Ok(crate::adapter::CommandOutput {
+            exit_code: 0,
+            stdout: "   \n".to_owned(),
+            stderr: String::new(),
+        })]);
+        assert!(compute_sha256(&empty_runner, &non_utf8).is_err());
+        assert!(compute_sha256(&empty_runner, std::path::Path::new("/tmp/ok")).is_err());
+
+        let dir = srcmod_scratch_dir("srcmod-ut");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        assert!(!regular_file_exists(&dir.join("missing")).expect("missing ok"));
+        assert!(regular_file_exists(&dir).is_err());
+
+        let src = dir.join("src.bin");
+        let dest = dir.join("sub").join("dest.bin");
+        std::fs::write(&src, b"data").expect("write");
+        let orig_mode = copy_regular_file_no_symlinks(&src, &dest, Some(0o600)).expect("copy");
+        assert!(orig_mode > 0);
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"data");
+        assert!(copy_regular_file_no_symlinks(&dir, &dir.join("x"), None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+    #[test]
+    fn xdg_preflight_cleanup_and_notdir_checks_cover_error_paths() {
+        let dir = srcmod_scratch_dir("srcmod-xdg");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).expect("mkdir sub");
+        let src = dir.join("src.bin");
+        std::fs::write(&src, b"data").expect("write");
+
+        let xdg = UserXdgDirs {
+            data_home: Some(dir.clone()),
+            cache_home: None,
+        };
+        std::fs::create_dir_all(dir.join("keep")).expect("mkdir keep");
+        assert!(preflight_user_xdg_dirs(&xdg, &[]).is_ok());
+        assert!(preflight_user_xdg_dirs(&xdg, &["keep".to_owned()]).is_ok());
+        assert_eq!(
+            cleanup_user_xdg_dirs(&xdg, &["keep".to_owned()]).expect("cleanup"),
+            1
+        );
+        assert!(!dir.join("keep").exists());
+        assert!(matches!(
+            preflight_user_xdg_dirs(
+                &UserXdgDirs {
+                    data_home: Some(src.clone()),
+                    cache_home: None,
+                },
+                &["keep".to_owned()],
+            ),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        #[cfg(unix)]
+        {
+            let sym_target = dir.join("sym-keep");
+            std::os::unix::fs::symlink(dir.join("sub"), &sym_target).expect("symlink");
+            assert!(matches!(
+                preflight_user_xdg_dirs(&xdg, &["sym-keep".to_owned()]),
+                Err(BackendError::UnsupportedOp(_))
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+    #[test]
+    fn xdg_targets_under_regular_file_returns_io_error() {
+        let dir = srcmod_scratch_dir("srcmod-notdir");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.bin");
+        std::fs::write(&src, b"data").expect("write");
+        let mut out_targets = Vec::new();
+        assert!(matches!(
+            collect_verified_targets_under_base(
+                &src.join("child"),
+                &["app".to_owned()],
+                &mut out_targets
+            ),
+            Err(BackendError::Io(_))
+        ));
+        assert!(matches!(
+            collect_verified_targets_under_base(&dir, &["a".repeat(300)], &mut out_targets),
+            Err(BackendError::Io(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

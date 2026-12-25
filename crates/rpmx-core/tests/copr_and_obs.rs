@@ -1,78 +1,16 @@
 #[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
-use std::cell::RefCell;
-#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
-use std::collections::VecDeque;
+mod common;
 
 #[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
-use rpmx_core::adapter::{BackendError, CommandOutput, CommandRequest, CommandRunner, MutatingOp};
+use common::{MockResponse, StubRunner, ok};
+#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+use rpmx_core::adapter::{BackendError, CommandOutput, MutatingOp};
 #[cfg(feature = "provider-copr")]
 use rpmx_core::source::CoprProvider;
 #[cfg(feature = "provider-obs")]
 use rpmx_core::source::ObsProvider;
 #[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
 use rpmx_core::source::SourceProvider;
-
-#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
-struct MockResponse {
-    expect_program: &'static str,
-    expect_args_contain: &'static [&'static str],
-    expect_elevate: Option<bool>,
-    output: CommandOutput,
-}
-
-#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
-struct StubRunner {
-    responses: RefCell<VecDeque<MockResponse>>,
-    recorded: RefCell<Vec<CommandRequest>>,
-}
-
-#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
-impl StubRunner {
-    fn new(responses: Vec<MockResponse>) -> Self {
-        Self {
-            responses: RefCell::new(VecDeque::from(responses)),
-            recorded: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn calls(&self) -> Vec<CommandRequest> {
-        self.recorded.borrow().clone()
-    }
-}
-
-#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
-impl CommandRunner for StubRunner {
-    fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
-        self.recorded.borrow_mut().push(req.clone());
-        let expected = self
-            .responses
-            .borrow_mut()
-            .pop_front()
-            .expect("unexpected command call");
-        assert_eq!(req.program, expected.expect_program);
-        for arg in expected.expect_args_contain {
-            assert!(
-                req.args.iter().any(|a| a == arg),
-                "expected arg `{arg}` in {:?} for {}",
-                req.args,
-                req.program
-            );
-        }
-        if let Some(elevate) = expected.expect_elevate {
-            assert_eq!(req.elevate, elevate);
-        }
-        Ok(expected.output)
-    }
-}
-
-#[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
-fn ok(stdout: &str) -> CommandOutput {
-    CommandOutput {
-        exit_code: 0,
-        stdout: stdout.to_owned(),
-        stderr: String::new(),
-    }
-}
 
 #[cfg(feature = "provider-copr")]
 const COPR_LIST_OUT: &str = "\

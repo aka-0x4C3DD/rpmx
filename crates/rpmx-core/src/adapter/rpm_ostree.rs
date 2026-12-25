@@ -25,6 +25,7 @@ pub struct RpmOstreeAdapter<'r> {
 }
 
 impl<'r> RpmOstreeAdapter<'r> {
+    /// Creates a new `rpm-ostree` adapter backed by `runner`.
     #[must_use]
     pub const fn new(runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -110,6 +111,17 @@ impl<'r> RpmOstreeAdapter<'r> {
             stderr: first_non_empty(&out.stderr, &out.stdout),
         })
     }
+
+    fn ensure_valid_rollback_if_requested(&self, op: &MutatingOp) -> Result<(), BackendError> {
+        if let MutatingOp::Rollback { tx_id } = op {
+            let status = self.status_json()?;
+            let deployments = status["deployments"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let _ = validate_rollback_target(deployments, tx_id.as_deref())?;
+        }
+        Ok(())
+    }
 }
 
 impl DistroAdapter for RpmOstreeAdapter<'_> {
@@ -156,19 +168,7 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
         if let Some(dep) = booted
             && let Some((name, ver)) = find_requested_pkg(dep, pkg)
         {
-            return Ok(PackageDetails {
-                name,
-                version: ver
-                    .or_else(|| dep["version"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "layered".to_owned()),
-                source: "native".to_owned(),
-                installed: true,
-                summary: Some("Layered package in rpm-ostree deployment".to_owned()),
-                description: None,
-                arch: None,
-                repo: Some("rpm-ostree".to_owned()),
-                license: None,
-            });
+            return Ok(deployment_package_details(dep, name, ver, false));
         }
 
         if let Some(staged) = deployments
@@ -176,21 +176,7 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
             .find(|d| d["staged"].as_bool() == Some(true))
             && let Some((name, ver)) = find_requested_pkg(staged, pkg)
         {
-            return Ok(PackageDetails {
-                name,
-                version: ver
-                    .or_else(|| staged["version"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "staged".to_owned()),
-                source: "native".to_owned(),
-                installed: false,
-                summary: Some(
-                    "Staged package in pending rpm-ostree deployment (reboot required)".to_owned(),
-                ),
-                description: None,
-                arch: None,
-                repo: Some("rpm-ostree (staged)".to_owned()),
-                license: None,
-            });
+            return Ok(deployment_package_details(staged, name, ver, true));
         }
 
         if let Some(base) = query_rpm_base_info(self.runner, pkg) {
@@ -319,45 +305,69 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
                     "package `{pkg}` is not currently requested in rpm-ostree"
                 )));
             }
-        } else if let MutatingOp::Rollback { tx_id } = op {
-            let status = self.status_json()?;
-            let deployments = status["deployments"]
-                .as_array()
-                .map_or(&[][..], Vec::as_slice);
-            let _ = validate_rollback_target(deployments, tx_id.as_deref())?;
+        } else if matches!(op, MutatingOp::Rollback { .. }) {
+            self.ensure_valid_rollback_if_requested(op)?;
         } else if matches!(op, MutatingOp::Update { pkg: None } | MutatingOp::Upgrade)
             || matches!(op, MutatingOp::Update { pkg: Some(p) } if p == "ostree-deployment")
         {
             let _ = self.run_allow_unchanged(args)?;
         }
-        let (_action, summary, changes) = op_action_and_changes(op, "native");
-        Ok(ActionOutcome {
-            staged: true,
-            reboot_required: true,
-            summary: format!("{summary} (staged; reboot required)"),
-            changes,
-        })
+        Ok(staged_ostree_outcome(op))
     }
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         reject_delete_data_if_requested(op, self.backend().as_str())?;
-        if let MutatingOp::Rollback { tx_id } = op {
-            let status = self.status_json()?;
-            let deployments = status["deployments"]
-                .as_array()
-                .map_or(&[][..], Vec::as_slice);
-            let _ = validate_rollback_target(deployments, tx_id.as_deref())?;
-        }
+        self.ensure_valid_rollback_if_requested(op)?;
         let args = self.build_mutating_args(op, false)?;
         let _ = run_checked(self.runner, "rpm-ostree", &args, true)?;
-        let (_action, summary, changes) = op_action_and_changes(op, "native");
-        Ok(ActionOutcome {
-            staged: true,
-            reboot_required: true,
-            summary: format!("{summary} (staged; reboot required)"),
-            changes,
-        })
+        Ok(staged_ostree_outcome(op))
+    }
+}
+
+fn deployment_package_details(
+    dep: &Value,
+    name: String,
+    ver: Option<String>,
+    staged: bool,
+) -> PackageDetails {
+    let (default_ver, installed, summary, repo) = if staged {
+        (
+            "staged",
+            false,
+            "Staged package in pending rpm-ostree deployment (reboot required)",
+            "rpm-ostree (staged)",
+        )
+    } else {
+        (
+            "layered",
+            true,
+            "Layered package in rpm-ostree deployment",
+            "rpm-ostree",
+        )
+    };
+    PackageDetails {
+        name,
+        version: ver
+            .or_else(|| dep["version"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| default_ver.to_owned()),
+        source: "native".to_owned(),
+        installed,
+        summary: Some(summary.to_owned()),
+        description: None,
+        arch: None,
+        repo: Some(repo.to_owned()),
+        license: None,
+    }
+}
+
+fn staged_ostree_outcome(op: &MutatingOp) -> ActionOutcome {
+    let (_action, summary, changes) = op_action_and_changes(op, "native");
+    ActionOutcome {
+        staged: true,
+        reboot_required: true,
+        summary: format!("{summary} (staged; reboot required)"),
+        changes,
     }
 }
 

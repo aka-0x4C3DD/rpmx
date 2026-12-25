@@ -1,6 +1,7 @@
 #![cfg(any(
     feature = "provider-cargo-binstall",
-    feature = "provider-github-releases"
+    feature = "provider-github-releases",
+    feature = "provider-homebrew"
 ))]
 
 use std::cell::RefCell;
@@ -24,6 +25,8 @@ use rpmx_core::source::{
 };
 #[cfg(feature = "provider-cargo-binstall")]
 use rpmx_core::source::{CargoBinstallPaths, CargoBinstallProvider};
+#[cfg(feature = "provider-homebrew")]
+use rpmx_core::source::{HomebrewPaths, HomebrewProvider};
 
 fn temp_dir(prefix: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -1165,5 +1168,74 @@ fn cargo_binstall_offline_skips_curl_in_search_and_info() {
         "offline CargoBinstallProvider must never invoke curl or external commands: {:?}",
         runner.calls()
     );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-homebrew")]
+/// Builds a `HomebrewPaths` fixture with an installed `bat` receipt inside `base/Cellar`.
+fn setup_homebrew_fixture(base: &Path) -> HomebrewPaths {
+    let cellar = base.join("Cellar");
+    let bat_dir = cellar.join("bat/0.24.0");
+    fs::create_dir_all(&bat_dir).expect("mkdir bat cellar");
+    fs::write(
+        bat_dir.join("INSTALL_RECEIPT.json"),
+        r#"{"source":{"tap":"homebrew/core"}}"#,
+    )
+    .expect("write receipt");
+    HomebrewPaths {
+        brew_bin: Some("brew".to_owned()),
+        cellar_dir: Some(cellar),
+        formula_cache: None,
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    }
+}
+
+#[cfg(feature = "provider-homebrew")]
+/// Verifies `HomebrewProvider` offline `Cellar` scan, online API/outdated flows, `--delete-data` guard, and two-phase history.
+#[test]
+fn homebrew_offline_cellar_and_online_two_phase_work() {
+    let base = temp_dir("rpmx-homebrew-stretch");
+    let paths = setup_homebrew_fixture(&base);
+    let offline_runner = MockRunner::new(vec![]);
+    let offline = HomebrewProvider::with_paths(paths.clone(), &offline_runner).with_offline(true);
+    let inst = offline.list(ListFilter::Installed).expect("offline list");
+    assert_eq!(inst.len(), 1);
+    assert_eq!(inst[0].name, "bat");
+    assert_eq!(inst[0].verified, Some(false));
+    assert_eq!(offline_runner.calls(), Vec::new());
+
+    let runner = MockRunner::new(vec![
+        ok(r#"[{"name":"jq","versions":{"stable":"1.7.1"},"desc":"JSON processor"}]"#),
+        ok(""),
+        ok(
+            r#"{"formulae":[{"name":"bat","installed_versions":["0.24.0"],"current_version":"0.25.0"}]}"#,
+        ),
+        ok("Would install jq\n"),
+        ok("Installed jq\n"),
+    ]);
+    let provider = HomebrewProvider::with_paths(paths, &runner);
+    assert!(matches!(
+        provider.plan(&MutatingOp::Remove {
+            pkg: "bat".to_owned(),
+            delete_data: true,
+        }),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert_eq!(provider.search("jq").expect("search").len(), 1);
+    assert_eq!(
+        provider.list(ListFilter::Updates).expect("outdated")[0]
+            .version
+            .as_deref(),
+        Some("0.24.0 -> 0.25.0")
+    );
+    let op = MutatingOp::Install {
+        target: "jq".to_owned(),
+    };
+    let _ = provider.plan(&op).expect("plan jq");
+    let _ = provider.apply(&op).expect("apply jq");
+    assert_eq!(provider.history().expect("brew history").len(), 1);
     let _ = fs::remove_dir_all(&base);
 }

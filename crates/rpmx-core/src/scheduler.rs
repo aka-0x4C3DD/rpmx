@@ -137,93 +137,105 @@ fn remove_subcommand_pos(args: &[String]) -> Option<usize> {
     None
 }
 
+fn apply_scope_override(args: &mut Vec<String>, scope: ScopeChoice) {
+    let rpmx_start = rpmx_arg_start(args);
+    if args.first().map(String::as_str) == Some("--host") && rpmx_start == 0 {
+        return;
+    }
+    let tail_start = args[rpmx_start..]
+        .iter()
+        .position(|a| a == "--")
+        .map_or(args.len(), |offset| rpmx_start + offset);
+    let tail = args.split_off(tail_start);
+    let mut head: Vec<String> = args
+        .drain(rpmx_start..)
+        .filter(|a| a != "--user" && a != "--system")
+        .collect();
+    let flag = match scope {
+        ScopeChoice::User => "--user",
+        ScopeChoice::System => "--system",
+    };
+    let insert_rel = head
+        .iter()
+        .position(|a| a == "--output" || a.starts_with("--output="))
+        .map_or(0, |pos| {
+            if head[pos].starts_with("--output=") {
+                pos + 1
+            } else if pos + 1 < head.len() {
+                pos + 2
+            } else {
+                0
+            }
+        });
+    head.insert(insert_rel, flag.to_owned());
+    args.extend(head);
+    args.extend(tail);
+}
+
+fn apply_sha256_override(args: &mut Vec<String>, hex: &str) {
+    if crate::source::validate_sha256_hex(hex).is_err() {
+        return;
+    }
+    let mut cleaned = Vec::with_capacity(args.len() + 2);
+    {
+        let mut iter = args.drain(..);
+        while let Some(arg) = iter.next() {
+            if arg == "--sha256" {
+                let _ = iter.next();
+            } else if !arg.starts_with("--sha256=") {
+                cleaned.push(arg);
+            }
+        }
+    }
+    if let Some(pos) = cleaned.iter().position(|a| a == "install") {
+        let insert_at = pos + 1;
+        cleaned.splice(
+            insert_at..insert_at,
+            ["--sha256".to_owned(), hex.to_owned()],
+        );
+    } else {
+        cleaned.push("--sha256".to_owned());
+        cleaned.push(hex.to_owned());
+    }
+    *args = cleaned;
+}
+
+fn apply_delete_data_override(args: &mut Vec<String>, delete_data: bool) {
+    let Some(pos) = remove_subcommand_pos(args) else {
+        return;
+    };
+    let after_remove = args.split_off(pos + 1);
+    let split_idx = after_remove
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(after_remove.len());
+    let mut iter = after_remove.into_iter();
+    let mut flags: Vec<String> = iter.by_ref().take(split_idx).collect();
+    let passthrough: Vec<String> = iter.collect();
+    if delete_data {
+        if !flags
+            .iter()
+            .any(|a| a == "--delete-data" || a == "--purge-data")
+        {
+            flags.insert(0, "--delete-data".to_owned());
+        }
+    } else {
+        flags.retain(|a| a != "--delete-data" && a != "--purge-data");
+    }
+    args.extend(flags);
+    args.extend(passthrough);
+}
+
 impl CommandInvocation {
     fn apply_overrides(&self, overrides: &ConfirmOverrides, delete_data: bool) -> Self {
         let mut args = self.args.clone();
         if let Some(scope) = overrides.scope {
-            let rpmx_start = rpmx_arg_start(&args);
-            if args.first().map(String::as_str) != Some("--host") || rpmx_start > 0 {
-                let mut flags_end = args[rpmx_start..]
-                    .iter()
-                    .position(|a| a == "--")
-                    .map_or(args.len(), |offset| rpmx_start + offset);
-                let mut idx = rpmx_start;
-                while idx < flags_end {
-                    if args[idx] == "--user" || args[idx] == "--system" {
-                        args.remove(idx);
-                        flags_end -= 1;
-                    } else {
-                        idx += 1;
-                    }
-                }
-                let flag = match scope {
-                    ScopeChoice::User => "--user",
-                    ScopeChoice::System => "--system",
-                };
-                let insert_pos = args[rpmx_start..flags_end]
-                    .iter()
-                    .position(|a| a == "--output" || a.starts_with("--output="))
-                    .map_or(rpmx_start, |rel| {
-                        let pos = rpmx_start + rel;
-                        if args[pos] == "--output" && pos + 1 < flags_end {
-                            pos + 2
-                        } else if args[pos].starts_with("--output=") {
-                            pos + 1
-                        } else {
-                            rpmx_start
-                        }
-                    });
-                args.insert(insert_pos, flag.to_owned());
-            }
+            apply_scope_override(&mut args, scope);
         }
-        if let Some(ref hex) = overrides.sha256
-            && crate::source::validate_sha256_hex(hex).is_ok()
-        {
-            let mut idx = 0;
-            while idx < args.len() {
-                if args[idx] == "--sha256" {
-                    args.remove(idx);
-                    if idx < args.len() {
-                        args.remove(idx);
-                    }
-                } else if args[idx].starts_with("--sha256=") {
-                    args.remove(idx);
-                } else {
-                    idx += 1;
-                }
-            }
-            if let Some(pos) = args.iter().position(|a| a == "install") {
-                args.insert(pos + 1, hex.clone());
-                args.insert(pos + 1, "--sha256".to_owned());
-            } else {
-                args.push("--sha256".to_owned());
-                args.push(hex.clone());
-            }
+        if let Some(ref hex) = overrides.sha256 {
+            apply_sha256_override(&mut args, hex);
         }
-        if let Some(pos) = remove_subcommand_pos(&args) {
-            let mut flags_end = args[pos + 1..]
-                .iter()
-                .position(|a| a == "--")
-                .map_or(args.len(), |offset| pos + 1 + offset);
-            if delete_data {
-                let already_present = args[pos + 1..flags_end]
-                    .iter()
-                    .any(|a| a == "--delete-data" || a == "--purge-data");
-                if !already_present {
-                    args.insert(pos + 1, "--delete-data".to_owned());
-                }
-            } else {
-                let mut idx = pos + 1;
-                while idx < flags_end {
-                    if args[idx] == "--delete-data" || args[idx] == "--purge-data" {
-                        args.remove(idx);
-                        flags_end -= 1;
-                    } else {
-                        idx += 1;
-                    }
-                }
-            }
-        }
+        apply_delete_data_override(&mut args, delete_data);
         Self {
             program: self.program.clone(),
             args,
@@ -1184,31 +1196,39 @@ struct RunCapture {
     summary: Option<String>,
 }
 
-fn record_progress_event(
-    engine: &SharedEngine,
+struct ProgressUpdate<'a> {
     task_id: TaskId,
-    message: &str,
+    message: &'a str,
     percent: Option<f32>,
     cancellable: Option<bool>,
     promote_from_auth: bool,
+}
+
+fn record_progress_event(
+    engine: &SharedEngine,
+    update: &ProgressUpdate<'_>,
     out_events: &mut Vec<SchedulerEvent>,
 ) {
     let mut inner = lock_unpoisoned(&engine.inner);
-    let Some(task) = inner.tasks.get_mut(&task_id) else {
+    let Some(task) = inner.tasks.get_mut(&update.task_id) else {
         return;
     };
-    task.progress_message = Some(message.to_owned());
-    task.progress_percent = percent;
-    if cancellable == Some(false) {
+    task.progress_message = Some(update.message.to_owned());
+    task.progress_percent = update.percent;
+    if update.cancellable == Some(false) {
         task.cancel_mode = CancelMode::NonInterruptible;
         if matches!(
             task.state,
             TaskState::AwaitingAuthorization | TaskState::Running | TaskState::Cancelling
         ) {
-            inner.set_state(task_id, TaskState::RunningNonInterruptible, out_events);
+            inner.set_state(
+                update.task_id,
+                TaskState::RunningNonInterruptible,
+                out_events,
+            );
         }
-    } else if promote_from_auth && task.state == TaskState::AwaitingAuthorization {
-        inner.set_state(task_id, TaskState::Running, out_events);
+    } else if update.promote_from_auth && task.state == TaskState::AwaitingAuthorization {
+        inner.set_state(update.task_id, TaskState::Running, out_events);
     }
 }
 
@@ -1229,11 +1249,13 @@ fn dispatch_envelope(
         } => {
             record_progress_event(
                 eng_ref,
-                task_id,
-                &message,
-                percent,
-                cancellable,
-                promote_from_auth,
+                &ProgressUpdate {
+                    task_id,
+                    message: &message,
+                    percent,
+                    cancellable,
+                    promote_from_auth,
+                },
                 &mut out_events,
             );
             out_events.push(SchedulerEvent::Progress {
@@ -1379,54 +1401,91 @@ fn execute_invocation(
     Ok((exit_code?, captured))
 }
 
-fn finalize_terminal(
-    engine: &Arc<SharedEngine>,
-    lease: &mut LeaseGuard,
+struct TerminalOutcome {
     task_id: TaskId,
     exit_code: i32,
     capture: RunCapture,
     err_msg: Option<String>,
-) {
+}
+
+impl TerminalOutcome {
+    fn from_result(task_id: TaskId, res: Result<(i32, RunCapture), String>) -> Self {
+        match res {
+            Ok((exit_code, capture)) => Self {
+                task_id,
+                exit_code,
+                capture,
+                err_msg: None,
+            },
+            Err(err) => Self {
+                task_id,
+                exit_code: 1,
+                capture: RunCapture::default(),
+                err_msg: Some(err),
+            },
+        }
+    }
+}
+
+const fn resolve_terminal_task_state(
+    cancelled_before_commit: bool,
+    exit_code: i32,
+    has_err: bool,
+    reboot_required: bool,
+) -> TaskState {
+    if has_err {
+        return if cancelled_before_commit {
+            TaskState::Cancelled
+        } else {
+            TaskState::Failed
+        };
+    }
+    if cancelled_before_commit || exit_code == 14 {
+        return TaskState::Cancelled;
+    }
+    if exit_code == 12 {
+        return TaskState::ElevationDenied;
+    }
+    if exit_code == 0 {
+        return if reboot_required {
+            TaskState::RebootRequired
+        } else {
+            TaskState::Succeeded
+        };
+    }
+    TaskState::Failed
+}
+
+fn finalize_terminal(engine: &Arc<SharedEngine>, lease: &mut LeaseGuard, outcome: TerminalOutcome) {
     let mut events = Vec::new();
     {
         let mut inner = lock_unpoisoned(&engine.inner);
         let cancelled_before_commit = inner
             .tasks
-            .get(&task_id)
+            .get(&outcome.task_id)
             .is_some_and(|t| t.cancel_mode == CancelMode::Requested);
-        let state = if err_msg.is_some() && cancelled_before_commit {
-            TaskState::Cancelled
-        } else if err_msg.is_some() {
-            TaskState::Failed
-        } else if cancelled_before_commit || exit_code == 14 {
-            TaskState::Cancelled
-        } else if exit_code == 12 {
-            TaskState::ElevationDenied
-        } else if exit_code == 0 {
-            if capture.reboot_required {
-                TaskState::RebootRequired
-            } else {
-                TaskState::Succeeded
-            }
-        } else {
-            TaskState::Failed
-        };
-        if let Some(msg) = err_msg {
+        let state = resolve_terminal_task_state(
+            cancelled_before_commit,
+            outcome.exit_code,
+            outcome.err_msg.is_some(),
+            outcome.capture.reboot_required,
+        );
+        if let Some(msg) = outcome.err_msg {
             events.push(SchedulerEvent::Error {
-                task_id,
+                task_id: outcome.task_id,
                 code: "execution_error".to_owned(),
                 message: msg,
                 hint: None,
             });
         }
-        inner.set_state(task_id, state, &mut events);
+        inner.set_state(outcome.task_id, state, &mut events);
         events.push(SchedulerEvent::Finished {
-            task_id,
+            task_id: outcome.task_id,
             state,
-            exit_code,
-            staged: capture.staged,
-            reboot_required: capture.reboot_required,
-            summary: capture.summary,
+            exit_code: outcome.exit_code,
+            staged: outcome.capture.staged,
+            reboot_required: outcome.capture.reboot_required,
+            summary: outcome.capture.summary,
         });
     }
     lease.release_now();
@@ -1505,11 +1564,19 @@ fn revalidate_before_apply(
             true
         }
         Ok((code, cap)) => {
-            finalize_terminal(engine, lease, grant.id, code, cap, None);
+            finalize_terminal(
+                engine,
+                lease,
+                TerminalOutcome::from_result(grant.id, Ok((code, cap))),
+            );
             false
         }
         Err(e) => {
-            finalize_terminal(engine, lease, grant.id, 1, RunCapture::default(), Some(e));
+            finalize_terminal(
+                engine,
+                lease,
+                TerminalOutcome::from_result(grant.id, Err(e)),
+            );
             false
         }
     }
@@ -1526,28 +1593,23 @@ fn run_worker_grant(engine: &Arc<SharedEngine>, grant: DispatchGrant) {
     };
 
     match grant.step {
-        TaskStep::DirectRun => match execute_invocation(engine, task_id, &grant.apply_inv, true) {
-            Ok((code, cap)) => finalize_terminal(engine, &mut lease, task_id, code, cap, None),
-            Err(e) => {
-                finalize_terminal(
-                    engine,
-                    &mut lease,
-                    task_id,
-                    1,
-                    RunCapture::default(),
-                    Some(e),
-                );
-            }
-        },
+        TaskStep::DirectRun => {
+            let res = execute_invocation(engine, task_id, &grant.apply_inv, true);
+            finalize_terminal(
+                engine,
+                &mut lease,
+                TerminalOutcome::from_result(task_id, res),
+            );
+        }
         TaskStep::InitialPlan => {
             let Some(plan_inv) = grant.plan_inv else {
                 finalize_terminal(
                     engine,
                     &mut lease,
-                    task_id,
-                    1,
-                    RunCapture::default(),
-                    Some("missing plan invocation".to_owned()),
+                    TerminalOutcome::from_result(
+                        task_id,
+                        Err("missing plan invocation".to_owned()),
+                    ),
                 );
                 return;
             };
@@ -1560,15 +1622,11 @@ fn run_worker_grant(engine: &Arc<SharedEngine>, grant: DispatchGrant) {
                 )) => {
                     pause_for_confirmation(engine, &mut lease, task_id, plan, None);
                 }
-                Ok((code, cap)) => finalize_terminal(engine, &mut lease, task_id, code, cap, None),
-                Err(e) => {
+                other => {
                     finalize_terminal(
                         engine,
                         &mut lease,
-                        task_id,
-                        1,
-                        RunCapture::default(),
-                        Some(e),
+                        TerminalOutcome::from_result(task_id, other),
                     );
                 }
             }
@@ -1577,19 +1635,12 @@ fn run_worker_grant(engine: &Arc<SharedEngine>, grant: DispatchGrant) {
             if grant.revalidate && !revalidate_before_apply(engine, &mut lease, &grant) {
                 return;
             }
-            match execute_invocation(engine, task_id, &grant.apply_inv, true) {
-                Ok((code, cap)) => finalize_terminal(engine, &mut lease, task_id, code, cap, None),
-                Err(e) => {
-                    finalize_terminal(
-                        engine,
-                        &mut lease,
-                        task_id,
-                        1,
-                        RunCapture::default(),
-                        Some(e),
-                    );
-                }
-            }
+            let res = execute_invocation(engine, task_id, &grant.apply_inv, true);
+            finalize_terminal(
+                engine,
+                &mut lease,
+                TerminalOutcome::from_result(task_id, res),
+            );
         }
     }
 }
@@ -2339,5 +2390,276 @@ mod tests {
                 "expected invalid env key rejection for {bad_key:?}"
             );
         }
+    }
+
+    #[test]
+    fn invocation_overrides_cover_scope_positions_sha256_variants_and_delete_data() {
+        let mut scope_args = vec![
+            "--output".to_owned(),
+            "json".to_owned(),
+            "--user".to_owned(),
+            "install".to_owned(),
+            "pkg".to_owned(),
+            "--".to_owned(),
+            "--user".to_owned(),
+        ];
+        apply_scope_override(&mut scope_args, ScopeChoice::System);
+        assert_eq!(
+            scope_args,
+            vec![
+                "--output", "json", "--system", "install", "pkg", "--", "--user"
+            ]
+        );
+    }
+
+    #[test]
+    fn scope_override_handles_host_wrapper_equals_and_dangling_output_flag() {
+        let mut host_scope = vec![
+            "--host".to_owned(),
+            "rpmx".to_owned(),
+            "--verbose".to_owned(),
+            "--output".to_owned(),
+            "json".to_owned(),
+            "install".to_owned(),
+            "pkg".to_owned(),
+            "--".to_owned(),
+            "--user".to_owned(),
+        ];
+        apply_scope_override(&mut host_scope, ScopeChoice::System);
+        assert_eq!(
+            host_scope,
+            vec![
+                "--host",
+                "rpmx",
+                "--verbose",
+                "--output",
+                "json",
+                "--system",
+                "install",
+                "pkg",
+                "--",
+                "--user",
+            ]
+        );
+
+        let mut eq_out = vec![
+            "--verbose".to_owned(),
+            "--output=json".to_owned(),
+            "install".to_owned(),
+            "pkg".to_owned(),
+        ];
+        apply_scope_override(&mut eq_out, ScopeChoice::User);
+        assert_eq!(
+            eq_out,
+            vec!["--verbose", "--output=json", "--user", "install", "pkg"]
+        );
+
+        let mut dangling_out = vec!["--output".to_owned()];
+        apply_scope_override(&mut dangling_out, ScopeChoice::User);
+        assert_eq!(dangling_out, vec!["--user", "--output"]);
+    }
+
+    #[test]
+    fn sha256_and_delete_data_overrides_cover_multi_flag_positions() {
+        let valid_hex = "a".repeat(64);
+        let mut sha_args = vec![
+            "--output".to_owned(),
+            "json".to_owned(),
+            "install".to_owned(),
+            "--sha256".to_owned(),
+            "b".repeat(64),
+            "--sha256=ccc".to_owned(),
+            "pkg".to_owned(),
+        ];
+        apply_sha256_override(&mut sha_args, "invalid");
+        assert_eq!(sha_args.len(), 7);
+        apply_sha256_override(&mut sha_args, &valid_hex);
+        assert_eq!(
+            sha_args,
+            vec!["--output", "json", "install", "--sha256", &valid_hex, "pkg"]
+        );
+
+        let mut no_install_sha = vec!["upgrade".to_owned()];
+        apply_sha256_override(&mut no_install_sha, &valid_hex);
+        assert_eq!(no_install_sha, vec!["upgrade", "--sha256", &valid_hex]);
+    }
+
+    #[test]
+    fn delete_data_override_covers_multi_flag_and_double_dash_positions() {
+        let mut del_args = vec![
+            "--output".to_owned(),
+            "json".to_owned(),
+            "remove".to_owned(),
+            "--purge-data".to_owned(),
+            "app".to_owned(),
+            "--".to_owned(),
+            "--delete-data".to_owned(),
+        ];
+        apply_delete_data_override(&mut del_args, true);
+        assert_eq!(del_args.len(), 7);
+        apply_delete_data_override(&mut del_args, false);
+        assert_eq!(
+            del_args,
+            vec!["--output", "json", "remove", "app", "--", "--delete-data"]
+        );
+
+        let mut insert_del = vec![
+            "--output".to_owned(),
+            "json".to_owned(),
+            "remove".to_owned(),
+            "app".to_owned(),
+        ];
+        apply_delete_data_override(&mut insert_del, true);
+        assert_eq!(
+            insert_del,
+            vec!["--output", "json", "remove", "--delete-data", "app"]
+        );
+    }
+
+    fn make_test_scheduler_engine(state: TaskState) -> Arc<SharedEngine> {
+        let mut tasks = HashMap::new();
+        tasks.insert(
+            TaskId(1),
+            TaskRecord {
+                id: TaskId(1),
+                label: "t".to_owned(),
+                locks: Vec::new(),
+                requires_elevation: false,
+                state,
+                step: TaskStep::DirectRun,
+                plan_inv: None,
+                apply_inv: CommandInvocation {
+                    program: "true".to_owned(),
+                    args: Vec::new(),
+                    env: Vec::new(),
+                },
+                revalidate_before_commit: false,
+                confirmed_plan: None,
+                active_cancel: None,
+                cancel_mode: CancelMode::Normal,
+                progress_message: None,
+                progress_percent: None,
+            },
+        );
+        Arc::new(SharedEngine {
+            inner: Mutex::new(InnerState {
+                next_id: 2,
+                tasks,
+                queue_order: Vec::new(),
+                held_locks: HashMap::new(),
+                active_auth: None,
+                active_unprivileged_count: 0,
+                max_parallel_unprivileged: 1,
+                shutdown: true,
+            }),
+            subscribers: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+            executor: Arc::new(SubprocessExecutor),
+        })
+    }
+
+    #[test]
+    fn record_progress_and_promote_cover_auth_and_queued_edges() {
+        let engine = make_test_scheduler_engine(TaskState::AwaitingAuthorization);
+        let mut ev = Vec::new();
+        record_progress_event(
+            &engine,
+            &ProgressUpdate {
+                task_id: TaskId(1),
+                message: "auth",
+                percent: Some(10.0),
+                cancellable: Some(true),
+                promote_from_auth: false,
+            },
+            &mut ev,
+        );
+        {
+            let guard = lock_unpoisoned(&engine.inner);
+            let rec = guard.tasks.get(&TaskId(1)).unwrap();
+            assert_eq!(rec.state, TaskState::AwaitingAuthorization);
+            assert_eq!(rec.progress_message.as_deref(), Some("auth"));
+            assert_eq!(rec.progress_percent, Some(10.0));
+        }
+
+        record_progress_event(
+            &engine,
+            &ProgressUpdate {
+                task_id: TaskId(1),
+                message: "run",
+                percent: Some(25.0),
+                cancellable: None,
+                promote_from_auth: true,
+            },
+            &mut ev,
+        );
+        assert_eq!(
+            lock_unpoisoned(&engine.inner)
+                .tasks
+                .get(&TaskId(1))
+                .unwrap()
+                .state,
+            TaskState::Running
+        );
+    }
+
+    #[test]
+    fn record_progress_does_not_promote_queued_task() {
+        let engine = make_test_scheduler_engine(TaskState::Queued);
+        let mut ev = Vec::new();
+        record_progress_event(
+            &engine,
+            &ProgressUpdate {
+                task_id: TaskId(1),
+                message: "queued",
+                percent: None,
+                cancellable: None,
+                promote_from_auth: true,
+            },
+            &mut ev,
+        );
+        assert_eq!(
+            lock_unpoisoned(&engine.inner)
+                .tasks
+                .get(&TaskId(1))
+                .unwrap()
+                .state,
+            TaskState::Queued
+        );
+    }
+
+    #[test]
+    fn record_progress_non_interruptible_and_resolve_terminal_state_edges() {
+        let engine = make_test_scheduler_engine(TaskState::Running);
+        let mut ev = Vec::new();
+        record_progress_event(
+            &engine,
+            &ProgressUpdate {
+                task_id: TaskId(1),
+                message: "commit",
+                percent: Some(90.0),
+                cancellable: Some(false),
+                promote_from_auth: false,
+            },
+            &mut ev,
+        );
+        {
+            let guard = lock_unpoisoned(&engine.inner);
+            let rec = guard.tasks.get(&TaskId(1)).unwrap();
+            assert_eq!(rec.state, TaskState::RunningNonInterruptible);
+            assert_eq!(rec.cancel_mode, CancelMode::NonInterruptible);
+        }
+
+        assert_eq!(
+            resolve_terminal_task_state(true, 0, false, false),
+            TaskState::Cancelled
+        );
+        assert_eq!(
+            resolve_terminal_task_state(false, 14, false, false),
+            TaskState::Cancelled
+        );
+        assert_eq!(
+            resolve_terminal_task_state(false, 0, false, false),
+            TaskState::Succeeded
+        );
     }
 }

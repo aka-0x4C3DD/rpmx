@@ -369,3 +369,85 @@ fn parse_obs_collection_xml(xml: &str) -> Vec<PackageSummary> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::ScriptedRunner;
+
+    #[test]
+    fn obs_target_validation_and_provider_ops_cover_edge_branches() {
+        assert_eq!(
+            obs_distro_target(&crate::distro::DistroInfo {
+                id: "opensuse-leap".to_owned(),
+                family: crate::distro::DistroFamily::OpenSuse,
+                variant: None,
+                version_id: Some("15.6".to_owned()),
+                pretty_name: "Leap".to_owned(),
+                logo: None,
+                is_immutable: false,
+                package_manager: crate::distro::PackageManager::Zypper,
+                upgrade_mode: crate::distro::UpgradeMode::Up,
+                supports_rollback: true,
+            }),
+            "15.6"
+        );
+        assert!(validate_obs_mutating_op(&MutatingOp::Upgrade, "openSUSE_Tumbleweed").is_err());
+        let (alias, uri) = normalize_obs_add_target(
+            "https://build.opensuse.org/project/show/home:alice",
+            Some("https://download.opensuse.org/repositories/home:/alice/openSUSE_Tumbleweed/home:alice.repo"),
+            "openSUSE_Tumbleweed",
+        )
+        .expect("web + explicit uri");
+        assert_eq!(alias, "home:alice");
+        assert!(
+            std::path::Path::new(&uri)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("repo"))
+        );
+
+        let (dl_alias, dl_uri) = normalize_obs_add_target(
+            "https://download.opensuse.org/repositories/home:/bob/openSUSE_Tumbleweed/home:bob.repo",
+            None,
+            "openSUSE_Tumbleweed",
+        )
+        .expect("direct download .repo URL");
+        assert_eq!(dl_alias, "home:bob");
+        assert!(
+            std::path::Path::new(&dl_uri)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("repo"))
+        );
+
+        assert!(normalize_obs_alias("https://build.opensuse.org/project/show/devel:tools").is_ok());
+        assert!(parse_obs_web_project("https://build.opensuse.org/project/show/..").is_none());
+        assert!(derive_obs_repo_url("bad/name", "15.6").is_err());
+    }
+
+    #[test]
+    fn obs_provider_ops_cover_elevation_and_disabled_info() {
+        let xml = r#"<stream><repo-list><repo alias="obs:x" name="obs:x" enabled="0" url="https://download.opensuse.org/repositories/home:/x/15.6/"/></repo-list></stream>"#;
+        let runner = ScriptedRunner::from_ok(&[xml, xml, xml, ""]);
+        let p = ObsProvider::new("15.6", &runner);
+        assert!(p.requires_elevation_for(&MutatingOp::SourceAdd {
+            name: "home:x".into(),
+            uri: None,
+        }));
+        assert!(matches!(
+            p.list(ListFilter::Installed),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(matches!(p.history(), Err(BackendError::UnsupportedOp(_))));
+        assert_eq!(p.info("obs:x").expect("disabled obs").version, "disabled");
+        assert!(matches!(
+            p.info("missing:obs"),
+            Err(BackendError::NotFound(_))
+        ));
+        let plan_rm = p
+            .plan(&MutatingOp::SourceRemove {
+                name: "obs:x".into(),
+            })
+            .expect("plan rm");
+        assert!(plan_rm.summary.contains("Remove"));
+    }
+}

@@ -1,8 +1,9 @@
 //! Libadwaita dialogs: Task Centre, Confirmation Sheet, 4-page Preferences, Feedback, About, and Shortcuts.
 
 use std::cell::{Cell, RefCell};
+use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -32,7 +33,7 @@ use crate::bridge::CliBridge;
 use crate::model::{
     ConfirmationDraft, FeedbackDraft, PreferencesPageId, clear_local_caches,
     fetch_host_diagnostics_via_bridge, format_bytes_human, format_task_state_label,
-    ignore_update_package, local_cache_root, measure_local_cache_bytes, move_source_priority,
+    ignore_update_package, measure_local_cache_bytes, move_source_priority,
     read_updates_cache_timestamp, reset_preferences_page, toggle_enabled_source,
     unignore_update_package,
 };
@@ -221,7 +222,7 @@ fn rebuild_task_centre_content(
     first_cancel
 }
 
-/// Maps a [`ConfirmPlan`] action string to a verb label and destructive flag.
+/// Maps a [`rpmx_core::scheduler::ConfirmPlan`] action string to a verb label and destructive flag.
 #[must_use]
 pub fn confirmation_action_style(action: &str) -> (&'static str, bool) {
     match action.trim().to_ascii_lowercase().as_str() {
@@ -712,7 +713,7 @@ where
     actions
 }
 
-const KNOWN_PROVIDERS: [(&str, &str, &str); 8] = [
+const KNOWN_PROVIDERS: [(&str, &str, &str); 9] = [
     (
         "native",
         "System Native Packages",
@@ -722,6 +723,11 @@ const KNOWN_PROVIDERS: [(&str, &str, &str); 8] = [
         "flatpak",
         "Flatpak",
         "Flathub and configured Flatpak remotes",
+    ),
+    (
+        "homebrew",
+        "Homebrew (Linuxbrew)",
+        "User-scoped Linux CLI formulae on Fedora and openSUSE",
     ),
     (
         "copr",
@@ -3389,37 +3395,6 @@ where
     btns
 }
 
-const BUNDLED_APP_ICON_SVG: &str = include_str!("../../../../assets/icon.svg");
-
-fn stage_bundled_app_icon_at(cache_root: &Path) -> std::io::Result<PathBuf> {
-    let icons_root = cache_root.join("icons");
-    let svg_dir = icons_root.join("hicolor/scalable/apps");
-    let svg_path = svg_dir.join(format!("{APP_ID}.svg"));
-    if !svg_path.is_file() {
-        fs::create_dir_all(&svg_dir)?;
-        fs::write(&svg_path, BUNDLED_APP_ICON_SVG)?;
-    }
-    Ok(icons_root)
-}
-
-fn ensure_bundled_about_icon_at(theme: &gtk::IconTheme, cache_root: &Path) {
-    let icons_root = cache_root.join("icons");
-    let already_registered = theme.search_path().iter().any(|p| p == &icons_root);
-    if theme.has_icon(APP_ID) && !already_registered {
-        return;
-    }
-    if stage_bundled_app_icon_at(cache_root).is_err() {
-        return;
-    }
-    if !already_registered {
-        theme.add_search_path(&icons_root);
-    } else if !theme.has_icon(APP_ID) {
-        let paths = theme.search_path();
-        let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-        theme.set_search_path(&refs);
-    }
-}
-
 fn select_about_icon_name(has_icon: impl Fn(&str) -> bool) -> &'static str {
     [
         APP_ID,
@@ -3436,7 +3411,7 @@ fn select_about_icon_name(has_icon: impl Fn(&str) -> bool) -> &'static str {
 pub fn present_about_dialog(parent: &adw::ApplicationWindow) {
     let display = gtk::prelude::WidgetExt::display(parent);
     let theme = gtk::IconTheme::for_display(&display);
-    ensure_bundled_about_icon_at(&theme, &local_cache_root());
+    super::desktop_icon::ensure_bundled_app_icon(&display);
     let icon_name = select_about_icon_name(|name| theme.has_icon(name));
     let about = adw::AboutDialog::builder()
         .application_name("YAPA")
@@ -3661,17 +3636,13 @@ fn rgba_to_hex(rgba: &gdk::RGBA) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use rpmx_core::APP_ID;
 
-    use crate::model::{PreferencesPageId, clear_local_caches_at};
+    use crate::model::PreferencesPageId;
 
     use super::{
-        BUNDLED_APP_ICON_SVG, confirmation_scope_labels, format_change_action_verb,
-        priority_focus_target, reset_toast_title, select_about_icon_name,
-        stage_bundled_app_icon_at,
+        confirmation_scope_labels, format_change_action_verb, priority_focus_target,
+        reset_toast_title, select_about_icon_name,
     };
 
     #[test]
@@ -3690,30 +3661,6 @@ mod tests {
             select_about_icon_name(|n| n == "package-x-generic-symbolic"),
             "package-x-generic-symbolic"
         );
-    }
-
-    #[test]
-    fn stage_bundled_app_icon_writes_and_restages_real_yapa_svg() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "rpmx-about-icon-test-{}-{nanos}",
-            std::process::id()
-        ));
-        let icons_root = stage_bundled_app_icon_at(&dir).expect("stage bundled icon");
-        let svg_path = icons_root.join(format!("hicolor/scalable/apps/{APP_ID}.svg"));
-        let contents = fs::read_to_string(&svg_path).expect("read staged svg");
-        assert_eq!(contents, BUNDLED_APP_ICON_SVG);
-        assert!(contents.contains("<svg"));
-
-        // Clearing local caches removes staged icons, and staging again restores it cleanly.
-        clear_local_caches_at(&dir).expect("clear local caches");
-        assert!(!svg_path.exists());
-        stage_bundled_app_icon_at(&dir).expect("restage bundled icon");
-        assert!(svg_path.is_file());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

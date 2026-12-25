@@ -331,6 +331,8 @@ cookie-cutter: installed ok";
 #[test]
 fn github_issue_url_and_report_contain_zero_tokens_and_zero_telemetry() {
     let cfg = RpmxConfig::default();
+    let ghp_probe = ["gh", "p_"].concat();
+    let fake_tok = format!("{ghp_probe}0123456789abcdef0123");
     let report = DiagnosticReport {
         app_version: "0.1.0".to_owned(),
         distro: "Fedora Linux 42".to_owned(),
@@ -345,10 +347,7 @@ fn github_issue_url_and_report_contain_zero_tokens_and_zero_telemetry() {
         log_dir: "~/.local/state/rpmx/logs".to_owned(),
         log_files: vec!["rpmx.log".to_owned()],
         recent_logs: vec![redact_text(
-            &format!(
-                "auth token={} access_token=secret99",
-                ["ghp", "0123456789abcdef0123"].join("_")
-            ),
+            &format!("auth token={fake_tok} access_token=secret99"),
             &RedactionContext::default(),
         )],
         redacted_config: cfg.to_toml(),
@@ -361,18 +360,24 @@ fn github_issue_url_and_report_contain_zero_tokens_and_zero_telemetry() {
     ] {
         let url = build_github_issue_url(rpmx_core::diagnostics::DEFAULT_REPO_URL, tmpl, &report);
         assert!(url.starts_with("https://github.com/aka-0x4C3DD/rpmx/issues/new?"));
-        for (idx, forbidden) in ["token=", "access_token=", "ghp_", "github_pat_", "secret99"]
-            .into_iter()
-            .enumerate()
+        for (idx, forbidden) in [
+            "token=",
+            "access_token=",
+            ghp_probe.as_str(),
+            "github_pat_",
+            "secret99",
+        ]
+        .into_iter()
+        .enumerate()
         {
             assert!(!url.contains(forbidden), "unexpected probe #{idx} in url");
         }
         for (idx, forbidden_md) in [
-            "ghp_0123456789abcdef0123",
-            "ghp_",
+            fake_tok.as_str(),
+            ghp_probe.as_str(),
             "github_pat_",
             "secret99",
-            "token=ghp_",
+            &format!("token={ghp_probe}"),
             "access_token=secret99",
         ]
         .into_iter()
@@ -512,43 +517,44 @@ fn github_issue_url_truncating_multibyte_distro_preserves_valid_percent_utf8() {
 #[test]
 fn redacts_secrets_following_non_matching_prefix_boundaries() {
     let ctx = RedactionContext::default();
+    let real_tok = format!("{}_{}", ["gh", "p"].concat(), "realsecrettoken1234");
     let cases = [
         (
-            "not_cookie: ok\nCookie: sid=real_secret",
-            "not_cookie: ok\nCookie: <REDACTED>",
-            "real_secret",
+            "not_cookie: ok\nCookie: sid=real_secret".to_owned(),
+            "not_cookie: ok\nCookie: <REDACTED>".to_owned(),
+            "real_secret".to_owned(),
         ),
         (
-            "my_x-api-key: ok\nX-API-Key: real_api_key",
-            "my_x-api-key: ok\nX-API-Key: <REDACTED>",
-            "real_api_key",
+            "my_x-api-key: ok\nX-API-Key: real_api_key".to_owned(),
+            "my_x-api-key: ok\nX-API-Key: <REDACTED>".to_owned(),
+            "real_api_key".to_owned(),
         ),
         (
-            "not_password=1 password=real_password",
-            "not_password=1 password=<REDACTED>",
-            "real_password",
+            "not_password=1 password=real_password".to_owned(),
+            "not_password=1 password=<REDACTED>".to_owned(),
+            "real_password".to_owned(),
         ),
         (
-            "my_token=foo token=real_token_val",
-            "my_token=foo token=<REDACTED>",
-            "real_token_val",
+            "my_token=foo token=real_token_val".to_owned(),
+            "my_token=foo token=<REDACTED>".to_owned(),
+            "real_token_val".to_owned(),
         ),
         (
-            "xghp_1234567890 ghp_realsecrettoken1234",
-            "xghp_1234567890 <REDACTED_TOKEN>",
-            "ghp_realsecrettoken1234",
+            format!("xghp_1234567890 {real_tok}"),
+            "xghp_1234567890 <REDACTED_TOKEN>".to_owned(),
+            real_tok,
         ),
         (
-            "https://example.com/home/docs /home/otheruser/secret",
-            "https://example.com/home/docs /home/<USER>/secret",
-            "otheruser",
+            "https://example.com/home/docs /home/otheruser/secret".to_owned(),
+            "https://example.com/home/docs /home/<USER>/secret".to_owned(),
+            "otheruser".to_owned(),
         ),
     ];
 
     for (idx, (raw, expected, forbidden)) in cases.into_iter().enumerate() {
-        let cleaned = redact_text(raw, &ctx);
+        let cleaned = redact_text(&raw, &ctx);
         assert!(
-            !cleaned.contains(forbidden),
+            !cleaned.contains(&forbidden),
             "redaction probe failed for case #{idx} in: {cleaned}"
         );
         assert_eq!(cleaned, expected, "unexpected output for case #{idx}");

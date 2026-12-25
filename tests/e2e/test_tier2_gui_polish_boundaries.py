@@ -35,6 +35,8 @@ def _copy_doc_repo(env: IsolatedEnv, dest: Path) -> Path:
     shutil.copy2(PROJECT_ROOT / "README.md", dest / "README.md")
     for name in (
         "DESIGN.md",
+        "AGENTS.md",
+        "GEMINI.md",
         "CONTRIBUTING.md",
         "SECURITY.md",
         "CHANGELOG.md",

@@ -13,6 +13,7 @@ workspace = true
 [features]
 default = [
     "provider-flatpak",
+    "provider-homebrew",
     "provider-copr",
     "provider-obs",
     "provider-appimage",
@@ -21,6 +22,7 @@ default = [
     "provider-github-releases",
 ]
 provider-flatpak = ["rpmx-core/provider-flatpak"]
+provider-homebrew = ["rpmx-core/provider-homebrew"]
 provider-copr = ["rpmx-core/provider-copr"]
 provider-obs = ["rpmx-core/provider-obs"]
 provider-appimage = ["rpmx-core/provider-appimage"]

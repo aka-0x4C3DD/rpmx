@@ -15,7 +15,8 @@
     <p>
       It supports mutable host package managers (dnf, dnf5, zypper) alongside immutable/atomic
       desktops (rpm-ostree, transactional-update) and user-scoped application sources including
-      Flatpak, Fedora COPR, openSUSE OBS, AppImage, verified tarballs, cargo-binstall, and GitHub Releases.
+      Flatpak, Homebrew (Linuxbrew), Fedora COPR, openSUSE OBS, AppImage, verified tarballs,
+      cargo-binstall, and GitHub Releases.
     </p>
     <p>
       Flatpak builds run sandboxed and invoke rpmx on the host via flatpak-spawn --host rpmx;
