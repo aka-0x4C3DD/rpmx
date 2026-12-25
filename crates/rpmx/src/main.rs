@@ -1860,33 +1860,37 @@ fn parse_worker_rollback_op<'a>(
     ))
 }
 
-fn parse_elevated_worker_op(cli: &Cli) -> Result<(MutatingOp, Option<String>), String> {
-    check_elevated_worker_flags(cli)?;
-    let (op, from, sha256) = match &cli.command {
+fn dispatch_worker_subcommand(
+    command: &Command,
+) -> Result<(MutatingOp, Option<&str>, Option<String>), String> {
+    match command {
         Command::Install {
             target,
             from,
             sha256,
-        } => parse_worker_install_op(target, from.as_deref(), sha256.as_deref())?,
+        } => parse_worker_install_op(target, from.as_deref(), sha256.as_deref()),
         Command::Remove {
             pkg,
             from,
             delete_data,
-        } => parse_worker_remove_op(pkg, from.as_deref(), *delete_data)?,
+        } => parse_worker_remove_op(pkg, from.as_deref(), *delete_data),
         Command::Rollback { tx_id, from } => {
-            parse_worker_rollback_op(tx_id.as_deref(), from.as_deref())?
+            parse_worker_rollback_op(tx_id.as_deref(), from.as_deref())
         }
-        _ => {
-            return Err(
-                "`--elevated-worker` permits only `install`, `remove`, and `rollback` operations."
-                    .to_owned(),
-            );
-        }
-    };
-    if !from.is_some_and(|s| s.eq_ignore_ascii_case("tarball")) {
+        _ => Err(
+            "`--elevated-worker` permits only `install`, `remove`, and `rollback` operations."
+                .to_owned(),
+        ),
+    }
+}
+
+fn parse_elevated_worker_op(cli: &Cli) -> Result<(MutatingOp, Option<String>), String> {
+    check_elevated_worker_flags(cli)?;
+    let (operation, source_from, sha256) = dispatch_worker_subcommand(&cli.command)?;
+    if !source_from.is_some_and(|source_name| source_name.eq_ignore_ascii_case("tarball")) {
         return Err("`--elevated-worker` strictly requires `--from tarball`.".to_owned());
     }
-    Ok((op, sha256))
+    Ok((operation, sha256))
 }
 
 fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), ExitCode> {

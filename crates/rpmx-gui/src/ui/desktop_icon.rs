@@ -12,6 +12,7 @@ use crate::model::local_cache_root;
 const BUNDLED_APP_ICON_SVG: &str = include_str!("../../../../assets/icon.svg");
 const BUNDLED_DESKTOP_ENTRY: &str =
     include_str!("../../../../dist/applications/io.github.aka_0x4C3DD.rpmx.desktop");
+const RUNTIME_DESKTOP_MARKER: &str = "# Managed-By: rpmx-gui-runtime-fallback\n";
 
 /// Stages `assets/icon.svg` under `cache_root/icons/hicolor/scalable/apps/{APP_ID}.svg`.
 fn stage_bundled_app_icon_at(cache_root: &Path) -> std::io::Result<PathBuf> {
@@ -50,15 +51,64 @@ pub(crate) fn ensure_bundled_app_icon(display: &gdk::Display) {
     ensure_bundled_app_icon_at(&theme, &local_cache_root());
 }
 
+fn escape_desktop_exec_char(escaped: &mut String, character: char) {
+    match character {
+        '\\' => escaped.push_str("\\\\\\\\"),
+        '"' | '`' | '$' => {
+            escaped.push_str("\\\\");
+            escaped.push(character);
+        }
+        '%' => escaped.push_str("%%"),
+        _ => escaped.push(character),
+    }
+}
+
+fn format_desktop_exec_command(executable_path: &Path) -> Option<String> {
+    if !executable_path.is_absolute() {
+        return None;
+    }
+    let raw_path = executable_path.to_str()?;
+    if raw_path.is_empty() || raw_path.chars().any(char::is_control) {
+        return None;
+    }
+    let mut escaped = String::with_capacity(raw_path.len() + 8);
+    for character in raw_path.chars() {
+        escape_desktop_exec_char(&mut escaped, character);
+    }
+    Some(format!("\"{escaped}\" %U"))
+}
+
+fn render_runtime_desktop_entry(executable_path: Option<&Path>) -> String {
+    let Some(exec_command) = executable_path.and_then(format_desktop_exec_command) else {
+        return BUNDLED_DESKTOP_ENTRY.to_owned();
+    };
+    let rendered = BUNDLED_DESKTOP_ENTRY.replacen(
+        "\nExec=rpmx-gui %U\n",
+        &format!("\nExec={exec_command}\n"),
+        1,
+    );
+    format!("{RUNTIME_DESKTOP_MARKER}{rendered}")
+}
+
+fn should_write_user_desktop_entry(desktop_path: &Path, desired_entry: &str) -> bool {
+    let Ok(existing_entry) = fs::read_to_string(desktop_path) else {
+        return !desktop_path.exists();
+    };
+    existing_entry != desired_entry
+        && (existing_entry == BUNDLED_DESKTOP_ENTRY
+            || existing_entry.starts_with(RUNTIME_DESKTOP_MARKER))
+}
+
 /// Installs a user-local `.desktop` entry and `hicolor` icon under `data_home` when absent system-wide.
 pub(crate) fn stage_user_desktop_icon_fallback_at(
     data_home: &Path,
     system_desktop_roots: &[&Path],
+    executable_path: Option<&Path>,
 ) -> std::io::Result<bool> {
     let desktop_name = format!("{APP_ID}.desktop");
     if system_desktop_roots
         .iter()
-        .any(|dir| dir.join(&desktop_name).is_file())
+        .any(|root_dir| root_dir.join(&desktop_name).is_file())
     {
         return Ok(false);
     }
@@ -70,31 +120,38 @@ pub(crate) fn stage_user_desktop_icon_fallback_at(
     }
     let apps_dir = data_home.join("applications");
     let desktop_path = apps_dir.join(&desktop_name);
-    if !desktop_path.is_file() {
+    let desired_entry = render_runtime_desktop_entry(executable_path);
+    if should_write_user_desktop_entry(&desktop_path, &desired_entry) {
         fs::create_dir_all(&apps_dir)?;
-        fs::write(&desktop_path, BUNDLED_DESKTOP_ENTRY)?;
+        fs::write(&desktop_path, desired_entry)?;
     }
     Ok(true)
 }
 
+fn is_mock_desktop_env() -> bool {
+    env::var_os("RPMX_MOCK_APPSTREAM_DIR").is_some_and(|env_val| !env_val.is_empty())
+        || env::var_os("MOCK_BACKEND").is_some_and(|env_val| !env_val.is_empty())
+}
+
 /// Resolves `XDG_DATA_HOME` (or `$HOME/.local/share`) and installs desktop/icon fallback when unpackaged.
 pub(crate) fn ensure_runtime_desktop_icon_fallback() {
-    let is_mock = env::var_os("RPMX_MOCK_APPSTREAM_DIR").is_some_and(|v| !v.is_empty())
-        || env::var_os("MOCK_BACKEND").is_some_and(|v| !v.is_empty());
-    if Path::new("/.flatpak-info").exists() || is_mock {
+    if Path::new("/.flatpak-info").exists() || is_mock_desktop_env() {
         return;
     }
     let data_home = env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
+        .filter(|env_val| !env_val.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/share"))
+                .filter(|env_val| !env_val.is_empty())
+                .map(|home_dir| PathBuf::from(home_dir).join(".local/share"))
         });
     let Some(data_home) = data_home else {
         return;
     };
+    let executable_path = fs::read_link("/proc/self/exe")
+        .ok()
+        .filter(|candidate_path| candidate_path.is_file());
     let _ = stage_user_desktop_icon_fallback_at(
         &data_home,
         &[
@@ -102,6 +159,7 @@ pub(crate) fn ensure_runtime_desktop_icon_fallback() {
             Path::new("/usr/local/share/applications"),
             Path::new("/app/share/applications"),
         ],
+        executable_path.as_deref(),
     );
 }
 
@@ -116,14 +174,15 @@ mod tests {
     use crate::model::clear_local_caches_at;
 
     use super::{
-        BUNDLED_APP_ICON_SVG, BUNDLED_DESKTOP_ENTRY, stage_bundled_app_icon_at,
+        BUNDLED_APP_ICON_SVG, BUNDLED_DESKTOP_ENTRY, RUNTIME_DESKTOP_MARKER,
+        format_desktop_exec_command, stage_bundled_app_icon_at,
         stage_user_desktop_icon_fallback_at,
     };
 
     fn scratch_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+            .map_or(0, |duration| duration.as_nanos());
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/rpmx-test-tmp")
             .join(format!("rpmx-{tag}-{}-{nanos}", std::process::id()))
@@ -138,7 +197,6 @@ mod tests {
         assert_eq!(contents, BUNDLED_APP_ICON_SVG);
         assert!(contents.contains("<svg"));
 
-        // Clearing local caches removes staged icons, and staging again restores it cleanly.
         clear_local_caches_at(&dir).expect("clear local caches");
         assert!(!svg_path.exists());
         stage_bundled_app_icon_at(&dir).expect("restage bundled icon");
@@ -147,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn user_desktop_icon_fallback_stages_when_system_entry_absent_only() {
+    fn user_desktop_icon_fallback_stages_resolved_exec_and_refreshes_stale_entry() {
         let base = scratch_dir("desktop-fallback");
         let sys_apps = base.join("usr-share-applications");
         let empty_sys = base.join("empty-usr-share-applications");
@@ -157,24 +215,69 @@ mod tests {
         let desktop_file = format!("{APP_ID}.desktop");
         fs::write(sys_apps.join(&desktop_file), BUNDLED_DESKTOP_ENTRY).expect("write sys desktop");
 
-        // When system-wide desktop entry exists, user-local fallback must no-op.
-        assert!(!stage_user_desktop_icon_fallback_at(&data_home, &[&sys_apps]).unwrap());
+        assert!(!stage_user_desktop_icon_fallback_at(&data_home, &[&sys_apps], None).unwrap());
         assert!(!data_home.exists());
 
-        // When absent system-wide, icon SVG and .desktop entry are staged idempotently.
-        assert!(stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys]).unwrap());
-        let staged_svg = data_home.join(format!("icons/hicolor/scalable/apps/{APP_ID}.svg"));
+        let exe_a = base.join("portable v1/rpmx-gui");
+        assert!(
+            stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys], Some(&exe_a)).unwrap()
+        );
         let staged_desktop = data_home.join(format!("applications/{desktop_file}"));
-        assert_eq!(
-            fs::read_to_string(&staged_svg).unwrap(),
-            BUNDLED_APP_ICON_SVG
-        );
-        assert_eq!(
-            fs::read_to_string(&staged_desktop).unwrap(),
-            BUNDLED_DESKTOP_ENTRY
-        );
-        assert!(stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys]).unwrap());
+        let staged_text = fs::read_to_string(&staged_desktop).unwrap();
+        assert!(staged_text.starts_with(RUNTIME_DESKTOP_MARKER));
+        assert!(staged_text.contains(&format!("\nExec=\"{}\" %U\n", exe_a.display())));
+        assert!(!staged_text.contains("Exec=rpmx-gui %U"));
 
+        fs::write(&staged_desktop, BUNDLED_DESKTOP_ENTRY).unwrap();
+        let exe_b = base.join("portable v2/rpmx-gui");
+        assert!(
+            stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys], Some(&exe_b)).unwrap()
+        );
+        assert!(
+            fs::read_to_string(&staged_desktop)
+                .unwrap()
+                .contains(&format!("\nExec=\"{}\" %U\n", exe_b.display()))
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn desktop_exec_fallback_preserves_custom_entry_escapes_and_validates() {
+        let base = scratch_dir("desktop-escape");
+        let empty_sys = base.join("empty-sys");
+        let data_home = base.join("xdg-data-home");
+        fs::create_dir_all(&empty_sys).expect("create empty sys");
+
+        assert_eq!(format_desktop_exec_command(Path::new("rpmx-gui")), None);
+        assert_eq!(
+            format_desktop_exec_command(Path::new("/tmp/bad\npath/rpmx-gui")),
+            None
+        );
+        assert_eq!(
+            format_desktop_exec_command(Path::new("/opt/100% $app/quote\"`\\bin/rpmx-gui"))
+                .as_deref(),
+            Some("\"/opt/100%% \\\\$app/quote\\\\\"\\\\`\\\\\\\\bin/rpmx-gui\" %U")
+        );
+
+        let exe = base.join("portable (dev)/rpmx-gui");
+        assert!(
+            stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys], Some(&exe)).unwrap()
+        );
+        let desktop_path = data_home.join(format!("applications/{APP_ID}.desktop"));
+        if Path::new("/usr/bin/desktop-file-validate").is_file() {
+            let status = std::process::Command::new("/usr/bin/desktop-file-validate")
+                .arg(&desktop_path)
+                .status()
+                .expect("run desktop-file-validate");
+            assert!(status.success());
+        }
+
+        let custom = "[Desktop Entry]\nType=Application\nName=Custom\nExec=/custom/bin\n";
+        fs::write(&desktop_path, custom).unwrap();
+        assert!(
+            stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys], Some(&exe)).unwrap()
+        );
+        assert_eq!(fs::read_to_string(&desktop_path).unwrap(), custom);
         let _ = fs::remove_dir_all(&base);
     }
 }

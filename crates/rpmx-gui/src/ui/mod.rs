@@ -1355,57 +1355,61 @@ impl AppModel {
         }
     }
 
+    const fn is_tab_query_unstarted(is_loading: bool, has_queried: bool, has_error: bool) -> bool {
+        !is_loading && !has_queried && !has_error
+    }
+
+    fn can_run_initial_updates_query(&self) -> bool {
+        let model = &self.model;
+        !self.skip_startup_queries
+            && !model.is_effective_offline()
+            && Self::is_tab_query_unstarted(
+                model.is_updates_loading(),
+                model.has_queried_updates(),
+                model.updates_error().is_some(),
+            )
+    }
+
+    fn is_tab_initial_query_ready(&self, tab: ViewTab) -> bool {
+        let model = &self.model;
+        match tab {
+            ViewTab::Installed => Self::is_tab_query_unstarted(
+                model.is_installed_loading(),
+                model.has_queried_installed(),
+                model.installed_error().is_some(),
+            ),
+            ViewTab::Sources => Self::is_tab_query_unstarted(
+                model.is_sources_loading(),
+                model.has_queried_sources(),
+                model.sources_error().is_some(),
+            ),
+            ViewTab::Updates => self.can_run_initial_updates_query(),
+            ViewTab::Activity => Self::is_tab_query_unstarted(
+                model.is_history_loading(),
+                model.has_queried_history(),
+                model.history_error().is_some(),
+            ),
+            ViewTab::Dashboard | ViewTab::Browse => false,
+        }
+    }
+
     fn tab_initial_query_spec(
         &self,
         tab: ViewTab,
     ) -> Option<(&'static str, &'static [&'static str], QueryKind)> {
-        let m = &self.model;
-        let not_started =
-            |loading: bool, queried: bool, has_err: bool| !loading && !queried && !has_err;
+        if !self.is_tab_initial_query_ready(tab) {
+            return None;
+        }
         match tab {
-            ViewTab::Installed
-                if not_started(
-                    m.is_installed_loading(),
-                    m.has_queried_installed(),
-                    m.installed_error().is_some(),
-                ) =>
-            {
-                Some((
-                    "List installed",
-                    &["list", "--installed"],
-                    QueryKind::Installed,
-                ))
-            }
-            ViewTab::Sources
-                if not_started(
-                    m.is_sources_loading(),
-                    m.has_queried_sources(),
-                    m.sources_error().is_some(),
-                ) =>
-            {
-                Some(("List sources", &["sources", "list"], QueryKind::Sources))
-            }
-            ViewTab::Updates
-                if !self.skip_startup_queries
-                    && !m.is_effective_offline()
-                    && not_started(
-                        m.is_updates_loading(),
-                        m.has_queried_updates(),
-                        m.updates_error().is_some(),
-                    ) =>
-            {
-                Some(("Check updates", &["list", "--updates"], QueryKind::Updates))
-            }
-            ViewTab::Activity
-                if not_started(
-                    m.is_history_loading(),
-                    m.has_queried_history(),
-                    m.history_error().is_some(),
-                ) =>
-            {
-                Some(("Load history", &["history"], QueryKind::History))
-            }
-            _ => None,
+            ViewTab::Installed => Some((
+                "List installed",
+                &["list", "--installed"],
+                QueryKind::Installed,
+            )),
+            ViewTab::Sources => Some(("List sources", &["sources", "list"], QueryKind::Sources)),
+            ViewTab::Updates => Some(("Check updates", &["list", "--updates"], QueryKind::Updates)),
+            ViewTab::Activity => Some(("Load history", &["history"], QueryKind::History)),
+            ViewTab::Dashboard | ViewTab::Browse => None,
         }
     }
 
@@ -1556,28 +1560,18 @@ impl AppModel {
         );
     }
 
-    fn dispatch_source_verb(&mut self, title_verb: &str, verb: &str, from: &str, id: &str) {
+    fn dispatch_source_verb(&mut self, title_verb: &str, verb: &str, from: &str, source_id: &str) {
         let plan = vec![
             "sources".into(),
             verb.into(),
             "--from".into(),
             from.into(),
-            id.into(),
+            source_id.into(),
         ];
         let mut apply = vec!["--yes".into()];
         apply.extend(plan.iter().cloned());
-        let locks = if from == "flatpak" {
-            let cfg = self.model.config();
-            infer_locks_for_action(
-                "flatpak",
-                cfg.flatpak_scope_setting,
-                cfg.tarball_scope_setting,
-                id,
-            )
-        } else {
-            vec![ResourceLock::NativeSystem]
-        };
-        let _ = self.dispatch_two_phase(&format!("{title_verb} {id}"), &plan, &apply, locks);
+        let locks = pages::configured_source_locks(from, source_id, &self.model);
+        let _ = self.dispatch_two_phase(&format!("{title_verb} {source_id}"), &plan, &apply, locks);
     }
 
     fn handle_remove_msg(&mut self, source: String, pkg: String, scope: Option<&str>) {
@@ -1650,47 +1644,65 @@ impl AppModel {
         self.content_dirty = true;
     }
 
-    fn apply_active_list_filter(&mut self, q: &str) -> bool {
+    fn apply_active_list_filter(&mut self, query: &str) -> bool {
         match self.model.tab() {
-            ViewTab::Installed => self.model.set_installed_filter(q),
-            ViewTab::Updates => self.model.set_updates_filter(q),
+            ViewTab::Installed => self.model.set_installed_filter(query),
+            ViewTab::Updates => self.model.set_updates_filter(query),
             _ => return false,
         }
         true
     }
 
-    fn apply_active_list_sort(&mut self, s: PackageSortOrder) -> bool {
+    fn apply_active_list_sort(&mut self, sort_order: PackageSortOrder) -> bool {
         match self.model.tab() {
-            ViewTab::Installed => self.model.set_installed_sort(s),
-            ViewTab::Updates => self.model.set_updates_sort(s),
+            ViewTab::Installed => self.model.set_installed_sort(sort_order),
+            ViewTab::Updates => self.model.set_updates_sort(sort_order),
             _ => return false,
         }
         true
+    }
+
+    fn apply_direct_list_bar_state(&mut self, msg: AppMsg) -> Result<(), AppMsg> {
+        match msg {
+            AppMsg::BrowsePage(page) => self.model.set_browse_page(page),
+            AppMsg::InstalledPage(page) => self.model.set_installed_page(page),
+            AppMsg::UpdatesPage(page) => self.model.set_updates_page(page),
+            AppMsg::InstalledFilter(query) => self.model.set_installed_filter(&query),
+            AppMsg::InstalledSort(sort_order) => self.model.set_installed_sort(sort_order),
+            unhandled_msg => return Err(unhandled_msg),
+        }
+        Ok(())
+    }
+
+    fn apply_active_or_updates_list_bar_state(&mut self, msg: AppMsg) -> Result<bool, AppMsg> {
+        let changed = match msg {
+            AppMsg::UpdatesFilter(query) => {
+                self.model.set_updates_filter(&query);
+                true
+            }
+            AppMsg::UpdatesSort(sort_order) => {
+                self.model.set_updates_sort(sort_order);
+                true
+            }
+            AppMsg::ListFilterInput(query) => self.apply_active_list_filter(&query),
+            AppMsg::ListSortInput(sort_order) => self.apply_active_list_sort(sort_order),
+            unhandled_msg => return Err(unhandled_msg),
+        };
+        Ok(changed)
     }
 
     fn handle_list_bar_msg(&mut self, msg: AppMsg) -> Option<AppMsg> {
-        match msg {
-            AppMsg::BrowsePage(p) => self.model.set_browse_page(p),
-            AppMsg::InstalledPage(p) => self.model.set_installed_page(p),
-            AppMsg::UpdatesPage(p) => self.model.set_updates_page(p),
-            AppMsg::InstalledFilter(q) => self.model.set_installed_filter(&q),
-            AppMsg::InstalledSort(s) => self.model.set_installed_sort(s),
-            AppMsg::UpdatesFilter(q) => self.model.set_updates_filter(&q),
-            AppMsg::UpdatesSort(s) => self.model.set_updates_sort(s),
-            AppMsg::ListFilterInput(q) => {
-                if !self.apply_active_list_filter(&q) {
-                    return None;
-                }
-            }
-            AppMsg::ListSortInput(s) => {
-                if !self.apply_active_list_sort(s) {
-                    return None;
-                }
-            }
-            other => return Some(other),
+        let changed = match self.apply_direct_list_bar_state(msg) {
+            Ok(()) => true,
+            Err(next_msg) => match self.apply_active_or_updates_list_bar_state(next_msg) {
+                Ok(applied) => applied,
+                Err(unhandled_msg) => return Some(unhandled_msg),
+            },
+        };
+        if changed {
+            self.content_dirty = true;
+            self.maybe_fetch_remote_icons();
         }
-        self.content_dirty = true;
-        self.maybe_fetch_remote_icons();
         None
     }
 
@@ -1833,22 +1845,36 @@ impl AppModel {
         true
     }
 
-    fn handle_window_or_dialog_msg(
+    fn handle_modal_dialog_msg(
         &mut self,
         msg: AppMsg,
         root: &adw::ApplicationWindow,
     ) -> Option<AppMsg> {
         match msg {
-            AppMsg::SelectTab(tab) => self.handle_select_tab(tab),
             AppMsg::OpenPreferences => self.open_preferences_dialog(root, None),
-            AppMsg::OpenPreferencesPage(page) => self.open_preferences_dialog(root, Some(page)),
+            AppMsg::OpenPreferencesPage(page_name) => {
+                self.open_preferences_dialog(root, Some(page_name));
+            }
             AppMsg::OpenAbout => dialogs::present_about_dialog(root),
             AppMsg::OpenShortcuts => dialogs::present_shortcuts_dialog(root),
             AppMsg::OpenTaskCentre => dialogs::present_task_centre_dialog(root, &self.scheduler),
             AppMsg::OpenFeedback => self.present_feedback(root),
+            unhandled_msg => return Some(unhandled_msg),
+        }
+        None
+    }
+
+    fn handle_window_or_dialog_msg(
+        &mut self,
+        msg: AppMsg,
+        root: &adw::ApplicationWindow,
+    ) -> Option<AppMsg> {
+        let next_msg = self.handle_modal_dialog_msg(msg, root)?;
+        match next_msg {
+            AppMsg::SelectTab(tab) => self.handle_select_tab(tab),
             AppMsg::BannerAction => self.handle_banner_action(root),
             AppMsg::QuitApp => root.close(),
-            other => return Some(other),
+            unhandled_msg => return Some(unhandled_msg),
         }
         None
     }

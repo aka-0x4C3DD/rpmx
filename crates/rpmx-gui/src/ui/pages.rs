@@ -9,7 +9,7 @@ use std::rc::Rc;
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk;
-use rpmx_core::config::ScopeSetting;
+use rpmx_core::config::{RpmxConfig, ScopeSetting};
 use rpmx_core::distro::{DistroFamily, DistroInfo};
 use rpmx_core::scheduler::{ResourceLock, SchedulerSnapshot};
 
@@ -1583,17 +1583,30 @@ fn build_configured_sources_group<C: PageCallbacks>(
 }
 
 /// Computes resource locks for toggling or removing a configured repository.
-fn configured_source_locks(provider: &str, src_id: &str, model: &GuiModel) -> Vec<ResourceLock> {
-    if matches!(provider, "flatpak" | "homebrew") {
+pub(crate) fn configured_source_locks_for_config(
+    provider: &str,
+    source_id: &str,
+    config: &RpmxConfig,
+) -> Vec<ResourceLock> {
+    if provider.eq_ignore_ascii_case("flatpak") || provider.eq_ignore_ascii_case("homebrew") {
         infer_locks_for_action(
             provider,
-            model.config().flatpak_scope_setting,
-            model.config().tarball_scope_setting,
-            src_id,
+            config.flatpak_scope_setting,
+            config.tarball_scope_setting,
+            source_id,
         )
     } else {
         vec![ResourceLock::NativeSystem]
     }
+}
+
+/// Computes resource locks for toggling or removing a configured repository against `model`.
+pub(crate) fn configured_source_locks(
+    provider: &str,
+    source_id: &str,
+    model: &GuiModel,
+) -> Vec<ResourceLock> {
+    configured_source_locks_for_config(provider, source_id, model.config())
 }
 
 /// Builds an accessible repository toggle or removal button with lock state applied.
@@ -2720,6 +2733,29 @@ mod tests {
         assert_eq!(
             resolve_distro_logo_with(None, |_| false, |_| false),
             DistroLogoResolution::GenericFallback("computer-symbolic")
+        );
+    }
+
+    #[test]
+    fn configured_source_locks_routes_homebrew_flatpak_and_native_locks() {
+        let mut config = super::RpmxConfig::default();
+        assert_eq!(
+            super::configured_source_locks_for_config("homebrew", "homebrew/cask", &config),
+            vec![super::ResourceLock::TarballTarget("homebrew".to_owned())]
+        );
+        config.flatpak_scope_setting = super::ScopeSetting::User;
+        assert_eq!(
+            super::configured_source_locks_for_config("flatpak", "flathub", &config),
+            vec![super::ResourceLock::FlatpakUser]
+        );
+        config.flatpak_scope_setting = super::ScopeSetting::System;
+        assert_eq!(
+            super::configured_source_locks_for_config("flatpak", "flathub", &config),
+            vec![super::ResourceLock::NativeSystem]
+        );
+        assert_eq!(
+            super::configured_source_locks_for_config("copr", "atim/starship", &config),
+            vec![super::ResourceLock::NativeSystem]
         );
     }
 }
