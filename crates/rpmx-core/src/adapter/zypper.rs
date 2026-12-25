@@ -102,66 +102,48 @@ impl<'r> ZypperAdapter<'r> {
         op: &MutatingOp,
         dry_run: bool,
     ) -> Result<Vec<String>, BackendError> {
+        let confirm_flag = if dry_run { "--dry-run" } else { "-y" };
         let mut args = vec!["--non-interactive".to_owned()];
         match op {
             MutatingOp::Install { target } => {
-                args.push("in".to_owned());
-                if dry_run {
-                    args.push("--dry-run".to_owned());
-                } else {
-                    args.push("-y".to_owned());
-                }
-                args.push(target.clone());
+                args.extend(["in".to_owned(), confirm_flag.to_owned(), target.clone()]);
             }
             MutatingOp::Remove { pkg, .. } => {
-                args.push("rm".to_owned());
-                if dry_run {
-                    args.push("--dry-run".to_owned());
-                } else {
-                    args.push("-y".to_owned());
-                }
-                args.push(pkg.clone());
+                args.extend(["rm".to_owned(), confirm_flag.to_owned(), pkg.clone()]);
             }
             MutatingOp::Update { pkg: Some(pkg) } => {
-                args.push("up".to_owned());
-                if dry_run {
-                    args.push("--dry-run".to_owned());
-                } else {
-                    args.push("-y".to_owned());
-                }
-                args.push(pkg.clone());
+                args.extend(["up".to_owned(), confirm_flag.to_owned(), pkg.clone()]);
             }
             MutatingOp::Update { pkg: None } | MutatingOp::Upgrade => {
-                args.push(match self.upgrade_mode {
-                    UpgradeMode::Dup => "dup".to_owned(),
-                    UpgradeMode::Up | UpgradeMode::Upgrade => "up".to_owned(),
-                });
-                if dry_run {
-                    args.push("--dry-run".to_owned());
-                } else {
-                    args.push("-y".to_owned());
-                }
+                let sub = match self.upgrade_mode {
+                    UpgradeMode::Dup => "dup",
+                    UpgradeMode::Up | UpgradeMode::Upgrade => "up",
+                };
+                args.extend([sub.to_owned(), confirm_flag.to_owned()]);
             }
             MutatingOp::SourceAdd { name, uri } => {
                 let target_uri = uri.as_deref().ok_or_else(|| {
                     BackendError::UnsupportedOp("adding a zypper repo requires a URI".to_owned())
                 })?;
                 if dry_run {
-                    return Ok(vec!["--non-interactive".to_owned(), "lr".to_owned()]);
+                    args.push("lr".to_owned());
+                } else {
+                    args.extend(["ar".to_owned(), target_uri.to_owned(), name.clone()]);
                 }
-                args.extend(["ar".to_owned(), target_uri.to_owned(), name.clone()]);
             }
             MutatingOp::SourceDisable { name } => {
                 if dry_run {
-                    return Ok(vec!["--non-interactive".to_owned(), "lr".to_owned()]);
+                    args.push("lr".to_owned());
+                } else {
+                    args.extend(["mr".to_owned(), "-d".to_owned(), name.clone()]);
                 }
-                args.extend(["mr".to_owned(), "-d".to_owned(), name.clone()]);
             }
             MutatingOp::SourceRemove { name } => {
                 if dry_run {
-                    return Ok(vec!["--non-interactive".to_owned(), "lr".to_owned()]);
+                    args.push("lr".to_owned());
+                } else {
+                    args.extend(["rr".to_owned(), name.clone()]);
                 }
-                args.extend(["rr".to_owned(), name.clone()]);
             }
             MutatingOp::Rollback { .. } => {
                 return Err(BackendError::UnsupportedOp(
@@ -417,16 +399,35 @@ pub(crate) fn parse_zypper_solvables(xml: &str) -> Vec<PackageSummary> {
 }
 
 /// Classifies whether a repository `URI` points to an official openSUSE host and channel.
+fn is_official_opensuse_host_and_path(host: &str, path: &str) -> bool {
+    let safe_path = !path.contains('\\')
+        && !path.contains("%2e")
+        && !path.contains("%2f")
+        && !path.contains("%5c")
+        && !path
+            .split('/')
+            .any(|seg| matches!(seg, "." | ".." | "repositories"));
+    if !safe_path {
+        return false;
+    }
+    if matches!(host, "download.opensuse.org" | "cdn.opensuse.org") {
+        return ["/tumbleweed/", "/distribution/", "/update/", "/slowroll/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix));
+    }
+    host == "codecs.opensuse.org" && path.starts_with("/openh264/")
+}
+
 fn classify_opensuse_repo_url(uri: &str) -> Option<bool> {
     let trimmed = uri.trim();
     if trimmed.is_empty() {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let rest = lower
+    let Some(after_scheme) = lower
         .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"));
-    let Some(after_scheme) = rest else {
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
         return Some(false);
     };
     let clean = after_scheme
@@ -448,27 +449,7 @@ fn classify_opensuse_repo_url(uri: &str) -> Option<bool> {
     } else {
         format!("/{path_raw}")
     };
-    if path.contains('\\')
-        || path.contains("%2e")
-        || path.contains("%2f")
-        || path.contains("%5c")
-        || path
-            .split('/')
-            .any(|seg| matches!(seg, "." | ".." | "repositories"))
-    {
-        return Some(false);
-    }
-    if matches!(host, "download.opensuse.org" | "cdn.opensuse.org")
-        && ["/tumbleweed/", "/distribution/", "/update/", "/slowroll/"]
-            .iter()
-            .any(|prefix| path.starts_with(prefix))
-    {
-        return Some(true);
-    }
-    if host == "codecs.opensuse.org" && path.starts_with("/openh264/") {
-        return Some(true);
-    }
-    Some(false)
+    Some(is_official_opensuse_host_and_path(host, &path))
 }
 
 /// Parses `zypper --xmlout lu` `<update>` elements, falling back to `<solvable>` entries.
@@ -493,6 +474,39 @@ fn parse_zypper_updates(xml: &str) -> Vec<PackageSummary> {
     from_updates
 }
 
+fn extract_xml_elem_text(body: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let rest = body.split_once(&open)?.1;
+    let raw = rest.split_once(&close)?.0.trim();
+    (!raw.is_empty()).then(|| unescape_xml(raw))
+}
+
+fn parse_zypper_repo_entry(after: &str, tag_end: usize) -> (Option<RepoSource>, &str) {
+    let open_tag = &after[..=tag_end];
+    let id = xml_attr(open_tag, "alias").unwrap_or_default();
+    let name = xml_attr(open_tag, "name").unwrap_or_else(|| id.clone());
+    let enabled = xml_attr(open_tag, "enabled").is_none_or(|v| v == "1" || v == "true");
+
+    let (uri, next_cursor) = if open_tag.ends_with("/>") {
+        (None, &after[tag_end + 1..])
+    } else if let Some(close_idx) = after.find("</repo>") {
+        let body = &after[tag_end + 1..close_idx];
+        (extract_xml_elem_text(body, "url"), &after[close_idx + 7..])
+    } else {
+        (None, &after[tag_end + 1..])
+    };
+
+    let repo = (!id.is_empty()).then_some(RepoSource {
+        id,
+        name,
+        enabled,
+        uri,
+        source: Some("native".to_owned()),
+    });
+    (repo, next_cursor)
+}
+
 /// Parses `zypper --xmlout lr` `<repo>` entries into [`RepoSource`] items.
 pub(crate) fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
     let mut repos = Vec::new();
@@ -502,39 +516,11 @@ pub(crate) fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
         let Some(tag_end) = after.find('>') else {
             break;
         };
-        let open_tag = &after[..=tag_end];
-        let id = xml_attr(open_tag, "alias").unwrap_or_default();
-        let name = xml_attr(open_tag, "name").unwrap_or_else(|| id.clone());
-        let enabled = xml_attr(open_tag, "enabled").is_none_or(|v| v == "1" || v == "true");
-
-        let mut uri = None;
-        if open_tag.ends_with("/>") {
-            cursor = &after[tag_end + 1..];
-        } else if let Some(close_idx) = after.find("</repo>") {
-            let body = &after[tag_end + 1..close_idx];
-            if let Some(u_start) = body.find("<url>") {
-                let rest = &body[u_start + 5..];
-                if let Some(u_end) = rest.find("</url>") {
-                    let raw_url = rest[..u_end].trim();
-                    if !raw_url.is_empty() {
-                        uri = Some(unescape_xml(raw_url));
-                    }
-                }
-            }
-            cursor = &after[close_idx + 7..];
-        } else {
-            cursor = &after[tag_end + 1..];
+        let (repo, next) = parse_zypper_repo_entry(after, tag_end);
+        if let Some(item) = repo {
+            repos.push(item);
         }
-
-        if !id.is_empty() {
-            repos.push(RepoSource {
-                id,
-                name,
-                enabled,
-                uri,
-                source: Some("native".to_owned()),
-            });
-        }
+        cursor = next;
     }
     repos
 }
@@ -842,78 +828,72 @@ pub(crate) fn extract_xml_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str>
     tags
 }
 
-/// Extracts and decodes the value of attribute `name` from an `XML` tag slice.
-pub(crate) fn xml_attr(tag: &str, name: &str) -> Option<String> {
-    let bytes = tag.as_bytes();
-    let mut i = bytes.iter().position(|&b| b == b'<').map_or(0, |p| p + 1);
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
         i += 1;
     }
-    // Skip tag name so we only scan attributes.
-    while let Some(&b) = bytes.get(i) {
-        if b.is_ascii_whitespace() || b == b'>' || b == b'/' {
+    i
+}
+
+fn scan_xml_token_end(bytes: &[u8], mut i: usize, stop_on_eq: bool) -> usize {
+    while let Some(&c) = bytes.get(i) {
+        if c.is_ascii_whitespace() || c == b'>' || c == b'/' || (stop_on_eq && c == b'=') {
             break;
         }
         i += 1;
     }
+    i
+}
+
+fn xml_attr_body_start(bytes: &[u8]) -> usize {
+    let mut i = bytes.iter().position(|&b| b == b'<').map_or(0, |p| p + 1);
+    i = skip_ws(bytes, i);
+    scan_xml_token_end(bytes, i, false)
+}
+
+fn read_xml_quoted_value<'a>(
+    tag: &'a str,
+    bytes: &[u8],
+    mut i: usize,
+) -> Option<(Option<&'a str>, usize)> {
+    let &quote = bytes.get(i)?;
+    if quote != b'"' && quote != b'\'' {
+        return Some((None, scan_xml_token_end(bytes, i, false)));
+    }
+    i += 1;
+    let val_start = i;
+    while bytes.get(i).is_some_and(|&c| c != quote) {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    Some((Some(&tag[val_start..i]), i + 1))
+}
+
+/// Extracts and decodes the value of attribute `name` from an `XML` tag slice.
+pub(crate) fn xml_attr(tag: &str, name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let mut i = xml_attr_body_start(bytes);
     while let Some(&b) = bytes.get(i) {
         let ws_start = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        let Some(&next) = bytes.get(i) else {
-            break;
-        };
-        if next == b'>' || next == b'/' {
+        i = skip_ws(bytes, i);
+        let &next = bytes.get(i)?;
+        if next == b'>' || next == b'/' || (i == ws_start && b != b'>') {
             break;
         }
-        if i == ws_start && b != b'>' {
-            break;
-        }
-        let name_start = i;
-        while let Some(&c) = bytes.get(i) {
-            if c.is_ascii_whitespace() || c == b'=' || c == b'>' || c == b'/' {
-                break;
-            }
-            i += 1;
-        }
-        let attr_name = &tag[name_start..i];
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
+        let name_end = scan_xml_token_end(bytes, i, true);
+        let attr_name = &tag[i..name_end];
+        i = skip_ws(bytes, name_end);
         if bytes.get(i) != Some(&b'=') {
             continue;
         }
-        i += 1;
-        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        let Some(&quote) = bytes.get(i) else {
-            break;
-        };
-        if quote != b'"' && quote != b'\'' {
-            while let Some(&c) = bytes.get(i) {
-                if c.is_ascii_whitespace() || c == b'>' || c == b'/' {
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-        let val_start = i;
-        while let Some(&c) = bytes.get(i) {
-            if c == quote {
-                break;
-            }
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let val = &tag[val_start..i];
-        i += 1;
-        if attr_name == name {
+        i = skip_ws(bytes, i + 1);
+        let (val_opt, next_idx) = read_xml_quoted_value(tag, bytes, i)?;
+        i = next_idx;
+        if let Some(val) = val_opt
+            && attr_name == name
+        {
             return Some(unescape_xml(val));
         }
     }
@@ -1001,5 +981,40 @@ root,7,pre,0,2026-11-29 04:00:00,number,zypper in tree
             eval_zypper_output(mk(1, "", "zypper unexpected internal failure")),
             Err(BackendError::CommandFailed { exit_code: 1, .. })
         ));
+    }
+
+    #[test]
+    fn opensuse_url_classification_repo_parser_and_xml_attr_cover_edge_cases() {
+        assert_eq!(
+            classify_opensuse_repo_url("https://codecs.opensuse.org/openh264/openSUSE_Tumbleweed/"),
+            Some(true)
+        );
+        assert_eq!(
+            classify_opensuse_repo_url("https://codecs.opensuse.org/other/"),
+            Some(false)
+        );
+        assert_eq!(
+            classify_opensuse_repo_url("https://mirror.example/openh264/"),
+            Some(false)
+        );
+
+        let repos = parse_zypper_repos(
+            r#"<stream><repo-list><repo alias="sc" enabled="1"/><repo alias="unclosed"><url>https://download.opensuse.org/x</url></repo-list></stream>"#,
+        );
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].id, "sc");
+        assert_eq!(repos[0].uri, None);
+        assert_eq!(repos[1].id, "unclosed");
+        assert_eq!(repos[1].uri, None);
+
+        assert_eq!(xml_attr("notag name=\"v\" ", "name"), Some("v".to_owned()));
+        assert_eq!(
+            xml_attr("< repo name=\"v\"/>", "name"),
+            Some("v".to_owned())
+        );
+        assert_eq!(xml_attr("<repo bare name='x'/>", "name"), None);
+        assert_eq!(xml_attr("<repo a='1'b='2'/>", "b"), None);
+        assert_eq!(xml_attr("<repo a='1'>", "missing"), None);
+        assert_eq!(xml_attr("<repo a='1'/>", "missing"), None);
     }
 }

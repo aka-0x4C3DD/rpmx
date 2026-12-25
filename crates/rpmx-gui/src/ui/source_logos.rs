@@ -482,6 +482,13 @@ mod tests {
         let positive = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect fill="#1a1a1a" stroke="#fff"/><circle fill="#d4d4d4"/></svg>"##;
         assert!(is_flat_monochrome_svg(positive));
 
+        assert!(!is_flat_monochrome_svg(
+            r##"<svg><rect fill="#12345"/></svg>"##
+        ));
+        assert!(is_flat_monochrome_svg(
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><text>&#x2022;</text><rect fill="#fff"/></svg>"##
+        ));
+
         for negative in [
             r##"<svg><defs><rect fill="#111111"/></defs></svg>"##,
             r#"<svg><linearGradient id="g"/></svg>"#,

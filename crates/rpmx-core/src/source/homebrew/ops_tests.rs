@@ -7,7 +7,7 @@ use crate::adapter::{
     BackendError, CommandOptions, CommandOutput, CommandRequest, CommandRunner, MutatingOp,
 };
 
-use super::ops::prepare_homebrew_op;
+use super::ops::{prepare_homebrew_op, unsupported_homebrew_op_error};
 use super::validate::{
     canonical_formula_key, canonical_tap_id, validate_formula_name, validate_optional_tap_url,
     validate_tap_name,
@@ -349,5 +349,13 @@ fn rejects_unsupported_ops_and_core_untap() {
             .unwrap_err()
             .to_string()
             .contains("rollback")
+    );
+    let generic = unsupported_homebrew_op_error(&MutatingOp::Install {
+        target: "jq".into(),
+    });
+    assert!(
+        generic
+            .to_string()
+            .contains("unsupported Homebrew operation")
     );
 }

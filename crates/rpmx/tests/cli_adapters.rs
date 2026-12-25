@@ -4296,7 +4296,7 @@ fn diagnostics_export_dash_writes_redacted_markdown_to_stdout_and_rejects_json_c
     );
     assert!(stdout.trim_end().ends_with("```"), "{stdout}");
     assert!(!stdout.contains("secret_pw"), "{stdout}");
-    assert!(!stdout.contains("ghp_0123456789abcdef0123"), "{stdout}");
+    assert!(!stdout.contains(&fake_tok), "{stdout}");
     assert!(!stdout.contains("/home/alice"), "{stdout}");
 
     let json_out = Command::new(env!("CARGO_BIN_EXE_rpmx"))
@@ -4855,4 +4855,38 @@ fn homebrew_auto_routes_unflagged_user_install() {
     assert_eq!(out.status.code(), Some(0));
     let log = fs::read_to_string(mock.dir.join("brew.log")).expect("brew.log");
     assert!(log.contains("install --formula -- jq"));
+}
+
+#[cfg(feature = "provider-tarball")]
+/// Verifies CLI `--sha256` flag is forwarded to provider dispatch rather than dropped.
+#[test]
+fn tarball_install_forwards_invalid_sha256_flag_to_provider_validation() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("pkexec", "exit 1\n");
+    let out = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0")],
+        &[
+            "--output",
+            "json",
+            "--user",
+            "--yes",
+            "install",
+            "--from",
+            "tarball",
+            "--sha256",
+            "invalidhex",
+            "https://example.invalid/demo.tar.gz",
+        ],
+    );
+    assert_ne!(out.status.code(), Some(0));
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("SHA256") || combined.contains("sha256"),
+        "expected SHA256 validation error, got: {combined}"
+    );
 }

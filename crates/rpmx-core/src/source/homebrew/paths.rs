@@ -251,7 +251,7 @@ pub(super) fn read_fresh_formula_index_cache(path: &Path) -> Option<String> {
 }
 
 /// Writes `payload` to a temporary file next to `path` and renames it atomically.
-fn rename_atomic_cache(path: &Path, payload: &str) {
+pub(super) fn rename_atomic_cache(path: &Path, payload: &str) {
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     if fs::write(&tmp, payload).is_err() {
         return;

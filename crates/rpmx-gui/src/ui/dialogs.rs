@@ -222,7 +222,7 @@ fn rebuild_task_centre_content(
     first_cancel
 }
 
-/// Maps a [`ConfirmPlan`] action string to a verb label and destructive flag.
+/// Maps a [`rpmx_core::scheduler::ConfirmPlan`] action string to a verb label and destructive flag.
 #[must_use]
 pub fn confirmation_action_style(action: &str) -> (&'static str, bool) {
     match action.trim().to_ascii_lowercase().as_str() {

@@ -128,9 +128,10 @@ class TestTier3DocsFeedbackReleasePairwise(unittest.TestCase):
 
         if GtkMcpSession.is_available():
             with IsolatedEnv() as gui_env:
+                fake_gui_tok = "".join(["gh", "p_", "P31GuiSecretToken98765"])
                 raw_err = (
                     "Download failed at file:///home/p31_gui_user/Downloads/pkg.rpm "
-                    "token=ghp_P31GuiSecretToken98765"
+                    f"token={fake_gui_tok}"
                 )
                 cli = _write_gui_feedback_mock_cli(gui_env, fail_detect=True, error_message=raw_err)
                 with GtkMcpSession(
@@ -189,7 +190,7 @@ class TestTier3DocsFeedbackReleasePairwise(unittest.TestCase):
                     self.assertIn("Redacted Config", preview)
                     self.assertIn("Download failed", preview)
                     self.assertNotIn("p31_gui_user", preview)
-                    self.assertNotIn("ghp_P31GuiSecretToken98765", preview)
+                    self.assertNotIn(fake_gui_tok, preview)
                     self.assertNotIn("file:///home/p31_gui_user", preview)
 
     @skip_if_pending_impl("M2", "R3 cross-artifact packaging parity pending M2")

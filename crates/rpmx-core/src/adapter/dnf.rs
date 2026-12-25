@@ -64,6 +64,76 @@ impl<'r> DnfAdapter<'r> {
         if self.use_dnf5 { "dnf5" } else { "dnf" }
     }
 
+    fn build_source_add_args(
+        &self,
+        name: &str,
+        uri: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Vec<String>, BackendError> {
+        validate_dnf_repo_id(name)?;
+        let target_uri = uri.ok_or_else(|| {
+            BackendError::UnsupportedOp("adding a Fedora repo requires a URI".to_owned())
+        })?;
+        validate_dnf_repo_uri(target_uri)?;
+        if dry_run {
+            return Ok(vec![
+                "repolist".to_owned(),
+                "--all".to_owned(),
+                "-q".to_owned(),
+            ]);
+        }
+        if !self.use_dnf5 {
+            return Ok(vec![
+                "config-manager".to_owned(),
+                "--add-repo".to_owned(),
+                target_uri.to_owned(),
+            ]);
+        }
+        if std::path::Path::new(target_uri)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("repo"))
+        {
+            return Ok(vec![
+                "config-manager".to_owned(),
+                "addrepo".to_owned(),
+                format!("--from-repofile={target_uri}"),
+            ]);
+        }
+        Ok(vec![
+            "config-manager".to_owned(),
+            "addrepo".to_owned(),
+            format!("--id={name}"),
+            format!("--set=baseurl={target_uri}"),
+        ])
+    }
+
+    fn build_source_disable_args(
+        &self,
+        name: &str,
+        dry_run: bool,
+    ) -> Result<Vec<String>, BackendError> {
+        validate_dnf_repo_id(name)?;
+        if dry_run {
+            return Ok(vec![
+                "repolist".to_owned(),
+                "--all".to_owned(),
+                "-q".to_owned(),
+            ]);
+        }
+        if self.use_dnf5 {
+            return Ok(vec![
+                "config-manager".to_owned(),
+                "setopt".to_owned(),
+                format!("{name}.enabled=0"),
+            ]);
+        }
+        Ok(vec![
+            "config-manager".to_owned(),
+            "--set-disabled".to_owned(),
+            name.to_owned(),
+        ])
+    }
+
     fn build_mutating_args(
         &self,
         op: &MutatingOp,
@@ -82,70 +152,15 @@ impl<'r> DnfAdapter<'r> {
         let args = match op {
             MutatingOp::Install { target } => vec!["install", confirm_flag, target.as_str()],
             MutatingOp::Remove { pkg, .. } => vec!["remove", confirm_flag, pkg.as_str()],
-            MutatingOp::Update { pkg: Some(pkg) } => {
-                vec!["upgrade", confirm_flag, pkg.as_str()]
-            }
+            MutatingOp::Update { pkg: Some(pkg) } => vec!["upgrade", confirm_flag, pkg.as_str()],
             MutatingOp::Update { pkg: None } | MutatingOp::Upgrade => {
                 vec!["upgrade", confirm_flag]
             }
             MutatingOp::SourceAdd { name, uri } => {
-                validate_dnf_repo_id(name)?;
-                let target_uri = uri.as_deref().ok_or_else(|| {
-                    BackendError::UnsupportedOp("adding a Fedora repo requires a URI".to_owned())
-                })?;
-                validate_dnf_repo_uri(target_uri)?;
-                if dry_run {
-                    return Ok(vec![
-                        "repolist".to_owned(),
-                        "--all".to_owned(),
-                        "-q".to_owned(),
-                    ]);
-                }
-                if self.use_dnf5 {
-                    if std::path::Path::new(target_uri)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("repo"))
-                    {
-                        return Ok(vec![
-                            "config-manager".to_owned(),
-                            "addrepo".to_owned(),
-                            format!("--from-repofile={target_uri}"),
-                        ]);
-                    }
-                    return Ok(vec![
-                        "config-manager".to_owned(),
-                        "addrepo".to_owned(),
-                        format!("--id={name}"),
-                        format!("--set=baseurl={target_uri}"),
-                    ]);
-                }
-                return Ok(vec![
-                    "config-manager".to_owned(),
-                    "--add-repo".to_owned(),
-                    target_uri.to_owned(),
-                ]);
+                return self.build_source_add_args(name, uri.as_deref(), dry_run);
             }
             MutatingOp::SourceRemove { name } | MutatingOp::SourceDisable { name } => {
-                validate_dnf_repo_id(name)?;
-                if dry_run {
-                    return Ok(vec![
-                        "repolist".to_owned(),
-                        "--all".to_owned(),
-                        "-q".to_owned(),
-                    ]);
-                }
-                if self.use_dnf5 {
-                    return Ok(vec![
-                        "config-manager".to_owned(),
-                        "setopt".to_owned(),
-                        format!("{name}.enabled=0"),
-                    ]);
-                }
-                return Ok(vec![
-                    "config-manager".to_owned(),
-                    "--set-disabled".to_owned(),
-                    name.clone(),
-                ]);
+                return self.build_source_disable_args(name, dry_run);
             }
             MutatingOp::Rollback { tx_id } => {
                 let id = tx_id.as_deref().unwrap_or("last");
@@ -162,15 +177,7 @@ impl<'r> DnfAdapter<'r> {
     }
 
     fn enrich_search_verified(&self, results: &mut [PackageSummary]) -> Result<(), BackendError> {
-        let mut names = Vec::new();
-        let mut seen = HashSet::new();
-        for item in results.iter() {
-            if validate_non_flag(&item.name, "package name").is_ok()
-                && seen.insert(item.name.clone())
-            {
-                names.push(item.name.clone());
-            }
-        }
+        let names = collect_unique_valid_package_names(results);
         if names.is_empty() {
             return Ok(());
         }
@@ -185,31 +192,11 @@ impl<'r> DnfAdapter<'r> {
                 args,
                 elevate: false,
             }) {
-                Ok(out) => out,
+                Ok(out) if out.exit_code == 0 => out,
                 Err(BackendError::Cancelled(msg)) => return Err(BackendError::Cancelled(msg)),
-                Err(_) => break,
+                Ok(_) | Err(_) => break,
             };
-            if out.exit_code != 0 {
-                break;
-            }
-            for line in out.stdout.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Some((raw_name, raw_repoid)) = trimmed
-                    .split_once('\t')
-                    .or_else(|| trimmed.split_once("\\t"))
-                else {
-                    continue;
-                };
-                let name = strip_rpm_arch(raw_name.trim());
-                if name.is_empty() {
-                    continue;
-                }
-                let classified = classify_fedora_repoid(raw_repoid);
-                merge_verified_status(status_by_name.entry(name).or_insert(None), classified);
-            }
+            ingest_repoquery_verified_lines(&out.stdout, &mut status_by_name);
         }
 
         for item in results.iter_mut() {
@@ -218,6 +205,38 @@ impl<'r> DnfAdapter<'r> {
             }
         }
         Ok(())
+    }
+}
+
+fn collect_unique_valid_package_names(results: &[PackageSummary]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for item in results {
+        if validate_non_flag(&item.name, "package name").is_ok() && seen.insert(item.name.clone()) {
+            names.push(item.name.clone());
+        }
+    }
+    names
+}
+
+fn ingest_repoquery_verified_lines(
+    stdout: &str,
+    status_by_name: &mut BTreeMap<String, Option<bool>>,
+) {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some((raw_name, raw_repoid)) = trimmed
+            .split_once('\t')
+            .or_else(|| trimmed.split_once("\\t"))
+        else {
+            continue;
+        };
+        let name = strip_rpm_arch(raw_name.trim());
+        if name.is_empty() {
+            continue;
+        }
+        let classified = classify_fedora_repoid(raw_repoid);
+        merge_verified_status(status_by_name.entry(name).or_insert(None), classified);
     }
 }
 
@@ -554,41 +573,50 @@ fn split_rpm_nvra(nevra: &str) -> (String, Option<String>) {
     (nevra.to_owned(), None)
 }
 
-fn parse_dnf_info(stdout: &str) -> Option<PackageDetails> {
+fn append_dnf_continuation(
+    fields: &mut BTreeMap<String, String>,
+    last_key: Option<&str>,
+    trimmed: &str,
+) {
+    let Some(key) = last_key else {
+        return;
+    };
+    let Some(existing) = fields.get_mut(key) else {
+        return;
+    };
+    let cont = trimmed.strip_prefix(':').map_or(trimmed, str::trim);
+    if cont.is_empty() {
+        return;
+    }
+    if !existing.is_empty() {
+        existing.push(' ');
+    }
+    existing.push_str(cont);
+}
+
+fn collect_dnf_info_fields(stdout: &str) -> (BTreeMap<String, String>, Option<bool>) {
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut last_key: Option<String> = None;
     let mut section_installed: Option<bool> = None;
 
     for raw_line in stdout.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.eq_ignore_ascii_case("installed packages") {
+        if let Some(is_inst) = if trimmed.eq_ignore_ascii_case("installed packages") {
+            Some(true)
+        } else if trimmed.eq_ignore_ascii_case("available packages") {
+            Some(false)
+        } else {
+            None
+        } {
             if fields.contains_key("name") {
                 break;
             }
-            section_installed = Some(true);
-            last_key = None;
-            continue;
-        }
-        if trimmed.eq_ignore_ascii_case("available packages") {
-            if fields.contains_key("name") {
-                break;
-            }
-            section_installed = Some(false);
+            section_installed = Some(is_inst);
             last_key = None;
             continue;
         }
         if raw_line.starts_with(' ') {
-            if let Some(ref key) = last_key
-                && let Some(existing) = fields.get_mut(key)
-            {
-                let cont = trimmed.strip_prefix(':').map_or(trimmed, str::trim);
-                if !cont.is_empty() {
-                    if !existing.is_empty() {
-                        existing.push(' ');
-                    }
-                    existing.push_str(cont);
-                }
-            }
+            append_dnf_continuation(&mut fields, last_key.as_deref(), trimmed);
             continue;
         }
         if let Some((raw_k, raw_v)) = raw_line.split_once(':') {
@@ -602,6 +630,11 @@ fn parse_dnf_info(stdout: &str) -> Option<PackageDetails> {
             }
         }
     }
+    (fields, section_installed)
+}
+
+fn parse_dnf_info(stdout: &str) -> Option<PackageDetails> {
+    let (fields, section_installed) = collect_dnf_info_fields(stdout);
 
     let name = fields.get("name")?.clone();
     let base_ver = fields.get("version").cloned().unwrap_or_default();
@@ -911,5 +944,45 @@ mod tests {
                 })
                 .is_ok()
         );
+
+        let dnf4_args = DnfAdapter::new(false, &runner)
+            .build_source_add_args("r", Some("https://example.org/r.repo"), false)
+            .expect("dnf4 source add");
+        assert_eq!(
+            dnf4_args,
+            vec!["config-manager", "--add-repo", "https://example.org/r.repo"]
+        );
+
+        let fail_runner = StubRunner {
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "err".to_owned(),
+            },
+        };
+        let mut results = vec![
+            PackageSummary {
+                name: "okpkg".to_owned(),
+                version: None,
+                source: "native".to_owned(),
+                installed: false,
+                summary: None,
+                verified: None,
+                scope: None,
+            },
+            PackageSummary {
+                name: "-flagpkg".to_owned(),
+                version: None,
+                source: "native".to_owned(),
+                installed: false,
+                summary: None,
+                verified: None,
+                scope: None,
+            },
+        ];
+        DnfAdapter::new(true, &fail_runner)
+            .enrich_search_verified(&mut results)
+            .expect("non-zero repoquery does not abort search");
+        assert_eq!(results[0].verified, None);
     }
 }

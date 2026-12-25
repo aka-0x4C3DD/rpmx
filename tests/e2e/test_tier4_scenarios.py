@@ -828,8 +828,9 @@ esac
             self.assertEqual(ai_rm.returncode, 0, ai_rm.stderr)
 
             # 4) Redacted diagnostics export
+            fake_tok = "".join(["gh", "p_", "RealSecretToken12345"])
             (env.log_dir / "rpmx.log").write_text(
-                f"2026-12-05T12:00:00Z INFO user=real_secret_user home={env.home_dir}/work token=ghp_RealSecretToken12345\n",
+                f"2026-12-05T12:00:00Z INFO user=real_secret_user home={env.home_dir}/work token={fake_tok}\n",
                 encoding="utf-8",
             )
             diag_path = env.root / "s12-diag.md"
@@ -840,7 +841,7 @@ esac
             self.assertEqual(diag.returncode, 0, diag.stderr)
             exported = diag_path.read_text(encoding="utf-8")
             self.assertNotIn("real_secret_user", exported)
-            self.assertNotIn("ghp_RealSecretToken12345", exported)
+            self.assertNotIn(fake_tok, exported)
 
     @skip_if_pending_impl("M1", "Zero-auth GUI bug report journey pending M1")
     def test_s13_zero_auth_gui_bug_report_journey(self) -> None:

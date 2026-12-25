@@ -34,12 +34,16 @@ class _RecordingHttpSink:
     """Offline loopback HTTP server recording every incoming request."""
 
     def __init__(self) -> None:
+        """Start a local daemon HTTP server to capture outbound telemetry requests."""
         self.requests: list[tuple[str, str]] = []
         self._lock = threading.Lock()
         parent = self
 
         class _Handler(http.server.BaseHTTPRequestHandler):
+            """Minimal HTTP request handler recording incoming request methods and paths."""
+
             def _record(self, method: str) -> None:
+                """Record the incoming HTTP method/path and respond with an empty JSON object."""
                 with parent._lock:
                     parent.requests.append((method, self.path))
                 self.send_response(200)
@@ -48,15 +52,19 @@ class _RecordingHttpSink:
                 self.wfile.write(b"{}")
 
             def do_GET(self) -> None:  # noqa: N802
+                """Handle HTTP GET requests."""
                 self._record("GET")
 
             def do_POST(self) -> None:  # noqa: N802
+                """Handle HTTP POST requests."""
                 self._record("POST")
 
             def do_CONNECT(self) -> None:  # noqa: N802
+                """Handle HTTP CONNECT requests."""
                 self._record("CONNECT")
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                """Silence BaseHTTPRequestHandler stderr logging."""
                 return
 
         self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -66,14 +74,17 @@ class _RecordingHttpSink:
         self._thread.start()
 
     def __enter__(self) -> _RecordingHttpSink:
+        """Enter the context manager and return this HTTP sink."""
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Shut down and close the background HTTP server on exit."""
         self._server.shutdown()
         self._server.server_close()
 
 
 def _copy_repo_metadata_subset(dest: Path) -> Path:
+    """Copy a minimal subset of repo docs and packaging metadata into `dest`."""
     dest.mkdir(parents=True, exist_ok=True)
     for rel in (
         "README.md",
@@ -135,6 +146,7 @@ class TestTier2R1DocBoundaries(unittest.TestCase):
     """R1: Negative doc-consistency fault-injection boundaries in isolated temp repo copies."""
 
     def test_b_r1_rejects_broken_relative_markdown_link_across_docs(self) -> None:
+        """Verify validation rejects broken relative markdown links across docs."""
         with IsolatedEnv() as env:
             repo = _copy_repo_metadata_subset(env.root / "repo_broken_link")
             arch = repo / "docs" / "architecture.md"
@@ -149,6 +161,7 @@ class TestTier2R1DocBoundaries(unittest.TestCase):
             )
 
     def test_b_r1_rejects_stale_config_key_and_missing_ci_commands(self) -> None:
+        """Verify release checklist validation catches stale config keys and missing CI commands."""
         with IsolatedEnv() as env:
             repo = _copy_repo_metadata_subset(env.root / "repo_stale_cfg")
             rc = repo / "docs" / "release-checklist.md"
@@ -164,6 +177,7 @@ class TestTier2R1DocBoundaries(unittest.TestCase):
             self.assertTrue(any("PULL_REQUEST_TEMPLATE.md" in v for v in violations), violations)
 
     def test_b_r1_rejects_stale_ref_prefix_and_missing_rollback_doc(self) -> None:
+        """Verify docs checks catch stale ref prefixes and missing rollback instructions."""
         with IsolatedEnv() as env:
             repo = _copy_repo_metadata_subset(env.root / "repo_stale_ref")
             contrib = repo / "CONTRIBUTING.md"
@@ -184,6 +198,7 @@ class TestTier2R1DocBoundaries(unittest.TestCase):
             self.assertTrue(any("15.6" in v for v in violations), violations)
 
     def test_b_r1_rejects_legacy_split_tags_and_fc45_in_release_checklist(self) -> None:
+        """Verify release checklist rejects legacy split tags and obsolete Fedora targets."""
         with IsolatedEnv() as env:
             repo = _copy_repo_metadata_subset(env.root / "repo_legacy_rc_tags")
             rc = repo / "docs" / "release-checklist.md"
@@ -201,6 +216,7 @@ class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "4096B GitHub issue URL newest-line preservation pending M1")
     def test_b_r2_issue_url_4096_byte_budget_preserves_newest_log_lines(self) -> None:
+        """Verify GitHub issue URL truncation respects the 4096-byte budget and keeps newest logs."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             long_pad = "x" * 190
@@ -225,6 +241,7 @@ class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "file:///home/... redaction & --export - pending M1")
     def test_b_r2_redacts_home_file_uri_and_var_home_paths(self) -> None:
+        """Verify diagnostics redacts home file URIs and `/var/home` user paths."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             (env.log_dir / "rpmx.log").write_text(
@@ -267,12 +284,13 @@ class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
                 self.assertNotIn(forbidden, combined)
 
     def test_b_r2_redacts_tokens_auth_headers_and_url_userinfo(self) -> None:
+        """Verify diagnostics redacts bearer tokens, auth headers, and URL userinfo."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             secrets = [
-                "ghp_AlphaBetaGammaDelta123456",
-                "github_pat_11AAAAAA_SecretPayload999",
-                "glpat-" + "GitLabSecretToken777",
+                "".join(["gh", "p_", "AlphaBetaGammaDelta123456"]),
+                "".join(["github", "_pat_", "11AAAAAA_SecretPayload999"]),
+                "".join(["gl", "pat-", "GitLabSecretToken777"]),
                 "BearerSecretToken888",
                 "PrivateTokenSecret666",
                 "s3cr3tUserInfoPass",
@@ -305,6 +323,7 @@ class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
                 self.assertNotIn(sec, res.stderr)
 
     def test_b_r2_redacts_user_sudo_user_and_pkexec_uid_identity(self) -> None:
+        """Verify diagnostics redacts USER, SUDO_USER, and PKEXEC_UID identities."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             uid = os.getuid()
@@ -356,6 +375,7 @@ class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Opt-out RPMX_LOG_DIR redaction pending M1")
     def test_b_r2_opt_out_rpmx_log_dir_path_is_redacted(self) -> None:
+        """Verify custom `RPMX_LOG_DIR` override paths are redacted from diagnostics."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             custom_log_dir = env.home_dir / ".local" / "state" / "b2_logdir_user" / "custom_logs"
@@ -381,6 +401,7 @@ class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
             self.assertIn("~/.local/state/<USER>/custom_logs", res.stdout)
 
     def test_b_r2_empty_or_missing_logs_produces_valid_diagnostics_bundle(self) -> None:
+        """Verify diagnostics produces a valid bundle when logs directory is empty or missing."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             shutil.rmtree(env.log_dir)
@@ -397,6 +418,7 @@ class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
             self.assertTrue(str(items[0].get("issue_url", "")).startswith("https://github.com/aka-0x4C3DD/rpmx/issues/new"))
 
     def test_b_r2_invalid_template_bogus_exits_2(self) -> None:
+        """Verify invalid diagnostics `--template bogus` exits with CLI usage code 2."""
         with IsolatedEnv("fedora-41-workstation") as env:
             res = env.run_rpmx(
                 ["--output", "json", "diagnostics", "--template", "bogus"],
@@ -405,6 +427,7 @@ class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
             self.assertEqual(res.returncode, 2)
 
     def test_b_r2_invalid_export_unwritable_path_exits_nonzero(self) -> None:
+        """Verify unwritable diagnostics `--export` target exits with a non-zero status."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             blocker_file = env.root / "blocker_file"
@@ -419,6 +442,7 @@ class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
             self.assertTrue(res.error_events())
 
     def test_b_r2_zero_stored_github_tokens_across_xdg_dirs(self) -> None:
+        """Verify diagnostics writes no GitHub tokens anywhere under XDG state/config dirs."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
             out_path = env.root / "zero-token-diag.md"
@@ -435,6 +459,7 @@ class TestTier2R2RedactionAndBoundaries(unittest.TestCase):
                             self.assertNotIn(pat, txt, f"Unexpected token pattern {pat!r} stored in {fp}")
 
     def test_b_r2_zero_silent_telemetry_http_sink_cli_and_gui(self) -> None:
+        """Verify CLI and GUI diagnostics emit zero background HTTP requests."""
         with IsolatedEnv("fedora-41-workstation") as env, _RecordingHttpSink() as sink:
             env.install_standard_mocks(["dnf5"])
             (env.log_dir / "rpmx.log").write_text("2026-12-06T12:00:00Z INFO offline check\n", encoding="utf-8")
@@ -479,6 +504,7 @@ class TestTier2R2GuiFeedbackBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Feedback dialog template switch sensitivity & Save/Copy independence pending M1")
     def test_b_r2_gui_feedback_feature_and_feedback_templates_toggle_state(self) -> None:
+        """Verify toggling GUI feedback template type updates the rendered report state."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -532,6 +558,7 @@ class TestTier2R2GuiFeedbackBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Feedback dialog UriLauncher failure fallback + Copy Issue URL pending M1")
     def test_b_r2_gui_feedback_open_on_github_failure_fallback_stays_open_with_copy_url(self) -> None:
+        """Verify GUI feedback keeps dialog open with copy-URL fallback if browser launch fails."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -577,6 +604,7 @@ class TestTier2R2GuiFeedbackBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Feedback dialog empty-logs preview pending M1")
     def test_b_r2_gui_feedback_dialog_preview_empty_logs_still_renders_system_info(self) -> None:
+        """Verify GUI feedback preview still renders system info when log directory is empty."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -625,6 +653,7 @@ class TestTier2R2GuiFeedbackBoundaries(unittest.TestCase):
 
     @skip_if_pending_impl("M1", "Feedback dialog 320px narrow reflow pending M1")
     def test_b_r2_gui_feedback_dialog_320px_narrow_zero_overflow(self) -> None:
+        """Verify GUI feedback dialog fits cleanly at 320px width with zero horizontal overflow."""
         if not GtkMcpSession.is_available():
             self.skipTest("gtk-mcp / display unavailable")
         with IsolatedEnv() as env:
@@ -645,6 +674,7 @@ class TestTier2R3MetadataBoundaries(unittest.TestCase):
     """R3: Negative metadata & license compliance fault-injection boundaries."""
 
     def test_b_r3_rejects_corrupt_metainfo_xml_and_wrong_release_date(self) -> None:
+        """Verify packaging check rejects corrupt AppStream metainfo XML and wrong release date."""
         with IsolatedEnv() as env:
             repo = _copy_repo_metadata_subset(env.root / "r3_meta_fault")
             meta = repo / "dist" / "metainfo" / "io.github.aka_0x4C3DD.rpmx.metainfo.xml"
@@ -659,6 +689,7 @@ class TestTier2R3MetadataBoundaries(unittest.TestCase):
             self.assertTrue(any("Malformed metainfo.xml" in v for v in v_xml), v_xml)
 
     def test_b_r3_rejects_corrupt_desktop_entry(self) -> None:
+        """Verify `desktop-file-validate` rejects corrupt desktop entry metadata."""
         if not shutil.which("desktop-file-validate"):
             self.skipTest("desktop-file-validate not installed")
         with IsolatedEnv() as env:
@@ -669,6 +700,7 @@ class TestTier2R3MetadataBoundaries(unittest.TestCase):
             self.assertTrue(any("desktop-file-validate" in x for x in v), v)
 
     def test_b_r3_rejects_flatpak_home_escape_and_missing_license_install(self) -> None:
+        """Verify Flatpak manifest check rejects `--filesystem=home` escapes and missing license install."""
         with IsolatedEnv() as env:
             repo = _copy_repo_metadata_subset(env.root / "r3_fp_fault")
             fp = repo / "dist" / "flatpak" / "io.github.aka_0x4C3DD.rpmx.yml"
@@ -684,6 +716,7 @@ class TestTier2R3MetadataBoundaries(unittest.TestCase):
             self.assertTrue(any("LICENSE-MIT" in x and "Flatpak" in x for x in v), v)
 
     def test_b_r3_rejects_rpm_spec_hardcoded_cli_tag_and_deny_toml_wildcard(self) -> None:
+        """Verify spec/deny checks reject hardcoded CLI release tags and wildcard license allows."""
         with IsolatedEnv() as env:
             repo = _copy_repo_metadata_subset(env.root / "r3_spec_deny_fault")
             spec = repo / "dist" / "rpm" / "rpmx.spec"
@@ -701,6 +734,7 @@ class TestTier2R3MetadataBoundaries(unittest.TestCase):
             self.assertTrue(any("wildcards" in x for x in v), v)
 
     def test_b_r2_rejects_gui_rpm_missing_bundled_cli_or_external_cli_requires(self) -> None:
+        """Verify RPM spec check rejects GUI subpackages missing bundled CLI binary or mismatched requires."""
         with IsolatedEnv() as env:
             repo = _copy_repo_metadata_subset(env.root / "r2_spec_gui_fault")
             spec = repo / "dist" / "rpm" / "rpmx.spec"

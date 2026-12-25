@@ -16,7 +16,8 @@ use super::ops_tests::StubRunner;
 use super::paths::{
     DEFAULT_HOMEBREW_API, HomebrewPaths, find_prefixed_brew_bin, find_system_brew_bin,
     formula_index_cache_path_with, homebrew_api_base, homebrew_api_base_with, is_executable_file,
-    resolve_cellar_dir, resolve_homebrew_paths, resolve_homebrew_paths_with,
+    rename_atomic_cache, resolve_cellar_dir, resolve_homebrew_paths, resolve_homebrew_paths_with,
+    scan_cellar_formulae,
 };
 
 /// Creates an isolated temporary fixture root and returns `(root, HomebrewPaths)`.
@@ -396,4 +397,10 @@ fn env_wrappers_read_process_environment() {
     let runner = StubRunner::new(Vec::new());
     let provider = HomebrewProvider::from_env(&runner).with_offline(true);
     assert_eq!(provider.id(), "homebrew");
+
+    let missing_dir = env::temp_dir().join(format!("rpmx-hb-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&missing_dir);
+    assert_eq!(scan_cellar_formulae(&missing_dir), Vec::new());
+    rename_atomic_cache(&missing_dir.join("formulae.json"), "{}");
+    assert!(!missing_dir.join("formulae.json").exists());
 }

@@ -396,13 +396,58 @@ fn read_bounded_line<R: std::io::BufRead>(
     finish_boundary_check(reader, buf)
 }
 
-fn spawn_stdout_reader(
-    pipe: Option<std::process::ChildStdout>,
+struct StdoutReaderConfig {
     stage: String,
     cancel_flag: Option<Arc<AtomicBool>>,
     in_critical_commit: Arc<AtomicBool>,
     progress_sink: Option<ProgressSink>,
     raw_v1_sink: Option<RawLineSink>,
+}
+
+fn handle_stdout_line(
+    line_lossy: &str,
+    cfg: &StdoutReaderConfig,
+    acc: &mut String,
+    overflowed: &mut bool,
+) {
+    let trimmed = line_lossy.trim();
+    if let Some(ref raw_sink) = cfg.raw_v1_sink
+        && trimmed.starts_with('{')
+        && (trimmed.contains("\"event\":\"v1\"") || trimmed.contains("\"event\": \"v1\""))
+    {
+        if trimmed.contains("\"cancellable\":false") || trimmed.contains("\"cancellable\": false") {
+            cfg.in_critical_commit.store(true, Ordering::SeqCst);
+        }
+        let _ = raw_sink(trimmed);
+        return;
+    }
+    if !trimmed.is_empty() && !parse_progress_cancellable(&cfg.stage, trimmed) {
+        cfg.in_critical_commit.store(true, Ordering::SeqCst);
+    }
+    let is_locked = cfg.in_critical_commit.load(Ordering::SeqCst);
+    if let Some(ref sink) = cfg.progress_sink
+        && !trimmed.is_empty()
+        && (is_locked
+            || !cfg
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed)))
+    {
+        sink(
+            &cfg.stage,
+            trimmed,
+            parse_progress_percent(trimmed),
+            Some(!is_locked),
+        );
+    }
+    if append_bounded(acc, line_lossy) {
+        *overflowed = true;
+    }
+}
+
+fn spawn_stdout_reader(
+    pipe: Option<std::process::ChildStdout>,
+    cfg: StdoutReaderConfig,
 ) -> thread::JoinHandle<(String, bool)> {
     thread::spawn(move || {
         let mut acc = String::new();
@@ -413,9 +458,10 @@ fn spawn_stdout_reader(
         let mut reader = BufReader::new(pipe);
         let mut buf = Vec::new();
         loop {
-            let locked = in_critical_commit.load(Ordering::SeqCst);
+            let locked = cfg.in_critical_commit.load(Ordering::SeqCst);
             if !locked
-                && cancel_flag
+                && cfg
+                    .cancel_flag
                     .as_ref()
                     .is_some_and(|flag| flag.load(Ordering::Relaxed))
             {
@@ -423,46 +469,10 @@ fn spawn_stdout_reader(
             }
             match read_bounded_line(&mut reader, &mut buf, MAX_CAPTURE_LINE_BYTES) {
                 Ok(BoundedLine::Eof) | Err(_) => break,
-                Ok(BoundedLine::Truncated) => {
-                    overflowed = true;
-                }
+                Ok(BoundedLine::Truncated) => overflowed = true,
                 Ok(BoundedLine::Complete) => {
                     let line_lossy = String::from_utf8_lossy(&buf);
-                    let trimmed = line_lossy.trim();
-                    if let Some(ref raw_sink) = raw_v1_sink
-                        && trimmed.starts_with('{')
-                        && (trimmed.contains("\"event\":\"v1\"")
-                            || trimmed.contains("\"event\": \"v1\""))
-                    {
-                        if trimmed.contains("\"cancellable\":false")
-                            || trimmed.contains("\"cancellable\": false")
-                        {
-                            in_critical_commit.store(true, Ordering::SeqCst);
-                        }
-                        let _ = raw_sink(trimmed);
-                        continue;
-                    }
-                    if !trimmed.is_empty() && !parse_progress_cancellable(&stage, trimmed) {
-                        in_critical_commit.store(true, Ordering::SeqCst);
-                    }
-                    let is_locked = in_critical_commit.load(Ordering::SeqCst);
-                    if let Some(ref sink) = progress_sink
-                        && !trimmed.is_empty()
-                        && (is_locked
-                            || !cancel_flag
-                                .as_ref()
-                                .is_some_and(|flag| flag.load(Ordering::Relaxed)))
-                    {
-                        sink(
-                            &stage,
-                            trimmed,
-                            parse_progress_percent(trimmed),
-                            Some(!is_locked),
-                        );
-                    }
-                    if append_bounded(&mut acc, &line_lossy) {
-                        overflowed = true;
-                    }
+                    handle_stdout_line(&line_lossy, &cfg, &mut acc, &mut overflowed);
                 }
             }
         }
@@ -660,11 +670,13 @@ fn collect_child_output(
     } else {
         spawn_stdout_reader(
             child.stdout.take(),
-            stage.to_owned(),
-            runner.cancel_flag.clone(),
-            Arc::clone(&in_critical_commit),
-            runner.progress_sink.clone(),
-            runner.raw_v1_sink.clone(),
+            StdoutReaderConfig {
+                stage: stage.to_owned(),
+                cancel_flag: runner.cancel_flag.clone(),
+                in_critical_commit: Arc::clone(&in_critical_commit),
+                progress_sink: runner.progress_sink.clone(),
+                raw_v1_sink: runner.raw_v1_sink.clone(),
+            },
         )
     };
     let err = spawn_stderr_reader(child.stderr.take());
@@ -963,36 +975,33 @@ const ELEVATED_BACKENDS: &[&str] = &[
 
 const FIXED_SYSTEM_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
 
+fn parse_percent_before(line: &str, pct_idx: usize) -> Option<f32> {
+    let bytes = line.as_bytes();
+    let mut start = pct_idx;
+    while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+        start -= 1;
+    }
+    if start == pct_idx || (start > 0 && bytes[start - 1] == b'-') {
+        return None;
+    }
+    let num_str = &line[start..pct_idx];
+    if num_str.starts_with('.') || num_str.ends_with('.') {
+        return None;
+    }
+    num_str
+        .parse::<f32>()
+        .ok()
+        .filter(|val| (0.0..=100.0).contains(val) && val.is_finite())
+}
+
 /// Extracts a percentage `0.0..=100.0` from standard package manager/downloader progress output.
 #[must_use]
 pub fn parse_progress_percent(line: &str) -> Option<f32> {
-    let bytes = line.as_bytes();
-    for (pct_idx, &b) in bytes.iter().enumerate() {
-        if b != b'%' {
-            continue;
-        }
-        let mut start = pct_idx;
-        while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
-            start -= 1;
-        }
-        if start == pct_idx {
-            continue;
-        }
-        if start > 0 && bytes[start - 1] == b'-' {
-            continue;
-        }
-        let num_str = &line[start..pct_idx];
-        if num_str.starts_with('.') || num_str.ends_with('.') {
-            continue;
-        }
-        if let Ok(val) = num_str.parse::<f32>()
-            && (0.0..=100.0).contains(&val)
-            && val.is_finite()
-        {
-            return Some(val);
-        }
-    }
-    None
+    line.as_bytes()
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'%')
+        .find_map(|(pct_idx, _)| parse_percent_before(line, pct_idx))
 }
 
 /// Returns `false` when package manager progress enters an atomic/non-interruptible commit phase.
@@ -1418,50 +1427,58 @@ pub(crate) fn upgrade_summary(mode: UpgradeMode, imm: bool) -> &'static str {
     }
 }
 
+fn resolve_mock_program(program: &str, dir: &Path) -> Result<PathBuf, BackendError> {
+    if Path::new(program).is_absolute() {
+        return Ok(PathBuf::from(program));
+    }
+    let candidate = dir.join(program);
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    Err(BackendError::NotFound(format!(
+        "mock backend binary not found: {}",
+        candidate.display()
+    )))
+}
+
+fn resolve_elevated_program(program: &str) -> Result<PathBuf, BackendError> {
+    let req_path = Path::new(program);
+    if req_path.is_absolute() {
+        let is_installed_self = req_path == Path::new("/usr/bin/rpmx");
+        let is_current_self = env::current_exe().is_ok_and(|exe| exe == req_path);
+        return if is_installed_self || is_current_self {
+            Ok(req_path.to_path_buf())
+        } else {
+            Err(BackendError::UnsupportedOp(format!(
+                "refusing privilege elevation for untrusted path `{program}`"
+            )))
+        };
+    }
+    let dirs: Vec<&Path> = FIXED_SYSTEM_DIRS.iter().map(Path::new).collect();
+    resolve_elevated_backend_in(program, &dirs)
+}
+
 fn resolve_program(
     program: &str,
     needs_pkexec: bool,
     mock_dir: Option<&Path>,
 ) -> Result<PathBuf, BackendError> {
     if let Some(dir) = mock_dir {
-        if Path::new(program).is_absolute() {
-            return Ok(PathBuf::from(program));
-        }
-        let candidate = dir.join(program);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        return Err(BackendError::NotFound(format!(
-            "mock backend binary not found: {}",
-            candidate.display()
-        )));
+        return resolve_mock_program(program, dir);
     }
     if needs_pkexec {
-        let req_path = Path::new(program);
-        if req_path.is_absolute() {
-            let is_installed_self = req_path == Path::new("/usr/bin/rpmx");
-            let is_current_self = env::current_exe().is_ok_and(|exe| exe == req_path);
-            if is_installed_self || is_current_self {
-                return Ok(req_path.to_path_buf());
-            }
-            return Err(BackendError::UnsupportedOp(format!(
-                "refusing privilege elevation for untrusted path `{program}`"
-            )));
-        }
-        let dirs: Vec<&Path> = FIXED_SYSTEM_DIRS.iter().map(Path::new).collect();
-        return resolve_elevated_backend_in(program, &dirs);
+        return resolve_elevated_program(program);
     }
-    if Path::new(program).is_absolute() {
-        return Ok(PathBuf::from(program));
-    }
-    if Path::new(program).components().count() == 1 && !crate::distro::is_binary_available(program)
+    let req_path = Path::new(program);
+    if !req_path.is_absolute()
+        && req_path.components().count() == 1
+        && !crate::distro::is_binary_available(program)
+        && let Some(found) = FIXED_SYSTEM_DIRS
+            .iter()
+            .map(|dir| Path::new(dir).join(program))
+            .find(|cand| is_executable(cand))
     {
-        for dir in FIXED_SYSTEM_DIRS {
-            let candidate = Path::new(dir).join(program);
-            if is_executable(&candidate) {
-                return Ok(candidate);
-            }
-        }
+        return Ok(found);
     }
     Ok(PathBuf::from(program))
 }
@@ -1509,6 +1526,32 @@ fn format_exec_summary(exec_bin: &Path, exec_args: &[String]) -> String {
     redact_text(&raw_exec_summary, &RedactionContext::from_env())
 }
 
+fn append_sanitized_url_tail(out: &mut String, url_tail: &str) {
+    let (before_frag, frag_opt) = url_tail
+        .split_once('#')
+        .map_or((url_tail, None), |(h, f)| (h, Some(f)));
+    let (before_query, query_opt) = before_frag
+        .split_once('?')
+        .map_or((before_frag, None), |(h, q)| (h, Some(q)));
+    let authority_end = before_query.find('/').unwrap_or(before_query.len());
+    let (authority, path_part) = before_query.split_at(authority_end);
+    if let Some(at_pos) = authority.rfind('@') {
+        out.push_str("<REDACTED>");
+        out.push_str(&authority[at_pos..]);
+    } else {
+        out.push_str(authority);
+    }
+    out.push_str(path_part);
+    for (prefix, part) in [('?', query_opt), ('#', frag_opt)] {
+        if let Some(val) = part {
+            out.push(prefix);
+            if !val.is_empty() {
+                out.push_str("<REDACTED>");
+            }
+        }
+    }
+}
+
 fn sanitize_exec_arg_for_log(arg: &str) -> String {
     let lower = arg.to_ascii_lowercase();
     let mut out = String::with_capacity(arg.len());
@@ -1517,48 +1560,14 @@ fn sanitize_exec_arg_for_log(arg: &str) -> String {
     while let Some(rel) = lower[cursor..].find("://") {
         let sep_pos = cursor + rel;
         let scheme_end = sep_pos + 3;
+        out.push_str(&arg[cursor..scheme_end]);
         if find_url_scheme_start(&lower, sep_pos).is_none() {
-            out.push_str(&arg[cursor..scheme_end]);
             cursor = scheme_end;
             continue;
         }
-
         let after = &arg[scheme_end..];
         let url_end_rel = after.find(is_url_boundary).unwrap_or(after.len());
-        let url_tail = &after[..url_end_rel];
-        out.push_str(&arg[cursor..scheme_end]);
-
-        let (before_frag, frag_opt) = match url_tail.split_once('#') {
-            Some((head, frag)) => (head, Some(frag)),
-            None => (url_tail, None),
-        };
-        let (before_query, query_opt) = match before_frag.split_once('?') {
-            Some((head, query)) => (head, Some(query)),
-            None => (before_frag, None),
-        };
-        let authority_end = before_query.find('/').unwrap_or(before_query.len());
-        let authority = &before_query[..authority_end];
-        let path_part = &before_query[authority_end..];
-
-        if let Some(at_pos) = authority.rfind('@') {
-            out.push_str("<REDACTED>");
-            out.push_str(&authority[at_pos..]);
-        } else {
-            out.push_str(authority);
-        }
-        out.push_str(path_part);
-        if let Some(query) = query_opt {
-            out.push('?');
-            if !query.is_empty() {
-                out.push_str("<REDACTED>");
-            }
-        }
-        if let Some(frag) = frag_opt {
-            out.push('#');
-            if !frag.is_empty() {
-                out.push_str("<REDACTED>");
-            }
-        }
+        append_sanitized_url_tail(&mut out, &after[..url_end_rel]);
         cursor = scheme_end + url_end_rel;
     }
     out.push_str(&arg[cursor..]);
@@ -2135,5 +2144,134 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert!(matches!(missing_res, Err(BackendError::NotFound(_))));
         assert!(matches!(nonexec_res, Err(BackendError::Io(_))));
+    }
+
+    #[test]
+    fn debug_error_formatting_default_trait_validation_and_url_sanitizer_branches() {
+        struct MinimalAdapter;
+        impl DistroAdapter for MinimalAdapter {
+            fn backend(&self) -> PackageManager {
+                PackageManager::Dnf
+            }
+            fn is_immutable(&self) -> bool {
+                false
+            }
+            fn search(&self, _q: &str) -> Result<Vec<PackageSummary>, BackendError> {
+                Ok(Vec::new())
+            }
+            fn info(&self, _p: &str) -> Result<PackageDetails, BackendError> {
+                Err(BackendError::NotFound("m".into()))
+            }
+            fn list(&self, _f: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
+                Ok(Vec::new())
+            }
+            fn sources_list(&self) -> Result<Vec<RepoSource>, BackendError> {
+                Ok(Vec::new())
+            }
+            fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
+                Ok(Vec::new())
+            }
+            fn plan(&self, _op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+                Err(BackendError::NotFound("m".into()))
+            }
+            fn apply(&self, _op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+                Err(BackendError::NotFound("m".into()))
+            }
+        }
+
+        let runner = SystemRunner::default();
+        assert!(format!("{runner:?}").contains("SystemRunner"));
+
+        assert_eq!(
+            BackendError::Io("disk".to_owned()).exit_info(),
+            (ExitCode::GeneralError, "io_error")
+        );
+        let empty_cmd_err = BackendError::CommandFailed {
+            program: "dnf".to_owned(),
+            exit_code: 42,
+            stderr: "   ".to_owned(),
+        };
+        assert_eq!(empty_cmd_err.to_string(), "dnf exited with status 42");
+
+        assert!(matches!(
+            MinimalAdapter.search_provides("/usr/bin/sh"),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+
+        assert!(validate_non_flag("   ", "pkg").is_err());
+        assert!(validate_non_flag("bad\npkg", "pkg").is_err());
+        assert!(validate_query("bad\0query").is_err());
+        assert_eq!(parse_progress_percent(".5% 5.% -5% 120% 50%"), Some(50.0));
+        let scrubbed = format_exec_summary(
+            Path::new("/usr/bin/curl"),
+            &[
+                "noturlhttps://".to_owned(),
+                "https://u:p@example.com/a?tok=1 http://u:p@b.example/c#frag".to_owned(),
+            ],
+        );
+        assert!(!scrubbed.contains("tok=1"));
+        assert!(!scrubbed.contains("frag"));
+        assert!(!scrubbed.contains("u:p@"));
+    }
+
+    #[test]
+    fn handle_stdout_line_and_program_resolution_kill_branch_edge_cases() {
+        let saw_raw = Arc::new(AtomicBool::new(false));
+        let saw_raw_c = Arc::clone(&saw_raw);
+        let saw_cancellable = Arc::new(Mutex::new(Vec::<Option<bool>>::new()));
+        let saw_cancel_c = Arc::clone(&saw_cancellable);
+        let in_crit = Arc::new(AtomicBool::new(false));
+        let cfg = StdoutReaderConfig {
+            stage: "install".to_owned(),
+            cancel_flag: None,
+            in_critical_commit: Arc::clone(&in_crit),
+            progress_sink: Some(Arc::new(move |_stage, _msg, _pct, canc| {
+                saw_cancel_c.lock().expect("lock").push(canc);
+            })),
+            raw_v1_sink: Some(Arc::new(move |_line| {
+                saw_raw_c.store(true, Ordering::SeqCst);
+                true
+            })),
+        };
+        let mut acc = String::new();
+        let mut overflow = false;
+        handle_stdout_line(
+            "{\"event\": \"v1\", \"cancellable\": false}\n",
+            &cfg,
+            &mut acc,
+            &mut overflow,
+        );
+        assert!(saw_raw.load(Ordering::SeqCst));
+        assert!(in_crit.load(Ordering::SeqCst));
+
+        in_crit.store(false, Ordering::SeqCst);
+        handle_stdout_line("Downloading 50%\n", &cfg, &mut acc, &mut overflow);
+        handle_stdout_line("Installing: demo\n", &cfg, &mut acc, &mut overflow);
+        assert_eq!(
+            *saw_cancellable.lock().expect("lock"),
+            vec![Some(true), Some(false)]
+        );
+
+        assert_eq!(
+            resolve_elevated_program("/usr/bin/rpmx").expect("usr/bin/rpmx allowed"),
+            PathBuf::from("/usr/bin/rpmx")
+        );
+        let self_exe = env::current_exe().expect("self exe");
+        assert_eq!(
+            resolve_elevated_program(&self_exe.to_string_lossy()).expect("self exe allowed"),
+            self_exe
+        );
+        assert_eq!(
+            resolve_program("/bin/sh", false, None).unwrap(),
+            PathBuf::from("/bin/sh")
+        );
+        assert_eq!(
+            resolve_program("bin/sh", false, None).unwrap(),
+            PathBuf::from("bin/sh")
+        );
+        assert_eq!(
+            resolve_program("sh", false, None).unwrap(),
+            PathBuf::from("sh")
+        );
     }
 }

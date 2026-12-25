@@ -616,14 +616,14 @@ impl SourceProvider for TarballProvider<'_> {
                         self.verified_sha256(&stage)?;
                     }
                     let mappings = self.inspect_archive(&stage)?;
-                    check_destination_conflicts(
-                        &self.state_store(),
-                        self.scope,
-                        self.source_id,
-                        &name,
-                        &self.paths.prefix,
-                        &mappings,
-                    )?;
+                    check_destination_conflicts(&ConflictCheck {
+                        store: &self.state_store(),
+                        scope: self.scope,
+                        source: self.source_id,
+                        pkg_name: &name,
+                        prefix: &self.paths.prefix,
+                        mappings: &mappings,
+                    })?;
                 }
                 let (_action, _, mut changes) = op_action_and_changes(op, self.source_id);
                 if let Some(first) = changes.first_mut() {
@@ -864,14 +864,14 @@ impl TarballProvider<'_> {
             }
             None => None,
         };
-        check_destination_conflicts(
-            &store,
-            self.scope,
-            self.source_id,
-            logical_name,
-            &self.paths.prefix,
-            &mappings,
-        )?;
+        check_destination_conflicts(&ConflictCheck {
+            store: &store,
+            scope: self.scope,
+            source: self.source_id,
+            pkg_name: logical_name,
+            prefix: &self.paths.prefix,
+            mappings: &mappings,
+        })?;
         if let Some((ref prev_row, ref prev_files)) = previous {
             self.save_tarball_backup(&store, prev_row, prev_files, "install")?;
         }
@@ -1427,6 +1427,59 @@ fn extract_version_hint(stem: &str) -> Option<String> {
 /// Validates a `tar -tf` or `tar -tvf` archive listing before extracting anything.
 ///
 /// # Errors
+fn validate_tar_verbose_item(
+    kind: char,
+    parsed_size: Option<u64>,
+    payload: &str,
+    line: &str,
+    total_uncompressed_bytes: &mut u64,
+) -> Result<(), BackendError> {
+    if kind == 'h' {
+        return Err(BackendError::UnsupportedOp(format!(
+            "tarball contains disallowed hardlink entry `{line}`"
+        )));
+    }
+    if matches!(kind, 'b' | 'c' | 'p' | 's' | 'D' | 'S') {
+        return Err(BackendError::UnsupportedOp(format!(
+            "tarball contains unsupported special file entry `{line}`"
+        )));
+    }
+    if kind == 'l' {
+        return Err(BackendError::UnsupportedOp(format!(
+            "tarball contains disallowed symlink entry `{line}`"
+        )));
+    }
+    let size_opt = if kind == '-' {
+        let size = parsed_size.ok_or_else(|| {
+            BackendError::UnsupportedOp(format!(
+                "tarball regular file entry has unparseable size `{line}`"
+            ))
+        })?;
+        Some(size)
+    } else {
+        parsed_size
+    };
+    if let Some(size) = size_opt {
+        if size > MAX_TARBALL_SINGLE_FILE_BYTES {
+            return Err(BackendError::UnsupportedOp(format!(
+                "tarball entry exceeds maximum size limit ({size} > {MAX_TARBALL_SINGLE_FILE_BYTES} bytes): `{line}`"
+            )));
+        }
+        *total_uncompressed_bytes = total_uncompressed_bytes
+            .checked_add(size)
+            .filter(|&total| total <= MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES)
+            .ok_or_else(|| {
+                BackendError::UnsupportedOp(format!(
+                    "tarball exceeds maximum cumulative uncompressed size limit ({MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+                ))
+            })?;
+    }
+    validate_archive_entry_path(payload, line)
+}
+
+/// Validates every line emitted by `tar -tvf` against path, link, count, and size safety rules.
+///
+/// # Errors
 /// Returns [`BackendError::UnsupportedOp`] if any archive entry is a traversal path,
 /// hardlink, special file, symlink, unparseable regular-file size, or exceeds archive
 /// entry-count or uncompressed-size limits.
@@ -1445,47 +1498,13 @@ pub fn validate_tar_listing_text(stdout: &str) -> Result<(), BackendError> {
             )));
         }
         if let Some((kind, parsed_size, payload)) = parse_tar_verbose_entry(line) {
-            if kind == 'h' {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "tarball contains disallowed hardlink entry `{line}`"
-                )));
-            }
-            if matches!(kind, 'b' | 'c' | 'p' | 's' | 'D' | 'S') {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "tarball contains unsupported special file entry `{line}`"
-                )));
-            }
-            if kind == 'l' {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "tarball contains disallowed symlink entry `{line}`"
-                )));
-            }
-            let size_opt = if kind == '-' {
-                let Some(size) = parsed_size else {
-                    return Err(BackendError::UnsupportedOp(format!(
-                        "tarball regular file entry has unparseable size `{line}`"
-                    )));
-                };
-                Some(size)
-            } else {
-                parsed_size
-            };
-            if let Some(size) = size_opt {
-                if size > MAX_TARBALL_SINGLE_FILE_BYTES {
-                    return Err(BackendError::UnsupportedOp(format!(
-                        "tarball entry exceeds maximum size limit ({size} > {MAX_TARBALL_SINGLE_FILE_BYTES} bytes): `{line}`"
-                    )));
-                }
-                total_uncompressed_bytes = total_uncompressed_bytes
-                    .checked_add(size)
-                    .filter(|&total| total <= MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES)
-                    .ok_or_else(|| {
-                        BackendError::UnsupportedOp(format!(
-                            "tarball exceeds maximum cumulative uncompressed size limit ({MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES} bytes)"
-                        ))
-                    })?;
-            }
-            validate_archive_entry_path(payload, line)?;
+            validate_tar_verbose_item(
+                kind,
+                parsed_size,
+                payload,
+                line,
+                &mut total_uncompressed_bytes,
+            )?;
         } else {
             validate_archive_entry_path(line, line)?;
         }
@@ -1546,10 +1565,7 @@ fn is_ascii_year(tok: &str) -> bool {
     tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Parses a `tar -tvf` verbose listing line into `(entry_kind, byte_size, entry_path)`.
-fn parse_tar_verbose_entry(line: &str) -> Option<(char, Option<u64>, &str)> {
-    let first_space = line.find(char::is_whitespace)?;
-    let mode = &line[..first_space];
+fn is_tar_mode_prefix(mode: &str) -> Option<char> {
     let bytes = mode.as_bytes();
     let mode_ok =
         bytes.len() == 10 || (bytes.len() == 11 && matches!(bytes[10], b'.' | b'+' | b'@'));
@@ -1557,15 +1573,17 @@ fn parse_tar_verbose_entry(line: &str) -> Option<(char, Option<u64>, &str)> {
         return None;
     }
     let kind = char::from(bytes[0]);
-    if !matches!(
+    let valid_kind = matches!(
         kind,
         '-' | 'd' | 'l' | 'h' | 'b' | 'c' | 'p' | 's' | 'D' | 'S'
-    ) || !bytes[1..10]
+    );
+    let valid_perms = bytes[1..10]
         .iter()
-        .all(|b| matches!(*b, b'r' | b'w' | b'x' | b's' | b't' | b'S' | b'T' | b'-'))
-    {
-        return None;
-    }
+        .all(|b| matches!(*b, b'r' | b'w' | b'x' | b's' | b't' | b'S' | b'T' | b'-'));
+    (valid_kind && valid_perms).then_some(kind)
+}
+
+fn tokenize_tar_prefix(line: &str) -> Vec<(usize, usize, &str)> {
     let mut tokens: Vec<(usize, usize, &str)> = Vec::with_capacity(16);
     let mut idx = 0usize;
     let raw = line.as_bytes();
@@ -1582,6 +1600,48 @@ fn parse_tar_verbose_entry(line: &str) -> Option<(char, Option<u64>, &str)> {
         }
         tokens.push((start, idx, &line[start..idx]));
     }
+    tokens
+}
+
+fn match_tar_fallback_size_and_path<'a>(
+    line: &'a str,
+    tokens: &[(usize, usize, &'a str)],
+) -> (Option<u64>, &'a str) {
+    let mut matched: Option<(Option<u64>, &str)> = None;
+    for size_idx in 2..tokens.len() {
+        let Some(size) = parse_ascii_u64(tokens[size_idx].2) else {
+            continue;
+        };
+        let rest = if size_idx + 3 < tokens.len()
+            && is_iso_date(tokens[size_idx + 1].2)
+            && is_tar_time(tokens[size_idx + 2].2)
+        {
+            Some(line[tokens[size_idx + 2].1..].trim_start())
+        } else if size_idx >= 4
+            && size_idx + 4 < tokens.len()
+            && is_bsd_month(tokens[size_idx + 1].2)
+            && is_bsd_day(tokens[size_idx + 2].2)
+            && (is_tar_time(tokens[size_idx + 3].2) || is_ascii_year(tokens[size_idx + 3].2))
+        {
+            Some(line[tokens[size_idx + 3].1..].trim_start())
+        } else {
+            None
+        };
+        if let Some(rest) = rest {
+            if matched.is_some() {
+                return (None, "");
+            }
+            matched = Some((Some(size), rest));
+        }
+    }
+    matched.unwrap_or((None, ""))
+}
+
+/// Parses a `tar -tvf` verbose listing line into `(entry_kind, byte_size, entry_path)`.
+fn parse_tar_verbose_entry(line: &str) -> Option<(char, Option<u64>, &str)> {
+    let first_space = line.find(char::is_whitespace)?;
+    let kind = is_tar_mode_prefix(&line[..first_space])?;
+    let tokens = tokenize_tar_prefix(line);
     let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if tokens.len() >= 6
         && tokens[1]
@@ -1613,34 +1673,7 @@ fn parse_tar_verbose_entry(line: &str) -> Option<(char, Option<u64>, &str)> {
             line[tokens[7].1..].trim_start(),
         ));
     }
-    let mut matched: Option<(Option<u64>, &str)> = None;
-    for size_idx in 2..tokens.len() {
-        let Some(size) = parse_ascii_u64(tokens[size_idx].2) else {
-            continue;
-        };
-        let rest = if size_idx + 3 < tokens.len()
-            && is_iso_date(tokens[size_idx + 1].2)
-            && is_tar_time(tokens[size_idx + 2].2)
-        {
-            Some(line[tokens[size_idx + 2].1..].trim_start())
-        } else if size_idx >= 4
-            && size_idx + 4 < tokens.len()
-            && is_bsd_month(tokens[size_idx + 1].2)
-            && is_bsd_day(tokens[size_idx + 2].2)
-            && (is_tar_time(tokens[size_idx + 3].2) || is_ascii_year(tokens[size_idx + 3].2))
-        {
-            Some(line[tokens[size_idx + 3].1..].trim_start())
-        } else {
-            None
-        };
-        if let Some(rest) = rest {
-            if matched.is_some() {
-                return Some((kind, None, ""));
-            }
-            matched = Some((Some(size), rest));
-        }
-    }
-    let (size, rest) = matched.unwrap_or((None, ""));
+    let (size, rest) = match_tar_fallback_size_and_path(line, &tokens);
     Some((kind, size, rest))
 }
 
@@ -1883,25 +1916,28 @@ fn is_prebuilt_binary(path: &Path) -> bool {
     magic.starts_with(b"\x7fELF") || magic.starts_with(b"#!")
 }
 
-/// Checks mapped destination paths for duplicates, unsafe ancestors, and collisions with files not owned by this package.
-fn check_destination_conflicts(
-    store: &StateStore,
+struct ConflictCheck<'a> {
+    store: &'a StateStore,
     scope: StateScope,
-    source: &str,
-    pkg_name: &str,
-    prefix: &Path,
-    mappings: &[FileMapping],
-) -> Result<(), BackendError> {
-    let owned: HashSet<String> = store
-        .find_manifest_for_source(scope, source, pkg_name)?
+    source: &'a str,
+    pkg_name: &'a str,
+    prefix: &'a Path,
+    mappings: &'a [FileMapping],
+}
+
+/// Checks mapped destination paths for duplicates, unsafe ancestors, and collisions with files not owned by this package.
+fn check_destination_conflicts(ctx: &ConflictCheck<'_>) -> Result<(), BackendError> {
+    let owned: HashSet<String> = ctx
+        .store
+        .find_manifest_for_source(ctx.scope, ctx.source, ctx.pkg_name)?
         .map_or_else(HashSet::new, |(_, files)| {
             files.into_iter().map(|f| f.path).collect()
         });
 
     let mut seen_rel = HashSet::new();
-    for m in mappings {
-        let dest = prefix.join(&m.rel_dest);
-        ensure_safe_destination_ancestors(prefix, &dest)?;
+    for m in ctx.mappings {
+        let dest = ctx.prefix.join(&m.rel_dest);
+        ensure_safe_destination_ancestors(ctx.prefix, &dest)?;
         let dest_str = dest.to_string_lossy().into_owned();
         if !seen_rel.insert(dest_str.clone()) {
             return Err(BackendError::Io(format!(
@@ -2272,5 +2308,48 @@ mod tests {
 
         assert_eq!(run_case(StateScope::System, "sys"), 0o644);
         assert_eq!(run_case(StateScope::User, "usr"), 0o600);
+    }
+
+    #[test]
+    fn tar_verbose_listing_validator_checks_exact_size_bounds_bsd_dates_and_modes() {
+        let mut total = 0u64;
+        assert!(
+            validate_tar_verbose_item(
+                '-',
+                Some(MAX_TARBALL_SINGLE_FILE_BYTES),
+                "max.bin",
+                "max.bin",
+                &mut total
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_tar_verbose_item(
+                '-',
+                Some(MAX_TARBALL_SINGLE_FILE_BYTES + 1),
+                "too_big.bin",
+                "too_big.bin",
+                &mut total
+            )
+            .is_err()
+        );
+        assert!(validate_tar_verbose_item('d', None, "bin/", "bin/", &mut 0).is_ok());
+        assert!(validate_tar_verbose_item('-', None, "nosize.bin", "nosize.bin", &mut 0).is_err());
+        let mut cap_total = MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES - 16;
+        assert!(
+            validate_tar_verbose_item('-', Some(16), "fit.bin", "fit.bin", &mut cap_total).is_ok()
+        );
+        assert_eq!(cap_total, MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES);
+        assert!(
+            validate_tar_listing_text("-rwxr-xr-x 0 user group 1024 Jan 5 2025 bin/tool\n").is_ok()
+        );
+        assert!(
+            validate_tar_listing_text("-rwxr-xr-x 0/0 1024 2025-01-05 12:00:05 bin/tool2\n")
+                .is_ok()
+        );
+        assert!(validate_tar_listing_text("-rwxr-xr-x 0/0 1024 bad-date 12:00 bin/bad\n").is_err());
+        assert!(
+            validate_tar_listing_text("-rwxr-xr-x 0/0 1024 2025-01-05 12:00 ../bad\n").is_err()
+        );
     }
 }

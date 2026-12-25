@@ -8,15 +8,39 @@ use std::path::{Path, PathBuf};
 
 use crate::adapter::is_effective_root;
 
+macro_rules! impl_config_str_enum {
+    ($ty:ty, $as_str_doc:literal, $err_prefix:literal, $expected:literal, [$($lit:literal => $variant:ident),+ $(,)?]) => {
+        impl $ty {
+            #[doc = $as_str_doc]
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $lit,)+
+                }
+            }
+
+            fn parse_value(raw: &str, label: &str) -> Result<Self, String> {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    $($lit => Ok(Self::$variant),)+
+                    other => Err(format!("invalid {label} `{other}` (expected {})", $expected)),
+                }
+            }
+        }
+    };
+}
+
 /// Execution scope for Flatpak operations (`--user` unprivileged vs `--system` elevated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FlatpakScope {
+    /// Unprivileged user-local Flatpak installation (`--user`).
     #[default]
     User,
+    /// System-wide Flatpak installation (`--system`).
     System,
 }
 
 impl FlatpakScope {
+    /// Returns the CLI flag (`--user` or `--system`) for this scope.
     #[must_use]
     pub const fn flag(self) -> &'static str {
         match self {
@@ -25,6 +49,7 @@ impl FlatpakScope {
         }
     }
 
+    /// Returns the canonical lowercase string label (`"user"` or `"system"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -37,13 +62,17 @@ impl FlatpakScope {
 /// Preference setting for user vs system vs interactive ask scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScopeSetting {
+    /// Default to user-local installations.
     #[default]
     User,
+    /// Default to system-wide installations.
     System,
+    /// Prompt interactively when both scopes are applicable.
     Ask,
 }
 
 impl ScopeSetting {
+    /// Returns the canonical lowercase configuration string (`"user"`, `"system"`, or `"ask"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -53,6 +82,7 @@ impl ScopeSetting {
         }
     }
 
+    /// Resolves this preference into a concrete [`FlatpakScope`] (`Ask` defaults to [`FlatpakScope::User`]).
     #[must_use]
     pub const fn flatpak_default(self) -> FlatpakScope {
         match self {
@@ -76,41 +106,41 @@ impl ScopeSetting {
 /// Optional download backend selection for tarball/archive fetches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DownloadAccelerator {
+    /// Automatically prefer `aria2c` when available, falling back to `curl`.
     #[default]
     Auto,
+    /// Always use `curl`.
     Curl,
+    /// Always use `aria2c`.
     Aria2c,
 }
 
-impl DownloadAccelerator {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Curl => "curl",
-            Self::Aria2c => "aria2c",
-        }
-    }
+impl_config_str_enum!(
+    DownloadAccelerator,
+    "Returns the canonical lowercase backend identifier (`\"auto\"`, `\"curl\"`, or `\"aria2c\"`).",
+    "download accelerator",
+    "`auto`, `curl`, or `aria2c`",
+    ["auto" => Auto, "curl" => Curl, "aria2c" => Aria2c]
+);
 
+impl DownloadAccelerator {
     fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "curl" => Ok(Self::Curl),
-            "aria2c" => Ok(Self::Aria2c),
-            other => Err(format!(
-                "invalid download accelerator `{other}` (expected `auto`, `curl`, or `aria2c`)"
-            )),
-        }
+        Self::parse_value(raw, "download accelerator")
     }
 }
 
 /// Update polling and notification preferences.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdatesConfig {
+    /// Background update check interval in minutes.
     pub check_interval: u32,
+    /// Whether desktop update notifications are enabled.
     pub notifications: bool,
+    /// Whether to prompt for a reboot when staged updates require one.
     pub ask_for_reboot: bool,
+    /// Whether the GUI checks for updates automatically at startup.
     pub check_on_startup: bool,
+    /// Package names excluded from update notifications and upgrade all actions.
     pub ignored: Vec<String>,
 }
 
@@ -129,109 +159,119 @@ impl Default for UpdatesConfig {
 /// Default initial page opened when launching the desktop shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StartupTab {
+    /// System overview dashboard.
     #[default]
     Dashboard,
+    /// Cross-source package search and catalog browser.
     Browse,
+    /// Installed packages management view.
     Installed,
+    /// Pending updates queue view.
     Updates,
 }
 
-impl StartupTab {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Dashboard => "dashboard",
-            Self::Browse => "browse",
-            Self::Installed => "installed",
-            Self::Updates => "updates",
-        }
-    }
+impl_config_str_enum!(
+    StartupTab,
+    "Returns the canonical lowercase tab identifier (`\"dashboard\"`, `\"browse\"`, `\"installed\"`, or `\"updates\"`).",
+    "ui.startup_tab",
+    "`dashboard`, `browse`, `installed`, or `updates`",
+    ["dashboard" => Dashboard, "browse" => Browse, "installed" => Installed, "updates" => Updates]
+);
 
+impl StartupTab {
     fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "dashboard" => Ok(Self::Dashboard),
-            "browse" => Ok(Self::Browse),
-            "installed" => Ok(Self::Installed),
-            "updates" => Ok(Self::Updates),
-            other => Err(format!(
-                "invalid ui.startup_tab `{other}` (expected `dashboard`, `browse`, `installed`, or `updates`)"
-            )),
-        }
+        Self::parse_value(raw, "ui.startup_tab")
     }
 }
 
 /// Visual spacing density for package lists in the GTK frontend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiDensity {
+    /// Standard Libadwaita row padding.
     #[default]
     Comfortable,
+    /// Tighter row padding showing more entries on screen.
     Compact,
 }
 
-impl UiDensity {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Comfortable => "comfortable",
-            Self::Compact => "compact",
-        }
-    }
+impl_config_str_enum!(
+    UiDensity,
+    "Returns the canonical lowercase density name (`\"comfortable\"` or `\"compact\"`).",
+    "ui.density",
+    "`comfortable` or `compact`",
+    ["comfortable" => Comfortable, "compact" => Compact]
+);
 
+impl UiDensity {
     fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "comfortable" => Ok(Self::Comfortable),
-            "compact" => Ok(Self::Compact),
-            other => Err(format!(
-                "invalid ui.density `{other}` (expected `comfortable` or `compact`)"
-            )),
-        }
+        Self::parse_value(raw, "ui.density")
     }
 }
 
 /// Color scheme override applied to `adw::StyleManager`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiColorScheme {
+    /// Follow the desktop environment color scheme.
     #[default]
     System,
+    /// Force light appearance.
     Light,
+    /// Force dark appearance.
     Dark,
 }
 
-impl UiColorScheme {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
+impl_config_str_enum!(
+    UiColorScheme,
+    "Returns the canonical lowercase color-scheme key (`\"system\"`, `\"light\"`, or `\"dark\"`).",
+    "ui.color_scheme",
+    "`system`, `light`, or `dark`",
+    ["system" => System, "light" => Light, "dark" => Dark]
+);
 
+impl UiColorScheme {
     fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "system" => Ok(Self::System),
-            "light" => Ok(Self::Light),
-            "dark" => Ok(Self::Dark),
-            other => Err(format!(
-                "invalid ui.color_scheme `{other}` (expected `system`, `light`, or `dark`)"
-            )),
-        }
+        Self::parse_value(raw, "ui.color_scheme")
     }
 }
 
 /// Visual palette theme preset applied in `rpmx-gui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiTheme {
+    /// Inherit native system/desktop styling without overriding surfaces or accents.
     #[default]
     System,
+    /// Adapt surfaces/accents to the host Linux distribution while keeping calm typography.
     Distro,
+    /// Cool cobalt blue preset.
     Cobalt,
+    /// Muted botanical green preset.
     Sage,
+    /// Arctic Nord palette preset.
     Nord,
+    /// Warm pastel Catppuccin preset.
     Catppuccin,
+    /// Warm amber-coral Sunset preset.
     Sunset,
+    /// Neutral monochrome Graphite preset.
     Graphite,
 }
+
+impl_config_str_enum!(
+    UiTheme,
+    "Returns the canonical lowercase preset key for `config.toml`.",
+    "ui.theme",
+    "`distro`, `system`, `cobalt`, `sage`, `nord`, `catppuccin`, `sunset`, or `graphite`",
+    [
+        "distro" => Distro,
+        "system" => System,
+        "cobalt" => Cobalt,
+        "sage" => Sage,
+        "nord" => Nord,
+        "catppuccin" => Catppuccin,
+        "sunset" => Sunset,
+        "graphite" => Graphite,
+    ]
+);
 
 impl UiTheme {
     /// Selectable theme presets in display order.
@@ -246,70 +286,40 @@ impl UiTheme {
         Self::Graphite,
     ];
 
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Distro => "distro",
-            Self::System => "system",
-            Self::Cobalt => "cobalt",
-            Self::Sage => "sage",
-            Self::Nord => "nord",
-            Self::Catppuccin => "catppuccin",
-            Self::Sunset => "sunset",
-            Self::Graphite => "graphite",
-        }
-    }
-
     /// Parses a `ui.theme` preset identifier.
     ///
     /// # Errors
     /// Returns an error if `raw` is not one of the supported presets.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "distro" => Ok(Self::Distro),
-            "system" => Ok(Self::System),
-            "cobalt" => Ok(Self::Cobalt),
-            "sage" => Ok(Self::Sage),
-            "nord" => Ok(Self::Nord),
-            "catppuccin" => Ok(Self::Catppuccin),
-            "sunset" => Ok(Self::Sunset),
-            "graphite" => Ok(Self::Graphite),
-            other => Err(format!(
-                "invalid ui.theme `{other}` (expected `distro`, `system`, `cobalt`, `sage`, `nord`, `catppuccin`, `sunset`, or `graphite`)"
-            )),
-        }
+        Self::parse_value(raw, "ui.theme")
     }
 }
 
 /// Visual surface richness for cards, hero panels, and sidebar tinting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiSurfaceStyle {
+    /// Low-saturation tinted surfaces.
     #[default]
     Subtle,
+    /// Higher-saturation accented surfaces and icon frames.
     Vivid,
 }
 
-impl UiSurfaceStyle {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Subtle => "subtle",
-            Self::Vivid => "vivid",
-        }
-    }
+impl_config_str_enum!(
+    UiSurfaceStyle,
+    "Returns the canonical lowercase surface style identifier (`\"subtle\"` or `\"vivid\"`).",
+    "ui.surface",
+    "`subtle` or `vivid`",
+    ["subtle" => Subtle, "vivid" => Vivid]
+);
 
+impl UiSurfaceStyle {
     /// Parses a `ui.surface` value (`subtle` or `vivid`).
     ///
     /// # Errors
     /// Returns an error if `raw` is not recognized.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "subtle" => Ok(Self::Subtle),
-            "vivid" => Ok(Self::Vivid),
-            other => Err(format!(
-                "invalid ui.surface `{other}` (expected `subtle` or `vivid`)"
-            )),
-        }
+        Self::parse_value(raw, "ui.surface")
     }
 }
 

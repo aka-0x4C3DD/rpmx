@@ -31,6 +31,7 @@ pub struct FlatpakProvider<'r> {
 }
 
 impl<'r> FlatpakProvider<'r> {
+    /// Creates a new Flatpak source provider for `scope` backed by `runner`.
     #[must_use]
     pub const fn new(scope: FlatpakScope, runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -583,6 +584,36 @@ const MAX_FLATHUB_APPSTREAM_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FLATHUB_API_LOOKUPS: usize = 10;
 
 impl FlatpakProvider<'_> {
+    fn apply_flathub_verification_for_entry(
+        &self,
+        pkg: &mut PackageSummary,
+        remotes: &HashSet<String>,
+        local_map: &HashMap<String, bool>,
+        api_lookups: &mut usize,
+    ) -> Result<(), BackendError> {
+        if !remotes.contains("flathub") || !remotes.iter().all(|r| is_trusted_flathub_co_remote(r))
+        {
+            return Ok(());
+        }
+        if let Some(&verified) = local_map.get(&pkg.name) {
+            pkg.verified = Some(verified);
+            return Ok(());
+        }
+        if self.offline
+            || *api_lookups >= MAX_FLATHUB_API_LOOKUPS
+            || !is_safe_flathub_app_id(&pkg.name)
+        {
+            return Ok(());
+        }
+        *api_lookups += 1;
+        match self.query_flathub_verification_api(&pkg.name) {
+            Ok(status) => pkg.verified = status,
+            Err(BackendError::Cancelled(msg)) => return Err(BackendError::Cancelled(msg)),
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
     fn enrich_flathub_verified(
         &self,
         entries: &mut [(PackageSummary, HashSet<String>)],
@@ -610,9 +641,7 @@ impl FlatpakProvider<'_> {
             }
             if !remotes.iter().all(|r| is_trusted_flathub_co_remote(r)) {
                 pkg.verified = Some(false);
-                continue;
-            }
-            if flathub_remote_trusted {
+            } else if flathub_remote_trusted {
                 target_ids.insert(pkg.name.clone());
             }
         }
@@ -626,29 +655,8 @@ impl FlatpakProvider<'_> {
             .unwrap_or_else(default_flathub_appstream_dirs);
         let local_map = load_flathub_verification_map(&dirs, &target_ids);
         let mut api_lookups = 0usize;
-
         for (pkg, remotes) in entries.iter_mut() {
-            if !remotes.contains("flathub")
-                || !remotes.iter().all(|r| is_trusted_flathub_co_remote(r))
-            {
-                continue;
-            }
-            if let Some(&verified) = local_map.get(&pkg.name) {
-                pkg.verified = Some(verified);
-                continue;
-            }
-            if self.offline || api_lookups >= MAX_FLATHUB_API_LOOKUPS {
-                continue;
-            }
-            if !is_safe_flathub_app_id(&pkg.name) {
-                continue;
-            }
-            api_lookups += 1;
-            match self.query_flathub_verification_api(&pkg.name) {
-                Ok(status) => pkg.verified = status,
-                Err(BackendError::Cancelled(msg)) => return Err(BackendError::Cancelled(msg)),
-                Err(_) => {}
-            }
+            self.apply_flathub_verification_for_entry(pkg, remotes, &local_map, &mut api_lookups)?;
         }
         Ok(())
     }
@@ -713,12 +721,30 @@ fn is_flathub_remote_section(section: &str) -> bool {
     name.eq_ignore_ascii_case("\"flathub\"") || name.eq_ignore_ascii_case("flathub")
 }
 
+fn validate_flathub_host(host_raw: &str) -> bool {
+    let host = host_raw
+        .strip_suffix('.')
+        .unwrap_or(host_raw)
+        .to_ascii_lowercase();
+    let valid_labels = !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    valid_labels
+        && (host == "dl.flathub.org" || host == "flathub.org" || host.ends_with(".flathub.org"))
+}
+
 fn is_trusted_flathub_repo_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
+    let Some((scheme, after_scheme)) = (!trimmed.chars().any(char::is_whitespace))
+        .then(|| trimmed.split_once("://"))
+        .flatten()
+    else {
         return false;
     };
     if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("oci+https") {
@@ -731,34 +757,47 @@ fn is_trusted_flathub_repo_url(url: &str) -> bool {
         return false;
     }
     let host_raw = match authority.split_once(':') {
-        Some((host, port)) => {
-            if port.is_empty()
-                || !port.bytes().all(|b| b.is_ascii_digit())
-                || port.parse::<u16>().is_err()
-            {
-                return false;
-            }
+        Some((host, port))
+            if !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok() =>
+        {
             host
         }
+        Some(_) => return false,
         None => authority,
     };
-    let host = host_raw
-        .strip_suffix('.')
-        .unwrap_or(host_raw)
-        .to_ascii_lowercase();
-    if host.is_empty()
-        || !host.split('.').all(|label| {
-            !label.is_empty()
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-    {
-        return false;
+    validate_flathub_host(host_raw)
+}
+
+fn check_flathub_repo_config_file(path: &Path) -> Option<bool> {
+    let contents = fs::read_to_string(path).ok()?;
+    let mut found_flathub_section = false;
+    let mut in_flathub_section = false;
+    let mut section_has_trusted_endpoint = false;
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(section) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if in_flathub_section && !section_has_trusted_endpoint {
+                return None;
+            }
+            in_flathub_section = is_flathub_remote_section(section);
+            found_flathub_section |= in_flathub_section;
+            section_has_trusted_endpoint = false;
+        } else if in_flathub_section
+            && let Some((key, val)) = trimmed.split_once('=')
+            && matches!(key.trim().to_ascii_lowercase().as_str(), "url" | "metalink")
+        {
+            if !is_trusted_flathub_repo_url(val) {
+                return None;
+            }
+            section_has_trusted_endpoint = true;
+        }
     }
-    host == "dl.flathub.org" || host == "flathub.org" || host.ends_with(".flathub.org")
+    (!in_flathub_section || section_has_trusted_endpoint).then_some(found_flathub_section)
 }
 
 fn flathub_remote_url_is_trusted(paths: &[PathBuf]) -> bool {
@@ -767,39 +806,9 @@ fn flathub_remote_url_is_trusted(paths: &[PathBuf]) -> bool {
     }
     let mut found_flathub_section = false;
     for path in paths {
-        let Ok(contents) = fs::read_to_string(path) else {
-            return false;
-        };
-        let mut in_flathub_section = false;
-        let mut section_has_trusted_endpoint = false;
-        for raw_line in contents.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-                continue;
-            }
-            if let Some(section) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                if in_flathub_section && !section_has_trusted_endpoint {
-                    return false;
-                }
-                in_flathub_section = is_flathub_remote_section(section);
-                if in_flathub_section {
-                    found_flathub_section = true;
-                }
-                section_has_trusted_endpoint = false;
-                continue;
-            }
-            if in_flathub_section && let Some((key, val)) = trimmed.split_once('=') {
-                let key = key.trim();
-                if key.eq_ignore_ascii_case("url") || key.eq_ignore_ascii_case("metalink") {
-                    if !is_trusted_flathub_repo_url(val) {
-                        return false;
-                    }
-                    section_has_trusted_endpoint = true;
-                }
-            }
-        }
-        if in_flathub_section && !section_has_trusted_endpoint {
-            return false;
+        match check_flathub_repo_config_file(path) {
+            Some(found_here) => found_flathub_section |= found_here,
+            None => return false,
         }
     }
     found_flathub_section
@@ -916,6 +925,65 @@ fn read_gzip_appstream_verified(
     parsed
 }
 
+fn consume_appstream_component_block(
+    buf: &mut Vec<u8>,
+    target_ids: &HashSet<String>,
+    out: &mut HashMap<String, bool>,
+) -> bool {
+    let Some(open_idx) = find_component_open(buf) else {
+        let keep = buf.len().min(b"<component".len() - 1);
+        let drain_len = buf.len() - keep;
+        if drain_len > 0 {
+            buf.drain(..drain_len);
+        }
+        return false;
+    };
+    let after_open_kw = open_idx + b"<component".len();
+    let Some(&next_byte) = buf.get(after_open_kw) else {
+        if open_idx > 0 {
+            buf.drain(..open_idx);
+        }
+        return false;
+    };
+    if next_byte != b'>' && !next_byte.is_ascii_whitespace() {
+        buf.drain(..after_open_kw);
+        return true;
+    }
+    let Some(gt_rel) = buf[after_open_kw..].iter().position(|&b| b == b'>') else {
+        if open_idx > 0 {
+            buf.drain(..open_idx);
+        }
+        return false;
+    };
+    let body_start = after_open_kw + gt_rel + 1;
+    if buf[after_open_kw..after_open_kw + gt_rel]
+        .trim_ascii_end()
+        .ends_with(b"/")
+    {
+        buf.drain(..body_start);
+        return true;
+    }
+    let Some(close_rel) = find_subslice(&buf[body_start..], b"</component>") else {
+        if open_idx > 0 {
+            buf.drain(..open_idx);
+        }
+        return false;
+    };
+    let body_end = body_start + close_rel;
+    let block = String::from_utf8_lossy(&buf[body_start..body_end]);
+    let verified = extract_flathub_verified_flag(&block);
+    for id in extract_component_candidate_ids(&block)
+        .into_iter()
+        .filter(|id| target_ids.contains(id))
+    {
+        out.entry(id)
+            .and_modify(|v| *v |= verified)
+            .or_insert(verified);
+    }
+    buf.drain(..body_end + b"</component>".len());
+    true
+}
+
 fn stream_flathub_appstream<R: Read>(
     mut reader: R,
     target_ids: &HashSet<String>,
@@ -935,63 +1003,7 @@ fn stream_flathub_appstream<R: Read>(
             return None;
         }
         buf.extend_from_slice(&chunk[..n]);
-
-        loop {
-            let Some(open_idx) = find_component_open(&buf) else {
-                let keep = buf.len().min(b"<component".len() - 1);
-                let drain_len = buf.len() - keep;
-                if drain_len > 0 {
-                    buf.drain(..drain_len);
-                }
-                break;
-            };
-            let after_open_kw = open_idx + b"<component".len();
-            let Some(&next_byte) = buf.get(after_open_kw) else {
-                if open_idx > 0 {
-                    buf.drain(..open_idx);
-                }
-                break;
-            };
-            if next_byte != b'>' && !next_byte.is_ascii_whitespace() {
-                buf.drain(..after_open_kw);
-                continue;
-            }
-            let Some(gt_rel) = buf[after_open_kw..].iter().position(|&b| b == b'>') else {
-                if open_idx > 0 {
-                    buf.drain(..open_idx);
-                }
-                break;
-            };
-            let body_start = after_open_kw + gt_rel + 1;
-            if buf[after_open_kw..after_open_kw + gt_rel]
-                .trim_ascii_end()
-                .ends_with(b"/")
-            {
-                buf.drain(..body_start);
-                continue;
-            }
-            let Some(close_rel) = find_subslice(&buf[body_start..], b"</component>") else {
-                if open_idx > 0 {
-                    buf.drain(..open_idx);
-                }
-                break;
-            };
-            let body_end = body_start + close_rel;
-            let block = String::from_utf8_lossy(&buf[body_start..body_end]);
-            let matched: Vec<String> = extract_component_candidate_ids(&block)
-                .into_iter()
-                .filter(|id| target_ids.contains(id))
-                .collect();
-            if !matched.is_empty() {
-                let verified = extract_flathub_verified_flag(&block);
-                for id in matched {
-                    out.entry(id)
-                        .and_modify(|v| *v |= verified)
-                        .or_insert(verified);
-                }
-            }
-            buf.drain(..body_end + b"</component>".len());
-        }
+        while consume_appstream_component_block(&mut buf, target_ids, &mut out) {}
     }
 
     Some(out)
@@ -1262,4 +1274,69 @@ fn parse_flatpak_history(stdout: &str) -> Vec<HistoryRecord> {
         });
     }
     records
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flathub_url_trust_and_repo_config_handle_ports_comments_and_sections() {
+        assert!(is_trusted_flathub_repo_url(
+            "https://dl.flathub.org:443/repo/"
+        ));
+        assert!(is_trusted_flathub_repo_url(
+            "oci+https://hub.flathub.org/repo"
+        ));
+        assert!(!is_trusted_flathub_repo_url(
+            "https://dl.flathub.org:/repo/"
+        ));
+        assert!(!is_trusted_flathub_repo_url(
+            "https://dl.flathub.org:abc/repo/"
+        ));
+        assert!(!is_trusted_flathub_repo_url(
+            "https://dl.flathub.org:99999/repo/"
+        ));
+        assert!(!is_trusted_flathub_repo_url("http://dl.flathub.org/repo/"));
+
+        let dir = env::temp_dir().join(format!("rpmx-fp-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let trusted_ini = dir.join("ok.repo");
+        fs::write(
+            &trusted_ini,
+            "# comment\n; semi\n[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\n\n[remote \"fedora\"]\nurl=https://pkgs.fedoraproject.org/\n",
+        )
+        .unwrap();
+        assert_eq!(check_flathub_repo_config_file(&trusted_ini), Some(true));
+
+        let missing_url_ini = dir.join("no-url.repo");
+        fs::write(
+            &missing_url_ini,
+            "[remote \"flathub\"]\nenabled=true\n[remote \"other\"]\nurl=https://example.org/\n",
+        )
+        .unwrap();
+        assert_eq!(check_flathub_repo_config_file(&missing_url_ini), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appstream_component_streamer_handles_chunk_boundaries_self_closing_and_verify_merge() {
+        let xml = concat!(
+            "garbage<components><componentX/><component id=\"skip\"/>",
+            "<component><id>org.demo.App</id></component>",
+            "<component><id>org.demo.App</id><custom><value key=\"flathub::verification::verified\">true</value></custom></component>",
+            "</components>"
+        );
+        let targets = HashSet::from(["org.demo.App".to_owned()]);
+        // Read 3 bytes at a time to force split tags and open-tag partial drains.
+        let mut out = HashMap::new();
+        let mut buf = Vec::new();
+        for chunk in xml.as_bytes().chunks(3) {
+            buf.extend_from_slice(chunk);
+            while consume_appstream_component_block(&mut buf, &targets, &mut out) {}
+        }
+        assert_eq!(out.get("org.demo.App"), Some(&true));
+    }
 }

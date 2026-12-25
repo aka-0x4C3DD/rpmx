@@ -14,3 +14,7 @@ condition = "AND"
 paths = ['''^\.sonar-config\.json$''']
 regexTarget = "line"
 regexes = ['''^\s*"projectKey":\s*"aka-0x4C3DD_rpmx",?\s*$''']
+
+[[allowlists]]
+description = "Local Graphify cache artifacts and Python bytecode caches"
+paths = ['''^graphify-out/''', '''(^|/)__pycache__/''']

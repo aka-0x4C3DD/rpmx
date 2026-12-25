@@ -1,5 +1,7 @@
 //! Core library for rpmX: `v1` NDJSON event schema, distro detection, adapters, and constants.
 
+#![forbid(unsafe_code)]
+
 pub mod adapter;
 pub mod config;
 pub mod diagnostics;

@@ -2160,6 +2160,53 @@ fn is_opensuse_distro(info: &DistroInfo) -> bool {
     matches!(info.family, DistroFamily::OpenSuse)
 }
 
+fn collect_distro_logo_candidates(info: &DistroInfo) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_unique = |cand: &str| {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
+            candidates.push(trimmed.to_owned());
+        }
+    };
+    if let Some(ref logo) = info.logo {
+        push_unique(logo);
+    }
+    if !info.id.is_empty() && !info.id.eq_ignore_ascii_case("generic-linux") {
+        push_unique(&format!("distributor-logo-{}", info.id));
+    }
+    let extra: &[&str] = if is_fedora_distro(info) {
+        &[
+            "fedora-logo-icon",
+            "distributor-logo-fedora",
+            "org.fedoraproject.Fedora",
+        ]
+    } else if is_opensuse_distro(info) {
+        &["distributor-logo-opensuse", "opensuse-logo", "opensuse"]
+    } else {
+        &[]
+    };
+    for name in extra {
+        push_unique(name);
+    }
+    candidates
+}
+
+fn resolve_generic_distro_fallback(
+    theme_has_full_color: impl Fn(&str) -> bool,
+    theme_has_any: impl Fn(&str) -> bool,
+) -> DistroLogoResolution {
+    if theme_has_full_color("distributor-logo") {
+        return DistroLogoResolution::ThemeIcon("distributor-logo".to_owned());
+    }
+    if theme_has_any("computer-symbolic") {
+        return DistroLogoResolution::GenericFallback("computer-symbolic");
+    }
+    if theme_has_any("application-x-appliance-symbolic") {
+        return DistroLogoResolution::GenericFallback("application-x-appliance-symbolic");
+    }
+    DistroLogoResolution::GenericFallback("computer-symbolic")
+}
+
 /// Resolves the Dashboard OS logo in priority order: host theme full-color icon -> bundled SVG -> generic icon.
 pub fn resolve_distro_logo_with(
     distro: Option<&DistroInfo>,
@@ -2167,33 +2214,7 @@ pub fn resolve_distro_logo_with(
     theme_has_any: impl Fn(&str) -> bool,
 ) -> DistroLogoResolution {
     if let Some(info) = distro {
-        let mut candidates: Vec<String> = Vec::new();
-        let mut push_unique = |cand: &str| {
-            let trimmed = cand.trim();
-            if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
-                candidates.push(trimmed.to_owned());
-            }
-        };
-        if let Some(ref logo) = info.logo {
-            push_unique(logo);
-        }
-        if !info.id.is_empty() && !info.id.eq_ignore_ascii_case("generic-linux") {
-            push_unique(&format!("distributor-logo-{}", info.id));
-        }
-        if is_fedora_distro(info) {
-            for name in [
-                "fedora-logo-icon",
-                "distributor-logo-fedora",
-                "org.fedoraproject.Fedora",
-            ] {
-                push_unique(name);
-            }
-        } else if is_opensuse_distro(info) {
-            for name in ["distributor-logo-opensuse", "opensuse-logo", "opensuse"] {
-                push_unique(name);
-            }
-        }
-        for candidate in candidates {
+        for candidate in collect_distro_logo_candidates(info) {
             if theme_has_full_color(&candidate) {
                 return DistroLogoResolution::ThemeIcon(candidate);
             }
@@ -2205,17 +2226,7 @@ pub fn resolve_distro_logo_with(
             return DistroLogoResolution::BundledSvg(BundledDistroSvg::OpenSuse);
         }
     }
-
-    if theme_has_full_color("distributor-logo") {
-        return DistroLogoResolution::ThemeIcon("distributor-logo".to_owned());
-    }
-    if theme_has_any("computer-symbolic") {
-        return DistroLogoResolution::GenericFallback("computer-symbolic");
-    }
-    if theme_has_any("application-x-appliance-symbolic") {
-        return DistroLogoResolution::GenericFallback("application-x-appliance-symbolic");
-    }
-    DistroLogoResolution::GenericFallback("computer-symbolic")
+    resolve_generic_distro_fallback(theme_has_full_color, theme_has_any)
 }
 
 /// Checks whether `theme` resolves `name` to a genuine non-symbolic icon at `pixel_size`.

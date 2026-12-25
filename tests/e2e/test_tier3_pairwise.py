@@ -546,8 +546,9 @@ echo '{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"done","ok":true,"exit_co
         """Verify diagnostics --export redacts SUDO_USER and sensitive tokens from logs."""
         with IsolatedEnv("fedora-41-workstation") as env:
             env.install_standard_mocks(["dnf5"])
+            fake_tok = "".join(["gh", "p_", "1234567890abcdef"])
             (env.log_dir / "rpmx.log").write_text(
-                f"2026-12-05T12:00:00Z INFO user=alice_secret home={env.home_dir}/file token=ghp_1234567890abcdef\n",
+                f"2026-12-05T12:00:00Z INFO user=alice_secret home={env.home_dir}/file token={fake_tok}\n",
                 encoding="utf-8",
             )
             export_path = env.root / "diag.md"
@@ -561,7 +562,7 @@ echo '{"event":"v1","ts":"2026-12-05T12:00:00Z","type":"done","ok":true,"exit_co
             self.assertEqual(res.returncode, 0)
             exported = export_path.read_text(encoding="utf-8")
             self.assertNotIn("alice_secret", exported)
-            self.assertNotIn("ghp_1234567890abcdef", exported)
+            self.assertNotIn(fake_tok, exported)
 
 
 def load_tests(

@@ -24,9 +24,13 @@ use rpmx_core::scheduler::{
 use rpmx_gui::bridge::CliBridge;
 use rpmx_gui::catalog::{AppStreamCatalog, AppStreamComponent};
 use rpmx_gui::model::{
-    ConfirmationDraft, GuiModel, LayoutMode, UiBanner, ViewTab, parse_diagnostics_ndjson_output,
+    ConfirmationDraft, GuiModel, LayoutMode, PackageSortOrder, UiBanner, ViewTab,
+    parse_diagnostics_ndjson_output,
 };
-use rpmx_gui::ui::{AppInit, AppModel, AppMsg, dialogs, source_logos};
+use rpmx_gui::ui::{
+    AppInit, AppModel, AppMsg, dialogs,
+    source_logos::{self, BundledSourceSvg},
+};
 
 struct ScriptedDummyHandle(i32);
 
@@ -1004,6 +1008,7 @@ fn run_widget_checks() {
     verify_dual_scope_installed_and_reboot_warning(&dir);
     verify_real_gtk_drop_target(&dir);
     verify_sources_provider_logos(&dir);
+    verify_app_model_dispatch_and_source_logos(&dir);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -8914,7 +8919,7 @@ fn verify_r2_r3_feedback_and_about_dialog(base_dir: &Path) {
     );
     assert!(
         !preview_text.contains("super_secret_pw")
-            && !preview_text.contains("ghp_1234567890abcdef0123")
+            && !preview_text.contains(&fake_tok)
             && !preview_text.contains(&user_home),
         "Preview must not leak raw credentials or $HOME: {preview_text}"
     );
@@ -9804,6 +9809,141 @@ fn verify_sources_provider_logos(base_dir: &Path) {
     verify_preferences_sources_logos(base_dir);
 }
 
+fn seed_ignored_updates_model(
+    cfg: &RpmxConfig,
+    direct_cli: CliBridge,
+    ignored_names: &[String],
+) -> GuiModel {
+    let mut model = GuiModel::new(cfg.clone(), direct_cli);
+    model.set_tab(ViewTab::Updates);
+    let upd_id = TaskId(91);
+    model.set_active_updates_task(Some(upd_id));
+    let mut upd_events: Vec<SchedulerEvent> = ignored_names
+        .iter()
+        .map(|name| SchedulerEvent::Item {
+            task_id: upd_id,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: name.clone(),
+                version: Some("2.0.0".to_owned()),
+                source: "native".to_owned(),
+                installed: true,
+                summary: Some("Ignored update".to_owned()),
+                verified: None,
+                scope: None,
+            })
+            .expect("upd"),
+        })
+        .collect();
+    upd_events.push(SchedulerEvent::Finished {
+        task_id: upd_id,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Checked".to_owned()),
+    });
+    model.ingest_events(&upd_events);
+    model
+}
+
+fn verify_app_model_dispatch_and_source_logos(base_dir: &Path) {
+    assert!(source_logos::decode_bundled_source_texture(BundledSourceSvg::Copr).is_some());
+    assert!(source_logos::decode_bundled_source_texture(BundledSourceSvg::Homebrew).is_some());
+    let tex_win = adw::ApplicationWindow::builder()
+        .default_width(320)
+        .default_height(200)
+        .build();
+    let logo_img = source_logos::source_logo_image_sized("copr", None, 24);
+    tex_win.set_content(Some(&logo_img));
+    present_and_settle(&tex_win);
+    assert!(logo_img.paintable().is_some());
+    set_test_color_scheme(&tex_win, true);
+    flush_events(4);
+    set_test_color_scheme(&tex_win, false);
+    flush_events(4);
+    tex_win.close();
+    flush_events(4);
+
+    let mock_cli = base_dir.join("dispatch-mock-rpmx");
+    fs::write(&mock_cli, "#!/bin/sh\nexit 0\n").expect("write mock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_cli, fs::Permissions::from_mode(0o755)).expect("chmod mock");
+    }
+    let icon_dir = base_dir.join("dispatch-icons");
+    fs::create_dir_all(&icon_dir).expect("mkdir icon");
+    let direct_cli = CliBridge::Direct {
+        program: mock_cli.to_string_lossy().into_owned(),
+    };
+
+    for ignored_names in [
+        vec!["pkg1".to_owned()],
+        vec!["pkg1".to_owned(), "pkg2".to_owned()],
+    ] {
+        let mut cfg = RpmxConfig::default();
+        cfg.updates.ignored.clone_from(&ignored_names);
+        let scheduler = Arc::new(ExecutionScheduler::new(
+            Arc::new(MockUiExecutor),
+            SchedulerConfig::default(),
+        ));
+        let model = seed_ignored_updates_model(&cfg, direct_cli.clone(), &ignored_names);
+
+        let mut ctrl = AppModel::builder()
+            .launch(AppInit {
+                headless_smoke: false,
+                model: Some(model),
+                scheduler: Some(scheduler),
+                icon_cache_dirs: Some(vec![icon_dir.clone()]),
+                skip_startup_queries: true,
+                config_path: Some(base_dir.join("dispatch-cfg.toml")),
+                cache_dir: Some(base_dir.join("dispatch-cache")),
+                ..Default::default()
+            })
+            .detach();
+        let win = ctrl.widgets().window.clone();
+        win.set_default_size(1024, 720);
+        present_and_settle(&win);
+        assert!(find_button_by_label(win.upcast_ref(), "Manage Ignored").is_some());
+
+        if ignored_names.len() == 2 {
+            for msg in [
+                AppMsg::ViewportCollapsed(true),
+                AppMsg::StatStripCompact(true),
+                AppMsg::SelectTab(ViewTab::Installed),
+                AppMsg::ListFilterInput("ripgrep".to_owned()),
+                AppMsg::ListSortInput(PackageSortOrder::SourceThenName),
+                AppMsg::FocusSearch,
+                AppMsg::Search {
+                    query: "ripgrep".to_owned(),
+                    provides: false,
+                    source: Some("homebrew".to_owned()),
+                },
+                AppMsg::ClearSearchIfSearched,
+                AppMsg::CheckUpdates,
+                AppMsg::RefreshInstalled,
+                AppMsg::RefreshSources,
+                AppMsg::RefreshHistory,
+                AppMsg::MoveSourcePriority { index: 0, delta: 1 },
+                AppMsg::ThemeAppearanceChanged,
+            ] {
+                ctrl.emit(msg);
+                flush_events(3);
+            }
+        }
+
+        let mut reset = cfg;
+        reset.ui.theme = rpmx_core::config::UiTheme::System;
+        ctrl.emit(AppMsg::ApplySavedConfig(Box::new(reset)));
+        flush_events(4);
+        set_test_color_scheme(&win, false);
+        win.close();
+        ctrl.detach_runtime();
+        flush_events(6);
+    }
+}
+
 fn find_row_img_checked(img: &gtk::Image) -> &gtk::Image {
     assert!(
         img.storage_type() != gtk::ImageType::Empty
@@ -9832,6 +9972,12 @@ fn acquire_display_test_lock() -> Option<fs::File> {
 }
 
 fn main() {
+    if env::args().any(|a| a == "--list") {
+        if !env::args().any(|a| a == "--ignored") {
+            println!("run_widget_checks: test");
+        }
+        return;
+    }
     if env::var_os("RPMX_GTK_TEST_ISOLATED").is_none() {
         let _display_lock = acquire_display_test_lock();
         let iso_dir = env::temp_dir().join(format!("rpmx-gtk-iso-{}", std::process::id()));

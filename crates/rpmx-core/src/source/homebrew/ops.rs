@@ -223,7 +223,7 @@ fn prepare_remove_or_source_op(
 }
 
 /// Maps unsupported [`MutatingOp`] variants to descriptive [`BackendError::UnsupportedOp`] errors.
-fn unsupported_homebrew_op_error(op: &MutatingOp) -> BackendError {
+pub(super) fn unsupported_homebrew_op_error(op: &MutatingOp) -> BackendError {
     match op {
         MutatingOp::Upgrade => BackendError::UnsupportedOp(
             "system upgrade does not target `homebrew`; use `rpmx update --from homebrew`"

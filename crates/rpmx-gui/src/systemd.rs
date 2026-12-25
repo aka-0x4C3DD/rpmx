@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rpmx_core::APP_ID;
 
+use crate::bridge::is_executable_file;
+
 const SERVICE_UNIT_NAME: &str = "rpmx-update-check.service";
 const TIMER_UNIT_NAME: &str = "rpmx-update-check.timer";
 
@@ -241,12 +243,32 @@ pub fn query_timer_status() -> TimerStatus {
 }
 
 fn query_timer_status_for(target: &TimerTarget) -> TimerStatus {
+    query_timer_status_with(
+        target,
+        |p| {
+            let s = p.to_string_lossy().into_owned();
+            run_host_command(&["test", "-f", &s]).is_ok()
+        },
+        run_systemctl_local,
+        run_systemctl_flatpak_host,
+    )
+}
+
+fn query_timer_status_with<C, L, H>(
+    target: &TimerTarget,
+    check_host_unit: C,
+    mut run_local: L,
+    mut run_host: H,
+) -> TimerStatus
+where
+    C: FnOnce(&Path) -> bool,
+    L: FnMut(&[&str]) -> Result<String, String>,
+    H: FnMut(&[&str]) -> Result<String, String>,
+{
     let unit_exists = match target {
         TimerTarget::Native { unit_dir, .. } => unit_dir.join(TIMER_UNIT_NAME).is_file(),
         TimerTarget::FlatpakHost { host_unit_dir, .. } => {
-            let arg = host_unit_dir.join(TIMER_UNIT_NAME);
-            let s = arg.to_string_lossy().into_owned();
-            run_host_command(&["test", "-f", &s]).is_ok()
+            check_host_unit(&host_unit_dir.join(TIMER_UNIT_NAME))
         }
     };
     if !unit_exists {
@@ -254,10 +276,8 @@ fn query_timer_status_for(target: &TimerTarget) -> TimerStatus {
     }
 
     let check = match target {
-        TimerTarget::Native { .. } => run_systemctl_local(&["is-enabled", TIMER_UNIT_NAME]),
-        TimerTarget::FlatpakHost { .. } => {
-            run_systemctl_flatpak_host(&["is-enabled", TIMER_UNIT_NAME])
-        }
+        TimerTarget::Native { .. } => run_local(&["is-enabled", TIMER_UNIT_NAME]),
+        TimerTarget::FlatpakHost { .. } => run_host(&["is-enabled", TIMER_UNIT_NAME]),
     };
     match check {
         Ok(out) if out.trim() == "enabled" || out.trim() == "enabled-runtime" => {
@@ -367,6 +387,22 @@ fn apply_flatpak_host_op(
     exec_start: &str,
     host_unit_dir: &Path,
 ) -> Result<TimerStatus, String> {
+    apply_flatpak_host_op_with(
+        op,
+        exec_start,
+        host_unit_dir,
+        &mut run_host_command,
+        &mut run_systemctl_flatpak_host,
+    )
+}
+
+fn apply_flatpak_host_op_with(
+    op: TimerOperation,
+    exec_start: &str,
+    host_unit_dir: &Path,
+    run_host: &mut dyn FnMut(&[&str]) -> Result<String, String>,
+    run_host_ctl: &mut dyn FnMut(&[&str]) -> Result<String, String>,
+) -> Result<TimerStatus, String> {
     let unit_dir_s = host_unit_dir.to_string_lossy().into_owned();
     match op {
         TimerOperation::Install { interval_minutes } => {
@@ -384,33 +420,33 @@ printf '%s' "$tmr" > "$tmp_tmr"
 mv -f "$tmp_svc" "$dir/rpmx-update-check.service"
 mv -f "$tmp_tmr" "$dir/rpmx-update-check.timer"
 "#;
-            run_host_command(&["sh", "-eu", "-c", script, "sh", &unit_dir_s, &svc, &tmr])?;
-            run_systemctl_flatpak_host(&["daemon-reload"])?;
-            if let Err(err) = run_systemctl_flatpak_host(&["enable", "--now", TIMER_UNIT_NAME]) {
-                let _ = run_host_command(&[
+            run_host(&["sh", "-eu", "-c", script, "sh", &unit_dir_s, &svc, &tmr])?;
+            run_host_ctl(&["daemon-reload"])?;
+            if let Err(err) = run_host_ctl(&["enable", "--now", TIMER_UNIT_NAME]) {
+                let _ = run_host(&[
                     "rm",
                     "-f",
                     &host_unit_dir.join(SERVICE_UNIT_NAME).to_string_lossy(),
                     &host_unit_dir.join(TIMER_UNIT_NAME).to_string_lossy(),
                 ]);
-                let _ = run_systemctl_flatpak_host(&["daemon-reload"]);
+                let _ = run_host_ctl(&["daemon-reload"]);
                 return Err(err);
             }
             Ok(TimerStatus::Enabled)
         }
         TimerOperation::Disable => {
-            run_systemctl_flatpak_host(&["disable", "--now", TIMER_UNIT_NAME])?;
+            run_host_ctl(&["disable", "--now", TIMER_UNIT_NAME])?;
             Ok(TimerStatus::Disabled)
         }
         TimerOperation::Remove => {
-            let _ = run_systemctl_flatpak_host(&["disable", "--now", TIMER_UNIT_NAME]);
-            run_host_command(&[
+            let _ = run_host_ctl(&["disable", "--now", TIMER_UNIT_NAME]);
+            run_host(&[
                 "rm",
                 "-f",
                 &host_unit_dir.join(SERVICE_UNIT_NAME).to_string_lossy(),
                 &host_unit_dir.join(TIMER_UNIT_NAME).to_string_lossy(),
             ])?;
-            run_systemctl_flatpak_host(&["daemon-reload"])?;
+            run_host_ctl(&["daemon-reload"])?;
             Ok(TimerStatus::NotInstalled)
         }
     }
@@ -490,7 +526,25 @@ fn run_systemctl_local(sub_args: &[&str]) -> Result<String, String> {
 /// # Errors
 /// Returns an explicit error string including exit status or captured `stderr`.
 pub fn run_systemctl_user(args: &[String]) -> Result<String, String> {
-    let output = Command::new("systemctl")
+    run_systemctl_bin("systemctl", args)
+}
+
+fn command_for_allowed_bin(bin: &str) -> Result<Command, String> {
+    match bin {
+        "systemctl" => Ok(Command::new("systemctl")),
+        "flatpak-spawn" => Ok(Command::new("flatpak-spawn")),
+        #[cfg(test)]
+        "/bin/sh" => Ok(Command::new("/bin/sh")),
+        #[cfg(test)]
+        "/nonexistent-systemctl-rpmx" => Ok(Command::new("/nonexistent-systemctl-rpmx")),
+        #[cfg(test)]
+        "/nonexistent-flatpak-spawn" => Ok(Command::new("/nonexistent-flatpak-spawn")),
+        _ => Err(format!("disallowed systemd host helper binary `{bin}`")),
+    }
+}
+
+fn run_systemctl_bin(bin: &str, args: &[String]) -> Result<String, String> {
+    let output = command_for_allowed_bin(bin)?
         .args(args)
         .output()
         .map_err(|e| format!("failed invoking `systemctl {}`: {e}", args.join(" ")))?;
@@ -516,11 +570,19 @@ fn run_systemctl_flatpak_host(sub_args: &[&str]) -> Result<String, String> {
 }
 
 fn run_host_command(host_args: &[&str]) -> Result<String, String> {
-    let output = Command::new("flatpak-spawn")
-        .arg("--host")
+    run_host_command_with("flatpak-spawn", &["--host"], host_args)
+}
+
+fn run_host_command_with(
+    bin: &str,
+    prefix_args: &[&str],
+    host_args: &[&str],
+) -> Result<String, String> {
+    let output = command_for_allowed_bin(bin)?
+        .args(prefix_args)
         .args(host_args)
         .output()
-        .map_err(|e| format!("failed invoking `flatpak-spawn --host`: {e}"))?;
+        .map_err(|e| format!("failed invoking `{bin} {}`: {e}", prefix_args.join(" ")))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if output.status.success() {
@@ -537,46 +599,325 @@ fn run_host_command(host_args: &[&str]) -> Result<String, String> {
 }
 
 fn spawn_host_stdout(host_args: &[&str]) -> Option<String> {
-    let output = Command::new("flatpak-spawn")
-        .arg("--host")
-        .args(host_args)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    spawn_host_stdout_with("flatpak-spawn", &["--host"], host_args)
+}
+
+fn spawn_host_stdout_with(bin: &str, prefix_args: &[&str], host_args: &[&str]) -> Option<String> {
+    let trimmed = run_host_command_with(bin, prefix_args, host_args)
+        .ok()?
+        .trim()
+        .to_owned();
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn resolve_local_config_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg));
-    }
-    env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".config"))
+    resolve_local_config_dir_from(
+        env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        env::var("HOME").ok().as_deref(),
+    )
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
+fn resolve_local_config_dir_from(xdg: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(dir) = xdg.map(str::trim).filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    home.map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".config"))
 }
 
 fn s_args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flatpak_probe() -> TimerProbe {
+        TimerProbe {
+            flatpak_host: Some(FlatpakHostProbe {
+                host_flatpak_bin: Some(PathBuf::from("/usr/bin/flatpak")),
+                host_xdg_config_home: Some(PathBuf::from("/home/u/.config")),
+                host_systemd_available: true,
+            }),
+            current_exe: None,
+            current_exe_is_executable: false,
+            rpm_binary_valid: false,
+            user_xdg_config_home: None,
+            local_systemd_available: false,
+        }
+    }
+
+    fn native_probe() -> TimerProbe {
+        TimerProbe {
+            flatpak_host: None,
+            current_exe: Some(PathBuf::from("/tmp/target/debug/rpmx-gui")),
+            current_exe_is_executable: true,
+            rpm_binary_valid: true,
+            user_xdg_config_home: Some(PathBuf::from("/tmp/cfg")),
+            local_systemd_available: true,
+        }
+    }
+
+    #[test]
+    fn resolve_timer_target_and_config_dir_cover_all_error_and_success_branches() {
+        assert_eq!(
+            resolve_local_config_dir_from(Some("/tmp/xdg"), Some("/home/u")),
+            Some(PathBuf::from("/tmp/xdg"))
+        );
+        assert_eq!(
+            resolve_local_config_dir_from(Some("  "), Some("/home/u")),
+            Some(PathBuf::from("/home/u/.config"))
+        );
+        assert_eq!(resolve_local_config_dir_from(None, Some(" ")), None);
+
+        let mut p = flatpak_probe();
+        p.flatpak_host.as_mut().unwrap().host_flatpak_bin = None;
+        assert!(
+            resolve_timer_target_with(p)
+                .unwrap_err()
+                .contains("flatpak")
+        );
+
+        let mut p = flatpak_probe();
+        p.flatpak_host.as_mut().unwrap().host_systemd_available = false;
+        assert!(
+            resolve_timer_target_with(p)
+                .unwrap_err()
+                .contains("systemd --user")
+        );
+
+        let mut p = flatpak_probe();
+        p.flatpak_host.as_mut().unwrap().host_xdg_config_home = None;
+        assert!(
+            resolve_timer_target_with(p)
+                .unwrap_err()
+                .contains("XDG config")
+        );
+
+        let mut n = native_probe();
+        n.local_systemd_available = false;
+        assert!(resolve_timer_target_with(n).is_err());
+
+        let mut n = native_probe();
+        n.user_xdg_config_home = None;
+        assert!(resolve_timer_target_with(n).is_err());
+
+        assert!(matches!(
+            resolve_timer_target_with(native_probe()),
+            Ok(TimerTarget::Native { .. })
+        ));
+    }
+
+    #[test]
+    fn native_timer_query_and_rollback_handle_failure_and_atomic_errors() {
+        let dir = env::temp_dir().join(format!("rpmx-sd-nat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let native_target = TimerTarget::Native {
+            exec_start: "/usr/bin/rpmx-gui --check-updates".to_owned(),
+            unit_dir: dir.clone(),
+        };
+        assert_eq!(
+            query_timer_status_with(
+                &native_target,
+                |_| false,
+                |_| Ok(String::new()),
+                |_| Ok(String::new())
+            ),
+            TimerStatus::NotInstalled
+        );
+
+        let svc_path = dir.join(SERVICE_UNIT_NAME);
+        let tmr_path = dir.join(TIMER_UNIT_NAME);
+        fs::write(&tmr_path, "old-tmr").expect("write tmr");
+        fs::write(&svc_path, "old-svc").expect("write svc");
+        assert_eq!(
+            query_timer_status_with(
+                &native_target,
+                |_| false,
+                |_| Ok("enabled-runtime\n".into()),
+                |_| Ok(String::new())
+            ),
+            TimerStatus::Enabled
+        );
+        assert_eq!(
+            query_timer_status_with(
+                &native_target,
+                |_| false,
+                |_| Err("disabled".into()),
+                |_| Ok(String::new())
+            ),
+            TimerStatus::Disabled
+        );
+
+        let err_reload = apply_native_timer_op_with(
+            TimerOperation::Install {
+                interval_minutes: 60,
+            },
+            &native_target,
+            |args| {
+                if args.iter().any(|a| a == "daemon-reload") {
+                    Err("reload failed".to_owned())
+                } else {
+                    Ok(String::new())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err_reload.contains("reload failed"));
+        assert_eq!(fs::read_to_string(&svc_path).unwrap(), "old-svc");
+        assert_eq!(fs::read_to_string(&tmr_path).unwrap(), "old-tmr");
+        assert!(write_file_atomic(Path::new("/"), b"x").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flatpak_host_timer_ops_cover_query_install_rollback_disable_and_remove() {
+        let fp_target = TimerTarget::FlatpakHost {
+            exec_start: "/usr/bin/flatpak run rpmx-gui --check-updates".to_owned(),
+            host_unit_dir: PathBuf::from("/tmp/host-units"),
+        };
+        assert!(
+            apply_native_timer_op_with(TimerOperation::Disable, &fp_target, |_| Ok(String::new()))
+                .is_err()
+        );
+        assert_eq!(
+            query_timer_status_with(
+                &fp_target,
+                |_| false,
+                |_| Ok(String::new()),
+                |_| Ok(String::new())
+            ),
+            TimerStatus::NotInstalled
+        );
+        assert_eq!(
+            query_timer_status_with(
+                &fp_target,
+                |_| true,
+                |_| Ok(String::new()),
+                |_| Ok("enabled\n".into())
+            ),
+            TimerStatus::Enabled
+        );
+
+        let mut host_cmds: Vec<String> = Vec::new();
+        assert_eq!(
+            apply_flatpak_host_op_with(
+                TimerOperation::Install {
+                    interval_minutes: 15,
+                },
+                "exec",
+                Path::new("/tmp/hu"),
+                &mut |a| {
+                    host_cmds.push(a[0].to_owned());
+                    Ok(String::new())
+                },
+                &mut |_| Ok(String::new()),
+            )
+            .expect("fp install"),
+            TimerStatus::Enabled
+        );
+        assert_eq!(host_cmds, vec!["sh"]);
+
+        assert!(
+            apply_flatpak_host_op_with(
+                TimerOperation::Install {
+                    interval_minutes: 30,
+                },
+                "exec",
+                Path::new("/tmp/hu"),
+                &mut |a| {
+                    host_cmds.push(a[0].to_owned());
+                    Ok(String::new())
+                },
+                &mut |a| {
+                    if a.contains(&"enable") {
+                        Err("enable denied".into())
+                    } else {
+                        Ok(String::new())
+                    }
+                },
+            )
+            .is_err()
+        );
+        assert!(host_cmds.contains(&"rm".to_owned()));
+        assert_eq!(
+            apply_flatpak_host_op_with(
+                TimerOperation::Disable,
+                "exec",
+                Path::new("/tmp/hu"),
+                &mut |_| Ok(String::new()),
+                &mut |_| Ok(String::new()),
+            )
+            .unwrap(),
+            TimerStatus::Disabled
+        );
+        assert_eq!(
+            apply_flatpak_host_op_with(
+                TimerOperation::Remove,
+                "exec",
+                Path::new("/tmp/hu"),
+                &mut |_| Ok(String::new()),
+                &mut |_| Ok(String::new()),
+            )
+            .unwrap(),
+            TimerStatus::NotInstalled
+        );
+    }
+
+    #[test]
+    fn command_wrappers_capture_stdout_stderr_exit_codes_and_probe() {
+        assert_eq!(
+            run_systemctl_bin("/bin/sh", &s_args(&["-c", "printf ok"])).unwrap(),
+            "ok"
+        );
+        assert!(
+            run_systemctl_bin("/bin/sh", &s_args(&["-c", "exit 3"]))
+                .unwrap_err()
+                .contains("exited with")
+        );
+        assert!(
+            run_systemctl_bin("/bin/sh", &s_args(&["-c", "echo boom >&2; exit 4"]))
+                .unwrap_err()
+                .contains("boom")
+        );
+        assert!(run_systemctl_bin("/nonexistent-systemctl-rpmx", &[]).is_err());
+
+        assert_eq!(
+            spawn_host_stdout_with("/bin/sh", &["-c"], &["printf ' host \\n'"]),
+            Some("host".to_owned())
+        );
+        assert_eq!(
+            spawn_host_stdout_with("/bin/sh", &["-c"], &["exit 2"]),
+            None
+        );
+        assert!(
+            run_host_command_with("/bin/sh", &["-c"], &["echo hfail >&2; exit 5"])
+                .unwrap_err()
+                .contains("hfail")
+        );
+        assert!(
+            run_host_command_with("/nonexistent-flatpak-spawn", &["--host"], &["true"]).is_err()
+        );
+
+        let _ = detect_timer_probe();
+        let _ = query_timer_status();
+        assert!(
+            run_systemctl_user(&["--version".to_owned()])
+                .is_ok_and(|s| s.to_ascii_lowercase().contains("systemd"))
+        );
+        assert!(resolve_local_config_dir().is_some_and(|p| p.is_absolute()));
+        if !Path::new("/.flatpak-info").is_file() {
+            match run_host_command(&["echo", "rpmx-probe"]) {
+                Err(_) => {}
+                Ok(out) => assert!(!out.trim().is_empty() && out != "xyzzy"),
+            }
+            assert!(!matches!(
+                spawn_host_stdout(&["echo", "rpmx-probe"]).as_deref(),
+                Some("" | "xyzzy")
+            ));
+        }
+    }
 }

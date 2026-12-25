@@ -1,5 +1,7 @@
 //! `rpmx-gui` entry point (Relm4 / GTK4 + libadwaita behind `--features gtk`).
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;

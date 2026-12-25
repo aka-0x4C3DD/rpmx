@@ -200,8 +200,12 @@ fn normalize_target_key(target: &str) -> String {
 }
 
 fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+    find_in_path_in(binary, env::var_os("PATH").as_deref())
+}
+
+fn find_in_path_in(binary: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in env::split_paths(path_var) {
         let candidate = dir.join(binary);
         if is_executable_file(&candidate) {
             return Some(candidate);
@@ -210,7 +214,8 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
-fn is_executable_file(path: &Path) -> bool {
+/// Returns `true` when `path` is a regular file with any executable permission bit set on Unix.
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
@@ -349,5 +354,22 @@ mod tests {
             brew_locks,
             vec![ResourceLock::TarballTarget("homebrew".to_owned())]
         );
+
+        let dir = env::temp_dir().join(format!("rpmx-bridge-path-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir path");
+        let exec_bin = dir.join("fake-rpmx");
+        fs::write(&exec_bin, "#!/bin/sh\n").expect("write fake bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exec_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let joined = env::join_paths([&dir]).expect("join paths");
+        assert_eq!(find_in_path_in("fake-rpmx", Some(&joined)), Some(exec_bin));
+        assert_eq!(find_in_path_in("missing-rpmx", Some(&joined)), None);
+        assert!(find_in_path("sh").is_some_and(|p| p.is_file()));
+        assert_eq!(find_in_path("__rpmx_nonexistent_test_bin__"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

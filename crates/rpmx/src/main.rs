@@ -1,5 +1,7 @@
 //! `rpmx` CLI entry point.
 
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "provider-tarball")]
 use std::env;
 use std::fs;
@@ -560,15 +562,25 @@ fn push_homebrew_provider<'a>(
     });
 }
 
-/// Registers native and compile-time enabled `SourceProvider` adapters for the active host.
-fn build_registry<'a>(
+struct RegistryBuildContext<'a> {
     info: &'a DistroInfo,
     native_adapter: &'a dyn rpmx_core::adapter::DistroAdapter,
-    config: &RpmxConfig,
-    cli: &Cli,
-    sha256: Option<&str>,
+    config: &'a RpmxConfig,
+    cli: &'a Cli,
+    sha256: Option<&'a str>,
     runner: &'a SystemRunner,
-) -> Vec<ProviderEntry<'a>> {
+}
+
+/// Registers native and compile-time enabled `SourceProvider` adapters for the active host.
+fn build_registry<'a>(ctx: &RegistryBuildContext<'a>) -> Vec<ProviderEntry<'a>> {
+    let &RegistryBuildContext {
+        info,
+        native_adapter,
+        config,
+        cli,
+        sha256,
+        runner,
+    } = ctx;
     #[allow(unused_mut)]
     let mut entries = vec![ProviderEntry {
         provider: Box::new(NativeSourceProvider(native_adapter)),
@@ -794,23 +806,76 @@ fn build_elevated_worker_args(cli: &Cli, op: &MutatingOp) -> Result<Vec<String>,
 }
 
 #[cfg(feature = "provider-tarball")]
-fn elevate_self_single_pkexec(cli: &Cli, op: &MutatingOp, runner: &SystemRunner) -> ExitCode {
-    let mock_or_override = env::var_os("MOCK_BACKEND").is_some_and(|v| !v.is_empty())
-        || env::var_os("RPMX_PKEXEC").is_some_and(|v| !v.is_empty());
-    let exe = if !mock_or_override && Path::new("/usr/bin/rpmx").is_file() {
-        PathBuf::from("/usr/bin/rpmx")
-    } else {
-        match env::current_exe() {
-            Ok(p) => p,
-            Err(e) => {
-                return fail_backend(
-                    cli.output,
-                    &BackendError::Io(format!("failed locating rpmx binary for elevation: {e}")),
-                );
-            }
-        }
-    };
+fn resolve_pkexec_worker_exe_from(
+    mock_or_override: bool,
+    system_rpmx_exists: bool,
+    current_exe: std::io::Result<PathBuf>,
+) -> Result<PathBuf, BackendError> {
+    if !mock_or_override && system_rpmx_exists {
+        return Ok(PathBuf::from("/usr/bin/rpmx"));
+    }
+    current_exe
+        .map_err(|e| BackendError::Io(format!("failed locating rpmx binary for elevation: {e}")))
+}
 
+#[cfg(feature = "provider-tarball")]
+fn is_pkexec_mock_or_override(
+    mock_backend: Option<&std::ffi::OsStr>,
+    rpmx_pkexec: Option<&std::ffi::OsStr>,
+) -> bool {
+    mock_backend.is_some_and(|v| !v.is_empty()) || rpmx_pkexec.is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(feature = "provider-tarball")]
+fn resolve_pkexec_worker_exe() -> Result<PathBuf, BackendError> {
+    let mock_or_override = is_pkexec_mock_or_override(
+        env::var_os("MOCK_BACKEND").as_deref(),
+        env::var_os("RPMX_PKEXEC").as_deref(),
+    );
+    resolve_pkexec_worker_exe_from(
+        mock_or_override,
+        Path::new("/usr/bin/rpmx").is_file(),
+        env::current_exe(),
+    )
+}
+
+#[cfg(feature = "provider-tarball")]
+fn finalize_pkexec_worker_output(
+    cli: &Cli,
+    out: &rpmx_core::adapter::CommandOutput,
+    streamed: bool,
+) -> ExitCode {
+    for line in out.stdout.lines() {
+        if !write_stdout_line(line) {
+            return ExitCode::Ok;
+        }
+    }
+    if !out.stderr.trim().is_empty() {
+        eprint!("{}", out.stderr);
+    }
+    let missing_worker_output = match cli.output {
+        OutputFormat::Json => !streamed && out.stdout.trim().is_empty(),
+        OutputFormat::Text => out.stdout.trim().is_empty() && out.stderr.trim().is_empty(),
+    };
+    if out.exit_code != 0 && missing_worker_output {
+        return fail_backend(
+            cli.output,
+            &BackendError::CommandFailed {
+                program: "rpmx".to_owned(),
+                exit_code: out.exit_code,
+                stderr: out.stderr.trim().to_owned(),
+            },
+        );
+    }
+    exit_code_from_i32(out.exit_code)
+}
+
+#[cfg(feature = "provider-tarball")]
+fn elevate_self_single_pkexec(cli: &Cli, op: &MutatingOp, runner: &SystemRunner) -> ExitCode {
+    let exe = match resolve_pkexec_worker_exe() {
+        Ok(p) => p,
+        Err(err) => return fail_backend(cli.output, &err),
+    };
     let args = match build_elevated_worker_args(cli, op) {
         Ok(a) => a,
         Err(code) => return code,
@@ -830,33 +895,7 @@ fn elevate_self_single_pkexec(cli: &Cli, op: &MutatingOp, runner: &SystemRunner)
         args,
         elevate: true,
     }) {
-        Ok(out) => {
-            for line in out.stdout.lines() {
-                if !write_stdout_line(line) {
-                    return ExitCode::Ok;
-                }
-            }
-            if !out.stderr.trim().is_empty() {
-                eprint!("{}", out.stderr);
-            }
-            let missing_worker_output = match cli.output {
-                OutputFormat::Json => {
-                    !streamed_v1.load(Ordering::Relaxed) && out.stdout.trim().is_empty()
-                }
-                OutputFormat::Text => out.stdout.trim().is_empty() && out.stderr.trim().is_empty(),
-            };
-            if out.exit_code != 0 && missing_worker_output {
-                return fail_backend(
-                    cli.output,
-                    &BackendError::CommandFailed {
-                        program: "rpmx".to_owned(),
-                        exit_code: out.exit_code,
-                        stderr: out.stderr.trim().to_owned(),
-                    },
-                );
-            }
-            exit_code_from_i32(out.exit_code)
-        }
+        Ok(out) => finalize_pkexec_worker_output(cli, &out, streamed_v1.load(Ordering::Relaxed)),
         Err(err) => fail_backend(cli.output, &err),
     }
 }
@@ -1223,8 +1262,14 @@ fn concurrent_search(
                             config.offline,
                             runner,
                         );
-                        let registry =
-                            build_registry(info, adapter.as_ref(), config, cli, None, runner);
+                        let registry = build_registry(&RegistryBuildContext {
+                            info,
+                            native_adapter: adapter.as_ref(),
+                            config,
+                            cli,
+                            sha256: None,
+                            runner,
+                        });
                         registry.iter().find(|e| e.provider.id() == id).map_or_else(
                             || Err(BackendError::NotFound(id.to_owned())),
                             |e| e.provider.search(query),
@@ -1276,84 +1321,98 @@ fn looks_like_tarball_target(target: &str) -> bool {
     .any(|ext| clean.ends_with(ext))
 }
 
-fn resolve_mutating_provider<'a>(
+fn find_provider_by_id<'a>(
+    providers: &[&'a dyn SourceProvider],
+    id: &str,
+) -> Option<&'a dyn SourceProvider> {
+    providers.iter().copied().find(|p| p.id() == id)
+}
+
+fn has_extension_ci(ext: Option<&std::ffi::OsStr>, expected: &[&str]) -> bool {
+    ext.is_some_and(|e| expected.iter().any(|cand| e.eq_ignore_ascii_case(cand)))
+}
+
+fn resolve_install_target_provider<'a>(
+    providers: &[&'a dyn SourceProvider],
+    target: &str,
+) -> Option<&'a dyn SourceProvider> {
+    let no_query = target.split('?').next().unwrap_or(target);
+    let ext = Path::new(no_query).extension();
+    let is_tarball = looks_like_tarball_target(target);
+    let preferred_id = if has_extension_ci(ext, &["flatpak", "flatpakref"]) {
+        Some("flatpak")
+    } else if has_extension_ci(ext, &["appimage"]) {
+        Some("appimage")
+    } else if is_tarball {
+        Some("tarball")
+    } else if target.starts_with("https://github.com/") {
+        Some("github-releases")
+    } else if has_extension_ci(ext, &["rpm"])
+        || target.starts_with('/')
+        || target.starts_with("./")
+        || target.starts_with("../")
+    {
+        Some("native")
+    } else {
+        None
+    };
+    preferred_id.and_then(|id| find_provider_by_id(providers, id))
+}
+
+fn probe_provider_by_state<'a>(
     providers: &[&'a dyn SourceProvider],
     op: &MutatingOp,
-) -> &'a dyn SourceProvider {
-    if let MutatingOp::Install { target } = op {
-        let no_query = target.split('?').next().unwrap_or(target);
-        let ext = Path::new(no_query).extension();
-        if ext.is_some_and(|e| {
-            e.eq_ignore_ascii_case("flatpak") || e.eq_ignore_ascii_case("flatpakref")
-        }) && let Some(fp) = providers.iter().find(|p| p.id() == "flatpak")
-        {
-            return *fp;
-        }
-        if ext.is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
-            && let Some(ai) = providers.iter().find(|p| p.id() == "appimage")
-        {
-            return *ai;
-        }
-        if looks_like_tarball_target(target)
-            && let Some(tb) = providers.iter().find(|p| p.id() == "tarball")
-        {
-            return *tb;
-        }
-        if !looks_like_tarball_target(target)
-            && target.starts_with("https://github.com/")
-            && let Some(gh) = providers.iter().find(|p| p.id() == "github-releases")
-        {
-            return *gh;
-        }
-        if (ext.is_some_and(|e| e.eq_ignore_ascii_case("rpm"))
-            || target.starts_with('/')
-            || target.starts_with("./")
-            || target.starts_with("../"))
-            && let Some(native) = providers.iter().find(|p| p.id() == "native")
-        {
-            return *native;
-        }
-    }
-
-    if providers.len() <= 1 {
-        return providers[0];
-    }
-
+) -> Option<&'a dyn SourceProvider> {
     match op {
         MutatingOp::Install { .. } => {
-            for provider in providers {
-                match provider.plan(op) {
-                    Ok(_) => return *provider,
+            providers
+                .iter()
+                .copied()
+                .find(|provider| match provider.plan(op) {
+                    Ok(_) => true,
                     Err(
                         BackendError::CommandFailed { .. }
                         | BackendError::ElevationFailed(_)
                         | BackendError::Cancelled(_),
-                    ) if provider.id() == "native" => return *provider,
-                    Err(_) => {}
-                }
-            }
+                    ) => provider.id() == "native",
+                    Err(_) => false,
+                })
         }
         MutatingOp::Remove { pkg, .. } | MutatingOp::Update { pkg: Some(pkg) } => {
             let trimmed = pkg.trim();
-            for provider in providers {
-                match provider.info(pkg) {
-                    Ok(d) if d.installed => return *provider,
+            providers
+                .iter()
+                .copied()
+                .find(|provider| match provider.info(pkg) {
+                    Ok(d) => d.installed,
                     Err(_) if provider.id() != "native" => {
-                        if provider.list(ListFilter::Installed).is_ok_and(|items| {
+                        provider.list(ListFilter::Installed).is_ok_and(|items| {
                             items.iter().any(|item| {
                                 item.installed && item.name.eq_ignore_ascii_case(trimmed)
                             })
-                        }) {
-                            return *provider;
-                        }
+                        })
                     }
-                    Ok(_) | Err(_) => {}
-                }
-            }
+                    Err(_) => false,
+                })
         }
-        _ => {}
+        _ => None,
     }
+}
 
+fn resolve_mutating_provider<'a>(
+    providers: &[&'a dyn SourceProvider],
+    op: &MutatingOp,
+) -> &'a dyn SourceProvider {
+    if let MutatingOp::Install { target } = op
+        && let Some(hit) = resolve_install_target_provider(providers, target)
+    {
+        return hit;
+    }
+    if providers.len() > 1
+        && let Some(hit) = probe_provider_by_state(providers, op)
+    {
+        return hit;
+    }
     providers[0]
 }
 
@@ -1686,12 +1745,12 @@ fn worker_usage_err(output: OutputFormat, msg: &str) -> ExitCode {
     )
 }
 
-fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), ExitCode> {
+fn parse_elevated_worker_op(cli: &Cli) -> Result<(MutatingOp, Option<String>), String> {
     if !cli.yes || cli.dry_run || cli.user || !cli.system {
-        return Err(worker_usage_err(
-            cli.output,
-            "`--elevated-worker` requires `--system --yes` and forbids `--user` or `--dry-run`.",
-        ));
+        return Err(
+            "`--elevated-worker` requires `--system --yes` and forbids `--user` or `--dry-run`."
+                .to_owned(),
+        );
     }
     let (op, from, sha256) = match &cli.command {
         Command::Install {
@@ -1699,16 +1758,13 @@ fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), E
             from,
             sha256,
         } => {
-            if let Err(err) = validate_non_flag(target, "install target") {
-                return Err(worker_usage_err(cli.output, &err.to_string()));
-            }
+            validate_non_flag(target, "install target").map_err(|e| e.to_string())?;
             if let Some(hex) = sha256.as_deref() {
                 let trimmed = hex.trim();
                 if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(worker_usage_err(
-                        cli.output,
-                        "Invalid `--sha256` checksum supplied to `--elevated-worker`.",
-                    ));
+                    return Err(
+                        "Invalid `--sha256` checksum supplied to `--elevated-worker`.".to_owned(),
+                    );
                 }
             }
             (
@@ -1725,14 +1781,9 @@ fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), E
             delete_data,
         } => {
             if *delete_data {
-                return Err(worker_usage_err(
-                    cli.output,
-                    "`--elevated-worker` forbids `--delete-data`.",
-                ));
+                return Err("`--elevated-worker` forbids `--delete-data`.".to_owned());
             }
-            if let Err(err) = validate_non_flag(pkg, "package name") {
-                return Err(worker_usage_err(cli.output, &err.to_string()));
-            }
+            validate_non_flag(pkg, "package name").map_err(|e| e.to_string())?;
             (
                 MutatingOp::Remove {
                     pkg: pkg.clone(),
@@ -1743,10 +1794,8 @@ fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), E
             )
         }
         Command::Rollback { tx_id, from } => {
-            if let Some(id) = tx_id.as_deref()
-                && let Err(err) = validate_non_flag(id, "transaction ID")
-            {
-                return Err(worker_usage_err(cli.output, &err.to_string()));
+            if let Some(id) = tx_id.as_deref() {
+                validate_non_flag(id, "transaction ID").map_err(|e| e.to_string())?;
             }
             (
                 MutatingOp::Rollback {
@@ -1757,21 +1806,20 @@ fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), E
             )
         }
         _ => {
-            return Err(worker_usage_err(
-                cli.output,
-                "`--elevated-worker` permits only `install`, `remove`, and `rollback` operations.",
-            ));
+            return Err(
+                "`--elevated-worker` permits only `install`, `remove`, and `rollback` operations."
+                    .to_owned(),
+            );
         }
     };
-
     if !from.is_some_and(|s| s.eq_ignore_ascii_case("tarball")) {
-        return Err(worker_usage_err(
-            cli.output,
-            "`--elevated-worker` strictly requires `--from tarball`.",
-        ));
+        return Err("`--elevated-worker` strictly requires `--from tarball`.".to_owned());
     }
-
     Ok((op, sha256))
+}
+
+fn validate_elevated_worker(cli: &Cli) -> Result<(MutatingOp, Option<String>), ExitCode> {
+    parse_elevated_worker_op(cli).map_err(|msg| worker_usage_err(cli.output, &msg))
 }
 
 #[cfg(feature = "provider-tarball")]
@@ -2099,6 +2147,30 @@ struct DiagnosticsBundle<'a> {
     report: &'a DiagnosticReport,
 }
 
+fn write_diagnostics_stdout(output: OutputFormat, report: &DiagnosticReport) -> ExitCode {
+    let mut out = io::stdout().lock();
+    write_diagnostics_to(&mut out, output, report)
+}
+
+fn write_diagnostics_to<W: io::Write>(
+    mut out: W,
+    output: OutputFormat,
+    report: &DiagnosticReport,
+) -> ExitCode {
+    let md = report.to_markdown();
+    match out.write_all(md.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::Ok,
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => ExitCode::Ok,
+        Err(err) => emit_failure(
+            output,
+            ExitCode::GeneralError,
+            "diagnostics_export_failed",
+            &format!("failed writing diagnostics to stdout: {err}"),
+            None,
+        ),
+    }
+}
+
 fn run_diagnostics_command(
     cli: &Cli,
     export: Option<&Path>,
@@ -2133,25 +2205,14 @@ fn run_diagnostics_command(
     let report = collect_diagnostics(&cfg, &logger, tail);
 
     if export_stdout {
-        let md = report.to_markdown();
-        let mut out = io::stdout().lock();
-        match out.write_all(md.as_bytes()).and_then(|()| out.flush()) {
-            Ok(()) => return ExitCode::Ok,
-            Err(err) if err.kind() == ErrorKind::BrokenPipe => return ExitCode::Ok,
-            Err(err) => {
-                return emit_failure(
-                    cli.output,
-                    ExitCode::GeneralError,
-                    "diagnostics_export_failed",
-                    &format!("failed writing diagnostics to stdout: {err}"),
-                    None,
-                );
-            }
-        }
+        return write_diagnostics_stdout(cli.output, &report);
     }
 
-    let exported_path = if let Some(path) = export {
-        if let Err(msg) = export_report(path, &report) {
+    let exported_path = match export
+        .map(|path| export_report(path, &report).map(|()| path.to_string_lossy().into_owned()))
+    {
+        Some(Ok(saved)) => Some(saved),
+        Some(Err(msg)) => {
             return emit_failure(
                 cli.output,
                 ExitCode::GeneralError,
@@ -2160,9 +2221,7 @@ fn run_diagnostics_command(
                 None,
             );
         }
-        Some(path.to_string_lossy().into_owned())
-    } else {
-        None
+        None => None,
     };
 
     let issue_url = build_github_issue_url(DEFAULT_REPO_URL, tmpl, &report);
@@ -2181,6 +2240,84 @@ fn run_diagnostics_command(
         false,
         Some("Collected redacted diagnostics.".to_owned()),
     )
+}
+
+fn run_provider_dispatch_main(cli: &Cli, cancel_flag: Arc<AtomicBool>) -> ExitCode {
+    match (RpmxConfig::load(), detect_host()) {
+        (Err(msg), _) => emit_failure(
+            cli.output,
+            ExitCode::GeneralError,
+            "config_error",
+            &msg,
+            None,
+        ),
+        (_, Err(err)) => fail_detect(cli.output, &err),
+        (Ok(config), Ok(info)) => {
+            let logger = Arc::new(DiagnosticLogger::from_env(config.logs.retention));
+            let _ = logger.append(
+                "INFO",
+                &format!(
+                    "start command={} dry_run={}",
+                    cli.command.name(),
+                    cli.dry_run
+                ),
+            );
+            let stream_progress = Arc::new(AtomicBool::new(false));
+            let runner = SystemRunner {
+                verbose: cli.verbose || config.logs.verbose,
+                cancel_flag: Some(cancel_flag),
+                timeout: Some(std::time::Duration::from_secs(u64::from(
+                    config.network.timeout_secs,
+                ))),
+                progress_sink: Some(make_progress_sink(cli.output, Arc::clone(&stream_progress))),
+                log_sink: Some(make_log_sink(Arc::clone(&logger))),
+                ..SystemRunner::default()
+            };
+            let adapter = adapter_for_settings(
+                &info,
+                Some(config.downloads.parallel),
+                config.offline,
+                &runner,
+            );
+            let sha256 = match &cli.command {
+                Command::Install { sha256, .. } => sha256.as_deref(),
+                _ => None,
+            };
+            let registry = build_registry(&RegistryBuildContext {
+                info: &info,
+                native_adapter: adapter.as_ref(),
+                config: &config,
+                cli,
+                sha256,
+                runner: &runner,
+            });
+            let ordered = ordered_available_providers(&config, &registry);
+            let ctx = DispatchCtx {
+                cli,
+                info: &info,
+                config: &config,
+                ordered: &ordered,
+                registry: &registry,
+                runner: &runner,
+                stream_progress: &stream_progress,
+            };
+            let code = dispatch_provider_command(&ctx);
+            let done_level = if code == ExitCode::Ok || code == ExitCode::ConfirmRequired {
+                "INFO"
+            } else {
+                "WARN"
+            };
+            let _ = logger.append(
+                done_level,
+                &format!(
+                    "done command={} exit_code={}",
+                    cli.command.name(),
+                    code.code()
+                ),
+            );
+            code
+        }
+    }
 }
 
 fn main() -> ProcessExitCode {
@@ -2213,78 +2350,7 @@ fn main() -> ProcessExitCode {
             template,
             tail,
         } => run_diagnostics_command(&cli, export.as_deref(), template, *tail),
-        _ => match (RpmxConfig::load(), detect_host()) {
-            (Err(msg), _) => emit_failure(
-                cli.output,
-                ExitCode::GeneralError,
-                "config_error",
-                &msg,
-                None,
-            ),
-            (_, Err(err)) => fail_detect(cli.output, &err),
-            (Ok(config), Ok(info)) => {
-                let logger = Arc::new(DiagnosticLogger::from_env(config.logs.retention));
-                let _ = logger.append(
-                    "INFO",
-                    &format!(
-                        "start command={} dry_run={}",
-                        cli.command.name(),
-                        cli.dry_run
-                    ),
-                );
-                let stream_progress = Arc::new(AtomicBool::new(false));
-                let runner = SystemRunner {
-                    verbose: cli.verbose || config.logs.verbose,
-                    cancel_flag: Some(cancel_flag),
-                    timeout: Some(std::time::Duration::from_secs(u64::from(
-                        config.network.timeout_secs,
-                    ))),
-                    progress_sink: Some(make_progress_sink(
-                        cli.output,
-                        Arc::clone(&stream_progress),
-                    )),
-                    log_sink: Some(make_log_sink(Arc::clone(&logger))),
-                    ..SystemRunner::default()
-                };
-                let adapter = adapter_for_settings(
-                    &info,
-                    Some(config.downloads.parallel),
-                    config.offline,
-                    &runner,
-                );
-                let sha256 = match &cli.command {
-                    Command::Install { sha256, .. } => sha256.as_deref(),
-                    _ => None,
-                };
-                let registry =
-                    build_registry(&info, adapter.as_ref(), &config, &cli, sha256, &runner);
-                let ordered = ordered_available_providers(&config, &registry);
-                let ctx = DispatchCtx {
-                    cli: &cli,
-                    info: &info,
-                    config: &config,
-                    ordered: &ordered,
-                    registry: &registry,
-                    runner: &runner,
-                    stream_progress: &stream_progress,
-                };
-                let code = dispatch_provider_command(&ctx);
-                let done_level = if code == ExitCode::Ok || code == ExitCode::ConfirmRequired {
-                    "INFO"
-                } else {
-                    "WARN"
-                };
-                let _ = logger.append(
-                    done_level,
-                    &format!(
-                        "done command={} exit_code={}",
-                        cli.command.name(),
-                        code.code()
-                    ),
-                );
-                code
-            }
-        },
+        _ => run_provider_dispatch_main(&cli, cancel_flag),
     };
 
     ProcessExitCode::from(u8::try_from(exit_code.code()).unwrap_or(1))
@@ -2683,6 +2749,493 @@ mod tests {
         assert_eq!(
             targets.iter().map(|p| p.id()).collect::<Vec<_>>(),
             vec!["flatpak"]
+        );
+    }
+
+    #[test]
+    fn text_event_renderers_cover_all_item_kinds_and_events() {
+        for (kind, data) in [
+            (
+                "package",
+                serde_json::json!({"name": "bat", "version": "0.24", "verified": true, "summary": "cat"}),
+            ),
+            (
+                "package",
+                serde_json::json!({"name": "fd", "version": "9.0", "verified": false, "summary": "find"}),
+            ),
+            (
+                "source",
+                serde_json::json!({"id": "flathub", "enabled": true, "name": "Flathub"}),
+            ),
+            (
+                "history-entry",
+                serde_json::json!({"id": "7", "timestamp": "2026-01-01", "command": "install bat"}),
+            ),
+            ("package-info", serde_json::json!({"name": "bat"})),
+            (
+                "config-entry",
+                serde_json::json!({"key": "offline", "value": "false"}),
+            ),
+            (
+                "diagnostics",
+                serde_json::json!({
+                    "report": {"distro": "fedora", "package_manager": "dnf5", "log_dir": "/tmp/logs"},
+                    "issue_url": "https://example.invalid/issue",
+                    "exported_path": "/tmp/out.txt"
+                }),
+            ),
+            ("unknown-kind", serde_json::json!({})),
+        ] {
+            assert!(print_text_item(kind, &data));
+            assert!(emit_event(
+                OutputFormat::Text,
+                Event::Item {
+                    kind: kind.to_owned(),
+                    data,
+                }
+            ));
+        }
+
+        for ev in [
+            Event::Progress {
+                stage: "download".to_owned(),
+                message: "step".to_owned(),
+                percent: Some(42.0),
+                cancellable: Some(true),
+            },
+            Event::Progress {
+                stage: "download".to_owned(),
+                message: "wait".to_owned(),
+                percent: None,
+                cancellable: Some(false),
+            },
+            Event::ConfirmRequired {
+                action: "install".to_owned(),
+                source: "flatpak".to_owned(),
+                requires_elevation: false,
+                reboot_required: false,
+                summary: "apply?".to_owned(),
+                changes: Vec::new(),
+            },
+            Event::Warning {
+                code: "warn".to_owned(),
+                message: "careful".to_owned(),
+            },
+            Event::Error {
+                code: "err".to_owned(),
+                message: "boom".to_owned(),
+                hint: Some("retry".to_owned()),
+            },
+            Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("done".to_owned()),
+            },
+        ] {
+            assert!(emit_event(OutputFormat::Text, ev));
+        }
+    }
+
+    struct ProbeStub {
+        id: &'static str,
+        plan_ok: bool,
+        info_installed: bool,
+        installed_names: &'static [&'static str],
+    }
+
+    impl SourceProvider for ProbeStub {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
+            false
+        }
+        fn search(&self, _q: &str) -> Result<Vec<PackageSummary>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn info(&self, _pkg: &str) -> Result<PackageDetails, BackendError> {
+            Ok(PackageDetails {
+                name: "demo".to_owned(),
+                version: "1".to_owned(),
+                source: self.id.to_owned(),
+                installed: self.info_installed,
+                summary: None,
+                description: None,
+                arch: None,
+                repo: None,
+                license: None,
+            })
+        }
+        fn list(&self, _f: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
+            Ok(self
+                .installed_names
+                .iter()
+                .map(|n| PackageSummary {
+                    name: (*n).to_owned(),
+                    version: None,
+                    source: self.id.to_owned(),
+                    installed: true,
+                    summary: None,
+                    verified: None,
+                    scope: None,
+                })
+                .collect())
+        }
+        fn sources_list(&self) -> Result<Vec<rpmx_core::adapter::RepoSource>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn plan(
+            &self,
+            _op: &MutatingOp,
+        ) -> Result<rpmx_core::adapter::ActionOutcome, BackendError> {
+            if self.plan_ok {
+                Ok(rpmx_core::adapter::ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: "ok".to_owned(),
+                    changes: Vec::new(),
+                })
+            } else {
+                Err(BackendError::NotFound("nope".to_owned()))
+            }
+        }
+        fn apply(
+            &self,
+            _op: &MutatingOp,
+        ) -> Result<rpmx_core::adapter::ActionOutcome, BackendError> {
+            Err(BackendError::NotFound("unused".to_owned()))
+        }
+    }
+
+    #[test]
+    fn mutating_probe_respects_installed_false_and_non_native_install() {
+        let native_ok = ProbeStub {
+            id: "native",
+            plan_ok: false,
+            info_installed: false,
+            installed_names: &["demo"],
+        };
+        let flatpak = ProbeStub {
+            id: "flatpak",
+            plan_ok: true,
+            info_installed: false,
+            installed_names: &["demo"],
+        };
+        let list_refs: Vec<&dyn SourceProvider> = vec![&native_ok, &flatpak];
+        assert_eq!(
+            resolve_mutating_provider(
+                &list_refs,
+                &MutatingOp::Install {
+                    target: "demo".into()
+                }
+            )
+            .id(),
+            "flatpak"
+        );
+        assert_eq!(
+            resolve_mutating_provider(
+                &list_refs,
+                &MutatingOp::Remove {
+                    pkg: "demo".into(),
+                    delete_data: false,
+                }
+            )
+            .id(),
+            "native"
+        );
+    }
+
+    struct CmdFailNative;
+    impl SourceProvider for CmdFailNative {
+        fn id(&self) -> &'static str {
+            "native"
+        }
+        fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
+            false
+        }
+        fn search(&self, _q: &str) -> Result<Vec<PackageSummary>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn info(&self, _p: &str) -> Result<PackageDetails, BackendError> {
+            Err(BackendError::NotFound("n".to_owned()))
+        }
+        fn list(&self, _f: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn sources_list(&self) -> Result<Vec<rpmx_core::adapter::RepoSource>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn plan(
+            &self,
+            _op: &MutatingOp,
+        ) -> Result<rpmx_core::adapter::ActionOutcome, BackendError> {
+            Err(BackendError::CommandFailed {
+                program: "dnf".to_owned(),
+                exit_code: 1,
+                stderr: "fail".to_owned(),
+            })
+        }
+        fn apply(
+            &self,
+            _op: &MutatingOp,
+        ) -> Result<rpmx_core::adapter::ActionOutcome, BackendError> {
+            Err(BackendError::NotFound("n".to_owned()))
+        }
+    }
+
+    struct PanicOnPlanSingle;
+    impl SourceProvider for PanicOnPlanSingle {
+        fn id(&self) -> &'static str {
+            "single"
+        }
+        fn requires_elevation_for(&self, _op: &MutatingOp) -> bool {
+            false
+        }
+        fn search(&self, _q: &str) -> Result<Vec<PackageSummary>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn info(&self, _p: &str) -> Result<PackageDetails, BackendError> {
+            Err(BackendError::NotFound("s".to_owned()))
+        }
+        fn list(&self, _f: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn sources_list(&self) -> Result<Vec<rpmx_core::adapter::RepoSource>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn history(&self) -> Result<Vec<HistoryRecord>, BackendError> {
+            Ok(Vec::new())
+        }
+        fn plan(
+            &self,
+            _op: &MutatingOp,
+        ) -> Result<rpmx_core::adapter::ActionOutcome, BackendError> {
+            panic!("single-provider resolve_mutating_provider must not probe plan()")
+        }
+        fn apply(
+            &self,
+            _op: &MutatingOp,
+        ) -> Result<rpmx_core::adapter::ActionOutcome, BackendError> {
+            Err(BackendError::NotFound("s".to_owned()))
+        }
+    }
+
+    struct StubWriter(Option<io::ErrorKind>);
+    impl io::Write for StubWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match self.0 {
+                Some(k) => Err(io::Error::new(k, "stub")),
+                None => Ok(buf.len()),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mutant_killer_routing_worker_and_diagnostics_edge_cases() {
+        let cmd_fail_nat = CmdFailNative;
+        let fp_ok = ProbeStub {
+            id: "flatpak",
+            plan_ok: true,
+            info_installed: false,
+            installed_names: &[],
+        };
+        let providers: Vec<&dyn SourceProvider> = vec![&fp_ok, &cmd_fail_nat];
+        for target in ["app.rpm", "/opt/app", "./app", "../app"] {
+            assert_eq!(
+                resolve_install_target_provider(&providers, target)
+                    .expect("native target")
+                    .id(),
+                "native"
+            );
+        }
+        let nat_first: Vec<&dyn SourceProvider> = vec![&cmd_fail_nat, &fp_ok];
+        assert_eq!(
+            resolve_mutating_provider(
+                &nat_first,
+                &MutatingOp::Install {
+                    target: "demo".into()
+                }
+            )
+            .id(),
+            "native"
+        );
+        assert_eq!(
+            resolve_mutating_provider(
+                &[&PanicOnPlanSingle],
+                &MutatingOp::Install {
+                    target: "demo".into()
+                }
+            )
+            .id(),
+            "single"
+        );
+    }
+
+    #[cfg(feature = "provider-tarball")]
+    #[test]
+    fn mutant_killer_pkexec_and_elevated_worker_validation() {
+        assert_eq!(
+            resolve_pkexec_worker_exe_from(false, true, Ok(PathBuf::from("/custom/rpmx"))).unwrap(),
+            PathBuf::from("/usr/bin/rpmx")
+        );
+        assert_eq!(
+            resolve_pkexec_worker_exe_from(true, true, Ok(PathBuf::from("/custom/rpmx"))).unwrap(),
+            PathBuf::from("/custom/rpmx")
+        );
+        assert_eq!(
+            resolve_pkexec_worker_exe_from(false, false, Ok(PathBuf::from("/custom/rpmx")))
+                .unwrap(),
+            PathBuf::from("/custom/rpmx")
+        );
+
+        let cli_json = Cli::try_parse_from(["rpmx", "--output", "json", "detect"]).unwrap();
+        let cli_text = Cli::try_parse_from(["rpmx", "--output", "text", "detect"]).unwrap();
+        let empty_fail = rpmx_core::adapter::CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert_eq!(
+            finalize_pkexec_worker_output(&cli_json, &empty_fail, false),
+            ExitCode::BackendError
+        );
+        assert_eq!(
+            finalize_pkexec_worker_output(&cli_json, &empty_fail, true),
+            ExitCode::GeneralError
+        );
+        assert_eq!(
+            finalize_pkexec_worker_output(&cli_text, &empty_fail, false),
+            ExitCode::BackendError
+        );
+        let text_out = rpmx_core::adapter::CommandOutput {
+            exit_code: 2,
+            stdout: "hi\n".to_owned(),
+            stderr: String::new(),
+        };
+        assert_eq!(
+            finalize_pkexec_worker_output(&cli_text, &text_out, false),
+            ExitCode::CliUsage
+        );
+
+        assert!(is_pkexec_mock_or_override(
+            Some(std::ffi::OsStr::new("/tmp/m")),
+            None
+        ));
+        assert!(is_pkexec_mock_or_override(
+            None,
+            Some(std::ffi::OsStr::new("/bin/pk"))
+        ));
+        assert!(!is_pkexec_mock_or_override(
+            Some(std::ffi::OsStr::new("")),
+            Some(std::ffi::OsStr::new(""))
+        ));
+        assert!(!is_pkexec_mock_or_override(None, None));
+    }
+
+    #[cfg(feature = "provider-tarball")]
+    #[test]
+    fn mutant_killer_elevated_worker_op_and_diagnostics() {
+        let good_hex = "a".repeat(64);
+        let valid_worker = Cli::try_parse_from([
+            "rpmx", "--system", "--yes", "install", "--from", "tarball", "--sha256", &good_hex,
+            "pkg",
+        ])
+        .unwrap();
+        assert!(parse_elevated_worker_op(&valid_worker).is_ok());
+
+        let mut user_and_system = Cli::try_parse_from([
+            "rpmx", "--system", "--yes", "install", "--from", "tarball", "--sha256", &good_hex,
+            "pkg",
+        ])
+        .unwrap();
+        user_and_system.user = true;
+        assert!(parse_elevated_worker_op(&user_and_system).is_err());
+
+        let short_hex = "a".repeat(63);
+        for bad_args in [
+            ["rpmx", "--system", "install", "--from", "tarball", "pkg"].as_slice(),
+            [
+                "rpmx",
+                "--system",
+                "--yes",
+                "--dry-run",
+                "install",
+                "--from",
+                "tarball",
+                "pkg",
+            ]
+            .as_slice(),
+            [
+                "rpmx", "--user", "--yes", "install", "--from", "tarball", "pkg",
+            ]
+            .as_slice(),
+            ["rpmx", "--yes", "install", "--from", "tarball", "pkg"].as_slice(),
+            [
+                "rpmx", "--system", "--yes", "install", "--from", "tarball", "--sha256",
+                &short_hex, "pkg",
+            ]
+            .as_slice(),
+        ] {
+            let parsed = Cli::try_parse_from(bad_args).unwrap();
+            assert!(parse_elevated_worker_op(&parsed).is_err(), "{bad_args:?}");
+        }
+        let non_hex = format!("{}z", "a".repeat(63));
+        let bad_hex_cli = Cli::try_parse_from([
+            "rpmx", "--system", "--yes", "install", "--from", "tarball", "--sha256", &non_hex,
+            "pkg",
+        ])
+        .unwrap();
+        assert!(parse_elevated_worker_op(&bad_hex_cli).is_err());
+    }
+
+    #[test]
+    fn mutant_killer_diagnostics_stdout_errors() {
+        let rep = rpmx_core::diagnostics::DiagnosticReport {
+            app_version: "0.1.5".to_owned(),
+            distro: "Fedora Linux 42".to_owned(),
+            package_manager: "dnf5".to_owned(),
+            upgrade_mode: "Transactional".to_owned(),
+            is_immutable: false,
+            enabled_sources: Vec::new(),
+            priority: Vec::new(),
+            parallel_downloads: 4,
+            download_accelerator: "None".to_owned(),
+            zypp_max_concurrent_connections: None,
+            log_dir: "/tmp/logs".to_owned(),
+            log_files: Vec::new(),
+            recent_logs: Vec::new(),
+            redacted_config: String::new(),
+        };
+        assert_eq!(
+            write_diagnostics_to(StubWriter(None), OutputFormat::Text, &rep),
+            ExitCode::Ok
+        );
+        assert_eq!(
+            write_diagnostics_to(
+                StubWriter(Some(ErrorKind::BrokenPipe)),
+                OutputFormat::Text,
+                &rep
+            ),
+            ExitCode::Ok
+        );
+        assert_eq!(
+            write_diagnostics_to(
+                StubWriter(Some(ErrorKind::PermissionDenied)),
+                OutputFormat::Json,
+                &rep
+            ),
+            ExitCode::GeneralError
         );
     }
 }
