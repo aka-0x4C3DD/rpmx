@@ -109,6 +109,7 @@ Each source implements `SourceProvider`, added incrementally behind per-provider
 - **Deliverable:** Local **`gui-v0.1.0`** baseline verified across `stable`, MSRV `1.93.0`, `--no-default-features`, `cargo-deny`, and live Wayland `gtk_widgets`.
 
 ### Phase 5 — Packaging & Release Rail (Weeks 17–20)
+
 - **Public Rebrand to `YAPA` (*Yet Another Package management Application*):** keep internal dev/technical identifiers (`rpmx` crates/CLI/`rpmx-gui` binary, `io.github.aka_0x4C3DD.rpmx` App ID, `rpmx-update-check.*` systemd units, `/var/lib/rpmx/`, Polkit action ID), while designing a dedicated `YAPA` icon (`assets/app/icon.svg` using visual/design skills: `canvas-design`, `ui-design`, `high-end-visual-design`) and updating user-facing branding across `README.md`, `packaging/desktop/*.desktop` `Name`, GTK window/`AboutDialog`, Polkit prompt copy, and update notifications.
 - **Fedora & openSUSE RPM packaging:** Split RPM subpackages (`rpmx` headless CLI + Polkit policy, and `rpmx-gui` Relm4 GUI + `.desktop`/AppStream/hicolor icon with `Requires: rpmx`) built from one SRPM + `cargo vendor` tarball; COPR auto-publish (Fedora) and OBS `osc` submission (openSUSE) on `cli-v*` / `gui-v*` tags.
 - **Flathub / Flatpak:** manifest for `io.github.aka_0x4C3DD.rpmx` spawning host `rpmx` via `flatpak-spawn --host`.
