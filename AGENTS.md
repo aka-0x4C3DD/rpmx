@@ -31,12 +31,13 @@ Always verify against the MSRV toolchain (`1.93.0`) and `stable` when possible:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::too_many_lines -W clippy::cognitive_complexity
 cargo clippy -p rpmx --no-default-features -- -D warnings
 cargo clippy -p rpmx-gui --no-default-features -- -D warnings
 cargo test --workspace --all-features
 cargo test -p rpmx-core --no-default-features
+cargo llvm-cov nextest --workspace --all-features
 cargo-deny --offline --all-features check
 ```
 
-Work on focused topic branches off `main` using Conventional Commits (never commit or push directly to `main`; see [`GEMINI.md`](GEMINI.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md)). Do not claim checks passed unless you executed them after your final edit and observed zero failures. Append a brief `Before / During / End` entry to [`docs/operations/journal.md`](docs/operations/journal.md) when completing a task milestone.
+Keep patch coverage at `>= 80%` with zero coverage-exclusion or warning-suppression gaming. Work on focused topic branches off `main` using Conventional Commits (never commit or push directly to `main`; see [`GEMINI.md`](GEMINI.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md)). Do not claim checks passed unless you executed them after your final edit and observed zero failures. Append a brief `Before / During / End` entry to [`docs/operations/journal.md`](docs/operations/journal.md) when completing a task milestone.

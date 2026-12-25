@@ -32,8 +32,8 @@ use rpmx_core::scheduler::{
 
 use crate::bridge::{detect_cli_bridge, infer_locks_for_action};
 use crate::catalog::{
-    AppStreamCatalog, IconResolution, cached_flathub_icon_candidates, cached_icon_filename,
-    default_icon_cache_dirs, is_valid_flatpak_app_id, load_default_catalog,
+    AppStreamCatalog, IconResolution, IconResolveQuery, cached_flathub_icon_candidates,
+    cached_icon_filename, default_icon_cache_dirs, is_valid_flatpak_app_id, load_default_catalog,
     resolve_package_icon_with, spawn_remote_and_flathub_icon_downloads, user_icon_cache_dir,
 };
 use crate::model::{
@@ -487,26 +487,11 @@ impl Component for AppModel {
         let icon_cache_dirs = init.icon_cache_dirs.unwrap_or_else(default_icon_cache_dirs);
 
         let widgets = build_shell_widgets(&root, &sender);
-
-        // Event-driven scheduler subscription (zero polling timer).
-        let rx = scheduler.subscribe();
-        sender.spawn_command(move |out| {
-            while let Ok(first) = rx.recv() {
-                let mut batch = vec![first];
-                while batch.len() < 2048 {
-                    match rx.try_recv() {
-                        Ok(ev) => batch.push(ev),
-                        Err(_) => match rx.recv_timeout(Duration::from_millis(4)) {
-                            Ok(ev) => batch.push(ev),
-                            Err(_) => break,
-                        },
-                    }
-                }
-                if out.send(AppCmd::SchedulerBatch(batch)).is_err() {
-                    break;
-                }
-            }
-        });
+        subscribe_scheduler_batches(&scheduler, &sender);
+        let run_startup = !init.headless_smoke && !init.skip_startup_queries;
+        let headless_smoke = init.headless_smoke;
+        let open_file = init.open_file;
+        let open_settings = init.open_settings;
 
         let mut app = Self {
             model,
@@ -525,41 +510,14 @@ impl Component for AppModel {
             sender: sender.clone(),
         };
 
-        if !init.headless_smoke && !init.skip_startup_queries {
-            sender.spawn_command(move |out| {
-                let cat = load_default_catalog();
-                let _ = out.send(AppCmd::CatalogLoaded(Box::new(cat)));
-            });
-            app.dispatch_query("Detect host", &["detect"], QueryKind::Detect);
-            app.dispatch_query(
-                "List installed",
-                &["list", "--installed"],
-                QueryKind::Installed,
-            );
-            app.dispatch_query("List sources", &["sources", "list"], QueryKind::Sources);
-            app.dispatch_query("Load history", &["history"], QueryKind::History);
-            let ttl = app.model.config().cache_ttl_minutes;
-            if app.model.config().updates.check_on_startup
-                && should_refresh_updates_cache(
-                    read_updates_cache_timestamp_at(&app.effective_cache_root()),
-                    rpmx_core::events::unix_now_secs(),
-                    ttl,
-                )
-            {
-                app.dispatch_query("Check updates", &["list", "--updates"], QueryKind::Updates);
-            }
-            if let Some(ref f) = init.open_file {
-                app.handle_local_file(f);
-            }
-            if init.open_settings {
-                let _ = sender.input_sender().send(AppMsg::OpenPreferences);
-            }
+        if run_startup {
+            dispatch_startup_queries(&mut app, open_file.as_deref(), open_settings, &sender);
         }
 
         app.theme_css
             .apply(&root, app.model.config(), app.model.distro(), true);
 
-        if init.headless_smoke {
+        if headless_smoke {
             let win_close = root.clone();
             glib::timeout_add_local_once(Duration::from_millis(100), move || {
                 win_close.close();
@@ -1054,12 +1012,13 @@ impl AppModel {
         user_cache: &Path,
     ) -> (Option<String>, Option<String>) {
         match resolve_package_icon_with(
-            self.model.catalog(),
-            &pkg.name,
-            &pkg.source,
-            &self.icon_cache_dirs,
-            self.model.config(),
-            false,
+            IconResolveQuery {
+                catalog: self.model.catalog(),
+                pkg_name: &pkg.name,
+                icon_dirs: &self.icon_cache_dirs,
+                config: self.model.config(),
+                force_offline: false,
+            },
             pages::can_load_icon_file,
             |name| pages::resolve_full_color_theme_icon(display_theme, name, pixel_size),
         ) {
@@ -1963,22 +1922,15 @@ impl AppModel {
         if self.handle_refresh_query_msg(&msg) {
             return;
         }
-        let Some(msg) = self.handle_window_or_dialog_msg(msg, root) else {
-            return;
-        };
-        let Some(msg) = self.handle_browse_or_file_msg(msg, root) else {
-            return;
-        };
-        let Some(msg) = self.handle_pkg_mutation_msg(msg) else {
-            return;
-        };
-        let Some(msg) = self.handle_list_bar_msg(msg) else {
-            return;
-        };
-        let Some(msg) = self.handle_ui_layout_msg(msg, root) else {
-            return;
-        };
-        self.handle_source_or_rollback_msg(msg);
+        if let Some(rest) = self
+            .handle_window_or_dialog_msg(msg, root)
+            .and_then(|m| self.handle_browse_or_file_msg(m, root))
+            .and_then(|m| self.handle_pkg_mutation_msg(m))
+            .and_then(|m| self.handle_list_bar_msg(m))
+            .and_then(|m| self.handle_ui_layout_msg(m, root))
+        {
+            self.handle_source_or_rollback_msg(rest);
+        }
     }
 
     /// Returns an immutable reference to the underlying pure-Rust [`GuiModel`].
@@ -2527,37 +2479,180 @@ fn build_list_filter_bar() -> (gtk::SearchBar, gtk::Box, gtk::SearchEntry, gtk::
     (search_bar, bar, entry, sort_dd)
 }
 
-#[allow(clippy::too_many_lines)]
-fn build_shell_widgets(
-    root: &adw::ApplicationWindow,
+fn subscribe_scheduler_batches(
+    scheduler: &Arc<ExecutionScheduler>,
     sender: &ComponentSender<AppModel>,
-) -> AppWidgets {
-    let split_view = adw::NavigationSplitView::new();
+) {
+    // Event-driven scheduler subscription (zero polling timer).
+    let rx = scheduler.subscribe();
+    sender.spawn_command(move |out| {
+        while let Ok(first) = rx.recv() {
+            let mut batch = vec![first];
+            while batch.len() < 2048 {
+                match rx.try_recv() {
+                    Ok(ev) => batch.push(ev),
+                    Err(_) => match rx.recv_timeout(Duration::from_millis(4)) {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    },
+                }
+            }
+            if out.send(AppCmd::SchedulerBatch(batch)).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+fn dispatch_startup_queries(
+    app: &mut AppModel,
+    open_file: Option<&Path>,
+    open_settings: bool,
+    sender: &ComponentSender<AppModel>,
+) {
+    sender.spawn_command(move |out| {
+        let cat = load_default_catalog();
+        let _ = out.send(AppCmd::CatalogLoaded(Box::new(cat)));
+    });
+    app.dispatch_query("Detect host", &["detect"], QueryKind::Detect);
+    app.dispatch_query(
+        "List installed",
+        &["list", "--installed"],
+        QueryKind::Installed,
+    );
+    app.dispatch_query("List sources", &["sources", "list"], QueryKind::Sources);
+    app.dispatch_query("Load history", &["history"], QueryKind::History);
+    let ttl = app.model.config().cache_ttl_minutes;
+    if app.model.config().updates.check_on_startup
+        && should_refresh_updates_cache(
+            read_updates_cache_timestamp_at(&app.effective_cache_root()),
+            rpmx_core::events::unix_now_secs(),
+            ttl,
+        )
+    {
+        app.dispatch_query("Check updates", &["list", "--updates"], QueryKind::Updates);
+    }
+    if let Some(f) = open_file {
+        app.handle_local_file(f);
+    }
+    if open_settings {
+        let _ = sender.input_sender().send(AppMsg::OpenPreferences);
+    }
+}
+
+#[derive(Clone)]
+struct CollapsedLayoutTargets {
+    search_box: gtk::Box,
+    list_filter_box: gtk::Box,
+    content_box: gtk::Box,
+    pill_row: gtk::Box,
+    pill_label: gtk::Label,
+    pill_progress: gtk::ProgressBar,
+}
+
+fn sync_collapsed_layout(collapsed: bool, t: &CollapsedLayoutTargets) {
+    let orient = if collapsed {
+        gtk::Orientation::Vertical
+    } else {
+        gtk::Orientation::Horizontal
+    };
+    let margin_x = if collapsed { 6 } else { 12 };
+    for b in [&t.content_box, &t.search_box, &t.list_filter_box] {
+        b.set_margin_start(margin_x);
+        b.set_margin_end(margin_x);
+    }
+    if collapsed {
+        t.content_box.add_css_class("rpmx-collapsed");
+    } else {
+        t.content_box.remove_css_class("rpmx-collapsed");
+    }
+    t.search_box.set_orientation(orient);
+    t.list_filter_box.set_orientation(orient);
+    t.pill_row.set_orientation(orient);
+    t.pill_row.set_spacing(if collapsed { 6 } else { 10 });
+    t.pill_label.set_wrap(collapsed);
+    t.pill_label.set_ellipsize(if collapsed {
+        relm4::gtk::pango::EllipsizeMode::None
+    } else {
+        relm4::gtk::pango::EllipsizeMode::End
+    });
+    t.pill_progress
+        .set_width_request(if collapsed { 72 } else { 110 });
+}
+
+fn connect_split_collapse_sync(
+    root: &adw::ApplicationWindow,
+    split_view: &adw::NavigationSplitView,
+    targets: CollapsedLayoutTargets,
+    tx: &relm4::Sender<AppMsg>,
+) {
     let bp_cond = adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
         720.0,
         adw::LengthUnit::Sp,
     );
     let breakpoint = adw::Breakpoint::new(bp_cond);
-    breakpoint.add_setter(&split_view, "collapsed", Some(&true.to_value()));
+    breakpoint.add_setter(split_view, "collapsed", Some(&true.to_value()));
     root.add_breakpoint(breakpoint);
 
-    let (sidebar_page, nav_list, nav_updates_badge, nav_activity_badge) = build_sidebar_page();
+    let sv_tx = tx.clone();
+    split_view.connect_collapsed_notify(move |sv| {
+        let collapsed = sv.is_collapsed();
+        sync_collapsed_layout(collapsed, &targets);
+        ensure_back_button_a11y(sv.upcast_ref());
+        let _ = sv_tx.send(AppMsg::ViewportCollapsed(collapsed));
+    });
+}
 
-    let content_toolbar = adw::ToolbarView::new();
-    let header_bar = build_header_bar(root, sender.input_sender());
-    content_toolbar.add_top_bar(&header_bar);
-    let (search_bar, search_box, search_entry, provides_toggle, source_dropdown) =
-        build_search_widgets();
-    search_bar.set_visible(false);
-    let (list_filter_bar, list_filter_box, list_filter_entry, list_sort_dropdown) =
-        build_list_filter_bar();
-    let syncing_search_entry = Rc::new(Cell::new(false));
-    let syncing_list_bar = Rc::new(Cell::new(false));
-    let syncing_nav_list = Rc::new(Cell::new(false));
-    let top_bar_slot = adw::Bin::builder().visible(false).build();
-    content_toolbar.add_top_bar(&top_bar_slot);
+fn build_stat_strip_breakpoint_overlay(
+    main_col: &gtk::Box,
+    tx: &relm4::Sender<AppMsg>,
+) -> gtk::Overlay {
+    let bp_probe_bin = adw::BreakpointBin::builder()
+        .width_request(1)
+        .height_request(1)
+        .can_target(false)
+        .can_focus(false)
+        .child(&gtk::Box::new(gtk::Orientation::Horizontal, 0))
+        .build();
+    let stat_bp_cond = adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        480.0,
+        adw::LengthUnit::Sp,
+    );
+    let stat_bp = adw::Breakpoint::new(stat_bp_cond);
+    let tx_apply = tx.clone();
+    stat_bp.connect_apply(move |_| {
+        let _ = tx_apply.send(AppMsg::StatStripCompact(true));
+    });
+    let tx_unapply = tx.clone();
+    stat_bp.connect_unapply(move |_| {
+        let _ = tx_unapply.send(AppMsg::StatStripCompact(false));
+    });
+    bp_probe_bin.add_breakpoint(stat_bp);
 
+    let content_overlay = gtk::Overlay::new();
+    content_overlay.set_child(Some(main_col));
+    content_overlay.add_overlay(&bp_probe_bin);
+    content_overlay
+}
+
+struct ShellContentParts {
+    main_col: gtk::Box,
+    content_box: gtk::Box,
+    content_stack: gtk::Stack,
+    content_scroll: gtk::ScrolledWindow,
+    status_box: gtk::Box,
+    sources_widgets: pages::SourcesWidgets,
+    banner: adw::Banner,
+    pill_revealer: gtk::Revealer,
+    pill_btn: gtk::Button,
+    pill_row: gtk::Box,
+    pill_label: gtk::Label,
+    pill_progress: gtk::ProgressBar,
+}
+
+fn finish_shell_content(sender: &ComponentSender<AppModel>) -> ShellContentParts {
     let main_col = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
@@ -2573,8 +2668,7 @@ fn build_shell_widgets(
         .margin_start(12)
         .margin_end(12)
         .build();
-    let cb = UiCallbacks(sender.input_sender().clone());
-    let sources_widgets = pages::build_sources_widgets(&cb);
+    let sources_widgets = pages::build_sources_widgets(&UiCallbacks(sender.input_sender().clone()));
     let clamp = adw::Clamp::builder()
         .maximum_size(860)
         .tightening_threshold(600)
@@ -2597,77 +2691,59 @@ fn build_shell_widgets(
 
     let (pill_revealer, pill_btn, pill_row, pill_label, pill_progress) = build_progress_pill();
     main_col.append(&pill_revealer);
-
-    let sb_ref = search_box.clone();
-    let lfb_ref = list_filter_box.clone();
-    let cb_ref = content_box.clone();
-    let pill_row_ref = pill_row;
-    let pill_label_ref = pill_label.clone();
-    let pp_ref = pill_progress.clone();
-    let sv_tx = sender.input_sender().clone();
-    split_view.connect_collapsed_notify(move |sv| {
-        let collapsed = sv.is_collapsed();
-        let orient = if collapsed {
-            gtk::Orientation::Vertical
-        } else {
-            gtk::Orientation::Horizontal
-        };
-        let margin_x = if collapsed { 6 } else { 12 };
-        cb_ref.set_margin_start(margin_x);
-        cb_ref.set_margin_end(margin_x);
-        sb_ref.set_margin_start(margin_x);
-        sb_ref.set_margin_end(margin_x);
-        lfb_ref.set_margin_start(margin_x);
-        lfb_ref.set_margin_end(margin_x);
-        if collapsed {
-            cb_ref.add_css_class("rpmx-collapsed");
-        } else {
-            cb_ref.remove_css_class("rpmx-collapsed");
-        }
-        sb_ref.set_orientation(orient);
-        lfb_ref.set_orientation(orient);
-        pill_row_ref.set_orientation(orient);
-        pill_row_ref.set_spacing(if collapsed { 6 } else { 10 });
-        pill_label_ref.set_wrap(collapsed);
-        pill_label_ref.set_ellipsize(if collapsed {
-            relm4::gtk::pango::EllipsizeMode::None
-        } else {
-            relm4::gtk::pango::EllipsizeMode::End
-        });
-        pp_ref.set_width_request(if collapsed { 72 } else { 110 });
-        ensure_back_button_a11y(sv.upcast_ref());
-        let _ = sv_tx.send(AppMsg::ViewportCollapsed(collapsed));
-    });
-
-    let bp_probe_bin = adw::BreakpointBin::builder()
-        .width_request(1)
-        .height_request(1)
-        .can_target(false)
-        .can_focus(false)
-        .child(&gtk::Box::new(gtk::Orientation::Horizontal, 0))
-        .build();
-    let stat_bp_cond = adw::BreakpointCondition::new_length(
-        adw::BreakpointConditionLengthType::MaxWidth,
-        480.0,
-        adw::LengthUnit::Sp,
-    );
-    let stat_bp = adw::Breakpoint::new(stat_bp_cond);
-    {
-        let tx_apply = sender.input_sender().clone();
-        stat_bp.connect_apply(move |_| {
-            let _ = tx_apply.send(AppMsg::StatStripCompact(true));
-        });
-        let tx_unapply = sender.input_sender().clone();
-        stat_bp.connect_unapply(move |_| {
-            let _ = tx_unapply.send(AppMsg::StatStripCompact(false));
-        });
+    ShellContentParts {
+        main_col,
+        content_box,
+        content_stack,
+        content_scroll,
+        status_box,
+        sources_widgets,
+        banner,
+        pill_revealer,
+        pill_btn,
+        pill_row,
+        pill_label,
+        pill_progress,
     }
-    bp_probe_bin.add_breakpoint(stat_bp);
+}
 
-    let content_overlay = gtk::Overlay::new();
-    content_overlay.set_child(Some(&main_col));
-    content_overlay.add_overlay(&bp_probe_bin);
+fn build_shell_widgets(
+    root: &adw::ApplicationWindow,
+    sender: &ComponentSender<AppModel>,
+) -> AppWidgets {
+    let split_view = adw::NavigationSplitView::new();
+    let (sidebar_page, nav_list, nav_updates_badge, nav_activity_badge) = build_sidebar_page();
 
+    let content_toolbar = adw::ToolbarView::new();
+    content_toolbar.add_top_bar(&build_header_bar(root, sender.input_sender()));
+    let (search_bar, search_box, search_entry, provides_toggle, source_dropdown) =
+        build_search_widgets();
+    search_bar.set_visible(false);
+    let (list_filter_bar, list_filter_box, list_filter_entry, list_sort_dropdown) =
+        build_list_filter_bar();
+    let syncing_search_entry = Rc::new(Cell::new(false));
+    let syncing_list_bar = Rc::new(Cell::new(false));
+    let syncing_nav_list = Rc::new(Cell::new(false));
+    let top_bar_slot = adw::Bin::builder().visible(false).build();
+    content_toolbar.add_top_bar(&top_bar_slot);
+
+    let parts = finish_shell_content(sender);
+    connect_split_collapse_sync(
+        root,
+        &split_view,
+        CollapsedLayoutTargets {
+            search_box,
+            list_filter_box,
+            content_box: parts.content_box.clone(),
+            pill_row: parts.pill_row,
+            pill_label: parts.pill_label.clone(),
+            pill_progress: parts.pill_progress.clone(),
+        },
+        sender.input_sender(),
+    );
+
+    let content_overlay =
+        build_stat_strip_breakpoint_overlay(&parts.main_col, sender.input_sender());
     content_toolbar.set_content(Some(&content_overlay));
     let toast_overlay = adw::ToastOverlay::new();
     toast_overlay.set_child(Some(&content_toolbar));
@@ -2693,8 +2769,8 @@ fn build_shell_widgets(
             list_sort_dropdown: &list_sort_dropdown,
             syncing_list_bar: &syncing_list_bar,
         },
-        banner: &banner,
-        pill_btn: &pill_btn,
+        banner: &parts.banner,
+        pill_btn: &parts.pill_btn,
         tx: sender.input_sender(),
     });
     install_shortcuts(root, sender.input_sender());
@@ -2717,16 +2793,16 @@ fn build_shell_widgets(
         list_sort_dropdown,
         syncing_list_bar,
         syncing_nav_list,
-        banner,
-        content_stack,
-        content_scroll,
-        status_box,
-        content_box,
-        sources_widgets,
-        pill_revealer,
-        pill_btn,
-        pill_label,
-        pill_progress,
+        banner: parts.banner,
+        content_stack: parts.content_stack,
+        content_scroll: parts.content_scroll,
+        status_box: parts.status_box,
+        content_box: parts.content_box,
+        sources_widgets: parts.sources_widgets,
+        pill_revealer: parts.pill_revealer,
+        pill_btn: parts.pill_btn,
+        pill_label: parts.pill_label,
+        pill_progress: parts.pill_progress,
         toast_overlay,
     }
 }
@@ -3364,6 +3440,64 @@ fn find_descendant_by_name(root: &gtk::Widget, target: &str) -> Option<gtk::Widg
     None
 }
 
+fn compute_priority_focus_name(index: usize, delta: isize, len: usize) -> Option<String> {
+    index
+        .checked_add_signed(delta)
+        .filter(|&i| i < len)
+        .map(|new_idx| {
+            let prefer_up = if delta < 0 {
+                new_idx > 0
+            } else {
+                new_idx + 1 >= len
+            };
+            let prefix = if prefer_up { "prio-up" } else { "prio-dn" };
+            format!("{prefix}:{new_idx}")
+        })
+}
+
+fn resolve_fallback_focus_name(
+    root_widget: &gtk::Widget,
+    prev: &str,
+    ctx: FocusContext,
+    model: &GuiModel,
+) -> Option<String> {
+    match ctx {
+        FocusContext::MovePriority { index, delta }
+            if prev.starts_with("prio-up:") || prev.starts_with("prio-dn:") =>
+        {
+            compute_priority_focus_name(index, delta, model.config().priority.len())
+        }
+        FocusContext::Pagination if prev == "page-prev" || prev == "page-next" => {
+            if find_descendant_by_name(root_widget, prev).is_some_and(|w| w.is_sensitive()) {
+                Some(prev.to_owned())
+            } else {
+                let sibling = if prev == "page-prev" {
+                    "page-next"
+                } else {
+                    "page-prev"
+                };
+                Some(sibling.to_owned())
+            }
+        }
+        FocusContext::IgnoreUpdate if prev.starts_with("ignore-btn:") => {
+            let rem = model.updates_visible_page().len();
+            if rem == 0 {
+                return None;
+            }
+            let idx = prev
+                .strip_prefix("ignore-btn:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(rem - 1);
+            Some(format!("ignore-btn:{idx}"))
+        }
+        FocusContext::Preserved
+        | FocusContext::MovePriority { .. }
+        | FocusContext::Pagination
+        | FocusContext::IgnoreUpdate => Some(prev.to_owned()),
+    }
+}
+
 fn restore_focus_after_rebuild(
     container: &gtk::Widget,
     prev_focus: Option<&gtk::Widget>,
@@ -3382,66 +3516,12 @@ fn restore_focus_after_rebuild(
         }
         return;
     }
-    let Some(prev) = prev_focus_name else {
+    let Some(name) =
+        prev_focus_name.and_then(|prev| resolve_fallback_focus_name(container, prev, ctx, model))
+    else {
         return;
     };
-    let root_widget = container;
-    let target_name: Option<String> = match ctx {
-        FocusContext::MovePriority { index, delta }
-            if prev.starts_with("prio-up:") || prev.starts_with("prio-dn:") =>
-        {
-            let len = model.config().priority.len();
-            index
-                .checked_add_signed(delta)
-                .filter(|&i| i < len)
-                .map(|new_idx| {
-                    if delta < 0 {
-                        if new_idx > 0 {
-                            format!("prio-up:{new_idx}")
-                        } else {
-                            format!("prio-dn:{new_idx}")
-                        }
-                    } else if new_idx + 1 < len {
-                        format!("prio-dn:{new_idx}")
-                    } else {
-                        format!("prio-up:{new_idx}")
-                    }
-                })
-        }
-        FocusContext::Pagination if prev == "page-prev" || prev == "page-next" => {
-            if let Some(w) = find_descendant_by_name(root_widget, prev)
-                && w.is_sensitive()
-            {
-                let _ = w.grab_focus();
-                return;
-            }
-            let sibling = if prev == "page-prev" {
-                "page-next"
-            } else {
-                "page-prev"
-            };
-            Some(sibling.to_owned())
-        }
-        FocusContext::IgnoreUpdate if prev.starts_with("ignore-btn:") => {
-            let rem = model.updates_visible_page().len();
-            if rem == 0 {
-                None
-            } else {
-                let idx = prev
-                    .strip_prefix("ignore-btn:")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0)
-                    .min(rem - 1);
-                Some(format!("ignore-btn:{idx}"))
-            }
-        }
-        FocusContext::Preserved
-        | FocusContext::MovePriority { .. }
-        | FocusContext::Pagination
-        | FocusContext::IgnoreUpdate => Some(prev.to_owned()),
-    };
-    if let Some(name) = target_name
-        && let Some(w) = find_descendant_by_name(root_widget, &name)
+    if let Some(w) = find_descendant_by_name(container, &name)
         && w.is_sensitive()
     {
         let _ = w.grab_focus();

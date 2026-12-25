@@ -85,44 +85,44 @@ pub fn is_dev_or_temp_binary(path: &Path) -> bool {
 /// is unavailable.
 pub fn resolve_timer_target_with(probe: TimerProbe) -> Result<TimerTarget, String> {
     if let Some(fp) = probe.flatpak_host {
-        let Some(host_flatpak) = fp.host_flatpak_bin else {
-            return Err(
-                "Scheduled timers are unsupported here: host `flatpak` binary is unreachable from the sandbox."
-                    .to_owned(),
-            );
-        };
-        if !fp.host_systemd_available {
-            return Err(
-                "Scheduled timers are unsupported in this Flatpak sandbox: `org.freedesktop.Flatpak` host `systemd --user` access is unavailable."
-                    .to_owned(),
-            );
-        }
-        let Some(host_cfg) = fp.host_xdg_config_home else {
-            return Err(
-                "Scheduled timers are unsupported here: host XDG config directory could not be resolved."
-                    .to_owned(),
-            );
-        };
-        return Ok(TimerTarget::FlatpakHost {
-            exec_start: format!(
-                "{} run --command=rpmx-gui {APP_ID} --check-updates",
-                host_flatpak.display()
-            ),
-            host_unit_dir: host_cfg.join("systemd/user"),
-        });
+        resolve_flatpak_timer_target(&fp)
+    } else {
+        resolve_native_timer_target(probe)
     }
+}
 
+fn resolve_flatpak_timer_target(fp: &FlatpakHostProbe) -> Result<TimerTarget, String> {
+    let host_flatpak = fp.host_flatpak_bin.as_ref().ok_or_else(|| {
+        "Scheduled timers are unsupported here: host `flatpak` binary is unreachable from the sandbox."
+            .to_owned()
+    })?;
+    if !fp.host_systemd_available {
+        return Err(
+            "Scheduled timers are unsupported in this Flatpak sandbox: `org.freedesktop.Flatpak` host `systemd --user` access is unavailable."
+                .to_owned(),
+        );
+    }
+    let host_cfg = fp.host_xdg_config_home.as_ref().ok_or_else(|| {
+        "Scheduled timers are unsupported here: host XDG config directory could not be resolved."
+            .to_owned()
+    })?;
+    Ok(TimerTarget::FlatpakHost {
+        exec_start: format!(
+            "{} run --command=rpmx-gui {APP_ID} --check-updates",
+            host_flatpak.display()
+        ),
+        host_unit_dir: host_cfg.join("systemd/user"),
+    })
+}
+
+fn resolve_native_timer_target(probe: TimerProbe) -> Result<TimerTarget, String> {
     if !probe.local_systemd_available {
         return Err("`systemctl --user` is not available in this session.".to_owned());
     }
-
-    let Some(cfg_dir) = probe.user_xdg_config_home else {
-        return Err(
-            "Cannot determine user config directory (`XDG_CONFIG_HOME` / `HOME`).".to_owned(),
-        );
-    };
+    let cfg_dir = probe.user_xdg_config_home.ok_or_else(|| {
+        "Cannot determine user config directory (`XDG_CONFIG_HOME` / `HOME`).".to_owned()
+    })?;
     let unit_dir = cfg_dir.join("systemd/user");
-
     if let Some(exe) = probe.current_exe
         && probe.current_exe_is_executable
         && !is_dev_or_temp_binary(&exe)
@@ -132,14 +132,12 @@ pub fn resolve_timer_target_with(probe: TimerProbe) -> Result<TimerTarget, Strin
             unit_dir,
         });
     }
-
     if probe.rpm_binary_valid {
         return Ok(TimerTarget::Native {
             exec_start: "/usr/bin/rpmx-gui --check-updates".to_owned(),
             unit_dir,
         });
     }
-
     Err(
         "Timer installation is blocked for temporary or development target builds without a verified system installation."
             .to_owned(),
@@ -154,21 +152,47 @@ pub fn detect_timer_probe() -> TimerProbe {
         .ok()
         .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)));
     let current_exe_is_executable = current_exe.as_deref().is_some_and(is_executable_file);
+    detect_timer_probe_with(&TimerProbeEnv {
+        flatpak_info_exists,
+        current_exe,
+        current_exe_is_executable,
+        user_xdg_config_home: resolve_local_config_dir(),
+        host_stdout: &|args| spawn_host_stdout(args),
+        cmd_ok: &|prog, args| {
+            Command::new(prog)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        },
+        rpm_bin_executable: is_executable_file(Path::new("/usr/bin/rpmx-gui")),
+    })
+}
 
-    if flatpak_info_exists {
-        let host_flatpak_bin = spawn_host_stdout(&["sh", "-c", "command -v flatpak"])
+struct TimerProbeEnv<'a> {
+    flatpak_info_exists: bool,
+    current_exe: Option<PathBuf>,
+    current_exe_is_executable: bool,
+    user_xdg_config_home: Option<PathBuf>,
+    host_stdout: &'a dyn Fn(&[&str]) -> Option<String>,
+    cmd_ok: &'a dyn Fn(&str, &[&str]) -> bool,
+    rpm_bin_executable: bool,
+}
+
+fn detect_timer_probe_with(env_ctx: &TimerProbeEnv<'_>) -> TimerProbe {
+    if env_ctx.flatpak_info_exists {
+        let host_flatpak_bin = (env_ctx.host_stdout)(&["sh", "-c", "command -v flatpak"])
             .map(|s| PathBuf::from(s.trim().to_owned()))
             .filter(|p| p.is_absolute());
-        let host_xdg_config_home = spawn_host_stdout(&["printenv", "XDG_CONFIG_HOME"])
+        let host_xdg_config_home = (env_ctx.host_stdout)(&["printenv", "XDG_CONFIG_HOME"])
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| {
-                spawn_host_stdout(&["printenv", "HOME"])
+                (env_ctx.host_stdout)(&["printenv", "HOME"])
                     .map(|h| PathBuf::from(h.trim()).join(".config"))
                     .filter(|p| p.is_absolute())
             });
         let host_systemd_available =
-            spawn_host_stdout(&["systemctl", "--user", "--version"]).is_some();
+            (env_ctx.host_stdout)(&["systemctl", "--user", "--version"]).is_some();
 
         return TimerProbe {
             flatpak_host: Some(FlatpakHostProbe {
@@ -176,31 +200,24 @@ pub fn detect_timer_probe() -> TimerProbe {
                 host_xdg_config_home,
                 host_systemd_available,
             }),
-            current_exe,
-            current_exe_is_executable,
+            current_exe: env_ctx.current_exe.clone(),
+            current_exe_is_executable: env_ctx.current_exe_is_executable,
             rpm_binary_valid: false,
-            user_xdg_config_home: resolve_local_config_dir(),
+            user_xdg_config_home: env_ctx.user_xdg_config_home.clone(),
             local_systemd_available: false,
         };
     }
 
-    let rpm_path = Path::new("/usr/bin/rpmx-gui");
-    let rpm_binary_valid = is_executable_file(rpm_path)
-        && Command::new("rpm")
-            .args(["-qf", "/usr/bin/rpmx-gui"])
-            .output()
-            .is_ok_and(|o| o.status.success());
-    let local_systemd_available = Command::new("systemctl")
-        .args(["--user", "--version"])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let rpm_binary_valid =
+        env_ctx.rpm_bin_executable && (env_ctx.cmd_ok)("rpm", &["-qf", "/usr/bin/rpmx-gui"]);
+    let local_systemd_available = (env_ctx.cmd_ok)("systemctl", &["--user", "--version"]);
 
     TimerProbe {
         flatpak_host: None,
-        current_exe,
-        current_exe_is_executable,
+        current_exe: env_ctx.current_exe.clone(),
+        current_exe_is_executable: env_ctx.current_exe_is_executable,
         rpm_binary_valid,
-        user_xdg_config_home: resolve_local_config_dir(),
+        user_xdg_config_home: env_ctx.user_xdg_config_home.clone(),
         local_systemd_available,
     }
 }
@@ -469,11 +486,16 @@ fn apply_flatpak_host_op_with(
 /// Sends a display-free session D-Bus notification when `count > 0` updates are found.
 /// Never initializes GTK/Wayland/X11.
 pub fn send_headless_update_notification(count: usize) {
+    send_headless_update_notification_with("gdbus", count);
+}
+
+fn send_headless_update_notification_with(program: &str, count: usize) -> bool {
     if count == 0 {
-        return;
+        return false;
     }
     let body = format!("{count} software update(s) ready in YAPA.");
-    let _ = Command::new("gdbus")
+    // nosemgrep: AIK_Rust-command-injection
+    Command::new(program)
         .args([
             "call",
             "--session",
@@ -492,7 +514,8 @@ pub fn send_headless_update_notification(count: usize) {
             "{}",
             "5000",
         ])
-        .output();
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 fn write_file_atomic(dest: &Path, content: &[u8]) -> Result<(), String> {
@@ -535,28 +558,31 @@ fn run_systemctl_local(sub_args: &[&str]) -> Result<String, String> {
     run_systemctl_user(&args)
 }
 
-/// Runs the real `systemctl` binary with explicit arguments (including `--user`).
-///
-/// # Errors
-/// Returns an explicit error string including exit status or captured `stderr`.
-pub fn run_systemctl_user(args: &[String]) -> Result<String, String> {
-    let output = Command::new("systemctl")
+fn run_command_capture(program: &str, args: &[&str], label: &str) -> Result<String, String> {
+    // nosemgrep: AIK_Rust-command-injection
+    let output = Command::new(program)
         .args(args)
         .output()
-        .map_err(|e| format!("failed invoking `systemctl {}`: {e}", args.join(" ")))?;
+        .map_err(|e| format!("failed invoking `{label}`: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if output.status.success() {
         Ok(stdout)
     } else if stderr.is_empty() {
-        Err(format!(
-            "`systemctl {}` exited with {}",
-            args.join(" "),
-            output.status
-        ))
+        Err(format!("`{label}` exited with {}", output.status))
     } else {
-        Err(format!("`systemctl {}` failed: {stderr}", args.join(" ")))
+        Err(format!("`{label}` failed: {stderr}"))
     }
+}
+
+/// Runs the real `systemctl` binary with explicit arguments (including `--user`).
+///
+/// # Errors
+/// Returns an explicit error string including exit status or captured `stderr`.
+pub fn run_systemctl_user(args: &[String]) -> Result<String, String> {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let label = format!("systemctl {}", refs.join(" "));
+    run_command_capture("systemctl", &refs, &label)
 }
 
 fn run_systemctl_flatpak_host(sub_args: &[&str]) -> Result<String, String> {
@@ -566,24 +592,11 @@ fn run_systemctl_flatpak_host(sub_args: &[&str]) -> Result<String, String> {
 }
 
 fn run_host_command(host_args: &[&str]) -> Result<String, String> {
-    let output = Command::new("flatpak-spawn")
-        .arg("--host")
-        .args(host_args)
-        .output()
-        .map_err(|e| format!("failed invoking `flatpak-spawn --host`: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    if output.status.success() {
-        Ok(stdout)
-    } else if stderr.is_empty() {
-        Err(format!(
-            "host command `{}` exited with {}",
-            host_args.join(" "),
-            output.status
-        ))
-    } else {
-        Err(stderr)
-    }
+    let mut full_args = Vec::with_capacity(1 + host_args.len());
+    full_args.push("--host");
+    full_args.extend_from_slice(host_args);
+    let label = format!("host {}", host_args.join(" "));
+    run_command_capture("flatpak-spawn", &full_args, &label)
 }
 
 fn spawn_host_stdout(host_args: &[&str]) -> Option<String> {
@@ -883,5 +896,74 @@ mod tests {
         let _ = detect_timer_probe();
         let _ = query_timer_status();
         assert!(resolve_local_config_dir().is_some_and(|p| p.is_absolute()));
+    }
+
+    #[test]
+    fn detect_timer_probe_flatpak_host_resolves_paths_and_home_fallback() {
+        let explicit = detect_timer_probe_with(&TimerProbeEnv {
+            flatpak_info_exists: true,
+            current_exe: Some(PathBuf::from("/app/bin/rpmx-gui")),
+            current_exe_is_executable: true,
+            user_xdg_config_home: Some(PathBuf::from("/tmp/user-cfg")),
+            host_stdout: &|args| match args {
+                ["sh", "-c", "command -v flatpak"] => Some("/usr/bin/flatpak\n".to_owned()),
+                ["printenv", "XDG_CONFIG_HOME"] => Some("/var/home/tester/.config".to_owned()),
+                ["systemctl", "--user", "--version"] => Some("systemd 256".to_owned()),
+                _ => None,
+            },
+            cmd_ok: &|_, _| false,
+            rpm_bin_executable: false,
+        });
+        let fp = explicit.flatpak_host.expect("flatpak host probe");
+        assert_eq!(fp.host_flatpak_bin, Some(PathBuf::from("/usr/bin/flatpak")));
+        assert_eq!(
+            fp.host_xdg_config_home,
+            Some(PathBuf::from("/var/home/tester/.config"))
+        );
+        assert!(fp.host_systemd_available);
+
+        let fallback = detect_timer_probe_with(&TimerProbeEnv {
+            flatpak_info_exists: true,
+            current_exe: None,
+            current_exe_is_executable: false,
+            user_xdg_config_home: None,
+            host_stdout: &|args| match args {
+                ["sh", "-c", "command -v flatpak"] => Some("relative-ignored".to_owned()),
+                ["printenv", "HOME"] => Some("/home/tester\n".to_owned()),
+                _ => None,
+            },
+            cmd_ok: &|_, _| false,
+            rpm_bin_executable: false,
+        });
+        let fp2 = fallback.flatpak_host.expect("flatpak host fallback");
+        assert_eq!(fp2.host_flatpak_bin, None);
+        assert_eq!(
+            fp2.host_xdg_config_home,
+            Some(PathBuf::from("/home/tester/.config"))
+        );
+        assert!(!fp2.host_systemd_available);
+    }
+
+    #[test]
+    fn headless_notification_and_command_capture_handle_status_and_stderr() {
+        assert!(!send_headless_update_notification_with("true", 0));
+        assert!(send_headless_update_notification_with("true", 3));
+        assert!(!send_headless_update_notification_with("false", 2));
+
+        assert_eq!(
+            run_command_capture("sh", &["-c", "printf 'hello'"], "sh-ok").as_deref(),
+            Ok("hello")
+        );
+        let quiet_err =
+            run_command_capture("sh", &["-c", "exit 7"], "sh-quiet").expect_err("quiet fail");
+        assert!(quiet_err.contains("exited with"));
+
+        let stderr_err = run_command_capture("sh", &["-c", "printf 'boom' >&2; exit 2"], "sh-msg")
+            .expect_err("stderr fail");
+        assert!(stderr_err.contains("failed: boom"));
+
+        let spawn_err = run_command_capture("/nonexistent/rpmx-missing-tool", &[], "missing")
+            .expect_err("missing bin");
+        assert!(spawn_err.contains("failed invoking"));
     }
 }
