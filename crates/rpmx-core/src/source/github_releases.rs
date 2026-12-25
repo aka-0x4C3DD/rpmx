@@ -876,8 +876,12 @@ fn parse_release_json(stdout: &str, repo: &str) -> Result<ReleaseMeta, BackendEr
     })
 }
 
+fn contains_any_substr(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
 fn score_asset_extension(lower: &str, ext: Option<&str>) -> Option<u8> {
-    if lower.contains("windows") || lower.contains("darwin") || lower.contains("macos") {
+    if contains_any_substr(lower, &["windows", "darwin", "macos"]) {
         return None;
     }
     if lower.ends_with(".tar.zst") {
@@ -896,20 +900,15 @@ fn score_asset_arch(lower: &str) -> Option<u8> {
 }
 
 fn score_asset_arch_for(lower: &str, host_arch: &str) -> Option<u8> {
-    if host_arch == "aarch64" {
-        if lower.contains("x86_64") || lower.contains("amd64") {
-            return None;
-        }
-        return Some(if lower.contains("aarch64") || lower.contains("arm64") {
-            20
-        } else {
-            5
-        });
-    }
-    if lower.contains("aarch64") || lower.contains("arm64") || lower.contains("i686") {
+    let (disallowed, preferred): (&[&str], &[&str]) = if host_arch == "aarch64" {
+        (&["x86_64", "amd64"], &["aarch64", "arm64"])
+    } else {
+        (&["aarch64", "arm64", "i686"], &["x86_64", "amd64"])
+    };
+    if contains_any_substr(lower, disallowed) {
         return None;
     }
-    Some(if lower.contains("x86_64") || lower.contains("amd64") {
+    Some(if contains_any_substr(lower, preferred) {
         20
     } else {
         5
@@ -979,8 +978,6 @@ fn with_appimage_config_rejects_relative_and_parent_dirs() {
 #[cfg(test)]
 #[test]
 fn release_asset_scoring_and_update_plan_prefer_native_linux_formats() {
-    use crate::source::ScriptedRunner;
-
     assert_eq!(score_linux_asset("app-x86_64.exe"), 0);
     assert_eq!(score_linux_asset("app-darwin.tar.gz"), 0);
     assert_eq!(score_linux_asset("app-macos.dmg"), 0);
@@ -1014,6 +1011,12 @@ fn release_asset_scoring_and_update_plan_prefer_native_linux_formats() {
     assert_eq!(score_asset_arch_for("app-x86_64", "aarch64"), None);
     assert_eq!(score_asset_arch_for("app-amd64", "aarch64"), None);
     assert_eq!(score_asset_arch_for("app-generic", "aarch64"), Some(5));
+}
+
+#[cfg(test)]
+#[test]
+fn github_release_update_plan_selects_tar_zst_asset() {
+    use crate::source::ScriptedRunner;
 
     let runner = ScriptedRunner::from_ok(&[
         r#"{"tag_name":"v1.2.3","assets":[{"name":"demo-linux-x86_64.tar.zst","browser_download_url":"https://github.com/acme/demo/releases/download/v1.2.3/demo-linux-x86_64.tar.zst"}]}"#,

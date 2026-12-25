@@ -2160,21 +2160,15 @@ fn is_opensuse_distro(info: &DistroInfo) -> bool {
     matches!(info.family, DistroFamily::OpenSuse)
 }
 
-fn collect_distro_logo_candidates(info: &DistroInfo) -> Vec<String> {
-    let mut candidates: Vec<String> = Vec::new();
-    let mut push_unique = |cand: &str| {
-        let trimmed = cand.trim();
-        if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
-            candidates.push(trimmed.to_owned());
-        }
-    };
-    if let Some(ref logo) = info.logo {
-        push_unique(logo);
+fn push_unique_trimmed_candidate(candidates: &mut Vec<String>, cand: &str) {
+    let trimmed = cand.trim();
+    if !trimmed.is_empty() && !candidates.iter().any(|c| c == trimmed) {
+        candidates.push(trimmed.to_owned());
     }
-    if !info.id.is_empty() && !info.id.eq_ignore_ascii_case("generic-linux") {
-        push_unique(&format!("distributor-logo-{}", info.id));
-    }
-    let extra: &[&str] = if is_fedora_distro(info) {
+}
+
+fn distro_family_logo_extras(info: &DistroInfo) -> &'static [&'static str] {
+    if is_fedora_distro(info) {
         &[
             "fedora-logo-icon",
             "distributor-logo-fedora",
@@ -2184,9 +2178,19 @@ fn collect_distro_logo_candidates(info: &DistroInfo) -> Vec<String> {
         &["distributor-logo-opensuse", "opensuse-logo", "opensuse"]
     } else {
         &[]
-    };
-    for name in extra {
-        push_unique(name);
+    }
+}
+
+fn collect_distro_logo_candidates(info: &DistroInfo) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(ref logo) = info.logo {
+        push_unique_trimmed_candidate(&mut candidates, logo);
+    }
+    if !info.id.is_empty() && !info.id.eq_ignore_ascii_case("generic-linux") {
+        push_unique_trimmed_candidate(&mut candidates, &format!("distributor-logo-{}", info.id));
+    }
+    for name in distro_family_logo_extras(info) {
+        push_unique_trimmed_candidate(&mut candidates, name);
     }
     candidates
 }

@@ -350,6 +350,10 @@ fn rejects_unsupported_ops_and_core_untap() {
             .to_string()
             .contains("rollback")
     );
+}
+
+#[test]
+fn rejects_unsupported_generic_homebrew_install_error() {
     let generic = unsupported_homebrew_op_error(&MutatingOp::Install {
         target: "jq".into(),
     });

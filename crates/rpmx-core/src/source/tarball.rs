@@ -1424,6 +1424,39 @@ fn extract_version_hint(stem: &str) -> Option<String> {
     None
 }
 
+fn reject_disallowed_tar_kind(kind: char, line: &str) -> Result<(), BackendError> {
+    let reason = match kind {
+        'h' => "disallowed hardlink entry",
+        'l' => "disallowed symlink entry",
+        'b' | 'c' | 'p' | 's' | 'D' | 'S' => "unsupported special file entry",
+        _ => return Ok(()),
+    };
+    Err(BackendError::UnsupportedOp(format!(
+        "tarball contains {reason} `{line}`"
+    )))
+}
+
+fn record_tar_entry_bytes(
+    size: u64,
+    line: &str,
+    total_uncompressed_bytes: &mut u64,
+) -> Result<(), BackendError> {
+    if size > MAX_TARBALL_SINGLE_FILE_BYTES {
+        return Err(BackendError::UnsupportedOp(format!(
+            "tarball entry exceeds maximum size limit ({size} > {MAX_TARBALL_SINGLE_FILE_BYTES} bytes): `{line}`"
+        )));
+    }
+    *total_uncompressed_bytes = total_uncompressed_bytes
+        .checked_add(size)
+        .filter(|&total| total <= MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES)
+        .ok_or_else(|| {
+            BackendError::UnsupportedOp(format!(
+                "tarball exceeds maximum cumulative uncompressed size limit ({MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+            ))
+        })?;
+    Ok(())
+}
+
 /// Validates a `tar -tf` or `tar -tvf` archive listing before extracting anything.
 ///
 /// # Errors
@@ -1434,45 +1467,18 @@ fn validate_tar_verbose_item(
     line: &str,
     total_uncompressed_bytes: &mut u64,
 ) -> Result<(), BackendError> {
-    if kind == 'h' {
-        return Err(BackendError::UnsupportedOp(format!(
-            "tarball contains disallowed hardlink entry `{line}`"
-        )));
-    }
-    if matches!(kind, 'b' | 'c' | 'p' | 's' | 'D' | 'S') {
-        return Err(BackendError::UnsupportedOp(format!(
-            "tarball contains unsupported special file entry `{line}`"
-        )));
-    }
-    if kind == 'l' {
-        return Err(BackendError::UnsupportedOp(format!(
-            "tarball contains disallowed symlink entry `{line}`"
-        )));
-    }
+    reject_disallowed_tar_kind(kind, line)?;
     let size_opt = if kind == '-' {
-        let size = parsed_size.ok_or_else(|| {
+        Some(parsed_size.ok_or_else(|| {
             BackendError::UnsupportedOp(format!(
                 "tarball regular file entry has unparseable size `{line}`"
             ))
-        })?;
-        Some(size)
+        })?)
     } else {
         parsed_size
     };
     if let Some(size) = size_opt {
-        if size > MAX_TARBALL_SINGLE_FILE_BYTES {
-            return Err(BackendError::UnsupportedOp(format!(
-                "tarball entry exceeds maximum size limit ({size} > {MAX_TARBALL_SINGLE_FILE_BYTES} bytes): `{line}`"
-            )));
-        }
-        *total_uncompressed_bytes = total_uncompressed_bytes
-            .checked_add(size)
-            .filter(|&total| total <= MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES)
-            .ok_or_else(|| {
-                BackendError::UnsupportedOp(format!(
-                    "tarball exceeds maximum cumulative uncompressed size limit ({MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES} bytes)"
-                ))
-            })?;
+        record_tar_entry_bytes(size, line, total_uncompressed_bytes)?;
     }
     validate_archive_entry_path(payload, line)
 }
@@ -1603,6 +1609,36 @@ fn tokenize_tar_prefix(line: &str) -> Vec<(usize, usize, &str)> {
     tokens
 }
 
+fn is_iso_tar_stamp(date_tok: &str, time_tok: &str) -> bool {
+    is_iso_date(date_tok) && is_tar_time(time_tok)
+}
+
+fn is_bsd_tar_stamp(mon: &str, day: &str, time_or_year: &str) -> bool {
+    is_bsd_month(mon)
+        && is_bsd_day(day)
+        && (is_tar_time(time_or_year) || is_ascii_year(time_or_year))
+}
+
+fn tar_fallback_timestamp_tail<'a>(
+    line: &'a str,
+    tokens: &[(usize, usize, &'a str)],
+    size_idx: usize,
+) -> Option<&'a str> {
+    if size_idx + 3 < tokens.len()
+        && is_iso_tar_stamp(tokens[size_idx + 1].2, tokens[size_idx + 2].2)
+    {
+        return Some(line[tokens[size_idx + 2].1..].trim_start());
+    }
+    let has_bsd = size_idx >= 4
+        && size_idx + 4 < tokens.len()
+        && is_bsd_tar_stamp(
+            tokens[size_idx + 1].2,
+            tokens[size_idx + 2].2,
+            tokens[size_idx + 3].2,
+        );
+    has_bsd.then(|| line[tokens[size_idx + 3].1..].trim_start())
+}
+
 fn match_tar_fallback_size_and_path<'a>(
     line: &'a str,
     tokens: &[(usize, usize, &'a str)],
@@ -1612,22 +1648,7 @@ fn match_tar_fallback_size_and_path<'a>(
         let Some(size) = parse_ascii_u64(tokens[size_idx].2) else {
             continue;
         };
-        let rest = if size_idx + 3 < tokens.len()
-            && is_iso_date(tokens[size_idx + 1].2)
-            && is_tar_time(tokens[size_idx + 2].2)
-        {
-            Some(line[tokens[size_idx + 2].1..].trim_start())
-        } else if size_idx >= 4
-            && size_idx + 4 < tokens.len()
-            && is_bsd_month(tokens[size_idx + 1].2)
-            && is_bsd_day(tokens[size_idx + 2].2)
-            && (is_tar_time(tokens[size_idx + 3].2) || is_ascii_year(tokens[size_idx + 3].2))
-        {
-            Some(line[tokens[size_idx + 3].1..].trim_start())
-        } else {
-            None
-        };
-        if let Some(rest) = rest {
+        if let Some(rest) = tar_fallback_timestamp_tail(line, tokens, size_idx) {
             if matched.is_some() {
                 return (None, "");
             }
@@ -2351,7 +2372,13 @@ mod tests {
         assert!(
             validate_tar_listing_text("-rwxr-xr-x 0/0 1024 2025-01-05 12:00 ../bad\n").is_err()
         );
+    }
 
+    #[test]
+    fn tar_verbose_entry_parser_covers_mode_prefixes_iso_and_bsd_formats() {
+        assert!(is_iso_tar_stamp("2025-01-05", "12:00"));
+        assert!(!is_iso_tar_stamp("bad-date", "12:00"));
+        assert!(!is_iso_tar_stamp("2025-01-05", "bad-time"));
         assert_eq!(is_tar_mode_prefix("-rwxr-xr-x"), Some('-'));
         assert_eq!(is_tar_mode_prefix("Zrwxr-xr-x"), None);
         assert_eq!(is_tar_mode_prefix("-rwxZxr-xr"), None);

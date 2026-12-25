@@ -422,7 +422,10 @@ mod tests {
         assert!(normalize_obs_alias("https://build.opensuse.org/project/show/devel:tools").is_ok());
         assert!(parse_obs_web_project("https://build.opensuse.org/project/show/..").is_none());
         assert!(derive_obs_repo_url("bad/name", "15.6").is_err());
+    }
 
+    #[test]
+    fn obs_provider_ops_cover_elevation_and_disabled_info() {
         let xml = r#"<stream><repo-list><repo alias="obs:x" name="obs:x" enabled="0" url="https://download.opensuse.org/repositories/home:/x/15.6/"/></repo-list></stream>"#;
         let runner = ScriptedRunner::from_ok(&[xml, xml, xml, ""]);
         let p = ObsProvider::new("15.6", &runner);

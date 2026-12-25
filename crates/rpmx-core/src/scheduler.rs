@@ -2410,7 +2410,10 @@ mod tests {
                 "--output", "json", "--system", "install", "pkg", "--", "--user"
             ]
         );
+    }
 
+    #[test]
+    fn scope_override_handles_host_wrapper_equals_and_dangling_output_flag() {
         let mut host_scope = vec![
             "--host".to_owned(),
             "rpmx".to_owned(),
@@ -2479,7 +2482,10 @@ mod tests {
         let mut no_install_sha = vec!["upgrade".to_owned()];
         apply_sha256_override(&mut no_install_sha, &valid_hex);
         assert_eq!(no_install_sha, vec!["upgrade", "--sha256", &valid_hex]);
+    }
 
+    #[test]
+    fn delete_data_override_covers_multi_flag_and_double_dash_positions() {
         let mut del_args = vec![
             "--output".to_owned(),
             "json".to_owned(),
@@ -2594,11 +2600,12 @@ mod tests {
                 .state,
             TaskState::Running
         );
+    }
 
-        {
-            let mut guard = lock_unpoisoned(&engine.inner);
-            guard.tasks.get_mut(&TaskId(1)).unwrap().state = TaskState::Queued;
-        }
+    #[test]
+    fn record_progress_does_not_promote_queued_task() {
+        let engine = make_test_scheduler_engine(TaskState::Queued);
+        let mut ev = Vec::new();
         record_progress_event(
             &engine,
             &ProgressUpdate {

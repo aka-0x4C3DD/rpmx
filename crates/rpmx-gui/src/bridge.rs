@@ -355,7 +355,9 @@ mod tests {
             vec![ResourceLock::TarballTarget("homebrew".to_owned())]
         );
 
-        let dir = env::temp_dir().join(format!("rpmx-bridge-path-{}", process::id()));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("rpmx-bridge-path-{}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir path");
         let exec_bin = dir.join("fake-rpmx");

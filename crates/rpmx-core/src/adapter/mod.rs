@@ -404,6 +404,31 @@ struct StdoutReaderConfig {
     raw_v1_sink: Option<RawLineSink>,
 }
 
+fn try_forward_raw_v1(trimmed: &str, cfg: &StdoutReaderConfig) -> bool {
+    let Some(ref raw_sink) = cfg.raw_v1_sink else {
+        return false;
+    };
+    if !trimmed.starts_with('{')
+        || (!trimmed.contains("\"event\":\"v1\"") && !trimmed.contains("\"event\": \"v1\""))
+    {
+        return false;
+    }
+    if trimmed.contains("\"cancellable\":false") || trimmed.contains("\"cancellable\": false") {
+        cfg.in_critical_commit.store(true, Ordering::SeqCst);
+    }
+    let _ = raw_sink(trimmed);
+    true
+}
+
+fn should_emit_stdout_progress(cfg: &StdoutReaderConfig, trimmed: &str, is_locked: bool) -> bool {
+    !trimmed.is_empty()
+        && (is_locked
+            || !cfg
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed)))
+}
+
 fn handle_stdout_line(
     line_lossy: &str,
     cfg: &StdoutReaderConfig,
@@ -411,14 +436,7 @@ fn handle_stdout_line(
     overflowed: &mut bool,
 ) {
     let trimmed = line_lossy.trim();
-    if let Some(ref raw_sink) = cfg.raw_v1_sink
-        && trimmed.starts_with('{')
-        && (trimmed.contains("\"event\":\"v1\"") || trimmed.contains("\"event\": \"v1\""))
-    {
-        if trimmed.contains("\"cancellable\":false") || trimmed.contains("\"cancellable\": false") {
-            cfg.in_critical_commit.store(true, Ordering::SeqCst);
-        }
-        let _ = raw_sink(trimmed);
+    if try_forward_raw_v1(trimmed, cfg) {
         return;
     }
     if !trimmed.is_empty() && !parse_progress_cancellable(&cfg.stage, trimmed) {
@@ -426,12 +444,7 @@ fn handle_stdout_line(
     }
     let is_locked = cfg.in_critical_commit.load(Ordering::SeqCst);
     if let Some(ref sink) = cfg.progress_sink
-        && !trimmed.is_empty()
-        && (is_locked
-            || !cfg
-                .cancel_flag
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed)))
+        && should_emit_stdout_progress(cfg, trimmed, is_locked)
     {
         sink(
             &cfg.stage,
@@ -1447,7 +1460,7 @@ fn resolve_elevated_program(program: &str) -> Result<PathBuf, BackendError> {
     let req_path = Path::new(program);
     if req_path.is_absolute() {
         let is_installed_self = req_path == Path::new("/usr/bin/rpmx");
-        let is_current_self = env::current_exe().is_ok_and(|exe| exe == req_path);
+        let is_current_self = fs::read_link("/proc/self/exe").is_ok_and(|exe| exe == req_path);
         return if is_installed_self || is_current_self {
             Ok(req_path.to_path_buf())
         } else {
@@ -1887,7 +1900,6 @@ mod tests {
     #[test]
     fn system_runner_applies_extra_env_from_command_options() {
         use std::ffi::OsStr;
-        use std::os::unix::fs::PermissionsExt;
 
         let brew_opts = CommandOptions {
             extra_env: vec![("HOMEBREW_NO_ANALYTICS".to_owned(), "1".to_owned())],
@@ -1913,23 +1925,17 @@ mod tests {
             assert_eq!(has_analytics(&cmd), want);
         }
 
-        let root = test_scratch_dir("brew-analytics");
-        let brew = root.join("homebrew-cli");
-        fs::write(
-            &brew,
-            "#!/bin/sh\necho \"${HOMEBREW_NO_ANALYTICS:-unset}\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&brew, fs::Permissions::from_mode(0o755)).unwrap();
         let req = CommandRequest {
-            program: brew.to_string_lossy().into_owned(),
-            args: Vec::new(),
+            program: "/bin/sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "printf '%s' \"${HOMEBREW_NO_ANALYTICS:-unset}\"".to_owned(),
+            ],
             elevate: false,
         };
         let out_for = |opts| runner.run_with_options(&req, opts).unwrap().stdout;
         assert_eq!(out_for(&brew_opts).trim(), "1");
         assert_eq!(out_for(&CommandOptions::default()).trim(), "unset");
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// Verifies [`CommandRunner::run_with_options`] default implementation delegates to `run`.
@@ -2270,12 +2276,15 @@ mod tests {
             *saw_cancellable.lock().expect("lock"),
             vec![Some(true), Some(false)]
         );
+    }
 
+    #[test]
+    fn program_resolution_covers_installed_and_relative_paths() {
         assert_eq!(
             resolve_elevated_program("/usr/bin/rpmx").expect("usr/bin/rpmx allowed"),
             PathBuf::from("/usr/bin/rpmx")
         );
-        let self_exe = env::current_exe().expect("self exe");
+        let self_exe = fs::read_link("/proc/self/exe").expect("self exe");
         assert_eq!(
             resolve_elevated_program(&self_exe.to_string_lossy()).expect("self exe allowed"),
             self_exe
@@ -2295,8 +2304,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_fallback_and_spawn_stdout_reader_cover_cancel_and_path_cases() {
-        let dir = env::temp_dir().join(format!("rpmx-adapter-mod-ut-{}", std::process::id()));
+    fn resolve_fallback_system_program_handles_path_lookup_modes() {
+        let dir = test_scratch_dir("adapter-mod-ut");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let tool = dir.join("fake-tool");
@@ -2324,7 +2333,10 @@ mod tests {
             PathBuf::from("/abs/fake-tool")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
 
+    #[test]
+    fn spawn_stdout_reader_honors_cancel_before_and_during_stream() {
         let cancel_abort = Arc::new(AtomicBool::new(true));
         let mut child_abort = Command::new("/bin/sh")
             .args(["-c", "printf 'commit-line\\n'"])
@@ -2364,5 +2376,46 @@ mod tests {
         let _ = child_commit.wait();
         let (acc_commit, _) = handle_commit.join().expect("join commit");
         assert_eq!(acc_commit, "commit-line\n");
+    }
+
+    #[test]
+    fn raw_v1_forwarding_and_progress_emission_helpers_kill_boolean_mutants() {
+        let forwarded = Arc::new(AtomicBool::new(false));
+        let forwarded_c = Arc::clone(&forwarded);
+        let in_crit = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut cfg = StdoutReaderConfig {
+            stage: "install".to_owned(),
+            cancel_flag: Some(Arc::clone(&cancel_flag)),
+            in_critical_commit: Arc::clone(&in_crit),
+            progress_sink: None,
+            raw_v1_sink: None,
+        };
+        assert!(!try_forward_raw_v1("{\"event\":\"v1\"}", &cfg));
+
+        cfg.raw_v1_sink = Some(Arc::new(move |_| {
+            forwarded_c.store(true, Ordering::SeqCst);
+            true
+        }));
+        assert!(!try_forward_raw_v1("{\"other\":1}", &cfg));
+        assert!(!try_forward_raw_v1("prefix {\"event\":\"v1\"}", &cfg));
+        assert!(!forwarded.load(Ordering::SeqCst));
+        assert!(try_forward_raw_v1(
+            "{\"event\": \"v1\", \"cancellable\": true}",
+            &cfg
+        ));
+        assert!(forwarded.load(Ordering::SeqCst));
+        assert!(!in_crit.load(Ordering::SeqCst));
+        assert!(try_forward_raw_v1(
+            "{\"event\":\"v1\",\"cancellable\":false}",
+            &cfg
+        ));
+        assert!(in_crit.load(Ordering::SeqCst));
+
+        assert!(!should_emit_stdout_progress(&cfg, "", true));
+        assert!(should_emit_stdout_progress(&cfg, "Downloading 10%", false));
+        cancel_flag.store(true, Ordering::Relaxed);
+        assert!(!should_emit_stdout_progress(&cfg, "Downloading 10%", false));
+        assert!(should_emit_stdout_progress(&cfg, "Installing", true));
     }
 }

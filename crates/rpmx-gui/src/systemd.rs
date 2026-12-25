@@ -396,18 +396,16 @@ fn apply_flatpak_host_op(
     )
 }
 
-fn apply_flatpak_host_op_with(
-    op: TimerOperation,
+fn install_flatpak_host_units_with(
+    interval_minutes: u32,
     exec_start: &str,
     host_unit_dir: &Path,
     run_host: &mut dyn FnMut(&[&str]) -> Result<String, String>,
     run_host_ctl: &mut dyn FnMut(&[&str]) -> Result<String, String>,
 ) -> Result<TimerStatus, String> {
     let unit_dir_s = host_unit_dir.to_string_lossy().into_owned();
-    match op {
-        TimerOperation::Install { interval_minutes } => {
-            let (svc, tmr) = render_systemd_units(exec_start, interval_minutes);
-            let script = r#"
+    let (svc, tmr) = render_systemd_units(exec_start, interval_minutes);
+    let script = r#"
 dir="$1"
 svc="$2"
 tmr="$3"
@@ -420,20 +418,36 @@ printf '%s' "$tmr" > "$tmp_tmr"
 mv -f "$tmp_svc" "$dir/rpmx-update-check.service"
 mv -f "$tmp_tmr" "$dir/rpmx-update-check.timer"
 "#;
-            run_host(&["sh", "-eu", "-c", script, "sh", &unit_dir_s, &svc, &tmr])?;
-            run_host_ctl(&["daemon-reload"])?;
-            if let Err(err) = run_host_ctl(&["enable", "--now", TIMER_UNIT_NAME]) {
-                let _ = run_host(&[
-                    "rm",
-                    "-f",
-                    &host_unit_dir.join(SERVICE_UNIT_NAME).to_string_lossy(),
-                    &host_unit_dir.join(TIMER_UNIT_NAME).to_string_lossy(),
-                ]);
-                let _ = run_host_ctl(&["daemon-reload"]);
-                return Err(err);
-            }
-            Ok(TimerStatus::Enabled)
-        }
+    run_host(&["sh", "-eu", "-c", script, "sh", &unit_dir_s, &svc, &tmr])?;
+    run_host_ctl(&["daemon-reload"])?;
+    if let Err(err) = run_host_ctl(&["enable", "--now", TIMER_UNIT_NAME]) {
+        let _ = run_host(&[
+            "rm",
+            "-f",
+            &host_unit_dir.join(SERVICE_UNIT_NAME).to_string_lossy(),
+            &host_unit_dir.join(TIMER_UNIT_NAME).to_string_lossy(),
+        ]);
+        let _ = run_host_ctl(&["daemon-reload"]);
+        return Err(err);
+    }
+    Ok(TimerStatus::Enabled)
+}
+
+fn apply_flatpak_host_op_with(
+    op: TimerOperation,
+    exec_start: &str,
+    host_unit_dir: &Path,
+    run_host: &mut dyn FnMut(&[&str]) -> Result<String, String>,
+    run_host_ctl: &mut dyn FnMut(&[&str]) -> Result<String, String>,
+) -> Result<TimerStatus, String> {
+    match op {
+        TimerOperation::Install { interval_minutes } => install_flatpak_host_units_with(
+            interval_minutes,
+            exec_start,
+            host_unit_dir,
+            run_host,
+            run_host_ctl,
+        ),
         TimerOperation::Disable => {
             run_host_ctl(&["disable", "--now", TIMER_UNIT_NAME])?;
             Ok(TimerStatus::Disabled)
@@ -686,8 +700,10 @@ mod tests {
     }
 
     #[test]
-    fn native_timer_query_and_rollback_handle_failure_and_atomic_errors() {
-        let dir = env::temp_dir().join(format!("rpmx-sd-nat-{}", std::process::id()));
+    fn native_timer_query_covers_not_installed_enabled_and_disabled() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("rpmx-sd-nat-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let native_target = TimerTarget::Native {
@@ -704,10 +720,8 @@ mod tests {
             TimerStatus::NotInstalled
         );
 
-        let svc_path = dir.join(SERVICE_UNIT_NAME);
-        let tmr_path = dir.join(TIMER_UNIT_NAME);
-        fs::write(&tmr_path, "old-tmr").expect("write tmr");
-        fs::write(&svc_path, "old-svc").expect("write svc");
+        fs::write(dir.join(TIMER_UNIT_NAME), "old-tmr").expect("write tmr");
+        fs::write(dir.join(SERVICE_UNIT_NAME), "old-svc").expect("write svc");
         assert_eq!(
             query_timer_status_with(
                 &native_target,
@@ -726,6 +740,24 @@ mod tests {
             ),
             TimerStatus::Disabled
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_timer_rollback_and_atomic_write_handle_errors() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("rpmx-sd-rb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let native_target = TimerTarget::Native {
+            exec_start: "/usr/bin/rpmx-gui --check-updates".to_owned(),
+            unit_dir: dir.clone(),
+        };
+        let svc_path = dir.join(SERVICE_UNIT_NAME);
+        let tmr_path = dir.join(TIMER_UNIT_NAME);
+        fs::write(&tmr_path, "old-tmr").expect("write tmr");
+        fs::write(&svc_path, "old-svc").expect("write svc");
 
         let err_reload = apply_native_timer_op_with(
             TimerOperation::Install {
@@ -795,7 +827,11 @@ mod tests {
             TimerStatus::Enabled
         );
         assert_eq!(host_cmds, vec!["sh"]);
+    }
 
+    #[test]
+    fn flatpak_host_timer_ops_handle_rollback_disable_and_remove() {
+        let mut host_cmds: Vec<String> = Vec::new();
         assert!(
             apply_flatpak_host_op_with(
                 TimerOperation::Install {

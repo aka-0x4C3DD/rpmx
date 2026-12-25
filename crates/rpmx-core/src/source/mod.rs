@@ -722,15 +722,13 @@ fn validate_xdg_base_root(
 }
 
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
-fn collect_verified_targets_under_base(
+fn resolve_verified_xdg_base_canon(
     base_dir: &std::path::Path,
-    candidates: &[String],
-    targets: &mut Vec<std::path::PathBuf>,
-) -> Result<(), BackendError> {
+) -> Result<Option<std::path::PathBuf>, BackendError> {
     validate_xdg_base_root(base_dir, None)?;
     let base_meta = match std::fs::symlink_metadata(base_dir) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(BackendError::Io(format!(
                 "failed inspecting XDG base `{}`: {err}",
@@ -751,48 +749,71 @@ fn collect_verified_targets_under_base(
         ))
     })?;
     validate_xdg_base_root(base_dir, Some(&canon_base))?;
+    Ok(Some(canon_base))
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn resolve_verified_xdg_child_target(
+    base_dir: &std::path::Path,
+    canon_base: &std::path::Path,
+    cand: &str,
+) -> Result<Option<std::path::PathBuf>, BackendError> {
+    let target = base_dir.join(cand);
+    if target.parent() != Some(base_dir) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "XDG target `{}` escapes `{}`",
+            target.display(),
+            base_dir.display()
+        )));
+    }
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(BackendError::Io(format!(
+                "failed inspecting XDG target `{}`: {err}",
+                target.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_dir() {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing symlinked or non-directory XDG path `{}`",
+            target.display()
+        )));
+    }
+    let canon_target = std::fs::canonicalize(&target).map_err(|err| {
+        BackendError::Io(format!(
+            "failed canonicalizing XDG target `{}`: {err}",
+            target.display()
+        ))
+    })?;
+    if canon_target.parent() != Some(canon_base) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "XDG target `{}` escapes `{}`",
+            canon_target.display(),
+            canon_base.display()
+        )));
+    }
+    Ok(Some(target))
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn collect_verified_targets_under_base(
+    base_dir: &std::path::Path,
+    candidates: &[String],
+    targets: &mut Vec<std::path::PathBuf>,
+) -> Result<(), BackendError> {
+    let Some(canon_base) = resolve_verified_xdg_base_canon(base_dir)? else {
+        return Ok(());
+    };
     for cand in candidates {
         if !is_safe_xdg_app_dir_name(cand) {
             continue;
         }
-        let target = base_dir.join(cand);
-        if target.parent() != Some(base_dir) {
-            return Err(BackendError::UnsupportedOp(format!(
-                "XDG target `{}` escapes `{}`",
-                target.display(),
-                base_dir.display()
-            )));
+        if let Some(target) = resolve_verified_xdg_child_target(base_dir, &canon_base, cand)? {
+            targets.push(target);
         }
-        let meta = match std::fs::symlink_metadata(&target) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(BackendError::Io(format!(
-                    "failed inspecting XDG target `{}`: {err}",
-                    target.display()
-                )));
-            }
-        };
-        if !meta.file_type().is_dir() {
-            return Err(BackendError::UnsupportedOp(format!(
-                "refusing symlinked or non-directory XDG path `{}`",
-                target.display()
-            )));
-        }
-        let canon_target = std::fs::canonicalize(&target).map_err(|err| {
-            BackendError::Io(format!(
-                "failed canonicalizing XDG target `{}`: {err}",
-                target.display()
-            ))
-        })?;
-        if canon_target.parent() != Some(canon_base.as_path()) {
-            return Err(BackendError::UnsupportedOp(format!(
-                "XDG target `{}` escapes `{}`",
-                canon_target.display(),
-                canon_base.display()
-            )));
-        }
-        targets.push(target);
     }
     Ok(())
 }
@@ -966,6 +987,16 @@ mod tests {
     }
 
     #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+    fn srcmod_scratch_dir(tag: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root")
+            .join("target/rpmx-test-tmp")
+            .join(format!("rpmx-{tag}-{}", std::process::id()))
+    }
+
+    #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
     #[test]
     fn metadata_uri_file_checks_and_sha256_helpers_cover_error_paths() {
         use std::ffi::OsStr;
@@ -990,7 +1021,7 @@ mod tests {
         assert!(compute_sha256(&empty_runner, &non_utf8).is_err());
         assert!(compute_sha256(&empty_runner, std::path::Path::new("/tmp/ok")).is_err());
 
-        let dir = std::env::temp_dir().join(format!("rpmx-srcmod-ut-{}", std::process::id()));
+        let dir = srcmod_scratch_dir("srcmod-ut");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         assert!(!regular_file_exists(&dir.join("missing")).expect("missing ok"));
@@ -1003,6 +1034,17 @@ mod tests {
         assert!(orig_mode > 0);
         assert_eq!(std::fs::read(&dest).expect("read dest"), b"data");
         assert!(copy_regular_file_no_symlinks(&dir, &dir.join("x"), None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+    #[test]
+    fn xdg_preflight_cleanup_and_notdir_checks_cover_error_paths() {
+        let dir = srcmod_scratch_dir("srcmod-xdg");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).expect("mkdir sub");
+        let src = dir.join("src.bin");
+        std::fs::write(&src, b"data").expect("write");
 
         let xdg = UserXdgDirs {
             data_home: Some(dir.clone()),
@@ -1019,7 +1061,7 @@ mod tests {
         assert!(matches!(
             preflight_user_xdg_dirs(
                 &UserXdgDirs {
-                    data_home: Some(src),
+                    data_home: Some(src.clone()),
                     cache_home: None,
                 },
                 &["keep".to_owned()],
@@ -1037,22 +1079,29 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        let base_root =
-            std::env::temp_dir().join(format!("rpmx-xdg-notdir-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base_root);
-        std::fs::create_dir_all(&base_root).expect("mkdir base_root");
-        let regular_file = base_root.join("regular-file");
-        std::fs::write(&regular_file, b"x").expect("write regular file");
+    #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+    #[test]
+    fn xdg_targets_under_regular_file_returns_io_error() {
+        let dir = srcmod_scratch_dir("srcmod-notdir");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("src.bin");
+        std::fs::write(&src, b"data").expect("write");
         let mut out_targets = Vec::new();
         assert!(matches!(
             collect_verified_targets_under_base(
-                &regular_file.join("child"),
+                &src.join("child"),
                 &["app".to_owned()],
                 &mut out_targets
             ),
             Err(BackendError::Io(_))
         ));
-        let _ = std::fs::remove_dir_all(&base_root);
+        assert!(matches!(
+            collect_verified_targets_under_base(&dir, &["a".repeat(300)], &mut out_targets),
+            Err(BackendError::Io(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

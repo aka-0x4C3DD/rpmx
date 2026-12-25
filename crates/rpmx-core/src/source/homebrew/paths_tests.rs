@@ -398,7 +398,9 @@ fn env_wrappers_read_process_environment() {
     let provider = HomebrewProvider::from_env(&runner).with_offline(true);
     assert_eq!(provider.id(), "homebrew");
 
-    let missing_dir = env::temp_dir().join(format!("rpmx-hb-missing-{}", std::process::id()));
+    let missing_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/rpmx-test-tmp")
+        .join(format!("rpmx-hb-missing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&missing_dir);
     assert_eq!(scan_cellar_formulae(&missing_dir), Vec::new());
     rename_atomic_cache(&missing_dir.join("formulae.json"), "{}");

@@ -584,6 +584,10 @@ const MAX_FLATHUB_APPSTREAM_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FLATHUB_API_LOOKUPS: usize = 10;
 
 impl FlatpakProvider<'_> {
+    fn can_query_flathub_api(&self, name: &str, api_lookups: usize) -> bool {
+        !self.offline && api_lookups < MAX_FLATHUB_API_LOOKUPS && is_safe_flathub_app_id(name)
+    }
+
     fn apply_flathub_verification_for_entry(
         &self,
         pkg: &mut PackageSummary,
@@ -591,18 +595,16 @@ impl FlatpakProvider<'_> {
         local_map: &HashMap<String, bool>,
         api_lookups: &mut usize,
     ) -> Result<(), BackendError> {
-        if !remotes.contains("flathub") || !remotes.iter().all(|r| is_trusted_flathub_co_remote(r))
-        {
+        let trusted_remotes =
+            remotes.contains("flathub") && remotes.iter().all(|r| is_trusted_flathub_co_remote(r));
+        if !trusted_remotes {
             return Ok(());
         }
         if let Some(&verified) = local_map.get(&pkg.name) {
             pkg.verified = Some(verified);
             return Ok(());
         }
-        if self.offline
-            || *api_lookups >= MAX_FLATHUB_API_LOOKUPS
-            || !is_safe_flathub_app_id(&pkg.name)
-        {
+        if !self.can_query_flathub_api(&pkg.name, *api_lookups) {
             return Ok(());
         }
         *api_lookups += 1;
@@ -721,22 +723,25 @@ fn is_flathub_remote_section(section: &str) -> bool {
     name.eq_ignore_ascii_case("\"flathub\"") || name.eq_ignore_ascii_case("flathub")
 }
 
+fn is_valid_flathub_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 fn validate_flathub_host(host_raw: &str) -> bool {
     let host = host_raw
         .strip_suffix('.')
         .unwrap_or(host_raw)
         .to_ascii_lowercase();
-    let valid_labels = !host.is_empty()
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
-    valid_labels
-        && (host == "dl.flathub.org" || host == "flathub.org" || host.ends_with(".flathub.org"))
+    let valid_labels = !host.is_empty() && host.split('.').all(is_valid_flathub_dns_label);
+    if !valid_labels {
+        return false;
+    }
+    host == "dl.flathub.org" || host == "flathub.org" || host.ends_with(".flathub.org")
 }
 
 fn is_trusted_flathub_repo_url(url: &str) -> bool {
@@ -770,28 +775,50 @@ fn is_trusted_flathub_repo_url(url: &str) -> bool {
     validate_flathub_host(host_raw)
 }
 
+fn step_flathub_repo_line(
+    trimmed: &str,
+    found_flathub_section: &mut bool,
+    in_flathub_section: &mut bool,
+    section_has_trusted_endpoint: &mut bool,
+) -> bool {
+    if let Some(section) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if *in_flathub_section && !*section_has_trusted_endpoint {
+            return false;
+        }
+        *in_flathub_section = is_flathub_remote_section(section);
+        *found_flathub_section |= *in_flathub_section;
+        *section_has_trusted_endpoint = false;
+        return true;
+    }
+    if !*in_flathub_section {
+        return true;
+    }
+    let Some((key, val)) = trimmed.split_once('=') else {
+        return true;
+    };
+    if !matches!(key.trim().to_ascii_lowercase().as_str(), "url" | "metalink") {
+        return true;
+    }
+    if !is_trusted_flathub_repo_url(val) {
+        return false;
+    }
+    *section_has_trusted_endpoint = true;
+    true
+}
+
 fn check_flathub_repo_config_file(path: &Path) -> Option<bool> {
     let contents = fs::read_to_string(path).ok()?;
     let mut found_flathub_section = false;
     let mut in_flathub_section = false;
     let mut section_has_trusted_endpoint = false;
     for raw_line in contents.lines() {
-        let trimmed = raw_line.trim();
-        if let Some(section) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if in_flathub_section && !section_has_trusted_endpoint {
-                return None;
-            }
-            in_flathub_section = is_flathub_remote_section(section);
-            found_flathub_section |= in_flathub_section;
-            section_has_trusted_endpoint = false;
-        } else if in_flathub_section
-            && let Some((key, val)) = trimmed.split_once('=')
-            && matches!(key.trim().to_ascii_lowercase().as_str(), "url" | "metalink")
-        {
-            if !is_trusted_flathub_repo_url(val) {
-                return None;
-            }
-            section_has_trusted_endpoint = true;
+        if !step_flathub_repo_line(
+            raw_line.trim(),
+            &mut found_flathub_section,
+            &mut in_flathub_section,
+            &mut section_has_trusted_endpoint,
+        ) {
+            return None;
         }
     }
     (!in_flathub_section || section_has_trusted_endpoint).then_some(found_flathub_section)
@@ -1283,7 +1310,9 @@ mod tests {
         ));
         assert!(!is_trusted_flathub_repo_url("http://dl.flathub.org/repo/"));
 
-        let dir = env::temp_dir().join(format!("rpmx-fp-ut-{}", std::process::id()));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("rpmx-fp-ut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
 
@@ -1365,7 +1394,10 @@ mod tests {
                 .expect("streamed appstream");
         assert_eq!(streamed.get("org.a.One"), Some(&true));
         assert_eq!(streamed.get("org.b.Two"), Some(&false));
+    }
 
+    #[test]
+    fn flathub_verification_entry_enforces_trust_allowlist_and_api_budget() {
         let runner = crate::source::ScriptedRunner::from_ok(&[
             r#"{"verification_verified":true}"#,
             r#"{"verification_verified":false}"#,
@@ -1415,6 +1447,26 @@ mod tests {
         .unwrap();
         assert_eq!(pkg_bad_id.verified, None);
         assert_eq!(lookups, 0);
+    }
+
+    #[test]
+    fn flathub_verification_entry_enforces_api_lookup_cap() {
+        let runner = crate::source::ScriptedRunner::from_ok(&[
+            r#"{"verification_verified":true}"#,
+            r#"{"verification_verified":false}"#,
+        ]);
+        let fp = FlatpakProvider::new(FlatpakScope::User, &runner);
+        let local_map = HashMap::new();
+        let make_pkg = |id: &str| PackageSummary {
+            name: id.to_owned(),
+            version: None,
+            source: "flatpak".to_owned(),
+            installed: false,
+            summary: None,
+            verified: None,
+            scope: Some("user".to_owned()),
+        };
+        let mut lookups = 0usize;
 
         let flathub_only = HashSet::from(["flathub".to_owned()]);
         let mut pkg1 = make_pkg("org.a.One");

@@ -469,29 +469,12 @@ fn next_auth_header_match<'a>(
         .min_by_key(|m| m.0)
 }
 
-fn emit_scrubbed_header_value(
+fn emit_unquoted_header_secret(
     out: &mut String,
-    val_slice: &str,
+    token_tail: &str,
     is_cookie: bool,
     outer_quote: Option<char>,
 ) -> usize {
-    if let Some(quote) = val_slice.chars().next().filter(|c| *c == '"' || *c == '\'') {
-        return emit_quoted_secret(out, val_slice, quote, !is_cookie);
-    }
-    let consumed = if !is_cookie && let Some(scheme) = matching_auth_scheme(val_slice) {
-        out.push_str(&val_slice[..scheme.len()]);
-        scheme.len()
-    } else {
-        0
-    };
-    let token_tail = &val_slice[consumed..];
-    if let Some(quote) = token_tail
-        .chars()
-        .next()
-        .filter(|c| *c == '"' || *c == '\'')
-    {
-        return consumed + emit_quoted_secret(out, token_tail, quote, false);
-    }
     let end_rel = if is_cookie {
         scan_cookie_value_end(token_tail, outer_quote)
     } else {
@@ -502,7 +485,35 @@ fn emit_scrubbed_header_value(
     if end_rel > 0 {
         out.push_str("<REDACTED>");
     }
-    consumed + end_rel
+    end_rel
+}
+
+fn emit_scrubbed_header_value(
+    out: &mut String,
+    val_slice: &str,
+    is_cookie: bool,
+    outer_quote: Option<char>,
+) -> usize {
+    if let Some(quote) = val_slice.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        return emit_quoted_secret(out, val_slice, quote, !is_cookie);
+    }
+    let consumed = if is_cookie {
+        0
+    } else {
+        matching_auth_scheme(val_slice).map_or(0, |scheme| {
+            out.push_str(&val_slice[..scheme.len()]);
+            scheme.len()
+        })
+    };
+    let token_tail = &val_slice[consumed..];
+    if let Some(quote) = token_tail
+        .chars()
+        .next()
+        .filter(|c| *c == '"' || *c == '\'')
+    {
+        return consumed + emit_quoted_secret(out, token_tail, quote, false);
+    }
+    consumed + emit_unquoted_header_secret(out, token_tail, is_cookie, outer_quote)
 }
 
 fn scrub_auth_headers(input: &str) -> String {
@@ -516,15 +527,17 @@ fn scrub_auth_headers(input: &str) -> String {
         "set-cookie",
     ];
     let mut out = String::with_capacity(input.len());
+    let lower_buf = input.to_ascii_lowercase();
+    let mut lower_rest = lower_buf.as_str();
     let mut rest = input;
     for _ in 0..=input.len() {
-        let lower = rest.to_ascii_lowercase();
-        let Some((pos, header, hlen, key_quoted)) = next_auth_header_match(&lower, 0, HEADERS)
+        let Some((pos, header, hlen, key_quoted)) = next_auth_header_match(lower_rest, 0, HEADERS)
         else {
             break;
         };
         let is_cookie = matches!(header, "cookie" | "set-cookie");
         let (prefix, from_header) = rest.split_at(pos);
+        let (_, lower_from_header) = lower_rest.split_at(pos);
         let outer_quote = (!key_quoted)
             .then(|| {
                 prefix
@@ -534,15 +547,18 @@ fn scrub_auth_headers(input: &str) -> String {
             })
             .flatten();
         let (header_and_colon, after_colon) = from_header.split_at(hlen);
+        let (_, lower_after_colon) = lower_from_header.split_at(hlen);
         let ws_end = after_colon
             .find(|c: char| c != ' ' && c != '\t')
             .unwrap_or(after_colon.len());
         let (ws, val_slice) = after_colon.split_at(ws_end);
+        let (_, lower_val) = lower_after_colon.split_at(ws_end);
         out.push_str(prefix);
         out.push_str(header_and_colon);
         out.push_str(ws);
         let val_consumed = emit_scrubbed_header_value(&mut out, val_slice, is_cookie, outer_quote);
         rest = &val_slice[val_consumed..];
+        lower_rest = &lower_val[val_consumed..];
     }
     out.push_str(rest);
     out
@@ -1425,11 +1441,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn build_github_issue_url_respects_len_bounds_on_extreme_distro_and_repo() {
-        let report = DiagnosticReport {
+    fn sample_github_issue_report(distro: &str) -> DiagnosticReport {
+        DiagnosticReport {
             app_version: "0.1.5".to_owned(),
-            distro: "Fedora-".repeat(900),
+            distro: distro.to_owned(),
             package_manager: "dnf5".to_owned(),
             upgrade_mode: "Transactional".to_owned(),
             is_immutable: false,
@@ -1442,7 +1457,12 @@ mod tests {
             log_files: Vec::new(),
             recent_logs: Vec::new(),
             redacted_config: "ok".to_owned(),
-        };
+        }
+    }
+
+    #[test]
+    fn build_github_issue_url_respects_len_bounds_on_extreme_distro_and_repo() {
+        let report = sample_github_issue_report(&"Fedora-".repeat(900));
         let url_long_distro = build_github_issue_url(
             "https://github.com/example/rpmx",
             IssueTemplate::BugReport,
@@ -1450,8 +1470,8 @@ mod tests {
         );
         assert!(url_long_distro.len() > 4000 && url_long_distro.len() <= MAX_GITHUB_URL_LEN);
 
-        let mut report_med = report.clone();
-        report_med.distro = "Fedora Linux 42 Workstation Edition x86_64 Desktop".to_owned();
+        let report_med =
+            sample_github_issue_report("Fedora Linux 42 Workstation Edition x86_64 Desktop");
         let url_med = build_github_issue_url(
             "https://github.com/example/rpmx",
             IssueTemplate::BugReport,
@@ -1461,7 +1481,11 @@ mod tests {
             url_med.contains("Workstation%20Edition%20x86_64%20Desktop")
                 && url_med.len() <= MAX_GITHUB_URL_LEN
         );
+    }
 
+    #[test]
+    fn build_github_issue_url_covers_long_repo_feature_template_and_exact_fit() {
+        let report = sample_github_issue_report("");
         let url_long_repo = build_github_issue_url(
             &format!("https://github.com/{}/rpmx", "o".repeat(4200)),
             IssueTemplate::BugReport,
@@ -1478,7 +1502,6 @@ mod tests {
         assert!(!feat.contains("&diagnostics="));
 
         let mut report_empty_distro = report;
-        report_empty_distro.distro.clear();
         let prefix_len = build_github_base_url(
             "https://github.com/example/rpmx",
             IssueTemplate::BugReport,

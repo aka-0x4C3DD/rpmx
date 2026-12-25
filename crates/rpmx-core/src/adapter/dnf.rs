@@ -594,40 +594,56 @@ fn append_dnf_continuation(
     existing.push_str(cont);
 }
 
+fn classify_dnf_section_header(trimmed: &str) -> Option<bool> {
+    if trimmed.eq_ignore_ascii_case("installed packages") {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("available packages") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn collect_dnf_info_line(
+    raw_line: &str,
+    fields: &mut BTreeMap<String, String>,
+    last_key: &mut Option<String>,
+    section_installed: &mut Option<bool>,
+) -> bool {
+    let trimmed = raw_line.trim();
+    if let Some(is_inst) = classify_dnf_section_header(trimmed) {
+        if fields.contains_key("name") {
+            return false;
+        }
+        *section_installed = Some(is_inst);
+        *last_key = None;
+        return true;
+    }
+    if raw_line.starts_with(' ') {
+        append_dnf_continuation(fields, last_key.as_deref(), trimmed);
+        return true;
+    }
+    if let Some((raw_k, raw_v)) = raw_line.split_once(':') {
+        let key = raw_k.trim().to_ascii_lowercase();
+        if key == "name" && fields.contains_key("name") {
+            return false;
+        }
+        if !key.is_empty() {
+            fields.insert(key.clone(), raw_v.trim().to_owned());
+            *last_key = Some(key);
+        }
+    }
+    true
+}
+
 fn collect_dnf_info_fields(stdout: &str) -> (BTreeMap<String, String>, Option<bool>) {
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut last_key: Option<String> = None;
     let mut section_installed: Option<bool> = None;
 
     for raw_line in stdout.lines() {
-        let trimmed = raw_line.trim();
-        if let Some(is_inst) = if trimmed.eq_ignore_ascii_case("installed packages") {
-            Some(true)
-        } else if trimmed.eq_ignore_ascii_case("available packages") {
-            Some(false)
-        } else {
-            None
-        } {
-            if fields.contains_key("name") {
-                break;
-            }
-            section_installed = Some(is_inst);
-            last_key = None;
-            continue;
-        }
-        if raw_line.starts_with(' ') {
-            append_dnf_continuation(&mut fields, last_key.as_deref(), trimmed);
-            continue;
-        }
-        if let Some((raw_k, raw_v)) = raw_line.split_once(':') {
-            let key = raw_k.trim().to_ascii_lowercase();
-            if key == "name" && fields.contains_key("name") {
-                break;
-            }
-            if !key.is_empty() {
-                fields.insert(key.clone(), raw_v.trim().to_owned());
-                last_key = Some(key);
-            }
+        if !collect_dnf_info_line(raw_line, &mut fields, &mut last_key, &mut section_installed) {
+            break;
         }
     }
     (fields, section_installed)

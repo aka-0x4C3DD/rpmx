@@ -122,7 +122,9 @@ mod tests {
 
     #[test]
     fn archive_stage_new_copies_regular_file_and_drops_directory() {
-        let dir = env::temp_dir().join(format!("rpmx-stage-ut-{}", std::process::id()));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("rpmx-stage-ut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let src = dir.join("app.tar.gz");
@@ -149,7 +151,9 @@ mod tests {
 
     #[test]
     fn archive_stage_rejects_missing_directory_hardlink_and_symlink() {
-        let dir = env::temp_dir().join(format!("rpmx-stage-err-{}", std::process::id()));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("rpmx-stage-err-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
 
