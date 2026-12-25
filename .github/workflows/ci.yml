@@ -35,7 +35,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check upstream runtime & integration parity
-        run: bash scripts/check-upstream-drift.sh --offline
+        run: bash scripts/ci/check-upstream-drift.sh --offline
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy (--all-features)
@@ -128,7 +128,7 @@ jobs:
             as_test_user() { setpriv --reuid=65534 --regid=65534 --clear-groups "$@"; }
             as_test_user cargo test --workspace
             as_test_user cargo build -p rpmx
-            as_test_user sh scripts/offline-container-smoke.sh target/debug/rpmx
+            as_test_user sh scripts/integration/offline-container-smoke.sh target/debug/rpmx
           '
 
   systemd-timer-integration:
@@ -176,8 +176,8 @@ jobs:
       - name: Build rpmx CLI and run Polkit container suites
         run: |
           cargo build --locked -p rpmx
-          bash scripts/verify-pkexec-container.sh target/debug/rpmx
-          bash scripts/verify-polkit-interactive-container.sh target/debug/rpmx
+          bash scripts/verification/verify-pkexec-container.sh target/debug/rpmx
+          bash scripts/verification/verify-polkit-interactive-container.sh target/debug/rpmx
 
   e2e-suite:
     name: E2E Tiers 1-4 & Harness Self-Test (Ubuntu VM)
@@ -199,5 +199,5 @@ jobs:
         run: |
           cargo build --locked -p rpmx --all-features
           cargo build --locked -p rpmx-gui --features gtk
-          ./scripts/run-e2e-suite.sh --self-test
-          dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" ./scripts/run-e2e-suite.sh --tier all
+          ./scripts/e2e/run-e2e-suite.sh --self-test
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" ./scripts/e2e/run-e2e-suite.sh --tier all

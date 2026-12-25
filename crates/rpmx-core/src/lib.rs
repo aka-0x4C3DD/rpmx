@@ -3,12 +3,18 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+#[path = "platform/config.rs"]
 pub mod config;
+#[path = "platform/diagnostics.rs"]
 pub mod diagnostics;
+#[path = "platform/distro.rs"]
 pub mod distro;
+#[path = "contracts/events.rs"]
 pub mod events;
+#[path = "runtime/scheduler.rs"]
 pub mod scheduler;
 pub mod source;
+#[path = "platform/state.rs"]
 pub mod state;
 
 /// Reverse-DNS application identifier used by desktop, polkit, and Flatpak metadata.

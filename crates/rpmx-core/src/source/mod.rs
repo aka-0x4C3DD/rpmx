@@ -1,22 +1,31 @@
 //! Multi-source package providers (`SourceProvider`) routed via `config.toml`.
 
 #[cfg(feature = "provider-appimage")]
+#[path = "artifacts/appimage.rs"]
 mod appimage;
 #[cfg(feature = "provider-cargo-binstall")]
+#[path = "toolchains/cargo_binstall.rs"]
 mod cargo_binstall;
 #[cfg(feature = "provider-copr")]
+#[path = "ecosystems/copr.rs"]
 mod copr;
 #[cfg(feature = "provider-flatpak")]
+#[path = "ecosystems/flatpak.rs"]
 mod flatpak;
 #[cfg(feature = "provider-github-releases")]
+#[path = "artifacts/github_releases.rs"]
 mod github_releases;
 #[cfg(feature = "provider-homebrew")]
+#[path = "toolchains/homebrew/mod.rs"]
 mod homebrew;
 #[cfg(feature = "provider-obs")]
+#[path = "ecosystems/obs.rs"]
 mod obs;
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+#[path = "artifacts/staging.rs"]
 mod staging;
 #[cfg(feature = "provider-tarball")]
+#[path = "artifacts/tarball.rs"]
 mod tarball;
 
 #[cfg(feature = "provider-appimage")]

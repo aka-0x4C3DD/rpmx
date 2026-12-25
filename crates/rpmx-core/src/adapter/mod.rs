@@ -1,9 +1,13 @@
 //! Distro package-manager adapters (`dnf`/`dnf5`, `rpm-ostree`, `zypper`, `transactional-update`)
 //! and child-process execution with `MOCK_BACKEND` and `pkexec` elevation support.
 
+#[path = "fedora/dnf.rs"]
 mod dnf;
+#[path = "fedora/rpm_ostree.rs"]
 mod rpm_ostree;
+#[path = "opensuse/transactional_update.rs"]
 mod transactional_update;
+#[path = "opensuse/zypper.rs"]
 pub(crate) mod zypper;
 
 use std::collections::HashSet;

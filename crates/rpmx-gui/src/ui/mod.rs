@@ -1,9 +1,14 @@
 //! Relm4 `0.11.0` + GTK4 + libadwaita (`gnome_48`) graphical shell for `rpmx-gui`.
 
+#[path = "resources/desktop_icon.rs"]
 pub mod desktop_icon;
+#[path = "views/dialogs.rs"]
 pub mod dialogs;
+#[path = "views/pages.rs"]
 pub mod pages;
+#[path = "resources/source_logos.rs"]
 pub mod source_logos;
+#[path = "theme/themes.rs"]
 pub mod themes;
 
 use std::cell::Cell;

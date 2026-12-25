@@ -36,3 +36,11 @@ ctrlc = { version = "3.5", features = ["termination"] }
 rpmx-core = { path = "../rpmx-core", version = "0.1.5", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+
+[[test]]
+name = "detect_cli"
+path = "tests/detect/detect_cli.rs"
+
+[[test]]
+name = "cli_adapters"
+path = "tests/workflows/cli_adapters.rs"

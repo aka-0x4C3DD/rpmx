@@ -5,7 +5,7 @@ IgnorePatterns:
   - "crates/**/tests/**"
   - "**/*tests.*"
   - "**/*test.*"
-  - "**/dist/**"
+  - "**/packaging/**"
   - "**/assets/**"
   - "**/supply-chain/**"
   - "**/target/**"

@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.svg" width="92" alt="YAPA logo" />
+  <img src="assets/app/icon.svg" width="92" alt="YAPA logo" />
 
   <h1>YAPA · <code>rpmx</code></h1>
 
@@ -25,7 +25,7 @@
   </p>
 
   <br />
-  <img src="assets/banner.svg" width="100%" alt="YAPA overview banner for Fedora and openSUSE" />
+  <img src="assets/docs/banner.svg" width="100%" alt="YAPA overview banner for Fedora and openSUSE" />
 </div>
 
 **YAPA** (`io.github.aka_0x4C3DD.rpmx`) unifies native system packages, OSTree/Btrfs atomic deployments, and user-space software ecosystems (`Flatpak`, `Homebrew`, `COPR`, `OBS`, `cargo-binstall`, `GitHub Releases`, `AppImage`, and verified tarballs) exclusively for **Fedora** and **openSUSE**.
@@ -59,7 +59,7 @@
 ### 9 Unified Package Sources
 
 <div align="center">
-  <img src="assets/source-pipeline.svg" width="100%" alt="YAPA 9-source priority pipeline, icon enrichment, and privilege split" />
+  <img src="assets/docs/source-pipeline.svg" width="100%" alt="YAPA 9-source priority pipeline, icon enrichment, and privilege split" />
 </div>
 
 | Priority | Provider ID | Default | Privilege Scope | Verification & Rollback Strategy |
@@ -79,7 +79,7 @@
 ## System Architecture
 
 <div align="center">
-  <img src="assets/architecture.svg" width="100%" alt="YAPA system architecture and privilege boundary" />
+  <img src="assets/docs/architecture.svg" width="100%" alt="YAPA system architecture and privilege boundary" />
 </div>
 
 ### 1. System & Privilege Boundary Architecture (Mermaid)
@@ -352,7 +352,7 @@ cargo test -p rpmx-core --no-default-features
 
 # Rebuild full feature binaries before running GTK widget & 4-tier E2E suites
 cargo build -p rpmx --all-features && cargo build -p rpmx-gui --features gtk
-./scripts/run-e2e-suite.sh
+./scripts/e2e/run-e2e-suite.sh
 ```
 
 > [!NOTE]
@@ -362,7 +362,7 @@ cargo build -p rpmx --all-features && cargo build -p rpmx-gui --features gtk
 
 ## Documentation & Contributing
 
-- **Architecture & Protocol:** [`docs/architecture.md`](docs/architecture.md) · [`docs/events.md`](docs/events.md) · [`docs/adapters.md`](docs/adapters.md) · [`docs/uninstall-and-elevation-spec.md`](docs/uninstall-and-elevation-spec.md)
-- **Planning & Engineering Notes:** [`PLAN.md`](PLAN.md) · [`DESIGN.md`](DESIGN.md) · [`docs/journal.md`](docs/journal.md) · [`docs/release-checklist.md`](docs/release-checklist.md)
+- **Architecture & Protocol:** [`docs/architecture/architecture.md`](docs/architecture/architecture.md) · [`docs/specs/events.md`](docs/specs/events.md) · [`docs/architecture/adapters.md`](docs/architecture/adapters.md) · [`docs/specs/uninstall-and-elevation-spec.md`](docs/specs/uninstall-and-elevation-spec.md)
+- **Planning & Engineering Notes:** [`docs/architecture/PLAN.md`](docs/architecture/PLAN.md) · [`docs/design/DESIGN.md`](docs/design/DESIGN.md) · [`docs/operations/journal.md`](docs/operations/journal.md) · [`docs/operations/release-checklist.md`](docs/operations/release-checklist.md)
 - **Contributors & Agents:** [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`AGENTS.md`](AGENTS.md) · [`GEMINI.md`](GEMINI.md)
 - **License:** Dual-licensed under [`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE).

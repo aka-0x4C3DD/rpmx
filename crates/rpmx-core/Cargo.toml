@@ -37,3 +37,47 @@ serde_json.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+
+[[test]]
+name = "adapter_contract"
+path = "tests/adapters/adapter_contract.rs"
+
+[[test]]
+name = "appimage_and_tarball"
+path = "tests/sources/appimage_and_tarball.rs"
+
+[[test]]
+name = "config_and_source"
+path = "tests/sources/config_and_source.rs"
+
+[[test]]
+name = "copr_and_obs"
+path = "tests/sources/copr_and_obs.rs"
+
+[[test]]
+name = "diagnostics"
+path = "tests/platform/diagnostics.rs"
+
+[[test]]
+name = "distro_detect"
+path = "tests/platform/distro_detect.rs"
+
+[[test]]
+name = "http_network_edge_cases"
+path = "tests/resilience/http_network_edge_cases.rs"
+
+[[test]]
+name = "property_and_stress"
+path = "tests/resilience/property_and_stress.rs"
+
+[[test]]
+name = "scheduler"
+path = "tests/runtime/scheduler.rs"
+
+[[test]]
+name = "state_db"
+path = "tests/platform/state_db.rs"
+
+[[test]]
+name = "stretch_providers"
+path = "tests/sources/stretch_providers.rs"
