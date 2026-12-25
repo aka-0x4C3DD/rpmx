@@ -635,11 +635,10 @@ list.boxed-list > row:focus-visible {
 }
 
 .rpmx-brand-badge {
-  border-radius: 8px;
-  padding: 5px;
-  background-color: alpha(@rpmx_accent_bg, 0.16);
-  border: 1px solid alpha(@rpmx_accent_bg, 0.30);
-  color: @rpmx_accent;
+  border-radius: 0;
+  padding: 0;
+  background-color: transparent;
+  border: none;
 }
 
 .rpmx-nav-badge {
@@ -1417,6 +1416,12 @@ mod tests {
             }
         }
 
+        assert!(
+            KIT_CSS.contains(
+                ".rpmx-brand-badge {\n  border-radius: 0;\n  padding: 0;\n  background-color: transparent;\n  border: none;\n}"
+            ),
+            "KIT_CSS must keep .rpmx-brand-badge transparent and paddingless for the squircle app icon"
+        );
         for scoped in [
             ".rpmx-custom-accent .rpmx-hero-card {",
             ".rpmx-custom-accent .rpmx-hero-emblem {",

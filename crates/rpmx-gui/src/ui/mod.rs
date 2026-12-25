@@ -2472,11 +2472,7 @@ fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox, gtk::Label, gtk::
         .css_classes(["rpmx-brand-badge"])
         .valign(gtk::Align::Center)
         .build();
-    let brand_img = gtk::Image::builder()
-        .icon_name("package-x-generic-symbolic")
-        .pixel_size(14)
-        .build();
-    brand_img.set_accessible_role(gtk::AccessibleRole::Presentation);
+    let brand_img = desktop_icon::bundled_app_icon_image(24);
     emblem.append(&brand_img);
     let brand_lbl = gtk::Label::builder()
         .label("YAPA")

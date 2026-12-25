@@ -477,6 +477,7 @@ fn run_widget_checks() {
 
     verify_f3_system_theme_and_icon_adherence(&dir);
     verify_distro_calm_typography_and_startup_icon(&dir);
+    verify_sidebar_brand_icon_and_stale_cache_refresh(&dir);
     verify_immutable_root_status_muted(&dir);
     verify_distro_green_host_about_and_expander_neutrality(&dir);
     verify_system_selected_sidebar_badge_and_swatch_sync(&dir);
@@ -8283,6 +8284,98 @@ fn verify_distro_calm_typography_and_startup_icon(base_dir: &Path) {
     let mut sys_cfg = ctrl.model().state().config().clone();
     sys_cfg.ui.theme = rpmx_core::config::UiTheme::System;
     ctrl.emit(AppMsg::ApplySavedConfig(Box::new(sys_cfg)));
+    flush_events(6);
+
+    win.close();
+    drop(ctrl);
+    flush_events(6);
+}
+
+fn verify_sidebar_brand_icon_and_stale_cache_refresh(base_dir: &Path) {
+    struct SearchPathGuard(gtk::IconTheme, Vec<PathBuf>);
+    impl Drop for SearchPathGuard {
+        fn drop(&mut self) {
+            let refs: Vec<&Path> = self.1.iter().map(PathBuf::as_path).collect();
+            self.0.set_search_path(&refs);
+        }
+    }
+
+    let display = gtk::gdk::Display::default().expect("gdk display");
+    let theme = gtk::IconTheme::for_display(&display);
+    let _guard = SearchPathGuard(theme.clone(), theme.search_path());
+
+    let icon_dir = base_dir.join("icons-brand-refresh");
+    let cache_dir = base_dir.join("cache-brand-refresh");
+    let cached_svg = cache_dir.join(format!(
+        "icons/hicolor/scalable/apps/{}.svg",
+        rpmx_core::APP_ID
+    ));
+    let other_icons = base_dir.join("other-stale-icons");
+    let other_svg = other_icons.join(format!("hicolor/scalable/apps/{}.svg", rpmx_core::APP_ID));
+    for svg_file in [&cached_svg, &other_svg] {
+        fs::create_dir_all(svg_file.parent().expect("svg parent")).expect("mkdir svg parent");
+        fs::write(
+            svg_file,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\" fill=\"#3584e4\"/></svg>",
+        )
+        .expect("seed stale svg");
+    }
+    theme.add_search_path(&other_icons);
+    assert!(theme.has_icon(rpmx_core::APP_ID));
+
+    let ctrl = AppModel::builder().launch(AppInit {
+        headless_smoke: false,
+        model: Some(seed_demo_model(&icon_dir)),
+        scheduler: Some(Arc::new(ExecutionScheduler::new(
+            Arc::new(MockUiExecutor),
+            SchedulerConfig::default(),
+        ))),
+        icon_cache_dirs: Some(vec![icon_dir]),
+        skip_startup_queries: true,
+        config_path: Some(base_dir.join("brand-refresh.toml")),
+        cache_dir: Some(cache_dir),
+        ..Default::default()
+    });
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1024, 680);
+    present_and_settle(&win);
+    flush_events(10);
+
+    let expected_svg = include_str!("../../../../assets/app/icon.svg");
+    assert_eq!(
+        fs::read_to_string(&cached_svg).expect("read refreshed cached svg"),
+        expected_svg,
+        "startup icon registration must refresh stale cached APP_ID svg"
+    );
+
+    let badge = find_all_matching(win.upcast_ref(), |w| w.has_css_class("rpmx-brand-badge"))
+        .into_iter()
+        .next()
+        .expect("sidebar .rpmx-brand-badge");
+    let brand_img = badge
+        .first_child()
+        .and_then(|w| w.downcast::<gtk::Image>().ok())
+        .expect("sidebar brand gtk::Image");
+    assert_eq!(brand_img.storage_type(), gtk::ImageType::Paintable);
+    assert!(brand_img.paintable().is_some());
+    assert_ne!(
+        brand_img.icon_name().as_deref(),
+        Some("package-x-generic-symbolic")
+    );
+    assert!(brand_img.pixel_size() >= 20);
+    assert_eq!(
+        brand_img.accessible_role(),
+        gtk::AccessibleRole::Presentation
+    );
+
+    dialogs::present_about_dialog(&win);
+    flush_events(8);
+    let about_dlg = win
+        .visible_dialog()
+        .and_then(|d| d.downcast::<adw::AboutDialog>().ok())
+        .expect("AboutDialog visible");
+    assert_eq!(about_dlg.application_icon().as_str(), rpmx_core::APP_ID);
+    about_dlg.close();
     flush_events(6);
 
     win.close();
