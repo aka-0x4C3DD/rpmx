@@ -94,9 +94,15 @@ fn should_write_user_desktop_entry(desktop_path: &Path, desired_entry: &str) -> 
     let Ok(existing_entry) = fs::read_to_string(desktop_path) else {
         return !desktop_path.exists();
     };
-    existing_entry != desired_entry
-        && (existing_entry == BUNDLED_DESKTOP_ENTRY
-            || existing_entry.starts_with(RUNTIME_DESKTOP_MARKER))
+    if existing_entry == desired_entry {
+        return false;
+    }
+    if existing_entry.starts_with(RUNTIME_DESKTOP_MARKER)
+        && !desired_entry.starts_with(RUNTIME_DESKTOP_MARKER)
+    {
+        return false;
+    }
+    existing_entry == BUNDLED_DESKTOP_ENTRY || existing_entry.starts_with(RUNTIME_DESKTOP_MARKER)
 }
 
 /// Installs a user-local `.desktop` entry and `hicolor` icon under `data_home` when absent system-wide.
@@ -233,6 +239,12 @@ mod tests {
         assert!(
             stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys], Some(&exe_b)).unwrap()
         );
+        assert!(
+            fs::read_to_string(&staged_desktop)
+                .unwrap()
+                .contains(&format!("\nExec=\"{}\" %U\n", exe_b.display()))
+        );
+        assert!(stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys], None).unwrap());
         assert!(
             fs::read_to_string(&staged_desktop)
                 .unwrap()
