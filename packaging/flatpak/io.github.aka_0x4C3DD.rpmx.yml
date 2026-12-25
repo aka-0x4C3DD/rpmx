@@ -38,9 +38,27 @@ modules:
         fi
         cargo build --release --locked $OFFLINE_FLAG -p rpmx-gui --features gtk
       - install -Dm755 target/release/rpmx-gui /app/bin/rpmx-gui
-      - install -Dm644 packaging/desktop/io.github.aka_0x4C3DD.rpmx.desktop /app/share/applications/io.github.aka_0x4C3DD.rpmx.desktop
-      - install -Dm644 packaging/desktop/io.github.aka_0x4C3DD.rpmx.metainfo.xml /app/share/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml
-      - install -Dm644 assets/app/icon.svg /app/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg
+      - |
+        install_asset() {
+          mode="$1" dest="$2"; shift 2
+          for src in "$@"; do
+            if [ -f "$src" ]; then
+              install -Dm"$mode" "$src" "$dest"
+              return 0
+            fi
+          done
+          echo "Missing asset for $dest (tried: $*)" >&2
+          return 1
+        }
+        install_asset 644 /app/share/applications/io.github.aka_0x4C3DD.rpmx.desktop \
+          packaging/desktop/io.github.aka_0x4C3DD.rpmx.desktop \
+          dist/applications/io.github.aka_0x4C3DD.rpmx.desktop
+        install_asset 644 /app/share/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml \
+          packaging/desktop/io.github.aka_0x4C3DD.rpmx.metainfo.xml \
+          dist/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml
+        install_asset 644 /app/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg \
+          assets/app/icon.svg \
+          assets/icon.svg
       - install -Dm644 LICENSE-MIT /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-MIT
       - install -Dm644 LICENSE-APACHE /app/share/licenses/io.github.aka_0x4C3DD.rpmx/LICENSE-APACHE
       # Flatpak bridge wrapper; host PATH must provide `rpmx` (via yapa-cli/yapa-gui RPM or yapa-cli .tar.gz).
