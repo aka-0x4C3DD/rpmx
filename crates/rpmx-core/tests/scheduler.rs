@@ -10,6 +10,19 @@ use rpmx_core::scheduler::{
     SubprocessExecutor, TaskRequest, TaskState,
 };
 
+fn wait_flag(cv: &Condvar, lock: &Mutex<bool>, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut flag = lock.lock().expect(label);
+    while !*flag {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            panic!("timed out waiting for {label}");
+        };
+        let (next, res) = cv.wait_timeout(flag, rem).expect(label);
+        flag = next;
+        assert!(!res.timed_out() || *flag, "timed out waiting for {label}");
+    }
+}
+
 struct Gate {
     entered: Mutex<bool>,
     enter_cv: Condvar,
@@ -33,17 +46,11 @@ impl Gate {
             *g = true;
             self.enter_cv.notify_all();
         }
-        let mut r = self.release.lock().expect("release lock");
-        while !*r {
-            r = self.release_cv.wait(r).expect("wait release");
-        }
+        wait_flag(&self.release_cv, &self.release, "gate release");
     }
 
     fn wait_entered(&self) {
-        let mut g = self.entered.lock().expect("entered lock");
-        while !*g {
-            g = self.enter_cv.wait(g).expect("wait entered");
-        }
+        wait_flag(&self.enter_cv, &self.entered, "gate entered");
     }
 
     fn release(&self) {
@@ -165,10 +172,7 @@ impl RunningCommand for MockHandle {
         }
 
         if self.step.wait_for_cancel {
-            let mut c = self.cancel.cancel_mu.lock().expect("wait cancel");
-            while !*c {
-                c = self.cancel.cancel_cv.wait(c).expect("wait cancel cv");
-            }
+            wait_flag(&self.cancel.cancel_cv, &self.cancel.cancel_mu, "cancel cv");
         }
 
         {
