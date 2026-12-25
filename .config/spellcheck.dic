@@ -1,4 +1,4 @@
-85
+89
 Aeon
 AppImage
 AppImages
@@ -6,6 +6,7 @@ AppStream
 CLI
 COPR
 CSS
+Catppuccin
 CoreOS
 DBs
 Distro
@@ -15,6 +16,7 @@ Flathub
 GTK
 GTK4
 GUI
+Geeko
 HTTPS
 JSON
 Kalpa
@@ -27,6 +29,7 @@ NDJSON
 NUL
 OBS
 OSTree
+Octocat
 Polkit
 RGB
 Relm4
@@ -66,6 +69,7 @@ ostree
 pkexec
 prebuilt
 preloaded
+rasterize
 repo
 rpmX
 rpmx
