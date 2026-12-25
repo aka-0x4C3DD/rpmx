@@ -39,6 +39,7 @@ modules:
         cargo build --release --locked $OFFLINE_FLAG -p rpmx-gui --features gtk
       - install -Dm755 target/release/rpmx-gui /app/bin/rpmx-gui
       - |
+        set -e
         install_asset() {
           mode="$1" dest="$2"; shift 2
           for src in "$@"; do
