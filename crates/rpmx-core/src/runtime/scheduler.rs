@@ -312,15 +312,13 @@ impl PlanDelta {
 
         let elevation_changed = original.requires_elevation != updated.requires_elevation;
         let reboot_changed = original.reboot_required != updated.reboot_required;
-
-        if added.is_empty()
-            && removed.is_empty()
-            && version_changed.is_empty()
-            && !elevation_changed
+        let no_change_deltas = added.is_empty() && removed.is_empty() && version_changed.is_empty();
+        let same_plan_meta = !elevation_changed
             && !reboot_changed
             && original.action == updated.action
-            && original.source == updated.source
-        {
+            && original.source == updated.source;
+
+        if no_change_deltas && same_plan_meta {
             None
         } else {
             Some(Self {
@@ -752,6 +750,58 @@ impl InnerState {
         }
         true
     }
+
+    fn pop_next_ready_grant(&mut self) -> Option<(DispatchGrant, SchedulerEvent)> {
+        let idx = self.queue_order.iter().position(|id| {
+            self.tasks
+                .get(id)
+                .is_some_and(|task| self.can_schedule(task))
+        })?;
+        let id = self.queue_order.remove(idx);
+        let task = self.tasks.get_mut(&id)?;
+        let locks = task.locks.clone();
+        let step = task.step;
+        let uses_auth = matches!(step, TaskStep::DirectRun | TaskStep::RevalidateAndApply)
+            && task.requires_elevation;
+        let next_state = match step {
+            TaskStep::InitialPlan => TaskState::ValidatingPlan,
+            TaskStep::RevalidateAndApply if task.revalidate_before_commit => {
+                TaskState::ValidatingPlan
+            }
+            _ if uses_auth => TaskState::AwaitingAuthorization,
+            _ => TaskState::Running,
+        };
+        let from = task.state;
+        task.state = next_state;
+        task.cancel_mode = CancelMode::Normal;
+        let grant = DispatchGrant {
+            id,
+            step,
+            locks: locks.clone(),
+            uses_auth,
+            requires_elevation: task.requires_elevation,
+            plan_inv: task.plan_inv.clone(),
+            apply_inv: task.apply_inv.clone(),
+            revalidate: task.revalidate_before_commit,
+            confirmed_plan: task.confirmed_plan.clone(),
+        };
+        for lock in locks {
+            self.held_locks.insert(lock, id);
+        }
+        if uses_auth {
+            self.active_auth = Some(id);
+        } else {
+            self.active_unprivileged_count += 1;
+        }
+        Some((
+            grant,
+            SchedulerEvent::StateChanged {
+                task_id: id,
+                from,
+                to: next_state,
+            },
+        ))
+    }
 }
 
 struct SharedEngine {
@@ -778,64 +828,10 @@ impl SharedEngine {
             if inner.shutdown {
                 return None;
             }
-            let pos = inner.queue_order.iter().position(|id| {
-                inner
-                    .tasks
-                    .get(id)
-                    .is_some_and(|task| inner.can_schedule(task))
-            });
-            if let Some(idx) = pos {
-                let id = inner.queue_order.remove(idx);
-                let task = inner.tasks.get_mut(&id)?;
-                let locks = task.locks.clone();
-                let step = task.step;
-                let uses_auth = matches!(step, TaskStep::DirectRun | TaskStep::RevalidateAndApply)
-                    && task.requires_elevation;
-                let next_state = match step {
-                    TaskStep::InitialPlan => TaskState::ValidatingPlan,
-                    TaskStep::RevalidateAndApply if task.revalidate_before_commit => {
-                        TaskState::ValidatingPlan
-                    }
-                    _ if uses_auth => TaskState::AwaitingAuthorization,
-                    _ => TaskState::Running,
-                };
-                let from = task.state;
-                task.state = next_state;
-                task.cancel_mode = CancelMode::Normal;
-
-                let plan_inv = task.plan_inv.clone();
-                let apply_inv = task.apply_inv.clone();
-                let revalidate = task.revalidate_before_commit;
-                let confirmed_plan = task.confirmed_plan.clone();
-                let requires_elevation = task.requires_elevation;
-
-                for lock in &locks {
-                    inner.held_locks.insert(lock.clone(), id);
-                }
-                if uses_auth {
-                    inner.active_auth = Some(id);
-                } else {
-                    inner.active_unprivileged_count += 1;
-                }
+            if let Some((grant, ev)) = inner.pop_next_ready_grant() {
                 drop(inner);
-
-                self.broadcast(vec![SchedulerEvent::StateChanged {
-                    task_id: id,
-                    from,
-                    to: next_state,
-                }]);
-
-                return Some(DispatchGrant {
-                    id,
-                    step,
-                    locks,
-                    uses_auth,
-                    requires_elevation,
-                    plan_inv,
-                    apply_inv,
-                    revalidate,
-                    confirmed_plan,
-                });
+                self.broadcast(vec![ev]);
+                return Some(grant);
             }
             inner = wait_unpoisoned(&self.cv, inner);
         }
@@ -1232,6 +1228,21 @@ fn record_progress_event(
     }
 }
 
+fn promote_task_from_auth(
+    engine: &SharedEngine,
+    task_id: TaskId,
+    out_events: &mut Vec<SchedulerEvent>,
+) {
+    let mut inner = lock_unpoisoned(&engine.inner);
+    if inner
+        .tasks
+        .get(&task_id)
+        .is_some_and(|t| t.state == TaskState::AwaitingAuthorization)
+    {
+        inner.set_state(task_id, TaskState::Running, out_events);
+    }
+}
+
 fn dispatch_envelope(
     eng_ref: &Arc<SharedEngine>,
     cap_ref: &Arc<Mutex<RunCapture>>,
@@ -1287,14 +1298,7 @@ fn dispatch_envelope(
         }
         Event::Item { kind, data } => {
             if promote_from_auth {
-                let mut inner = lock_unpoisoned(&eng_ref.inner);
-                if inner
-                    .tasks
-                    .get(&task_id)
-                    .is_some_and(|t| t.state == TaskState::AwaitingAuthorization)
-                {
-                    inner.set_state(task_id, TaskState::Running, &mut out_events);
-                }
+                promote_task_from_auth(eng_ref, task_id, &mut out_events);
             }
             out_events.push(SchedulerEvent::Item {
                 task_id,
@@ -2183,72 +2187,66 @@ mod tests {
         );
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn confirm_with_explicit_elevation_override_syncs_confirmed_plan_without_reprompt() {
-        struct NoopCancel;
-        impl CancelHandle for NoopCancel {
-            fn cancel(&self) {}
-        }
-        struct StaticExitHandle(i32);
-        impl RunningCommand for StaticExitHandle {
-            fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
-                Arc::new(NoopCancel)
-            }
-            fn wait(self: Box<Self>) -> Result<i32, String> {
-                Ok(self.0)
-            }
-        }
-        struct ScopeEscalatingExecutor;
-        impl CommandExecutor for ScopeEscalatingExecutor {
-            fn spawn(
-                &self,
-                invocation: &CommandInvocation,
-                mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
-            ) -> Result<Box<dyn RunningCommand>, String> {
-                let is_system = invocation.args.iter().any(|a| a == "--system");
-                let is_yes = invocation.args.iter().any(|a| a == "--yes");
-                if is_yes {
-                    on_event(EventEnvelope::now(Event::Done {
-                        ok: true,
-                        exit_code: 0,
-                        staged: false,
-                        reboot_required: false,
-                        summary: Some("Installed".to_owned()),
-                    }));
-                    Ok(Box::new(StaticExitHandle(0)))
-                } else {
-                    on_event(EventEnvelope::now(Event::ConfirmRequired {
-                        action: "install".to_owned(),
-                        source: "tarball".to_owned(),
-                        requires_elevation: is_system,
-                        reboot_required: false,
-                        summary: "Install demo.tar.gz".to_owned(),
-                        changes: vec![PlannedChange {
-                            action: "install".to_owned(),
-                            name: "demo".to_owned(),
-                            version: Some("1.0".to_owned()),
-                            source: "tarball".to_owned(),
-                        }],
-                    }));
-                    on_event(EventEnvelope::now(Event::Done {
-                        ok: true,
-                        exit_code: 10,
-                        staged: false,
-                        reboot_required: false,
-                        summary: None,
-                    }));
-                    Ok(Box::new(StaticExitHandle(10)))
-                }
-            }
-        }
+    struct NoopCancel;
+    impl CancelHandle for NoopCancel {
+        fn cancel(&self) {}
+    }
 
-        let sched = ExecutionScheduler::new(
-            Arc::new(ScopeEscalatingExecutor),
-            SchedulerConfig::default(),
-        );
-        let rx = sched.subscribe();
-        let id = sched.submit(TaskRequest::two_phase(
+    struct StaticExitHandle(i32);
+    impl RunningCommand for StaticExitHandle {
+        fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+            Arc::new(NoopCancel)
+        }
+        fn wait(self: Box<Self>) -> Result<i32, String> {
+            Ok(self.0)
+        }
+    }
+
+    struct ScopeEscalatingExecutor;
+    impl CommandExecutor for ScopeEscalatingExecutor {
+        fn spawn(
+            &self,
+            invocation: &CommandInvocation,
+            mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+        ) -> Result<Box<dyn RunningCommand>, String> {
+            let is_system = invocation.args.iter().any(|a| a == "--system");
+            let is_yes = invocation.args.iter().any(|a| a == "--yes");
+            if is_yes {
+                on_event(EventEnvelope::now(Event::Done {
+                    ok: true,
+                    exit_code: 0,
+                    staged: false,
+                    reboot_required: false,
+                    summary: Some("Installed".to_owned()),
+                }));
+                return Ok(Box::new(StaticExitHandle(0)));
+            }
+            on_event(EventEnvelope::now(Event::ConfirmRequired {
+                action: "install".to_owned(),
+                source: "tarball".to_owned(),
+                requires_elevation: is_system,
+                reboot_required: false,
+                summary: "Install demo.tar.gz".to_owned(),
+                changes: vec![PlannedChange {
+                    action: "install".to_owned(),
+                    name: "demo".to_owned(),
+                    version: Some("1.0".to_owned()),
+                    source: "tarball".to_owned(),
+                }],
+            }));
+            on_event(EventEnvelope::now(Event::Done {
+                ok: true,
+                exit_code: 10,
+                staged: false,
+                reboot_required: false,
+                summary: None,
+            }));
+            Ok(Box::new(StaticExitHandle(10)))
+        }
+    }
+
+    fn two_phase_demo_install_request() -> TaskRequest {
+        TaskRequest::two_phase(
             "Install demo".to_owned(),
             CommandInvocation {
                 program: "rpmx".to_owned(),
@@ -2273,7 +2271,17 @@ mod tests {
             },
             vec![ResourceLock::TarballTarget("demo".to_owned())],
             true,
-        ));
+        )
+    }
+
+    #[test]
+    fn confirm_with_explicit_elevation_override_syncs_confirmed_plan_without_reprompt() {
+        let sched = ExecutionScheduler::new(
+            Arc::new(ScopeEscalatingExecutor),
+            SchedulerConfig::default(),
+        );
+        let rx = sched.subscribe();
+        let id = sched.submit(two_phase_demo_install_request());
         let mut saw_first_confirm = false;
         while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
             if matches!(ev, SchedulerEvent::PlanReady { task_id, .. } if task_id == id) {

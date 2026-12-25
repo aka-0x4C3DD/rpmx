@@ -65,10 +65,7 @@ impl SourceProvider for CoprProvider<'_> {
             .map(|r| r.id.to_ascii_lowercase())
             .collect();
 
-        let base = env::var("RPMX_COPR_API")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_COPR_API.to_owned());
+        let base = copr_api_base();
         let url = format!(
             "{}/project/search?query={}",
             base.trim_end_matches('/'),
@@ -87,9 +84,7 @@ impl SourceProvider for CoprProvider<'_> {
             .into_iter()
             .find(|r| r.id.eq_ignore_ascii_case(&spec) || r.name.eq_ignore_ascii_case(&spec))
         {
-            let api_packages = self.fetch_project_packages(&spec);
-            let pkg_note = (!api_packages.is_empty())
-                .then(|| format!("Packages: {}", api_packages.join(", ")));
+            let pkg_note = self.project_packages_note(&spec);
             let hub = local.name.split('/').next().map(str::to_owned);
             let base_desc = format!("Fedora COPR repository ({})", local.name);
             let description = Some(match pkg_note {
@@ -118,9 +113,7 @@ impl SourceProvider for CoprProvider<'_> {
             .into_iter()
             .find(|h| h.name.eq_ignore_ascii_case(&spec))
         {
-            let api_packages = self.fetch_project_packages(&spec);
-            let pkg_note = (!api_packages.is_empty())
-                .then(|| format!("Packages: {}", api_packages.join(", ")));
+            let pkg_note = self.project_packages_note(&spec);
             return Ok(PackageDetails {
                 name: hit.name,
                 version: hit.version.unwrap_or_else(|| "available".to_owned()),
@@ -162,19 +155,7 @@ impl SourceProvider for CoprProvider<'_> {
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         let name = validate_copr_mutating_op(op)?;
         let _ = self.sources_list()?;
-        let (_action, base_summary, changes) = op_action_and_changes(op, "copr");
-        let summary = match op {
-            MutatingOp::SourceAdd { .. } => format!("Enable COPR repository {name}"),
-            MutatingOp::SourceDisable { .. } => format!("Disable COPR repository {name}"),
-            MutatingOp::SourceRemove { .. } => format!("Remove COPR repository {name}"),
-            _ => base_summary,
-        };
-        Ok(ActionOutcome {
-            staged: false,
-            reboot_required: false,
-            summary,
-            changes,
-        })
+        Ok(copr_outcome(op, &name, false))
     }
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
@@ -192,23 +173,44 @@ impl SourceProvider for CoprProvider<'_> {
             name.clone(),
         ];
         let _ = run_checked(self.runner, self.dnf_program(), &args, true)?;
-        let (_action, _base, changes) = op_action_and_changes(op, "copr");
-        let summary = match op {
-            MutatingOp::SourceAdd { .. } => format!("Enabled COPR repository {name}"),
-            MutatingOp::SourceDisable { .. } => format!("Disabled COPR repository {name}"),
-            MutatingOp::SourceRemove { .. } => format!("Removed COPR repository {name}"),
-            _ => unreachable!("validated above"),
-        };
-        Ok(ActionOutcome {
-            staged: false,
-            reboot_required: false,
-            summary,
-            changes,
-        })
+        Ok(copr_outcome(op, &name, true))
+    }
+}
+
+fn copr_api_base() -> String {
+    env::var("RPMX_COPR_API")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_COPR_API.to_owned())
+}
+
+fn copr_outcome(op: &MutatingOp, name: &str, applied: bool) -> ActionOutcome {
+    let (_action, base_summary, changes) = op_action_and_changes(op, "copr");
+    let (add_verb, dis_verb, rem_verb) = if applied {
+        ("Enabled", "Disabled", "Removed")
+    } else {
+        ("Enable", "Disable", "Remove")
+    };
+    let summary = match op {
+        MutatingOp::SourceAdd { .. } => format!("{add_verb} COPR repository {name}"),
+        MutatingOp::SourceDisable { .. } => format!("{dis_verb} COPR repository {name}"),
+        MutatingOp::SourceRemove { .. } => format!("{rem_verb} COPR repository {name}"),
+        _ => base_summary,
+    };
+    ActionOutcome {
+        staged: false,
+        reboot_required: false,
+        summary,
+        changes,
     }
 }
 
 impl CoprProvider<'_> {
+    fn project_packages_note(&self, spec: &str) -> Option<String> {
+        let api_packages = self.fetch_project_packages(spec);
+        (!api_packages.is_empty()).then(|| format!("Packages: {}", api_packages.join(", ")))
+    }
+
     fn fetch_project_packages(&self, spec: &str) -> Vec<String> {
         if self.offline {
             return Vec::new();
@@ -219,10 +221,7 @@ impl CoprProvider<'_> {
             [_hub, o, p] => (*o, *p),
             _ => return Vec::new(),
         };
-        let base = env::var("RPMX_COPR_API")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_COPR_API.to_owned());
+        let base = copr_api_base();
         let url = format!(
             "{}/package/list?ownername={}&projectname={}",
             base.trim_end_matches('/'),
@@ -310,26 +309,25 @@ pub fn normalize_copr_spec(spec: &str) -> Result<String, BackendError> {
 }
 
 fn validate_copr_spec(spec: &str) -> Result<(), BackendError> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty()
-        || trimmed != spec
-        || trimmed.starts_with('-')
-        || trimmed.contains(char::is_whitespace)
-        || trimmed.contains('\0')
-    {
-        return Err(BackendError::UnsupportedOp(format!(
+    let err = || {
+        BackendError::UnsupportedOp(format!(
             "invalid COPR project spec `{spec}` (expected `owner/project` or `hub/owner/project`)"
-        )));
+        ))
+    };
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed != spec || trimmed.starts_with('-') {
+        return Err(err());
+    }
+    if trimmed.contains(char::is_whitespace) || trimmed.contains('\0') {
+        return Err(err());
     }
     let parts: Vec<&str> = trimmed.split('/').collect();
     if !matches!(parts.len(), 2 | 3)
         || parts
             .iter()
-            .any(|p| p.is_empty() || *p == "." || *p == "..")
+            .any(|p| p.is_empty() || matches!(*p, "." | ".."))
     {
-        return Err(BackendError::UnsupportedOp(format!(
-            "invalid COPR project spec `{spec}` (expected `owner/project` or `hub/owner/project`)"
-        )));
+        return Err(err());
     }
     Ok(())
 }

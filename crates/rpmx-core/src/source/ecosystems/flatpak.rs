@@ -213,7 +213,7 @@ impl SourceProvider for FlatpakProvider<'_> {
         validate_non_flag(pkg, "package identifier")?;
         let args = self.scoped_args(&["info", pkg]);
         if let Ok(out) = run_checked(self.runner, "flatpak", &args, false)
-            && let Some(details) = parse_flatpak_info(&out.stdout, pkg)
+            && let Some(details) = parse_flatpak_info(&out.stdout)
         {
             return Ok(details);
         }
@@ -354,91 +354,8 @@ impl SourceProvider for FlatpakProvider<'_> {
         if let MutatingOp::Rollback { tx_id } = op {
             return self.apply_rollback(tx_id.as_deref(), elevate);
         }
-        let pre_single = match op {
-            MutatingOp::Update { pkg: Some(target) } => self
-                .query_installed_commit(target)
-                .map(|c| (target.as_str(), c)),
-            _ => None,
-        };
-        let pre_all = match op {
-            MutatingOp::Update { pkg: None } | MutatingOp::Upgrade => {
-                self.query_installed_commits_map()
-            }
-            _ => HashMap::new(),
-        };
-        let mut args = vec![self.scope.flag().to_owned()];
-        match op {
-            MutatingOp::Install { target } => {
-                args.extend([
-                    "install".to_owned(),
-                    "--noninteractive".to_owned(),
-                    "-y".to_owned(),
-                ]);
-                if target.ends_with(".flatpak") {
-                    args.push("--bundle".to_owned());
-                } else if target.ends_with(".flatpakref") {
-                    args.push("--from".to_owned());
-                }
-                args.push(target.clone());
-            }
-            MutatingOp::Remove { pkg, delete_data } => {
-                self.validate_delete_data(*delete_data)?;
-                args.extend([
-                    "uninstall".to_owned(),
-                    "--noninteractive".to_owned(),
-                    "-y".to_owned(),
-                ]);
-                if *delete_data {
-                    args.push("--delete-data".to_owned());
-                }
-                args.push(pkg.clone());
-            }
-            MutatingOp::Update { pkg } => {
-                args.extend([
-                    "update".to_owned(),
-                    "--noninteractive".to_owned(),
-                    "-y".to_owned(),
-                ]);
-                if let Some(target) = pkg {
-                    args.push(target.clone());
-                }
-            }
-            MutatingOp::Upgrade => {
-                args.extend([
-                    "update".to_owned(),
-                    "--noninteractive".to_owned(),
-                    "-y".to_owned(),
-                ]);
-            }
-            MutatingOp::SourceAdd { name, uri } => {
-                let target_uri = uri.as_deref().ok_or_else(|| {
-                    BackendError::UnsupportedOp(
-                        "adding a flatpak remote requires a repository URL".to_owned(),
-                    )
-                })?;
-                args.extend([
-                    "remote-add".to_owned(),
-                    "--if-not-exists".to_owned(),
-                    name.clone(),
-                    target_uri.to_owned(),
-                ]);
-            }
-            MutatingOp::SourceDisable { name } => {
-                args.extend([
-                    "remote-modify".to_owned(),
-                    "--disable".to_owned(),
-                    name.clone(),
-                ]);
-            }
-            MutatingOp::SourceRemove { name } => {
-                args.extend([
-                    "remote-delete".to_owned(),
-                    "--force".to_owned(),
-                    name.clone(),
-                ]);
-            }
-            MutatingOp::Rollback { .. } => unreachable!("handled above"),
-        }
+        let (pre_single, pre_all) = self.capture_pre_update_commits(op);
+        let args = self.build_apply_args(op)?;
         let _ = run_checked(self.runner, "flatpak", &args, elevate)?;
         self.record_update_journal(pre_single, pre_all)?;
         let (_action, base_summary, changes) = op_action_and_changes(op, "flatpak");
@@ -452,6 +369,75 @@ impl SourceProvider for FlatpakProvider<'_> {
 }
 
 impl FlatpakProvider<'_> {
+    fn capture_pre_update_commits<'a>(
+        &self,
+        op: &'a MutatingOp,
+    ) -> (Option<(&'a str, String)>, HashMap<String, String>) {
+        match op {
+            MutatingOp::Update { pkg: Some(target) } => (
+                self.query_installed_commit(target)
+                    .map(|c| (target.as_str(), c)),
+                HashMap::new(),
+            ),
+            MutatingOp::Update { pkg: None } | MutatingOp::Upgrade => {
+                (None, self.query_installed_commits_map())
+            }
+            _ => (None, HashMap::new()),
+        }
+    }
+
+    fn build_apply_args(&self, op: &MutatingOp) -> Result<Vec<String>, BackendError> {
+        let mut args = vec![self.scope.flag().to_owned()];
+        match op {
+            MutatingOp::Install { target } => {
+                args.extend(["install", "--noninteractive", "-y"].map(str::to_owned));
+                if target.ends_with(".flatpak") {
+                    args.push("--bundle".to_owned());
+                } else if target.ends_with(".flatpakref") {
+                    args.push("--from".to_owned());
+                }
+                args.push(target.clone());
+            }
+            MutatingOp::Remove { pkg, delete_data } => {
+                self.validate_delete_data(*delete_data)?;
+                args.extend(["uninstall", "--noninteractive", "-y"].map(str::to_owned));
+                if *delete_data {
+                    args.push("--delete-data".to_owned());
+                }
+                args.push(pkg.clone());
+            }
+            MutatingOp::Update { pkg } => {
+                args.extend(["update", "--noninteractive", "-y"].map(str::to_owned));
+                if let Some(target) = pkg {
+                    args.push(target.clone());
+                }
+            }
+            MutatingOp::Upgrade => {
+                args.extend(["update", "--noninteractive", "-y"].map(str::to_owned));
+            }
+            MutatingOp::SourceAdd { name, uri } => {
+                let target_uri = uri.as_deref().ok_or_else(|| {
+                    BackendError::UnsupportedOp(
+                        "adding a flatpak remote requires a repository URL".to_owned(),
+                    )
+                })?;
+                args.extend(["remote-add", "--if-not-exists"].map(str::to_owned));
+                args.push(name.clone());
+                args.push(target_uri.to_owned());
+            }
+            MutatingOp::SourceDisable { name } => {
+                args.extend(["remote-modify", "--disable"].map(str::to_owned));
+                args.push(name.clone());
+            }
+            MutatingOp::SourceRemove { name } => {
+                args.extend(["remote-delete", "--force"].map(str::to_owned));
+                args.push(name.clone());
+            }
+            MutatingOp::Rollback { .. } => unreachable!("handled above"),
+        }
+        Ok(args)
+    }
+
     fn apply_rollback(
         &self,
         tx_id: Option<&str>,
@@ -790,19 +776,15 @@ fn step_flathub_repo_line(
         *section_has_trusted_endpoint = false;
         return true;
     }
-    if !*in_flathub_section {
-        return true;
+    if *in_flathub_section
+        && let Some((key, val)) = trimmed.split_once('=')
+        && matches!(key.trim().to_ascii_lowercase().as_str(), "url" | "metalink")
+    {
+        if !is_trusted_flathub_repo_url(val) {
+            return false;
+        }
+        *section_has_trusted_endpoint = true;
     }
-    let Some((key, val)) = trimmed.split_once('=') else {
-        return true;
-    };
-    if !matches!(key.trim().to_ascii_lowercase().as_str(), "url" | "metalink") {
-        return true;
-    }
-    if !is_trusted_flathub_repo_url(val) {
-        return false;
-    }
-    *section_has_trusted_endpoint = true;
     true
 }
 
@@ -882,6 +864,28 @@ fn load_flathub_verification_map(
     out
 }
 
+fn parse_flathub_appstream_file(
+    path: &Path,
+    target_ids: &HashSet<String>,
+) -> Option<HashMap<String, bool>> {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+    {
+        return fs::File::open(path)
+            .ok()
+            .and_then(|file| stream_flathub_appstream(file, target_ids));
+    }
+    let is_xml_gz = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".xml.gz"));
+    if is_xml_gz {
+        return read_gzip_appstream_verified(path, target_ids);
+    }
+    None
+}
+
 fn scan_flathub_appstream_dir(
     dir: &Path,
     depth: u8,
@@ -895,33 +899,11 @@ fn scan_flathub_appstream_dir(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in entries.flatten().map(|e| e.path()) {
         if path.is_dir() {
             let child_flathub = in_flathub || path_has_flathub_segment(&path);
             scan_flathub_appstream_dir(&path, depth + 1, child_flathub, target_ids, out);
-            continue;
-        }
-        if !in_flathub {
-            continue;
-        }
-        let lower_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_ascii_lowercase);
-        let parsed = if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
-        {
-            fs::File::open(&path)
-                .ok()
-                .and_then(|file| stream_flathub_appstream(file, target_ids))
-        } else if lower_name.is_some_and(|n| n.ends_with(".xml.gz")) {
-            read_gzip_appstream_verified(&path, target_ids)
-        } else {
-            None
-        };
-        if let Some(map) = parsed {
+        } else if in_flathub && let Some(map) = parse_flathub_appstream_file(&path, target_ids) {
             for (k, v) in map {
                 out.entry(k).and_modify(|e| *e |= v).or_insert(v);
             }
@@ -1187,27 +1169,31 @@ fn parse_flatpak_table(stdout: &str, installed: bool) -> Vec<PackageSummary> {
         .collect()
 }
 
-fn parse_flatpak_info(stdout: &str, requested: &str) -> Option<PackageDetails> {
+fn ingest_flatpak_info_line(
+    trimmed: &str,
+    fields: &mut BTreeMap<String, String>,
+    headline_summary: &mut Option<String>,
+) {
+    if let Some((raw_k, raw_v)) = trimmed.split_once(':') {
+        let key = raw_k.trim().to_ascii_lowercase();
+        if !key.is_empty() && !trimmed.contains(" - ") {
+            fields.insert(key, raw_v.trim().to_owned());
+            return;
+        }
+    }
+    if headline_summary.is_none() && fields.is_empty() {
+        *headline_summary = trimmed
+            .split_once(" - ")
+            .map_or_else(|| Some(trimmed.to_owned()), |(_, desc)| non_empty_opt(desc));
+    }
+}
+
+fn parse_flatpak_info(stdout: &str) -> Option<PackageDetails> {
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut headline_summary = None;
 
-    for raw in stdout.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((raw_k, raw_v)) = trimmed.split_once(':') {
-            let key = raw_k.trim().to_ascii_lowercase();
-            if !key.is_empty() && !trimmed.contains(" - ") {
-                fields.insert(key, raw_v.trim().to_owned());
-                continue;
-            }
-        }
-        if headline_summary.is_none() && fields.is_empty() {
-            headline_summary = trimmed
-                .split_once(" - ")
-                .map_or_else(|| Some(trimmed.to_owned()), |(_, desc)| non_empty_opt(desc));
-        }
+    for trimmed in stdout.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        ingest_flatpak_info_line(trimmed, &mut fields, &mut headline_summary);
     }
 
     let id = fields.get("id")?.clone();
@@ -1215,11 +1201,7 @@ fn parse_flatpak_info(stdout: &str, requested: &str) -> Option<PackageDetails> {
         return None;
     }
     Some(PackageDetails {
-        name: if id.is_empty() {
-            requested.to_owned()
-        } else {
-            id
-        },
+        name: id,
         version: fields.get("version").cloned().unwrap_or_default(),
         source: "flatpak".to_owned(),
         installed: true,

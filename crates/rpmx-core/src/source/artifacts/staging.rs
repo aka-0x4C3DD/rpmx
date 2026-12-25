@@ -187,4 +187,35 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn archive_stage_error_paths_cover_enotdir_and_existing_payload() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("rpmx-stage-enotdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let file = dir.join("not-a-dir");
+        fs::write(&file, b"payload").expect("write file");
+        assert!(matches!(
+            regular_archive_metadata(&file.join("child.tar")),
+            Err(BackendError::Io(_))
+        ));
+        assert!(ArchiveStage::create(file.join("sub")).is_err());
+
+        let stage = ArchiveStage::new(StateScope::User).expect("stage");
+        assert!(matches!(
+            stage.copy_local(&dir.join("missing.tar")),
+            Err(BackendError::NotFound(_))
+        ));
+
+        fs::write(stage.payload(), b"occupied").expect("occupy payload");
+        assert!(matches!(
+            stage.copy_local(&file),
+            Err(BackendError::Io(msg)) if msg.contains("failed staging")
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

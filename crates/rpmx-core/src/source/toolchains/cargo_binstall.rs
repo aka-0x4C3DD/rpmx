@@ -60,14 +60,13 @@ pub fn resolve_cargo_binstall_paths() -> CargoBinstallPaths {
 /// Returns [`BackendError::UnsupportedOp`] for empty, flag-like, path-like, or invalid crate names.
 pub fn validate_crate_name(raw: &str) -> Result<String, BackendError> {
     let trimmed = raw.trim();
+    let valid_chars = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
     if trimmed.is_empty()
         || trimmed.starts_with('-')
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || trimmed.contains(['/', '\\'])
+        || !valid_chars
     {
         return Err(BackendError::UnsupportedOp(format!(
             "invalid crate identifier `{raw}`"
@@ -479,4 +478,160 @@ fn parse_crates_info_json(
         repo,
         license,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::ScriptedRunner;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_paths(label: &str) -> (PathBuf, CargoBinstallPaths) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("binstall-{label}-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cargo_home = base.join("cargo");
+        fs::create_dir_all(&cargo_home).expect("mkdir cargo_home");
+        let paths = CargoBinstallPaths {
+            cargo_home,
+            state: StatePaths {
+                user_db: base.join("user.db"),
+                system_db: base.join("sys.db"),
+            },
+        };
+        (base, paths)
+    }
+
+    #[test]
+    fn offline_search_info_list_sources_and_json_edge_cases() {
+        let (base, paths) = test_paths("offline");
+        fs::write(
+            paths.cargo_home.join(".crates2.json"),
+            r#"{"installs":{"bat 0.25.0 (registry+https://github.com/rust-lang/crates.io-index)":{},"malformed":{}}}"#,
+        )
+        .expect("write .crates2.json");
+
+        let runner = ScriptedRunner::from_ok(&[]);
+        let provider = CargoBinstallProvider::with_paths(paths.clone(), &runner).with_offline(true);
+        assert_eq!(provider.id(), "cargo-binstall");
+        assert!(!provider.requires_elevation_for(&MutatingOp::Upgrade));
+
+        assert_eq!(provider.search("bat").expect("offline search").len(), 1);
+        assert_eq!(provider.search("nonexistent").expect("miss"), Vec::new());
+        assert_eq!(
+            provider.info("bat").expect("offline info").version,
+            "0.25.0"
+        );
+        assert!(matches!(
+            provider.info("missing"),
+            Err(BackendError::NotFound(_))
+        ));
+        assert_eq!(
+            provider
+                .list(ListFilter::Installed)
+                .expect("installed")
+                .len(),
+            1
+        );
+        assert_eq!(
+            provider.list(ListFilter::Updates).expect("updates"),
+            Vec::new()
+        );
+
+        let sources = provider.sources_list().expect("sources");
+        assert_eq!(sources[0].id, "crates-io");
+
+        assert_eq!(
+            parse_crates_search_json("{}", &HashSet::new()).expect("empty"),
+            Vec::new()
+        );
+        assert!(parse_crates_search_json("{bad", &HashSet::new()).is_err());
+        assert!(parse_crates_info_json("{}", "bat", false).is_err());
+        assert_eq!(parse_crates2_json(&base.join("bad.json")), Vec::new());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn online_search_info_plan_and_apply_cover_all_supported_mutations() {
+        let (base, paths) = test_paths("ops");
+        fs::write(
+            paths.cargo_home.join(".crates2.json"),
+            r#"{"installs":{"fd-find 10.0.0":{}}}"#,
+        )
+        .expect("write .crates2.json");
+
+        let search_json = r#"{"crates":[{"id":"fd-find","max_version":"10.2.0","description":" fast finder "},{"no_id":1}]}"#;
+        let info_json = r#"{"crate":{"id":"ripgrep","max_version":"14.1.0","homepage":"https://example.invalid/rg","description":" grep "},"versions":[{"license":"MIT"}]}"#;
+        let runner = ScriptedRunner::from_ok(&[search_json, info_json, "", "", "", "", ""]);
+        let provider = CargoBinstallProvider::with_paths(paths, &runner);
+
+        let found = provider.search("fd").expect("online search");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].installed);
+        let details = provider.info("ripgrep").expect("online info");
+        assert_eq!(details.version, "14.1.0");
+        assert_eq!(details.license.as_deref(), Some("MIT"));
+
+        let plan = provider
+            .plan(&MutatingOp::Install {
+                target: "ripgrep".into(),
+            })
+            .expect("plan install");
+        assert!(plan.summary.contains("cargo-binstall"));
+        provider
+            .apply(&MutatingOp::Install {
+                target: "ripgrep".into(),
+            })
+            .expect("apply install");
+        provider
+            .apply(&MutatingOp::Update { pkg: None })
+            .expect("apply update all");
+        provider
+            .apply(&MutatingOp::Update {
+                pkg: Some("fd-find".into()),
+            })
+            .expect("apply update one");
+        provider
+            .apply(&MutatingOp::Remove {
+                pkg: "fd-find".into(),
+                delete_data: false,
+            })
+            .expect("apply remove");
+
+        assert!(matches!(
+            provider.apply(&MutatingOp::Remove {
+                pkg: "fd-find".into(),
+                delete_data: true,
+            }),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(matches!(
+            provider.apply(&MutatingOp::Upgrade),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert_ne!(provider.history().expect("history"), Vec::new());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn empty_installed_update_none_and_invalid_names_return_errors() {
+        let (base, paths) = test_paths("empty");
+        let runner = ScriptedRunner::from_ok(&[]);
+        let provider = CargoBinstallProvider::with_paths(paths, &runner);
+        assert!(matches!(
+            provider.plan(&MutatingOp::Update { pkg: None }),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(validate_crate_name("-bad").is_err());
+        assert!(validate_crate_name("bad/name").is_err());
+        assert!(validate_crate_name("").is_err());
+        assert_ne!(crates_api_base(), "");
+        let _ = fs::remove_dir_all(&base);
+    }
 }

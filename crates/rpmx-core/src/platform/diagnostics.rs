@@ -288,6 +288,27 @@ fn scrub_url_sensitive_params_and_fragments(input: &str) -> String {
     scrub_url_sensitive_params_and_fragments_inner(input, 0)
 }
 
+fn emit_scrubbed_url_tail(out: &mut String, url_tail: &str, depth: usize) {
+    let (before_frag, frag_opt) = url_tail
+        .split_once('#')
+        .map_or((url_tail, None), |(head, frag)| (head, Some(frag)));
+    let (path_part, query_opt) = before_frag
+        .split_once('?')
+        .map_or((before_frag, None), |(path, query)| (path, Some(query)));
+
+    out.push_str(path_part);
+    if let Some(query) = query_opt {
+        out.push('?');
+        out.push_str(&scrub_url_query_pairs(query, depth));
+    }
+    if let Some(frag) = frag_opt {
+        out.push('#');
+        if !frag.is_empty() {
+            out.push_str("<REDACTED>");
+        }
+    }
+}
+
 fn scrub_url_sensitive_params_and_fragments_inner(input: &str, depth: usize) -> String {
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
@@ -296,37 +317,14 @@ fn scrub_url_sensitive_params_and_fragments_inner(input: &str, depth: usize) -> 
     while let Some(rel) = lower[cursor..].find("://") {
         let sep_pos = cursor + rel;
         let scheme_end = sep_pos + 3;
+        out.push_str(&input[cursor..scheme_end]);
         if find_url_scheme_start(&lower, sep_pos).is_none() {
-            out.push_str(&input[cursor..scheme_end]);
             cursor = scheme_end;
             continue;
         }
-
         let after = &input[scheme_end..];
         let url_end_rel = after.find(is_url_boundary).unwrap_or(after.len());
-        let url_tail = &after[..url_end_rel];
-        out.push_str(&input[cursor..scheme_end]);
-
-        let (before_frag, frag_opt) = match url_tail.split_once('#') {
-            Some((head, frag)) => (head, Some(frag)),
-            None => (url_tail, None),
-        };
-        let (path_part, query_opt) = match before_frag.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (before_frag, None),
-        };
-
-        out.push_str(path_part);
-        if let Some(query) = query_opt {
-            out.push('?');
-            out.push_str(&scrub_url_query_pairs(query, depth));
-        }
-        if let Some(frag) = frag_opt {
-            out.push('#');
-            if !frag.is_empty() {
-                out.push_str("<REDACTED>");
-            }
-        }
+        emit_scrubbed_url_tail(&mut out, &after[..url_end_rel], depth);
         cursor = scheme_end + url_end_rel;
     }
     out.push_str(&input[cursor..]);
@@ -401,21 +399,18 @@ fn scan_cookie_value_end(token_tail: &str, outer_quote: Option<char>) -> usize {
     let mut escaped = false;
     let mut prev_ch: Option<char> = None;
     for (idx, ch) in token_tail.char_indices() {
-        if ch == '\r' || ch == '\n' {
+        if matches!(ch, '\r' | '\n') {
             return idx;
         }
-        let next_escaped = !escaped && ch == '\\';
-        let was_escaped = escaped;
-        escaped = next_escaped;
-        if was_escaped || next_escaped {
+        if std::mem::replace(&mut escaped, false) {
             prev_ch = Some(ch);
             continue;
         }
-        if let Some(q) = in_quote {
-            if ch == q {
-                in_quote = None;
-            }
-        } else if ch == '"' || ch == '\'' {
+        if ch == '\\' {
+            escaped = true;
+        } else if in_quote == Some(ch) {
+            in_quote = None;
+        } else if in_quote.is_none() && matches!(ch, '"' | '\'') {
             if prev_ch == Some('=') && outer_quote != Some(ch) {
                 in_quote = Some(ch);
             } else {
@@ -564,6 +559,31 @@ fn scrub_auth_headers(input: &str) -> String {
     out
 }
 
+fn is_token_boundary_before(haystack: &str, abs: usize) -> bool {
+    abs == 0
+        || haystack[..abs]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
+fn find_earliest_bounded_prefix(
+    haystack: &str,
+    cursor: usize,
+    prefixes: &[&str],
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for prefix in prefixes {
+        if let Some(abs) = find_next_bounded(haystack, cursor, prefix, is_token_boundary_before)
+            && best
+                .is_none_or(|(b_pos, b_len)| abs < b_pos || (abs == b_pos && prefix.len() > b_len))
+        {
+            best = Some((abs, prefix.len()));
+        }
+    }
+    best
+}
+
 fn scrub_key_value_secrets(input: &str) -> String {
     const KEYS: &[&str] = &[
         "x-amz-security-token=",
@@ -597,31 +617,11 @@ fn scrub_key_value_secrets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
 
-    while cursor < input.len() {
-        let mut next_match: Option<(usize, usize)> = None;
-        for key in KEYS {
-            if let Some(abs) = find_next_bounded(&lower, cursor, key, |haystack, abs| {
-                abs == 0
-                    || haystack[..abs]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
-            }) && next_match
-                .is_none_or(|(best, best_len)| abs < best || (abs == best && key.len() > best_len))
-            {
-                next_match = Some((abs, key.len()));
-            }
-        }
-        let Some((pos, klen)) = next_match else {
-            out.push_str(&input[cursor..]);
-            break;
-        };
-
+    while let Some((pos, klen)) = find_earliest_bounded_prefix(&lower, cursor, KEYS) {
         out.push_str(&input[cursor..pos + klen]);
         let rest = &input[pos + klen..];
-        if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
-            let qlen = emit_quoted_secret(&mut out, rest, quote, false);
-            cursor = pos + klen + qlen;
+        if let Some(quote) = rest.chars().next().filter(|c| matches!(*c, '"' | '\'')) {
+            cursor = pos + klen + emit_quoted_secret(&mut out, rest, quote, false);
             continue;
         }
         let val_end = rest
@@ -634,6 +634,7 @@ fn scrub_key_value_secrets(input: &str) -> String {
         }
         cursor = pos + klen + val_end;
     }
+    out.push_str(&input[cursor..]);
     out
 }
 
@@ -651,29 +652,11 @@ fn scrub_known_token_prefixes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
 
-    while cursor < input.len() {
-        let mut next_match: Option<(usize, usize)> = None;
-        for prefix in PREFIXES {
-            if let Some(abs) = find_next_bounded(input, cursor, prefix, |haystack, abs| {
-                abs == 0
-                    || haystack[..abs]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_')
-            }) && next_match.is_none_or(|(best, _)| abs < best)
-            {
-                next_match = Some((abs, prefix.len()));
-            }
-        }
-        let Some((pos, plen)) = next_match else {
-            out.push_str(&input[cursor..]);
-            break;
-        };
-
+    while let Some((pos, plen)) = find_earliest_bounded_prefix(input, cursor, PREFIXES) {
         let tail = &input[pos + plen..];
         let tok_len = tail
             .char_indices()
-            .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-'))
             .map(|(i, c)| i + c.len_utf8())
             .last()
             .unwrap_or(0);
@@ -686,6 +669,7 @@ fn scrub_known_token_prefixes(input: &str) -> String {
             cursor = pos + plen;
         }
     }
+    out.push_str(&input[cursor..]);
     out
 }
 
@@ -1324,6 +1308,37 @@ pub fn build_github_issue_url(
     format!("{base}{snippet_header}{encoded_header}{tail_encoded}")
 }
 
+fn decode_percent_byte_at(bytes: &[u8], triplet_start: usize) -> Option<u8> {
+    if bytes.get(triplet_start) != Some(&b'%') {
+        return None;
+    }
+    let hi = hex_nibble(*bytes.get(triplet_start + 1)?)?;
+    let lo = hex_nibble(*bytes.get(triplet_start + 2)?)?;
+    Some((hi << 4) | lo)
+}
+
+fn trim_incomplete_utf8_percent_tail(bytes: &[u8], end: usize) -> usize {
+    let mut seq_start = end;
+    while seq_start >= 3 {
+        let Some(val) = decode_percent_byte_at(bytes, seq_start - 3) else {
+            break;
+        };
+        if (val & 0xC0) == 0x80 {
+            seq_start -= 3;
+            continue;
+        }
+        if val >= 0xC0 {
+            let expected = val.leading_ones() as usize;
+            let actual = (end - (seq_start - 3)) / 3;
+            if actual < expected {
+                return seq_start - 3;
+            }
+        }
+        break;
+    }
+    end
+}
+
 fn clamp_percent_encoded_len(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_owned();
@@ -1338,28 +1353,8 @@ fn clamp_percent_encoded_len(s: &str, max_bytes: usize) -> String {
     } else if end >= 2 && bytes[end - 2] == b'%' {
         end -= 2;
     }
-    let mut seq_start = end;
-    while seq_start >= 3 && bytes[seq_start - 3] == b'%' {
-        let Ok(hex) = std::str::from_utf8(&bytes[seq_start - 2..seq_start]) else {
-            break;
-        };
-        let Ok(val) = u8::from_str_radix(hex, 16) else {
-            break;
-        };
-        if (val & 0xC0) == 0x80 {
-            seq_start -= 3;
-        } else if val >= 0xC0 {
-            let expected = val.leading_ones() as usize;
-            let actual = (end - (seq_start - 3)) / 3;
-            if actual < expected {
-                end = seq_start - 3;
-            }
-            break;
-        } else {
-            break;
-        }
-    }
-    s[..end].to_owned()
+    let clamped = trim_incomplete_utf8_percent_tail(bytes, end);
+    s[..clamped].to_owned()
 }
 
 fn url_encode(raw: &str) -> String {

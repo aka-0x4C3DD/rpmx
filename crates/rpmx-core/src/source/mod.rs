@@ -225,16 +225,16 @@ pub(crate) fn parse_rollback_id(
     Ok(Some(id))
 }
 
+/// Returns `true` when `target` begins with `https://` or `http://`.
+#[must_use]
+pub fn is_http_url(target: &str) -> bool {
+    target.starts_with("https://") || target.starts_with("http://")
+}
+
 /// Validates that `name` is a single safe path component with no separators or `NUL` bytes.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn safe_single_component(name: &str, label: &str) -> Result<(), BackendError> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
         return Err(BackendError::UnsupportedOp(format!(
             "invalid {label} `{name}`"
         )));
@@ -585,15 +585,28 @@ fn is_safe_xdg_app_dir_name(name: &str) -> bool {
     ];
 
     if name.len() < 2
-        || name.starts_with('-')
-        || name.starts_with('.')
+        || name.starts_with(['-', '.'])
         || name.chars().any(|c| c.is_whitespace() || c.is_control())
-        || safe_single_component(name, "XDG app directory").is_err()
     {
+        return false;
+    }
+    if safe_single_component(name, "XDG app directory").is_err() {
         return false;
     }
     let lower = name.to_ascii_lowercase();
     !PROTECTED_XDG_DIRS.contains(&lower.as_str()) && !GENERIC_NAMES.contains(&lower.as_str())
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn is_version_suffix_token(head: &str, tail: &str) -> bool {
+    let ver = tail.strip_prefix(['v', 'V']).unwrap_or(tail);
+    if head.is_empty() || ver.is_empty() || !ver.as_bytes()[0].is_ascii_digit() {
+        return false;
+    }
+    ver.contains('.')
+        && ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+'))
 }
 
 /// Strips trailing platform target and version suffixes from a package or archive stem.
@@ -624,22 +637,11 @@ pub(crate) fn strip_version_and_arch_suffix(raw: &str) -> &str {
             cur = &cur[..cur.len() - tok.len()];
             continue;
         }
-        if let Some((head, tail)) = cur.rsplit_once('-') {
-            let ver = tail
-                .strip_prefix('v')
-                .or_else(|| tail.strip_prefix('V'))
-                .unwrap_or(tail);
-            if !head.is_empty()
-                && !ver.is_empty()
-                && ver.as_bytes()[0].is_ascii_digit()
-                && ver.contains('.')
-                && ver
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'+')
-            {
-                cur = head;
-                continue;
-            }
+        if let Some((head, tail)) = cur.rsplit_once('-')
+            && is_version_suffix_token(head, tail)
+        {
+            cur = head;
+            continue;
         }
         break;
     }

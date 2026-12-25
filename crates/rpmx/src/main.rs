@@ -356,53 +356,66 @@ fn emit_event(format: OutputFormat, event: Event) -> bool {
     }
 }
 
+fn json_str<'a>(data: &'a serde_json::Value, key: &str) -> &'a str {
+    data[key].as_str().unwrap_or("")
+}
+
+fn print_diagnostics_text(data: &serde_json::Value) -> bool {
+    let report = &data["report"];
+    let mut ok = write_stdout_line(&format!(
+        "Distro: {} ({})",
+        json_str(report, "distro"),
+        json_str(report, "package_manager")
+    )) && write_stdout_line(&format!("Log dir: {}", json_str(report, "log_dir")))
+        && write_stdout_line(&format!("Issue URL: {}", json_str(data, "issue_url")));
+    if let Some(exported) = data["exported_path"].as_str() {
+        ok = ok && write_stdout_line(&format!("Exported: {exported}"));
+    }
+    ok
+}
+
 fn print_text_item(kind: &str, data: &serde_json::Value) -> bool {
     match kind {
         "package" => {
-            let name = data["name"].as_str().unwrap_or("");
-            let version = data["version"].as_str().unwrap_or("");
-            let summary = data["summary"].as_str().unwrap_or("");
             let badge = if data["verified"].as_bool() == Some(true) {
                 "  [verified]"
             } else {
                 ""
             };
-            write_stdout_line(&format!("{name}  {version}{badge}  {summary}"))
+            write_stdout_line(&format!(
+                "{}  {}{badge}  {}",
+                json_str(data, "name"),
+                json_str(data, "version"),
+                json_str(data, "summary")
+            ))
         }
         "source" => {
-            let id = data["id"].as_str().unwrap_or("");
-            let enabled = data["enabled"].as_bool().unwrap_or(false);
-            let state = if enabled { "enabled" } else { "disabled" };
-            let name = data["name"].as_str().unwrap_or("");
-            write_stdout_line(&format!("{id} [{state}]  {name}"))
+            let state = if data["enabled"].as_bool().unwrap_or(false) {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            write_stdout_line(&format!(
+                "{} [{state}]  {}",
+                json_str(data, "id"),
+                json_str(data, "name")
+            ))
         }
-        "history-entry" => {
-            let id = data["id"].as_str().unwrap_or("");
-            let cmd = data["command"].as_str().unwrap_or("");
-            let ts = data["timestamp"].as_str().unwrap_or("");
-            write_stdout_line(&format!("{id}  {ts}  {cmd}"))
-        }
+        "history-entry" => write_stdout_line(&format!(
+            "{}  {}  {}",
+            json_str(data, "id"),
+            json_str(data, "timestamp"),
+            json_str(data, "command")
+        )),
         "package-info" => {
             serde_json::to_string_pretty(data).map_or(true, |pretty| write_stdout_line(&pretty))
         }
-        "config-entry" => {
-            let key = data["key"].as_str().unwrap_or("");
-            let value = data["value"].as_str().unwrap_or("");
-            write_stdout_line(&format!("{key} = {value}"))
-        }
-        "diagnostics" => {
-            let distro = data["report"]["distro"].as_str().unwrap_or("");
-            let pm = data["report"]["package_manager"].as_str().unwrap_or("");
-            let log_dir = data["report"]["log_dir"].as_str().unwrap_or("");
-            let issue_url = data["issue_url"].as_str().unwrap_or("");
-            let mut ok = write_stdout_line(&format!("Distro: {distro} ({pm})"))
-                && write_stdout_line(&format!("Log dir: {log_dir}"))
-                && write_stdout_line(&format!("Issue URL: {issue_url}"));
-            if let Some(exported) = data["exported_path"].as_str() {
-                ok = ok && write_stdout_line(&format!("Exported: {exported}"));
-            }
-            ok
-        }
+        "config-entry" => write_stdout_line(&format!(
+            "{} = {}",
+            json_str(data, "key"),
+            json_str(data, "value")
+        )),
+        "diagnostics" => print_diagnostics_text(data),
         _ => true,
     }
 }
@@ -411,13 +424,26 @@ fn print_text_item(kind: &str, data: &serde_json::Value) -> bool {
 struct ConfigEntry {
     key: String,
     value: String,
-    #[serde(skip_serializing_if = "is_false")]
-    read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_only: Option<bool>,
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
-const fn is_false(b: &bool) -> bool {
-    !*b
+impl ConfigEntry {
+    const fn writable(key: String, value: String) -> Self {
+        Self {
+            key,
+            value,
+            read_only: None,
+        }
+    }
+
+    const fn read_only(key: String, value: String) -> Self {
+        Self {
+            key,
+            value,
+            read_only: Some(true),
+        }
+    }
 }
 
 fn emit_items<T: Serialize>(output: OutputFormat, kind: &str, items: &[T]) -> Result<(), ExitCode> {
@@ -760,69 +786,53 @@ fn select_providers<'a>(
 }
 
 #[cfg(feature = "provider-tarball")]
-fn build_elevated_worker_args(cli: &Cli, op: &MutatingOp) -> Result<Vec<String>, ExitCode> {
-    let mut args = vec![
-        "--elevated-worker".to_owned(),
-        "--output".to_owned(),
-        match cli.output {
-            OutputFormat::Json => "json",
-            OutputFormat::Text => "text",
-        }
-        .to_owned(),
-        "--system".to_owned(),
-        "--yes".to_owned(),
-    ];
-    if cli.verbose {
-        args.push("--verbose".to_owned());
+fn resolve_elevated_install_target(target: &str) -> String {
+    if rpmx_core::source::is_http_url(target) {
+        return target.to_owned();
     }
+    fs::canonicalize(target).map_or_else(
+        |_| target.to_owned(),
+        |canon| canon.to_string_lossy().into_owned(),
+    )
+}
+
+#[cfg(feature = "provider-tarball")]
+fn append_elevated_worker_op_args(
+    cli: &Cli,
+    op: &MutatingOp,
+    args: &mut Vec<String>,
+) -> Result<(), ExitCode> {
     match op {
         MutatingOp::Install { target } => {
-            args.extend([
-                "install".to_owned(),
-                "--from".to_owned(),
-                "tarball".to_owned(),
-            ]);
+            args.extend(["install", "--from", "tarball"].map(str::to_owned));
             if let Command::Install {
                 sha256: Some(hex), ..
             } = &cli.command
             {
-                args.push("--sha256".to_owned());
-                args.push(hex.clone());
+                args.extend(["--sha256".to_owned(), hex.clone()]);
             }
-            let forwarded_target =
-                if target.starts_with("http://") || target.starts_with("https://") {
-                    target.clone()
-                } else {
-                    fs::canonicalize(target).map_or_else(
-                        |_| target.clone(),
-                        |canon| canon.to_string_lossy().into_owned(),
-                    )
-                };
-            args.push(forwarded_target);
+            args.push(resolve_elevated_install_target(target));
         }
-        MutatingOp::Remove { pkg, delete_data } => {
-            if *delete_data {
-                return Err(emit_failure(
-                    cli.output,
-                    ExitCode::CliUsage,
-                    "invalid_elevation_op",
-                    "`--delete-data` cannot be forwarded to an elevated worker.",
-                    None,
-                ));
-            }
-            args.extend([
-                "remove".to_owned(),
-                "--from".to_owned(),
-                "tarball".to_owned(),
-                pkg.clone(),
-            ]);
+        MutatingOp::Remove {
+            pkg,
+            delete_data: false,
+        } => {
+            args.extend(["remove", "--from", "tarball"].map(str::to_owned));
+            args.push(pkg.clone());
+        }
+        MutatingOp::Remove {
+            delete_data: true, ..
+        } => {
+            return Err(emit_failure(
+                cli.output,
+                ExitCode::CliUsage,
+                "invalid_elevation_op",
+                "`--delete-data` cannot be forwarded to an elevated worker.",
+                None,
+            ));
         }
         MutatingOp::Rollback { tx_id } => {
-            args.extend([
-                "rollback".to_owned(),
-                "--from".to_owned(),
-                "tarball".to_owned(),
-            ]);
+            args.extend(["rollback", "--from", "tarball"].map(str::to_owned));
             if let Some(id) = tx_id {
                 args.push(id.clone());
             }
@@ -837,6 +847,26 @@ fn build_elevated_worker_args(cli: &Cli, op: &MutatingOp) -> Result<Vec<String>,
             ));
         }
     }
+    Ok(())
+}
+
+#[cfg(feature = "provider-tarball")]
+fn build_elevated_worker_args(cli: &Cli, op: &MutatingOp) -> Result<Vec<String>, ExitCode> {
+    let format_str = match cli.output {
+        OutputFormat::Json => "json",
+        OutputFormat::Text => "text",
+    };
+    let mut args = vec![
+        "--elevated-worker".to_owned(),
+        "--output".to_owned(),
+        format_str.to_owned(),
+        "--system".to_owned(),
+        "--yes".to_owned(),
+    ];
+    if cli.verbose {
+        args.push("--verbose".to_owned());
+    }
+    append_elevated_worker_op_args(cli, op, &mut args)?;
     Ok(args)
 }
 
@@ -1688,6 +1718,42 @@ fn collect_merged_history_with_store(
     Ok(records)
 }
 
+fn dispatch_info_command(ctx: &DispatchCtx<'_>, pkg: &str, from: Option<&str>) -> ExitCode {
+    let output = ctx.cli.output;
+    let targets = match select_providers(output, from, ctx.ordered, ctx.registry) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
+    match find_first_info(&targets, pkg) {
+        Ok(details) => {
+            if let Err(code) = emit_items(output, "package-info", &[details]) {
+                return code;
+            }
+            emit_done(output, ExitCode::Ok, false, false, None)
+        }
+        Err(err) => fail_backend(output, &err),
+    }
+}
+
+fn dispatch_search_command(
+    ctx: &DispatchCtx<'_>,
+    query: &str,
+    from: Option<&str>,
+    provides: bool,
+) -> ExitCode {
+    let output = ctx.cli.output;
+    let targets = match select_providers(output, from, ctx.ordered, ctx.registry) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
+    let result = if provides {
+        collect_from_providers(&targets, |p| p.search_provides(query))
+    } else {
+        concurrent_search(ctx, &targets, query)
+    };
+    emit_query_result(output, "package", result, "result(s)")
+}
+
 fn dispatch_provider_command(ctx: &DispatchCtx<'_>) -> ExitCode {
     let cli = ctx.cli;
     let native = ctx.registry[0].provider.as_ref();
@@ -1701,39 +1767,12 @@ fn dispatch_provider_command(ctx: &DispatchCtx<'_>) -> ExitCode {
             };
             emit_query_result(cli.output, "package", res, "package(s)")
         }
-        Command::Info { pkg, from } => {
-            let targets =
-                match select_providers(cli.output, from.as_deref(), ctx.ordered, ctx.registry) {
-                    Ok(t) => t,
-                    Err(code) => return code,
-                };
-            match find_first_info(&targets, pkg) {
-                Ok(details) => {
-                    if let Err(code) = emit_items(cli.output, "package-info", &[details]) {
-                        return code;
-                    }
-                    emit_done(cli.output, ExitCode::Ok, false, false, None)
-                }
-                Err(err) => fail_backend(cli.output, &err),
-            }
-        }
+        Command::Info { pkg, from } => dispatch_info_command(ctx, pkg, from.as_deref()),
         Command::Search {
             query,
             from,
             provides,
-        } => {
-            let targets =
-                match select_providers(cli.output, from.as_deref(), ctx.ordered, ctx.registry) {
-                    Ok(t) => t,
-                    Err(code) => return code,
-                };
-            let result = if *provides {
-                collect_from_providers(&targets, |p| p.search_provides(query))
-            } else {
-                concurrent_search(ctx, &targets, query)
-            };
-            emit_query_result(cli.output, "package", result, "result(s)")
-        }
+        } => dispatch_search_command(ctx, query, from.as_deref(), *provides),
         Command::Install { target, from, .. } => run_routed_mutation(
             ctx,
             from.as_deref(),
@@ -1981,18 +2020,31 @@ fn load_for_config_cmd() -> Result<RpmxConfig, String> {
     RpmxConfig::load()
 }
 
+const ZYPP_MAX_CONN_KEY: &str = "system.zypp.max_concurrent_connections";
+
+fn is_zypp_max_conn_key(key: &str) -> bool {
+    key.trim().eq_ignore_ascii_case(ZYPP_MAX_CONN_KEY)
+}
+
+fn config_fail(output: OutputFormat, exit_code: ExitCode, code: &str, msg: &str) -> ExitCode {
+    emit_failure(output, exit_code, code, msg, None)
+}
+
+fn emit_single_config_entry(
+    output: OutputFormat,
+    entry: &ConfigEntry,
+    summary: Option<String>,
+) -> ExitCode {
+    if let Err(code) = emit_items(output, "config-entry", std::slice::from_ref(entry)) {
+        return code;
+    }
+    emit_done(output, ExitCode::Ok, false, false, summary)
+}
+
 fn run_config_command(cli: &Cli, action: &ConfigAction) -> ExitCode {
     let mut cfg = match load_for_config_cmd() {
         Ok(c) => c,
-        Err(msg) => {
-            return emit_failure(
-                cli.output,
-                ExitCode::GeneralError,
-                "config_error",
-                &msg,
-                None,
-            );
-        }
+        Err(msg) => return config_fail(cli.output, ExitCode::GeneralError, "config_error", &msg),
     };
 
     match action {
@@ -2009,18 +2061,13 @@ fn run_config_list(cli: &Cli, cfg: &RpmxConfig) -> ExitCode {
     let mut items: Vec<ConfigEntry> = cfg
         .entries()
         .into_iter()
-        .map(|(key, value)| ConfigEntry {
-            key,
-            value,
-            read_only: false,
-        })
+        .map(|(key, value)| ConfigEntry::writable(key, value))
         .collect();
     if let Some(zypp_conn) = read_host_zypp_max_concurrent_connections() {
-        items.push(ConfigEntry {
-            key: "system.zypp.max_concurrent_connections".to_owned(),
-            value: zypp_conn.to_string(),
-            read_only: true,
-        });
+        items.push(ConfigEntry::read_only(
+            ZYPP_MAX_CONN_KEY.to_owned(),
+            zypp_conn.to_string(),
+        ));
     }
     if let Err(code) = emit_items(cli.output, "config-entry", &items) {
         return code;
@@ -2035,134 +2082,84 @@ fn run_config_list(cli: &Cli, cfg: &RpmxConfig) -> ExitCode {
 }
 
 fn run_config_get(cli: &Cli, cfg: &RpmxConfig, key: &str) -> ExitCode {
-    let entry = if key
-        .trim()
-        .eq_ignore_ascii_case("system.zypp.max_concurrent_connections")
-    {
+    let entry = if is_zypp_max_conn_key(key) {
         let Some(n) = read_host_zypp_max_concurrent_connections() else {
-            return emit_failure(
+            return config_fail(
                 cli.output,
                 ExitCode::NotFound,
                 "config_key_not_found",
                 "No openSUSE zypp download.max_concurrent_connections setting found.",
-                None,
             );
         };
-        ConfigEntry {
-            key: "system.zypp.max_concurrent_connections".to_owned(),
-            value: n.to_string(),
-            read_only: true,
-        }
+        ConfigEntry::read_only(ZYPP_MAX_CONN_KEY.to_owned(), n.to_string())
     } else {
         match cfg.get(key) {
-            Ok(value) => ConfigEntry {
-                key: key.trim().to_ascii_lowercase(),
-                value,
-                read_only: false,
-            },
+            Ok(value) => ConfigEntry::writable(key.trim().to_ascii_lowercase(), value),
             Err(msg) => {
-                return emit_failure(
-                    cli.output,
-                    ExitCode::CliUsage,
-                    "invalid_config_key",
-                    &msg,
-                    None,
-                );
+                return config_fail(cli.output, ExitCode::CliUsage, "invalid_config_key", &msg);
             }
         }
     };
-    if let Err(code) = emit_items(cli.output, "config-entry", std::slice::from_ref(&entry)) {
-        return code;
-    }
-    emit_done(cli.output, ExitCode::Ok, false, false, None)
+    emit_single_config_entry(cli.output, &entry, None)
 }
 
-fn save_or_emit_error(cli: &Cli, cfg: &RpmxConfig) -> Result<(), ExitCode> {
+fn save_config_or_fail(cli: &Cli, cfg: &RpmxConfig) -> Result<(), ExitCode> {
     cfg.save().map(|_| ()).map_err(|msg| {
-        emit_failure(
+        config_fail(
             cli.output,
             ExitCode::GeneralError,
             "config_save_failed",
             &msg,
-            None,
         )
     })
 }
 
+fn save_and_finish_config(cli: &Cli, cfg: &RpmxConfig, summary: String) -> ExitCode {
+    if let Err(code) = save_config_or_fail(cli, cfg) {
+        return code;
+    }
+    emit_done(cli.output, ExitCode::Ok, false, false, Some(summary))
+}
+
 fn run_config_set(cli: &Cli, cfg: &mut RpmxConfig, key: &str, value: &str) -> ExitCode {
-    if key
-        .trim()
-        .eq_ignore_ascii_case("system.zypp.max_concurrent_connections")
-    {
-        return emit_failure(
+    if is_zypp_max_conn_key(key) {
+        return config_fail(
             cli.output,
             ExitCode::CliUsage,
             "read_only_setting",
             "`system.zypp.max_concurrent_connections` is host-managed in zypp.conf.",
-            None,
         );
     }
     if let Err(msg) = cfg.set(key, value) {
-        return emit_failure(
-            cli.output,
-            ExitCode::CliUsage,
-            "invalid_config_value",
-            &msg,
-            None,
-        );
+        return config_fail(cli.output, ExitCode::CliUsage, "invalid_config_value", &msg);
     }
-    if let Err(code) = save_or_emit_error(cli, cfg) {
+    if let Err(code) = save_config_or_fail(cli, cfg) {
         return code;
     }
-    let entry = ConfigEntry {
-        key: key.trim().to_ascii_lowercase(),
-        value: cfg.get(key).unwrap_or_else(|_| value.to_owned()),
-        read_only: false,
-    };
-    if let Err(code) = emit_items(cli.output, "config-entry", std::slice::from_ref(&entry)) {
-        return code;
-    }
-    emit_done(
-        cli.output,
-        ExitCode::Ok,
-        false,
-        false,
-        Some(format!("Updated {}", entry.key)),
-    )
+    let norm_key = key.trim().to_ascii_lowercase();
+    let entry = ConfigEntry::writable(
+        norm_key.clone(),
+        cfg.get(key).unwrap_or_else(|_| value.to_owned()),
+    );
+    emit_single_config_entry(cli.output, &entry, Some(format!("Updated {norm_key}")))
 }
 
 fn run_config_reset(cli: &Cli, cfg: &mut RpmxConfig, key: Option<&str>) -> ExitCode {
     if let Err(msg) = cfg.reset(key) {
-        return emit_failure(
-            cli.output,
-            ExitCode::CliUsage,
-            "invalid_config_key",
-            &msg,
-            None,
-        );
+        return config_fail(cli.output, ExitCode::CliUsage, "invalid_config_key", &msg);
     }
-    if let Err(code) = save_or_emit_error(cli, cfg) {
-        return code;
-    }
-    emit_done(
-        cli.output,
-        ExitCode::Ok,
-        false,
-        false,
-        Some("Reset configuration defaults".to_owned()),
-    )
+    save_and_finish_config(cli, cfg, "Reset configuration defaults".to_owned())
 }
 
 fn run_config_export(cli: &Cli, cfg: &RpmxConfig, path: Option<&Path>) -> ExitCode {
     let toml_text = cfg.to_toml();
     if let Some(target) = path {
         if let Err(err) = fs::write(target, toml_text) {
-            return emit_failure(
+            return config_fail(
                 cli.output,
                 ExitCode::GeneralError,
                 "config_export_failed",
                 &format!("failed writing {}: {err}", target.display()),
-                None,
             );
         }
         return emit_done(
@@ -2181,36 +2178,24 @@ fn run_config_import(cli: &Cli, path: &Path) -> ExitCode {
     let raw = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) => {
-            return emit_failure(
+            return config_fail(
                 cli.output,
                 ExitCode::GeneralError,
                 "config_import_failed",
                 &format!("failed reading {}: {err}", path.display()),
-                None,
             );
         }
     };
     let imported = match RpmxConfig::parse(&raw) {
         Ok(parsed) => parsed,
         Err(msg) => {
-            return emit_failure(
-                cli.output,
-                ExitCode::CliUsage,
-                "invalid_config_file",
-                &msg,
-                None,
-            );
+            return config_fail(cli.output, ExitCode::CliUsage, "invalid_config_file", &msg);
         }
     };
-    if let Err(code) = save_or_emit_error(cli, &imported) {
-        return code;
-    }
-    emit_done(
-        cli.output,
-        ExitCode::Ok,
-        false,
-        false,
-        Some(format!("Imported configuration from {}", path.display())),
+    save_and_finish_config(
+        cli,
+        &imported,
+        format!("Imported configuration from {}", path.display()),
     )
 }
 
@@ -3548,5 +3533,122 @@ mod tests {
         let suse_ctx = RegistryBuildContext { info: &suse, ..ctx };
         push_copr_provider(&mut suse_entries, &suse_ctx);
         assert!(suse_entries.is_empty());
+    }
+
+    #[cfg(feature = "provider-tarball")]
+    #[test]
+    fn build_elevated_worker_args_covers_install_remove_rollback_and_errors() {
+        assert_eq!(
+            resolve_elevated_install_target("https://example.org/demo.tar.gz"),
+            "https://example.org/demo.tar.gz"
+        );
+        let missing = "/nonexistent-rpmx-path/demo.tar.gz";
+        assert_eq!(resolve_elevated_install_target(missing), missing);
+
+        let cli_install = Cli::try_parse_from([
+            "rpmx",
+            "--output",
+            "text",
+            "--system",
+            "install",
+            "--from",
+            "tarball",
+            "--sha256",
+            &"a".repeat(64),
+            "https://example.org/demo.tar.gz",
+        ])
+        .unwrap();
+        let install_args = build_elevated_worker_args(
+            &cli_install,
+            &MutatingOp::Install {
+                target: "https://example.org/demo.tar.gz".into(),
+            },
+        )
+        .expect("install args");
+        assert!(install_args.windows(2).any(|w| w == ["--output", "text"]));
+        assert!(
+            install_args
+                .windows(2)
+                .any(|w| w == ["--sha256", &"a".repeat(64)])
+        );
+
+        let cli_json = Cli::try_parse_from(["rpmx", "--output", "json", "detect"]).unwrap();
+        let rm_args = build_elevated_worker_args(
+            &cli_json,
+            &MutatingOp::Remove {
+                pkg: "demo".into(),
+                delete_data: false,
+            },
+        )
+        .expect("remove args");
+        assert!(rm_args.contains(&"demo".to_owned()));
+        assert_eq!(
+            build_elevated_worker_args(
+                &cli_json,
+                &MutatingOp::Remove {
+                    pkg: "demo".into(),
+                    delete_data: true,
+                },
+            ),
+            Err(ExitCode::CliUsage)
+        );
+        let rb_args = build_elevated_worker_args(
+            &cli_json,
+            &MutatingOp::Rollback {
+                tx_id: Some("42".into()),
+            },
+        )
+        .expect("rollback args");
+        assert_eq!(rb_args.last().map(String::as_str), Some("42"));
+        assert_eq!(
+            build_elevated_worker_args(&cli_json, &MutatingOp::Upgrade),
+            Err(ExitCode::CliUsage)
+        );
+    }
+
+    #[test]
+    fn config_entry_serialization_and_text_item_formatting_cover_variants() {
+        let ro_entry = ConfigEntry::read_only(ZYPP_MAX_CONN_KEY.to_owned(), "4".to_owned());
+        let ro_json = serde_json::to_value(&ro_entry).expect("serialize read_only");
+        assert_eq!(ro_json["read_only"], serde_json::json!(true));
+        let writable_entry =
+            ConfigEntry::writable("downloads.accelerator".to_owned(), "auto".to_owned());
+        let writable_json = serde_json::to_value(&writable_entry).expect("serialize writable");
+        assert!(writable_json.get("read_only").is_none());
+
+        assert!(print_text_item(
+            "source",
+            &serde_json::json!({"id": "obs", "name": "OBS", "enabled": false})
+        ));
+        assert!(print_text_item(
+            "diagnostics",
+            &serde_json::json!({
+                "issue_url": "https://example.invalid/new",
+                "exported_path": "/tmp/diag.md",
+                "report": {"distro": "Fedora", "package_manager": "dnf5", "log_dir": "/tmp/log"}
+            })
+        ));
+        assert!(print_text_item(
+            "package-info",
+            &serde_json::json!({"name": "bat"})
+        ));
+        assert!(print_text_item("unknown-kind", &serde_json::json!({})));
+
+        let stub = InstalledFlagStub {
+            id: "native",
+            items: &[],
+        };
+        let ordered: [&dyn SourceProvider; 1] = [&stub];
+        let entry = [ProviderEntry {
+            provider: Box::new(InstalledFlagStub {
+                id: "native",
+                items: &[],
+            }),
+            auto_usable: true,
+        }];
+        assert_eq!(
+            select_providers(OutputFormat::Json, Some("missing"), &ordered, &entry).err(),
+            Some(ExitCode::NotFound)
+        );
     }
 }
