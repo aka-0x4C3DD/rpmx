@@ -147,7 +147,7 @@ fn build_dashboard_hero<C: PageCallbacks>(
         .spacing(6)
         .hexpand(true)
         .build();
-    let (title_str, subtitle_str, immutable_text, immutable_cls) = match model.distro() {
+    let (title_str, subtitle_str, immutable_text) = match model.distro() {
         Some(info) => (
             info.pretty_name.as_str(),
             format!(
@@ -165,17 +165,11 @@ fn build_dashboard_hero<C: PageCallbacks>(
             } else {
                 "Mutable Root"
             },
-            if info.is_immutable {
-                "rpmx-status-ok"
-            } else {
-                "rpmx-status-muted"
-            },
         ),
         None => (
             "Detecting Host System…",
             "Checking OS and available package backends".to_owned(),
             "Probing Host",
-            "rpmx-status-muted",
         ),
     };
     let title_lbl = gtk::Label::builder()
@@ -195,7 +189,7 @@ fn build_dashboard_hero<C: PageCallbacks>(
         .use_markup(false)
         .build();
 
-    let badges = build_hero_status_badges(model, immutable_text, immutable_cls);
+    let badges = build_hero_status_badges(model, immutable_text);
     let compact = model.layout() == LayoutMode::Compact;
     info_col.append(&title_lbl);
     info_col.append(&sub_lbl);
@@ -213,16 +207,12 @@ fn build_dashboard_hero<C: PageCallbacks>(
 }
 
 /// Builds the status pill wrap box shown inside the `Dashboard` hero card.
-fn build_hero_status_badges(
-    model: &GuiModel,
-    immutable_text: &str,
-    immutable_cls: &str,
-) -> adw::WrapBox {
+fn build_hero_status_badges(model: &GuiModel, immutable_text: &str) -> adw::WrapBox {
     let badges = adw::WrapBox::builder()
         .child_spacing(6)
         .line_spacing(6)
         .build();
-    badges.append(&pill_tag(immutable_text, immutable_cls));
+    badges.append(&pill_tag(immutable_text, "rpmx-status-muted"));
     badges.append(&pill_tag("System Mirrors", "rpmx-status-muted"));
     let upd_count = model.updates_items().len();
     let (upd_badge_txt, upd_badge_cls) =

@@ -659,6 +659,10 @@ list.boxed-list > row:focus-visible {
   border: 1px solid alpha(@window_fg_color, 0.14);
   color: alpha(@window_fg_color, 0.82);
 }
+.rpmx-sidebar-list row:selected .rpmx-nav-badge-accent,
+.rpmx-sidebar-list row:selected .rpmx-nav-badge-muted {
+  color: @window_fg_color;
+}
 .rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-accent {
   background-color: alpha(@rpmx_accent_bg, 0.22);
   border-color: alpha(@rpmx_accent_bg, 0.42);
@@ -924,7 +928,15 @@ button.rpmx-category-card {
 .rpmx-custom-accent.rpmx-distro-theme link,
 .rpmx-custom-accent.rpmx-distro-theme button.link,
 .rpmx-distro-theme link,
-.rpmx-distro-theme button.link {
+.rpmx-distro-theme button.link,
+.rpmx-custom-accent.rpmx-distro-theme dialog.about .main-page button.app-version,
+.rpmx-distro-theme dialog.about .main-page button.app-version,
+.rpmx-custom-accent.rpmx-distro-theme button.app-version,
+.rpmx-distro-theme button.app-version,
+.rpmx-custom-accent.rpmx-distro-theme button.app-version label,
+.rpmx-distro-theme button.app-version label,
+.rpmx-custom-accent.rpmx-distro-theme row.expander:checked image.expander-row-arrow,
+.rpmx-distro-theme row.expander:checked image.expander-row-arrow {
   color: @window_fg_color;
 }
 ";
@@ -1046,6 +1058,7 @@ mod tests {
         let tokens = [
             "rpmx_src_native",
             "rpmx_src_flatpak",
+            "rpmx_src_homebrew",
             "rpmx_src_copr",
             "rpmx_src_obs",
             "rpmx_src_appimage",
@@ -1109,12 +1122,13 @@ mod tests {
         (base, frac)
     }
 
-    /// Verifies all 8 source pill tokens emit identical neutral monochrome colors meeting `WCAG` `AA`.
+    /// Verifies all 9 source pill tokens emit identical neutral monochrome colors meeting `WCAG` `AA`.
     #[test]
     fn source_tokens_are_uniform_monochrome_and_meet_wcag_aa() {
         let src_tokens = [
             "rpmx_src_native",
             "rpmx_src_flatpak",
+            "rpmx_src_homebrew",
             "rpmx_src_copr",
             "rpmx_src_obs",
             "rpmx_src_appimage",
@@ -1211,6 +1225,11 @@ mod tests {
 
     #[test]
     fn system_selected_sidebar_badge_retains_high_contrast_css() {
+        assert!(
+            KIT_CSS.contains(".rpmx-sidebar-list row:selected .rpmx-nav-badge-accent")
+                && KIT_CSS.contains(".rpmx-sidebar-list row:selected .rpmx-nav-badge-muted"),
+            "System selected sidebar badge neutrality must be scoped under .rpmx-sidebar-list"
+        );
         assert!(
             KIT_CSS.contains(
                 ".rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-accent"
@@ -1459,6 +1478,21 @@ mod tests {
         assert!(!suse_css.contains("--accent-color:"));
         assert!(KIT_CSS.contains(".rpmx-distro-theme .rpmx-stat-value-accent"));
         assert!(KIT_CSS.contains(".rpmx-distro-theme button.link"));
+        for selector in [
+            ".rpmx-custom-accent.rpmx-distro-theme dialog.about .main-page button.app-version",
+            ".rpmx-distro-theme dialog.about .main-page button.app-version",
+            ".rpmx-custom-accent.rpmx-distro-theme button.app-version",
+            ".rpmx-distro-theme button.app-version",
+            ".rpmx-custom-accent.rpmx-distro-theme button.app-version label",
+            ".rpmx-distro-theme button.app-version label",
+            ".rpmx-custom-accent.rpmx-distro-theme row.expander:checked image.expander-row-arrow",
+            ".rpmx-distro-theme row.expander:checked image.expander-row-arrow",
+        ] {
+            assert!(
+                KIT_CSS.contains(selector),
+                "KIT_CSS must neutralize '{selector}' under .rpmx-distro-theme"
+            );
+        }
 
         // Explicit user accent override disables implicit calm mode.
         cfg.ui.accent_color = Some("#57e389".to_owned());

@@ -1126,37 +1126,57 @@ fn new_named_expander_row(id: &str, title: &str, subtitle: &str) -> adw::Expande
     row
 }
 
+fn sync_preferences_accent_from_style_manager(
+    state: &Rc<RefCell<PrefState>>,
+    row: &adw::ActionRow,
+    btn: &gtk::ColorDialogButton,
+    reset_btn: &gtk::Button,
+) {
+    let snapshot = {
+        let mut guard = state.borrow_mut();
+        if guard.syncing {
+            return;
+        }
+        guard.syncing = true;
+        (guard.cfg.clone(), guard.distro.clone())
+    };
+    sync_accent_controls(row, btn, reset_btn, &snapshot.0, snapshot.1.as_ref());
+    state.borrow_mut().syncing = false;
+}
+
 fn connect_preferences_dark_notify(
     dialog: &adw::PreferencesDialog,
     controls: &PrefControls,
     state: &Rc<RefCell<PrefState>>,
 ) {
+    let mgr = adw::StyleManager::default();
     let st_dark = Rc::clone(state);
     let row_dark = controls.accent_row.clone();
     let btn_dark = controls.accent_btn.clone();
     let rst_dark = controls.accent_reset_btn.clone();
-    let dark_handler = adw::StyleManager::default().connect_dark_notify(move |_| {
-        let snapshot = {
-            let mut guard = st_dark.borrow_mut();
-            if guard.syncing {
-                return;
-            }
-            guard.syncing = true;
-            (guard.cfg.clone(), guard.distro.clone())
-        };
-        sync_accent_controls(
-            &row_dark,
-            &btn_dark,
-            &rst_dark,
-            &snapshot.0,
-            snapshot.1.as_ref(),
-        );
-        st_dark.borrow_mut().syncing = false;
+    let dark_handler = mgr.connect_dark_notify(move |_| {
+        sync_preferences_accent_from_style_manager(&st_dark, &row_dark, &btn_dark, &rst_dark);
     });
-    let dark_sig = Rc::new(RefCell::new(Some(dark_handler)));
+
+    let st_accent = Rc::clone(state);
+    let row_accent = controls.accent_row.clone();
+    let btn_accent = controls.accent_btn.clone();
+    let rst_accent = controls.accent_reset_btn.clone();
+    let accent_handler = mgr.connect_accent_color_rgba_notify(move |_| {
+        sync_preferences_accent_from_style_manager(
+            &st_accent,
+            &row_accent,
+            &btn_accent,
+            &rst_accent,
+        );
+    });
+
+    let handlers = Rc::new(RefCell::new(Some((dark_handler, accent_handler))));
     dialog.connect_closed(move |_| {
-        if let Some(id) = dark_sig.borrow_mut().take() {
-            adw::StyleManager::default().disconnect(id);
+        if let Some((dark_id, accent_id)) = handlers.borrow_mut().take() {
+            let mgr = adw::StyleManager::default();
+            mgr.disconnect(dark_id);
+            mgr.disconnect(accent_id);
         }
     });
 }
@@ -3424,6 +3444,11 @@ pub fn present_about_dialog(parent: &adw::ApplicationWindow) {
         .license("MIT OR Apache-2.0\nSee LICENSE-MIT and LICENSE-APACHE.")
         .comments("Yet Another Package management Application — Fedora and openSUSE software manager driving the headless rpmx CLI.")
         .build();
+    for cls in ["rpmx-distro-theme", "rpmx-custom-accent"] {
+        if parent.has_css_class(cls) {
+            about.add_css_class(cls);
+        }
+    }
     about.present(Some(parent));
 }
 
@@ -3596,6 +3621,29 @@ const fn index_to_surface(idx: u32) -> UiSurfaceStyle {
     }
 }
 
+/// Resolves the Preferences accent swatch RGBA, reading live host accent in `UiTheme::System`
+/// when no explicit override is configured and falling back to `preview_accent_rgb`.
+fn resolve_accent_swatch_rgba_with(
+    cfg: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+    dark: bool,
+    read_system_accent: impl FnOnce() -> Option<gdk::RGBA>,
+) -> gdk::RGBA {
+    if matches!(cfg.ui.theme, UiTheme::System)
+        && cfg.ui.accent_color.is_none()
+        && let Some(live) = read_system_accent()
+    {
+        return live;
+    }
+    let (r, g, b) = preview_accent_rgb(cfg.ui.theme, distro, cfg.ui.accent_color.as_deref(), dark);
+    gdk::RGBA::new(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        1.0,
+    )
+}
+
 fn sync_accent_controls(
     row: &adw::ActionRow,
     btn: &gtk::ColorDialogButton,
@@ -3608,13 +3656,15 @@ fn sync_accent_controls(
         UiColorScheme::Dark => true,
         UiColorScheme::System => adw::StyleManager::default().is_dark(),
     };
-    let (r, g, b) = preview_accent_rgb(cfg.ui.theme, distro, cfg.ui.accent_color.as_deref(), dark);
-    btn.set_rgba(&gdk::RGBA::new(
-        f32::from(r) / 255.0,
-        f32::from(g) / 255.0,
-        f32::from(b) / 255.0,
-        1.0,
-    ));
+    let rgba = resolve_accent_swatch_rgba_with(cfg, distro, dark, || {
+        let mgr = adw::StyleManager::default();
+        let live = mgr.accent_color_rgba();
+        let supported_or_non_blue = mgr.is_system_supports_accent_colors()
+            || !matches!(mgr.accent_color(), adw::AccentColor::Blue);
+        (supported_or_non_blue && live.alpha() > 0.0)
+            .then(|| gdk::RGBA::new(live.red(), live.green(), live.blue(), 1.0))
+    });
+    btn.set_rgba(&rgba);
     reset_btn.set_sensitive(cfg.ui.accent_color.is_some());
     if let Some(ref hex) = cfg.ui.accent_color {
         row.set_subtitle(&format!("Custom override: {hex}"));
@@ -3637,12 +3687,13 @@ fn rgba_to_hex(rgba: &gdk::RGBA) -> String {
 #[cfg(test)]
 mod tests {
     use rpmx_core::APP_ID;
+    use rpmx_core::config::{RpmxConfig, UiTheme};
 
     use crate::model::PreferencesPageId;
 
     use super::{
-        confirmation_scope_labels, format_change_action_verb, priority_focus_target,
-        reset_toast_title, select_about_icon_name,
+        confirmation_scope_labels, format_change_action_verb, gdk, priority_focus_target,
+        reset_toast_title, resolve_accent_swatch_rgba_with, select_about_icon_name,
     };
 
     #[test]
@@ -3703,5 +3754,37 @@ mod tests {
         assert_eq!(priority_focus_target(2, -1, 3, true), (1, true));
         // Save failure (!committed) stays on original row
         assert_eq!(priority_focus_target(0, 1, 3, false), (0, false));
+    }
+
+    #[test]
+    fn sync_accent_controls_uses_live_system_accent_and_falls_back_cleanly() {
+        let mut sys = RpmxConfig::default();
+        sys.ui.theme = UiTheme::System;
+        sys.ui.accent_color = None;
+
+        // Live non-blue host accent (GNOME Green #3a944a) overrides default Cobalt fallback.
+        let green = gdk::RGBA::new(58.0 / 255.0, 148.0 / 255.0, 74.0 / 255.0, 1.0);
+        let live_rgba = resolve_accent_swatch_rgba_with(&sys, None, false, || Some(green));
+        assert!((live_rgba.green() - green.green()).abs() < 1e-5);
+        assert!(live_rgba.green() > live_rgba.blue());
+
+        // Unsupported host accent falls back to preview_accent_rgb cleanly.
+        let fallback_light = resolve_accent_swatch_rgba_with(&sys, None, false, || None);
+        assert!((fallback_light.red() - 28.0 / 255.0).abs() < 1e-5);
+        assert!((fallback_light.blue() - 216.0 / 255.0).abs() < 1e-5);
+
+        // Explicit custom hex and non-System presets bypass live system accent reader.
+        sys.ui.accent_color = Some("#f5c211".to_owned());
+        let custom_rgba = resolve_accent_swatch_rgba_with(&sys, None, false, || {
+            panic!("custom hex should not read system accent")
+        });
+        assert!((custom_rgba.red() - 245.0 / 255.0).abs() < 1e-5);
+
+        sys.ui.accent_color = None;
+        sys.ui.theme = UiTheme::Sage;
+        let sage_rgba = resolve_accent_swatch_rgba_with(&sys, None, true, || {
+            panic!("explicit preset should not read system accent")
+        });
+        assert!((sage_rgba.green() - 227.0 / 255.0).abs() < 1e-5);
     }
 }

@@ -242,8 +242,8 @@ fn set_test_color_scheme(win: &adw::ApplicationWindow, dark: bool) {
         adw::ColorScheme::ForceLight
     };
     let disp = gtk::prelude::WidgetExt::display(win);
+    adw::StyleManager::for_display(&disp).set_color_scheme(adw::ColorScheme::Default);
     adw::StyleManager::default().set_color_scheme(scheme);
-    adw::StyleManager::for_display(&disp).set_color_scheme(scheme);
     flush_events(12);
 }
 
@@ -477,6 +477,9 @@ fn run_widget_checks() {
 
     verify_f3_system_theme_and_icon_adherence(&dir);
     verify_distro_calm_typography_and_startup_icon(&dir);
+    verify_immutable_root_status_muted(&dir);
+    verify_distro_green_host_about_and_expander_neutrality(&dir);
+    verify_system_selected_sidebar_badge_and_swatch_sync(&dir);
 
     let scheduler = Arc::new(ExecutionScheduler::new(
         Arc::new(MockUiExecutor),
@@ -8284,6 +8287,315 @@ fn verify_distro_calm_typography_and_startup_icon(base_dir: &Path) {
 
     win.close();
     drop(ctrl);
+    flush_events(6);
+}
+
+struct TestHostCssGuard(gtk::gdk::Display, gtk::CssProvider);
+
+impl Drop for TestHostCssGuard {
+    fn drop(&mut self) {
+        gtk::style_context_remove_provider_for_display(&self.0, &self.1);
+    }
+}
+
+fn install_green_host_css_guard() -> TestHostCssGuard {
+    let display = gtk::gdk::Display::default().expect("gdk display");
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(
+        "@define-color accent_color #12ab34;\n\
+         @define-color accent_bg_color #12ab34;\n\
+         @define-color accent_fg_color #ffffff;\n\
+         :root { --accent-color: #12ab34; --accent-bg-color: #12ab34; --accent-fg-color: #ffffff; }\n",
+    );
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_USER,
+    );
+    TestHostCssGuard(display, provider)
+}
+
+fn assert_neutral_rgba(fg: &gtk::gdk::RGBA, context: &str) {
+    let max_c = fg.red().max(fg.green()).max(fg.blue());
+    let min_c = fg.red().min(fg.green()).min(fg.blue());
+    assert!(
+        max_c - min_c < 0.08,
+        "{context} must use neutral monochrome foreground, got {:?}",
+        (fg.red(), fg.green(), fg.blue(), fg.alpha())
+    );
+}
+
+fn sample_test_distro(family: DistroFamily, is_immutable: bool) -> DistroInfo {
+    match family {
+        DistroFamily::OpenSuse => DistroInfo {
+            id: if is_immutable {
+                "opensuse-aeon".to_owned()
+            } else {
+                "opensuse-tumbleweed".to_owned()
+            },
+            family,
+            variant: None,
+            version_id: Some("20261224".to_owned()),
+            pretty_name: if is_immutable {
+                "openSUSE Aeon".to_owned()
+            } else {
+                "openSUSE Tumbleweed".to_owned()
+            },
+            logo: None,
+            is_immutable,
+            package_manager: if is_immutable {
+                PackageManager::TransactionalUpdate
+            } else {
+                PackageManager::Zypper
+            },
+            upgrade_mode: UpgradeMode::Dup,
+            supports_rollback: true,
+        },
+        DistroFamily::Fedora => DistroInfo {
+            id: "fedora".to_owned(),
+            family,
+            variant: Some(if is_immutable {
+                "silverblue".to_owned()
+            } else {
+                "workstation".to_owned()
+            }),
+            version_id: Some("45".to_owned()),
+            pretty_name: "Fedora Linux 45".to_owned(),
+            logo: None,
+            is_immutable,
+            package_manager: if is_immutable {
+                PackageManager::RpmOstree
+            } else {
+                PackageManager::Dnf5
+            },
+            upgrade_mode: UpgradeMode::Upgrade,
+            supports_rollback: true,
+        },
+    }
+}
+
+fn launch_themed_widget_controller(
+    base_dir: &Path,
+    tag: &str,
+    theme: rpmx_core::config::UiTheme,
+    distro: DistroInfo,
+) -> relm4::Controller<AppModel> {
+    let icon_dir = base_dir.join(format!("icons-{tag}"));
+    let _ = fs::create_dir_all(&icon_dir);
+    let mut model = seed_demo_model(&icon_dir);
+    let mut cfg = model.config().clone();
+    cfg.ui.theme = theme;
+    cfg.ui.accent_color = None;
+    model.apply_config(cfg);
+    let detect_id = TaskId(29);
+    model.set_active_detect_task(Some(detect_id));
+    model.ingest_events(&[SchedulerEvent::Item {
+        task_id: detect_id,
+        kind: "distro".to_owned(),
+        data: serde_json::to_value(distro).expect("test distro"),
+    }]);
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let ctrl = AppModel::builder()
+        .launch(AppInit {
+            headless_smoke: false,
+            model: Some(model),
+            scheduler: Some(scheduler),
+            icon_cache_dirs: Some(vec![icon_dir]),
+            skip_startup_queries: true,
+            config_path: Some(base_dir.join(format!("{tag}-cfg.toml"))),
+            cache_dir: Some(base_dir.join(format!("{tag}-cache"))),
+            ..Default::default()
+        })
+        .detach();
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1280, 800);
+    present_and_settle(&win);
+    flush_events(10);
+    ctrl
+}
+
+fn verify_immutable_root_status_muted(base_dir: &Path) {
+    let _css_guard = install_green_host_css_guard();
+    let mut ctrl = launch_themed_widget_controller(
+        base_dir,
+        "immutable-muted",
+        rpmx_core::config::UiTheme::System,
+        sample_test_distro(DistroFamily::OpenSuse, true),
+    );
+    let win = ctrl.widgets().window.clone();
+    set_test_color_scheme(&win, false);
+    let pill = find_all_matching(ctrl.widgets().content_box.upcast_ref(), |w| {
+        w.clone()
+            .downcast::<gtk::Label>()
+            .is_ok_and(|l| l.text() == "Immutable Root")
+    })
+    .into_iter()
+    .next()
+    .expect("Immutable Root pill label");
+    assert!(
+        pill.has_css_class("rpmx-status-muted") && !pill.has_css_class("rpmx-status-ok"),
+        "Immutable Root pill must use .rpmx-status-muted, got {:?}",
+        pill.css_classes()
+    );
+    assert_neutral_rgba(&pill.color(), "Immutable Root pill");
+    win.close();
+    ctrl.detach_runtime();
+    flush_events(6);
+}
+
+fn assert_about_version_neutral(win: &adw::ApplicationWindow, tag: &str) {
+    dialogs::present_about_dialog(win);
+    flush_events(10);
+    let ver_btn = find_all_matching(win.upcast_ref(), |w| w.has_css_class("app-version"))
+        .into_iter()
+        .next()
+        .expect("AboutDialog button.app-version");
+    assert_neutral_rgba(&ver_btn.color(), &format!("{tag} About button.app-version"));
+    if let Some(lbl) = ver_btn.first_child() {
+        assert_neutral_rgba(&lbl.color(), &format!("{tag} About app-version label"));
+    }
+    if let Some(dlg) = win.visible_dialog() {
+        dlg.close();
+        flush_events(6);
+    }
+}
+
+fn assert_prefs_expander_arrow_neutral(
+    win: &adw::ApplicationWindow,
+    cfg: &RpmxConfig,
+    distro: &DistroInfo,
+    tag: &str,
+) {
+    let prefs = dialogs::present_preferences_dialog(win, cfg, Some(distro), |_| {});
+    flush_events(8);
+    prefs.set_visible_page_name("advanced");
+    flush_events(8);
+    let exp = find_first_expander_row(prefs.upcast_ref()).expect("Preferences Advanced expander");
+    exp.set_expanded(true);
+    flush_events(8);
+    let arrow = find_all_matching(exp.upcast_ref(), |w| w.has_css_class("expander-row-arrow"))
+        .into_iter()
+        .next()
+        .expect("Preferences expander-row-arrow");
+    assert_neutral_rgba(
+        &arrow.color(),
+        &format!("{tag} Preferences expander-row-arrow"),
+    );
+    prefs.close();
+    flush_events(6);
+}
+
+fn verify_distro_green_host_about_and_expander_neutrality(base_dir: &Path) {
+    let _css_guard = install_green_host_css_guard();
+    for (family, label) in [
+        (DistroFamily::OpenSuse, "tw"),
+        (DistroFamily::Fedora, "fedora"),
+    ] {
+        let distro = sample_test_distro(family, false);
+        let mut ctrl = launch_themed_widget_controller(
+            base_dir,
+            &format!("distro-neutral-{label}"),
+            rpmx_core::config::UiTheme::Distro,
+            distro.clone(),
+        );
+        let win = ctrl.widgets().window.clone();
+        let cfg = ctrl.model().state().config().clone();
+        for dark in [false, true] {
+            set_test_color_scheme(&win, dark);
+            let mode = if dark { "dark" } else { "light" };
+            assert_about_version_neutral(&win, &format!("{label}-{mode}"));
+            assert_prefs_expander_arrow_neutral(&win, &cfg, &distro, &format!("{label}-{mode}"));
+        }
+        ctrl.emit(AppMsg::SelectTab(ViewTab::Browse));
+        flush_events(8);
+        let row =
+            find_first_expander_row(ctrl.widgets().content_box.upcast_ref()).expect("Browse row");
+        row.set_expanded(true);
+        flush_events(8);
+        let arrow = find_all_matching(row.upcast_ref(), |w| w.has_css_class("expander-row-arrow"))
+            .into_iter()
+            .next()
+            .expect("Browse expander-row-arrow");
+        assert_neutral_rgba(
+            &arrow.color(),
+            &format!("{label} Browse expander-row-arrow"),
+        );
+        set_test_color_scheme(&win, false);
+        win.close();
+        ctrl.detach_runtime();
+        flush_events(6);
+    }
+}
+
+fn verify_system_selected_sidebar_badge_and_swatch_sync(base_dir: &Path) {
+    let _css_guard = install_green_host_css_guard();
+    let mut ctrl = launch_themed_widget_controller(
+        base_dir,
+        "system-badge-swatch",
+        rpmx_core::config::UiTheme::System,
+        sample_test_distro(DistroFamily::OpenSuse, false),
+    );
+    let win = ctrl.widgets().window.clone();
+    set_test_color_scheme(&win, false);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Updates));
+    flush_events(10);
+
+    let selected = ctrl
+        .widgets()
+        .nav_list
+        .selected_row()
+        .expect("Updates sidebar row selected");
+    assert_eq!(
+        find_all_matching(selected.upcast_ref(), |w| {
+            w.has_css_class("rpmx-nav-badge-accent")
+        })
+        .len(),
+        1,
+        "selected row must contain the Updates accent badge"
+    );
+    let badge_fg = ctrl.widgets().nav_updates_badge.color();
+    let win_fg = win.color();
+    assert!(
+        (badge_fg.red() - win_fg.red()).abs() < 0.05
+            && (badge_fg.green() - win_fg.green()).abs() < 0.05
+            && (badge_fg.blue() - win_fg.blue()).abs() < 0.05,
+        "System selected sidebar .rpmx-nav-badge-accent must resolve to @window_fg_color ({win_fg:?}), got {badge_fg:?}"
+    );
+
+    let cfg = ctrl.model().state().config().clone();
+    let distro = ctrl.model().state().distro().cloned();
+    let prefs = dialogs::present_preferences_dialog(&win, &cfg, distro.as_ref(), |_| {});
+    flush_events(8);
+    prefs.set_visible_page_name("appearance");
+    flush_events(6);
+    let swatch = find_all_matching(
+        prefs.upcast_ref(),
+        glib::object::ObjectExt::is::<gtk::ColorDialogButton>,
+    )
+    .into_iter()
+    .find_map(|w| w.downcast::<gtk::ColorDialogButton>().ok())
+    .expect("Appearance ColorDialogButton");
+    let mgr = adw::StyleManager::default();
+    let expected = if mgr.is_system_supports_accent_colors()
+        || !matches!(mgr.accent_color(), adw::AccentColor::Blue)
+    {
+        mgr.accent_color_rgba()
+    } else {
+        gtk::gdk::RGBA::new(28.0 / 255.0, 113.0 / 255.0, 216.0 / 255.0, 1.0)
+    };
+    let got = swatch.rgba();
+    assert!(
+        (got.red() - expected.red()).abs() < 0.02
+            && (got.green() - expected.green()).abs() < 0.02
+            && (got.blue() - expected.blue()).abs() < 0.02,
+        "System swatch must match StyleManager accent/fallback ({expected:?}), got {got:?}"
+    );
+    prefs.close();
+    win.close();
+    ctrl.detach_runtime();
     flush_events(6);
 }
 
