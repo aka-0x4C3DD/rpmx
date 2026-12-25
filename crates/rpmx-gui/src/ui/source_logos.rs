@@ -88,25 +88,25 @@ thread_local! {
 /// Bundled geometric monochrome symbolic `SVG` badges for package and repository sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BundledSourceSvg {
-    /// Geometric symbolic `Fedora` infinity-loop icon for native `RPM` sources.
+    /// Monochrome symbolic `Fedora` speech-bubble infinity-loop `f` badge for native `RPM` sources.
     Fedora,
-    /// Geometric symbolic `openSUSE` spiral-chameleon icon for native `RPM` sources.
+    /// Monochrome symbolic `openSUSE` Geeko chameleon badge for native `RPM` sources.
     OpenSuse,
     /// Geometric symbolic `RPM` cube icon used when no host distro variant applies.
     NativeRpm,
-    /// Geometric symbolic prism icon for `Flatpak` remotes.
+    /// Monochrome symbolic `Flatpak` isometric box mark for `Flatpak` remotes.
     Flatpak,
-    /// Geometric symbolic beaker-mug icon for `Homebrew` on Linux formulas.
+    /// Monochrome symbolic `Homebrew` frothy beer mug silhouette for `Homebrew` on Linux formulas.
     Homebrew,
-    /// Geometric symbolic precision gear icon for `Fedora` `COPR` repositories.
+    /// Monochrome symbolic `Fedora` `COPR` copper ring and dual-arc sphere mark.
     Copr,
-    /// Geometric symbolic interconnected-nodes icon for `openSUSE` `OBS` projects.
+    /// Monochrome symbolic `openSUSE` `OBS` three-tower architectural mark.
     Obs,
-    /// Geometric symbolic open-flap crate icon for `cargo-binstall` tools.
+    /// Monochrome symbolic `Cargo` isometric crate bearing the `Rust` cog seal for `cargo-binstall`.
     Cargo,
-    /// Geometric symbolic branch-and-merge icon for `GitHub` `Releases` sources.
+    /// Monochrome symbolic `GitHub` Octocat silhouette for `GitHub` `Releases` sources.
     GitHub,
-    /// Geometric symbolic portable-arrow circle icon for `AppImage` bundles.
+    /// Monochrome symbolic `AppImage` downward arrow over cogwheel mark.
     AppImage,
     /// Geometric symbolic archive-box icon for prebuilt tarball sources.
     Tarball,
@@ -296,6 +296,7 @@ mod tests {
 
     use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
 
+    use super::gtk::prelude::*;
     use super::{
         BundledSourceSvg, DARK_SYMBOLIC_HEX, LIGHT_SYMBOLIC_HEX, resolve_source_logo,
         symbolic_svg_bytes_for_scheme,
@@ -494,5 +495,40 @@ mod tests {
                 "expected failure for {negative}"
             );
         }
+    }
+
+    /// Verifies all 12 source `SVG`s are pairwise distinct and rasterize with non-zero alpha in light and dark schemes.
+    #[test]
+    fn all_bundled_source_svgs_are_distinct_and_rasterize_in_both_schemes() {
+        let mut seen: HashSet<&'static [u8]> = HashSet::new();
+        for variant in BundledSourceSvg::ALL {
+            assert!(
+                seen.insert(variant.svg_bytes()),
+                "duplicate bundled SVG bytes detected for {variant:?}"
+            );
+            for dark in [false, true] {
+                let raw = symbolic_svg_bytes_for_scheme(variant, dark);
+                let loader =
+                    super::gtk::gdk_pixbuf::PixbufLoader::with_type("svg").expect("svg loader");
+                loader.set_size(64, 64);
+                loader.write(raw.as_ref()).expect("write svg bytes");
+                loader.close().expect("close svg loader");
+                let pixbuf = loader.pixbuf().expect("decoded pixbuf");
+                assert_eq!(pixbuf.width(), 64);
+                assert_eq!(pixbuf.height(), 64);
+                assert!(pixbuf.has_alpha());
+                let pixels = pixbuf.read_pixel_bytes();
+                assert!(
+                    pixels
+                        .as_ref()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|px| px[3] > 0),
+                    "{variant:?} (dark={dark}) rendered completely transparent"
+                );
+            }
+        }
+        assert_eq!(seen.len(), BundledSourceSvg::ALL.len());
     }
 }

@@ -147,6 +147,11 @@ impl ThemeCssController {
         } else {
             root.remove_css_class("rpmx-custom-accent");
         }
+        if is_implicit_distro_theme(cfg) {
+            root.add_css_class("rpmx-distro-theme");
+        } else {
+            root.remove_css_class("rpmx-distro-theme");
+        }
         let dark = mgr.is_dark();
         let css = render_token_css(cfg, distro, dark);
         self.inner.tokens.load_from_string(&css);
@@ -177,6 +182,12 @@ impl ThemeCssController {
             });
         }
     }
+}
+
+/// Returns `true` when automatic host-distro tinting is active without an explicit user accent override.
+#[must_use]
+pub const fn is_implicit_distro_theme(cfg: &RpmxConfig) -> bool {
+    matches!(cfg.ui.theme, UiTheme::Distro) && cfg.ui.accent_color.is_none()
 }
 
 /// Resolves `UiTheme::Distro` into the host family's native preset (`Cobalt` or `Sage`).
@@ -263,6 +274,13 @@ pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     Some((r, g, b))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccentScope {
+    System,
+    ImplicitDistro,
+    Custom,
+}
+
 /// Generates dynamic GTK `@define-color` rules for the active theme, surface style, and scheme.
 ///
 /// Surface and status tokens mix against Libadwaita's `@card_bg_color`, `@window_bg_color`,
@@ -273,11 +291,17 @@ pub fn render_token_css(cfg: &RpmxConfig, distro: Option<&DistroInfo>, dark: boo
     let resolved = resolve_theme_variant(cfg.ui.theme, distro);
     let custom = cfg.ui.accent_color.as_deref().and_then(parse_hex_rgb);
     let accent_rgb = custom.unwrap_or_else(|| preview_accent_rgb(resolved, distro, None, dark));
-    let use_system_accent = matches!(resolved, UiTheme::System) && custom.is_none();
+    let scope = if matches!(resolved, UiTheme::System) && custom.is_none() {
+        AccentScope::System
+    } else if is_implicit_distro_theme(cfg) {
+        AccentScope::ImplicitDistro
+    } else {
+        AccentScope::Custom
+    };
     let vivid = matches!(cfg.ui.surface, UiSurfaceStyle::Vivid);
 
     let mut css = String::with_capacity(1600);
-    append_accent_and_surface_tokens(&mut css, accent_rgb, use_system_accent, vivid, dark);
+    append_accent_and_surface_tokens(&mut css, accent_rgb, scope, vivid, dark);
     append_semantic_tokens(&mut css, dark);
     css
 }
@@ -285,7 +309,7 @@ pub fn render_token_css(cfg: &RpmxConfig, distro: Option<&DistroInfo>, dark: boo
 fn append_accent_and_surface_tokens(
     css: &mut String,
     accent_rgb: (u8, u8, u8),
-    use_system_accent: bool,
+    scope: AccentScope,
     vivid: bool,
     dark: bool,
 ) {
@@ -301,27 +325,38 @@ fn append_accent_and_surface_tokens(
         "0.24"
     };
 
-    if use_system_accent {
-        let _ = writeln!(css, "@define-color rpmx_accent @accent_color;");
-        let _ = writeln!(css, "@define-color rpmx_accent_bg @accent_bg_color;");
-        let _ = writeln!(css, "@define-color rpmx_accent_fg @accent_fg_color;");
-        return;
+    match scope {
+        AccentScope::System => {
+            let _ = writeln!(css, "@define-color rpmx_accent @accent_color;");
+            let _ = writeln!(css, "@define-color rpmx_accent_bg @accent_bg_color;");
+            let _ = writeln!(css, "@define-color rpmx_accent_fg @accent_fg_color;");
+            return;
+        }
+        AccentScope::ImplicitDistro => {
+            let _ = writeln!(
+                css,
+                "@define-color rpmx_accent mix({accent_hex}, @window_fg_color, {accent_mix});"
+            );
+            let _ = writeln!(css, "@define-color rpmx_accent_bg {accent_hex};");
+            let _ = writeln!(css, "@define-color rpmx_accent_fg {accent_fg};");
+        }
+        AccentScope::Custom => {
+            let _ = writeln!(css, "@define-color accent_bg_color {accent_hex};");
+            let _ = writeln!(css, "@define-color accent_fg_color {accent_fg};");
+            let _ = writeln!(
+                css,
+                "@define-color accent_color mix({accent_hex}, @window_fg_color, {accent_mix});"
+            );
+            let _ = writeln!(css, ":root {{");
+            let _ = writeln!(css, "  --accent-bg-color: {accent_hex};");
+            let _ = writeln!(css, "  --accent-fg-color: {accent_fg};");
+            let _ = writeln!(css, "  --accent-color: @accent_color;");
+            let _ = writeln!(css, "}}");
+            let _ = writeln!(css, "@define-color rpmx_accent @accent_color;");
+            let _ = writeln!(css, "@define-color rpmx_accent_bg @accent_bg_color;");
+            let _ = writeln!(css, "@define-color rpmx_accent_fg @accent_fg_color;");
+        }
     }
-
-    let _ = writeln!(css, "@define-color accent_bg_color {accent_hex};");
-    let _ = writeln!(css, "@define-color accent_fg_color {accent_fg};");
-    let _ = writeln!(
-        css,
-        "@define-color accent_color mix({accent_hex}, @window_fg_color, {accent_mix});"
-    );
-    let _ = writeln!(css, ":root {{");
-    let _ = writeln!(css, "  --accent-bg-color: {accent_hex};");
-    let _ = writeln!(css, "  --accent-fg-color: {accent_fg};");
-    let _ = writeln!(css, "  --accent-color: @accent_color;");
-    let _ = writeln!(css, "}}");
-    let _ = writeln!(css, "@define-color rpmx_accent @accent_color;");
-    let _ = writeln!(css, "@define-color rpmx_accent_bg @accent_bg_color;");
-    let _ = writeln!(css, "@define-color rpmx_accent_fg @accent_fg_color;");
 
     let hero_top_mix = if vivid { "0.18" } else { "0.10" };
     let hero_bot_mix = if vivid { "0.08" } else { "0.03" };
@@ -879,6 +914,19 @@ button.rpmx-category-card {
 .rpmx-custom-accent.rpmx-vivid row.action:hover {
   background-color: alpha(@rpmx_accent_bg, 0.04);
 }
+
+.rpmx-distro-theme .rpmx-stat-value.rpmx-stat-value-accent,
+.rpmx-distro-theme .rpmx-stat-value-accent,
+.rpmx-distro-theme .rpmx-nav-badge-accent,
+.rpmx-distro-theme .rpmx-brand-badge,
+.rpmx-custom-accent.rpmx-distro-theme .rpmx-hero-emblem,
+.rpmx-distro-theme .rpmx-hero-emblem,
+.rpmx-custom-accent.rpmx-distro-theme link,
+.rpmx-custom-accent.rpmx-distro-theme button.link,
+.rpmx-distro-theme link,
+.rpmx-distro-theme button.link {
+  color: @window_fg_color;
+}
 ";
 
 #[cfg(test)]
@@ -1391,5 +1439,32 @@ mod tests {
                 "System mode render_token_css must not emit '{forbidden}'"
             );
         }
+    }
+
+    #[test]
+    fn implicit_distro_theme_keeps_typography_neutral_without_overriding_root_accent_color() {
+        let mut cfg = RpmxConfig::default();
+        cfg.ui.theme = UiTheme::Distro;
+        cfg.ui.accent_color = None;
+        assert!(super::is_implicit_distro_theme(&cfg));
+
+        let suse = sample_distro(DistroFamily::OpenSuse);
+        let suse_css = render_token_css(&cfg, Some(&suse), true);
+        assert!(
+            suse_css.contains("@define-color rpmx_accent mix(#57e389, @window_fg_color, 0.24);")
+        );
+        assert!(suse_css.contains("@define-color rpmx_accent_bg #57e389;"));
+        assert!(suse_css.contains("@define-color rpmx_hero_top"));
+        assert!(!suse_css.contains("@define-color accent_color"));
+        assert!(!suse_css.contains("--accent-color:"));
+        assert!(KIT_CSS.contains(".rpmx-distro-theme .rpmx-stat-value-accent"));
+        assert!(KIT_CSS.contains(".rpmx-distro-theme button.link"));
+
+        // Explicit user accent override disables implicit calm mode.
+        cfg.ui.accent_color = Some("#57e389".to_owned());
+        assert!(!super::is_implicit_distro_theme(&cfg));
+        let explicit_css = render_token_css(&cfg, Some(&suse), true);
+        assert!(explicit_css.contains("@define-color accent_color"));
+        assert!(explicit_css.contains("--accent-color:"));
     }
 }

@@ -545,8 +545,8 @@ class TestTier1Feature4DashboardOsLogo(unittest.TestCase):
         with IsolatedEnv() as env:
             write_custom_gtk4_theme(
                 env,
-                accent_hex="#2ec27e",
-                bg_hex="#101815",
+                accent_hex="#62a0ea",
+                bg_hex="#1e1e24",
                 icon_theme_name="empty-suse-theme",
                 distro_logos=(),
             )
@@ -1341,8 +1341,8 @@ class TestTier1SourcesProviderLogos(unittest.TestCase):
         with IsolatedEnv("opensuse-tumbleweed") as env:
             write_custom_gtk4_theme(
                 env,
-                accent_hex="#2ec27e",
-                bg_hex="#101815",
+                accent_hex="#62a0ea",
+                bg_hex="#1e1e24",
                 icon_theme_name="empty-suse-theme",
                 distro_logos=(),
             )

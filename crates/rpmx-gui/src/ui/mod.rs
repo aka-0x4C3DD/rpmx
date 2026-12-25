@@ -404,6 +404,8 @@ pub fn launch_gtk_with(opts: GuiLaunchOptions) -> i32 {
         eprintln!("failed to initialize libadwaita runtime");
         return 1;
     }
+    dialogs::ensure_runtime_desktop_icon_fallback();
+    gtk::Window::set_default_icon_name(APP_ID);
 
     let adw_app = adw::Application::builder()
         .application_id(APP_ID)
@@ -420,6 +422,18 @@ pub fn launch_gtk_with(opts: GuiLaunchOptions) -> i32 {
         ..Default::default()
     });
     0
+}
+
+fn register_startup_app_icon(
+    root: &adw::ApplicationWindow,
+    cache_dir: Option<&Path>,
+) -> gtk::gdk::Display {
+    let display = gtk::prelude::WidgetExt::display(root);
+    let cache_root = cache_dir.map_or_else(local_cache_root, Path::to_path_buf);
+    dialogs::ensure_bundled_app_icon_at(&gtk::IconTheme::for_display(&display), &cache_root);
+    gtk::Window::set_default_icon_name(APP_ID);
+    root.set_icon_name(Some(APP_ID));
+    display
 }
 
 impl Component for AppModel {
@@ -443,8 +457,8 @@ impl Component for AppModel {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let theme_css =
-            themes::ThemeCssController::install(&gtk::prelude::WidgetExt::display(&root));
+        let display = register_startup_app_icon(&root, init.cache_dir.as_deref());
+        let theme_css = themes::ThemeCssController::install(&display);
         let dark_tx = sender.input_sender().clone();
         adw::StyleManager::default().connect_dark_notify(move |_| {
             let _ = dark_tx.send(AppMsg::ThemeAppearanceChanged);

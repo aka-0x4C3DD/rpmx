@@ -472,6 +472,7 @@ fn run_widget_checks() {
     fs::create_dir_all(&icon_dir).expect("mkdir icon_dir");
 
     verify_f3_system_theme_and_icon_adherence(&dir);
+    verify_distro_calm_typography_and_startup_icon(&dir);
 
     let scheduler = Arc::new(ExecutionScheduler::new(
         Arc::new(MockUiExecutor),
@@ -8167,6 +8168,114 @@ fn verify_f3_system_theme_and_icon_adherence(base_dir: &Path) {
         "F3: explicit Catppuccin preset must override host accent (got {:?})",
         (cat_fg.red(), cat_fg.green(), cat_fg.blue())
     );
+
+    win.close();
+    drop(ctrl);
+    flush_events(6);
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_distro_calm_typography_and_startup_icon(base_dir: &Path) {
+    struct SearchPathResetGuard(gtk::IconTheme, Vec<PathBuf>);
+    impl Drop for SearchPathResetGuard {
+        fn drop(&mut self) {
+            let refs: Vec<&Path> = self.1.iter().map(PathBuf::as_path).collect();
+            self.0.set_search_path(&refs);
+        }
+    }
+
+    let icon_dir = base_dir.join("icons-distro-startup");
+    let _ = fs::create_dir_all(&icon_dir);
+    let cache_dir = base_dir.join("distro-startup-cache");
+    let display = gtk::gdk::Display::default().expect("gdk display");
+    let theme = gtk::IconTheme::for_display(&display);
+    let orig_paths = theme.search_path();
+    let _search_guard = SearchPathResetGuard(theme.clone(), orig_paths);
+
+    let mut model = seed_demo_model(&icon_dir);
+    let mut suse_cfg = model.config().clone();
+    suse_cfg.ui.theme = rpmx_core::config::UiTheme::Distro;
+    suse_cfg.ui.accent_color = None;
+    model.apply_config(suse_cfg);
+    let detect_id = TaskId(19);
+    model.set_active_detect_task(Some(detect_id));
+    model.ingest_events(&[SchedulerEvent::Item {
+        task_id: detect_id,
+        kind: "distro".to_owned(),
+        data: serde_json::to_value(DistroInfo {
+            id: "opensuse-tumbleweed".to_owned(),
+            family: DistroFamily::OpenSuse,
+            variant: None,
+            version_id: Some("20261224".to_owned()),
+            pretty_name: "openSUSE Tumbleweed".to_owned(),
+            logo: None,
+            is_immutable: false,
+            package_manager: PackageManager::Zypper,
+            upgrade_mode: UpgradeMode::Dup,
+            supports_rollback: true,
+        })
+        .expect("suse distro"),
+    }]);
+
+    let scheduler = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let ctrl = AppModel::builder().launch(AppInit {
+        headless_smoke: false,
+        model: Some(model),
+        scheduler: Some(scheduler),
+        icon_cache_dirs: Some(vec![icon_dir]),
+        skip_startup_queries: true,
+        config_path: Some(base_dir.join("suse-config.toml")),
+        cache_dir: Some(cache_dir),
+        ..Default::default()
+    });
+    let win = ctrl.widgets().window.clone();
+    win.set_default_size(1280, 800);
+    present_and_settle(&win);
+    flush_events(12);
+
+    assert!(
+        win.has_css_class("rpmx-distro-theme"),
+        "openSUSE Distro mode must attach .rpmx-distro-theme"
+    );
+    assert_eq!(
+        win.icon_name().as_deref(),
+        Some(rpmx_core::APP_ID),
+        "window icon name must be registered at startup for taskbar/dock display"
+    );
+    assert!(
+        theme.has_icon(rpmx_core::APP_ID),
+        "bundled app icon must be registered in IconTheme at startup without opening About"
+    );
+
+    let accent_stat = find_all_matching(ctrl.widgets().content_box.upcast_ref(), |w| {
+        w.has_css_class("rpmx-stat-value-accent")
+    })
+    .into_iter()
+    .next()
+    .expect("suse stat value accent");
+    let fg = accent_stat.color();
+    assert!(
+        (fg.green() - fg.red()).abs() < 0.08 && (fg.green() - fg.blue()).abs() < 0.08,
+        "Tumbleweed Distro mode .rpmx-stat-value-accent text must stay neutral instead of green, got {:?}",
+        (fg.red(), fg.green(), fg.blue())
+    );
+
+    let mut explicit_cfg = ctrl.model().state().config().clone();
+    explicit_cfg.ui.theme = rpmx_core::config::UiTheme::Catppuccin;
+    ctrl.emit(AppMsg::ApplySavedConfig(Box::new(explicit_cfg)));
+    flush_events(10);
+    assert!(
+        !win.has_css_class("rpmx-distro-theme"),
+        "explicit preset must remove .rpmx-distro-theme"
+    );
+
+    let mut sys_cfg = ctrl.model().state().config().clone();
+    sys_cfg.ui.theme = rpmx_core::config::UiTheme::System;
+    ctrl.emit(AppMsg::ApplySavedConfig(Box::new(sys_cfg)));
+    flush_events(6);
 
     win.close();
     drop(ctrl);

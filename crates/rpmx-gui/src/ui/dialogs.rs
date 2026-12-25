@@ -1,6 +1,7 @@
 //! Libadwaita dialogs: Task Centre, Confirmation Sheet, 4-page Preferences, Feedback, About, and Shortcuts.
 
 use std::cell::{Cell, RefCell};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -3395,7 +3396,10 @@ where
 }
 
 const BUNDLED_APP_ICON_SVG: &str = include_str!("../../../../assets/icon.svg");
+const BUNDLED_DESKTOP_ENTRY: &str =
+    include_str!("../../../../dist/applications/io.github.aka_0x4C3DD.rpmx.desktop");
 
+/// Stages `assets/icon.svg` under `cache_root/icons/hicolor/scalable/apps/{APP_ID}.svg`.
 fn stage_bundled_app_icon_at(cache_root: &Path) -> std::io::Result<PathBuf> {
     let icons_root = cache_root.join("icons");
     let svg_dir = icons_root.join("hicolor/scalable/apps");
@@ -3407,7 +3411,8 @@ fn stage_bundled_app_icon_at(cache_root: &Path) -> std::io::Result<PathBuf> {
     Ok(icons_root)
 }
 
-fn ensure_bundled_about_icon_at(theme: &gtk::IconTheme, cache_root: &Path) {
+/// Ensures `APP_ID` is resolvable in `theme` by staging `assets/icon.svg` under `cache_root` when missing.
+pub(crate) fn ensure_bundled_app_icon_at(theme: &gtk::IconTheme, cache_root: &Path) {
     let icons_root = cache_root.join("icons");
     let already_registered = theme.search_path().iter().any(|p| p == &icons_root);
     if theme.has_icon(APP_ID) && !already_registered {
@@ -3423,6 +3428,67 @@ fn ensure_bundled_about_icon_at(theme: &gtk::IconTheme, cache_root: &Path) {
         let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
         theme.set_search_path(&refs);
     }
+}
+
+/// Registers the bundled YAPA icon with the active display's default `gtk::IconTheme`.
+pub(crate) fn ensure_bundled_app_icon(display: &gdk::Display) {
+    let theme = gtk::IconTheme::for_display(display);
+    ensure_bundled_app_icon_at(&theme, &local_cache_root());
+}
+
+/// Installs a user-local `.desktop` entry and `hicolor` icon under `data_home` when absent system-wide.
+pub(crate) fn stage_user_desktop_icon_fallback_at(
+    data_home: &Path,
+    system_desktop_roots: &[&Path],
+) -> std::io::Result<bool> {
+    let desktop_name = format!("{APP_ID}.desktop");
+    if system_desktop_roots
+        .iter()
+        .any(|dir| dir.join(&desktop_name).is_file())
+    {
+        return Ok(false);
+    }
+    let svg_dir = data_home.join("icons/hicolor/scalable/apps");
+    let svg_path = svg_dir.join(format!("{APP_ID}.svg"));
+    if !svg_path.is_file() {
+        fs::create_dir_all(&svg_dir)?;
+        fs::write(&svg_path, BUNDLED_APP_ICON_SVG)?;
+    }
+    let apps_dir = data_home.join("applications");
+    let desktop_path = apps_dir.join(&desktop_name);
+    if !desktop_path.is_file() {
+        fs::create_dir_all(&apps_dir)?;
+        fs::write(&desktop_path, BUNDLED_DESKTOP_ENTRY)?;
+    }
+    Ok(true)
+}
+
+/// Resolves `XDG_DATA_HOME` (or `$HOME/.local/share`) and installs desktop/icon fallback when unpackaged.
+pub(crate) fn ensure_runtime_desktop_icon_fallback() {
+    let is_mock = env::var_os("RPMX_MOCK_APPSTREAM_DIR").is_some_and(|v| !v.is_empty())
+        || env::var_os("MOCK_BACKEND").is_some_and(|v| !v.is_empty());
+    if Path::new("/.flatpak-info").exists() || is_mock {
+        return;
+    }
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/share"))
+        });
+    let Some(data_home) = data_home else {
+        return;
+    };
+    let _ = stage_user_desktop_icon_fallback_at(
+        &data_home,
+        &[
+            Path::new("/usr/share/applications"),
+            Path::new("/usr/local/share/applications"),
+            Path::new("/app/share/applications"),
+        ],
+    );
 }
 
 fn select_about_icon_name(has_icon: impl Fn(&str) -> bool) -> &'static str {
@@ -3441,7 +3507,7 @@ fn select_about_icon_name(has_icon: impl Fn(&str) -> bool) -> &'static str {
 pub fn present_about_dialog(parent: &adw::ApplicationWindow) {
     let display = gtk::prelude::WidgetExt::display(parent);
     let theme = gtk::IconTheme::for_display(&display);
-    ensure_bundled_about_icon_at(&theme, &local_cache_root());
+    ensure_bundled_app_icon(&display);
     let icon_name = select_about_icon_name(|name| theme.has_icon(name));
     let about = adw::AboutDialog::builder()
         .application_name("YAPA")
@@ -3674,9 +3740,9 @@ mod tests {
     use crate::model::{PreferencesPageId, clear_local_caches_at};
 
     use super::{
-        BUNDLED_APP_ICON_SVG, confirmation_scope_labels, format_change_action_verb,
-        priority_focus_target, reset_toast_title, select_about_icon_name,
-        stage_bundled_app_icon_at,
+        BUNDLED_APP_ICON_SVG, BUNDLED_DESKTOP_ENTRY, confirmation_scope_labels,
+        format_change_action_verb, priority_focus_target, reset_toast_title,
+        select_about_icon_name, stage_bundled_app_icon_at, stage_user_desktop_icon_fallback_at,
     };
 
     #[test]
@@ -3761,5 +3827,52 @@ mod tests {
         assert_eq!(priority_focus_target(2, -1, 3, true), (1, true));
         // Save failure (!committed) stays on original row
         assert_eq!(priority_focus_target(0, 1, 3, false), (0, false));
+    }
+
+    #[test]
+    fn user_desktop_icon_fallback_stages_when_system_entry_absent_only() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!(
+            "rpmx-desktop-fallback-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let sys_apps = base.join("usr-share-applications");
+        let empty_sys = base.join("empty-usr-share-applications");
+        let data_home = base.join("xdg-data-home");
+        fs::create_dir_all(&sys_apps).expect("create sys apps dir");
+        fs::create_dir_all(&empty_sys).expect("create empty sys dir");
+        let desktop_file = format!("{APP_ID}.desktop");
+        fs::write(sys_apps.join(&desktop_file), BUNDLED_DESKTOP_ENTRY).expect("write sys desktop");
+
+        // When system-wide desktop entry exists, user-local fallback must no-op.
+        assert!(
+            !stage_user_desktop_icon_fallback_at(&data_home, &[&sys_apps])
+                .expect("system desktop probe")
+        );
+        assert!(!data_home.exists());
+
+        // When absent system-wide, icon SVG and .desktop entry are staged idempotently.
+        assert!(
+            stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys])
+                .expect("stage user fallback")
+        );
+        let staged_svg = data_home.join(format!("icons/hicolor/scalable/apps/{APP_ID}.svg"));
+        let staged_desktop = data_home.join(format!("applications/{desktop_file}"));
+        assert_eq!(
+            fs::read_to_string(&staged_svg).expect("read staged svg"),
+            BUNDLED_APP_ICON_SVG
+        );
+        assert_eq!(
+            fs::read_to_string(&staged_desktop).expect("read staged desktop"),
+            BUNDLED_DESKTOP_ENTRY
+        );
+        assert!(
+            stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys])
+                .expect("idempotent second stage")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
