@@ -2263,16 +2263,8 @@ fn run_provider_dispatch_main(cli: &Cli, cancel_flag: Arc<AtomicBool>) -> ExitCo
                 ),
             );
             let stream_progress = Arc::new(AtomicBool::new(false));
-            let runner = SystemRunner {
-                verbose: cli.verbose || config.logs.verbose,
-                cancel_flag: Some(cancel_flag),
-                timeout: Some(std::time::Duration::from_secs(u64::from(
-                    config.network.timeout_secs,
-                ))),
-                progress_sink: Some(make_progress_sink(cli.output, Arc::clone(&stream_progress))),
-                log_sink: Some(make_log_sink(Arc::clone(&logger))),
-                ..SystemRunner::default()
-            };
+            let runner =
+                build_cli_system_runner(cli, &config, cancel_flag, &stream_progress, &logger);
             let adapter = adapter_for_settings(
                 &info,
                 Some(config.downloads.parallel),
@@ -2302,11 +2294,7 @@ fn run_provider_dispatch_main(cli: &Cli, cancel_flag: Arc<AtomicBool>) -> ExitCo
                 stream_progress: &stream_progress,
             };
             let code = dispatch_provider_command(&ctx);
-            let done_level = if code == ExitCode::Ok || code == ExitCode::ConfirmRequired {
-                "INFO"
-            } else {
-                "WARN"
-            };
+            let done_level = dispatch_done_log_level(code);
             let _ = logger.append(
                 done_level,
                 &format!(
@@ -2317,6 +2305,33 @@ fn run_provider_dispatch_main(cli: &Cli, cancel_flag: Arc<AtomicBool>) -> ExitCo
             );
             code
         }
+    }
+}
+
+fn build_cli_system_runner(
+    cli: &Cli,
+    config: &RpmxConfig,
+    cancel_flag: Arc<AtomicBool>,
+    stream_progress: &Arc<AtomicBool>,
+    logger: &Arc<DiagnosticLogger>,
+) -> SystemRunner {
+    SystemRunner {
+        verbose: cli.verbose || config.logs.verbose,
+        cancel_flag: Some(cancel_flag),
+        timeout: Some(std::time::Duration::from_secs(u64::from(
+            config.network.timeout_secs,
+        ))),
+        progress_sink: Some(make_progress_sink(cli.output, Arc::clone(stream_progress))),
+        log_sink: Some(make_log_sink(Arc::clone(logger))),
+        ..SystemRunner::default()
+    }
+}
+
+const fn dispatch_done_log_level(code: ExitCode) -> &'static str {
+    if matches!(code, ExitCode::Ok | ExitCode::ConfirmRequired) {
+        "INFO"
+    } else {
+        "WARN"
     }
 }
 
@@ -3237,5 +3252,48 @@ mod tests {
             ),
             ExitCode::GeneralError
         );
+    }
+
+    #[test]
+    fn mutant_killer_cli_system_runner_and_log_level() {
+        let dir = std::env::temp_dir().join(format!("rpmx-cli-runner-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let logger = Arc::new(DiagnosticLogger::new(
+            dir.clone(),
+            3,
+            1024 * 1024,
+            rpmx_core::diagnostics::RedactionContext::from_env(),
+        ));
+        let mut cli = Cli::try_parse_from(["rpmx", "--output", "json", "detect"]).unwrap();
+        let mut cfg = RpmxConfig::default();
+        cfg.network.timeout_secs = 42;
+        cfg.logs.verbose = true;
+        let stream_progress = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let runner = build_cli_system_runner(&cli, &cfg, cancel_flag, &stream_progress, &logger);
+        assert!(runner.verbose);
+        assert_eq!(runner.timeout, Some(std::time::Duration::from_secs(42)));
+        assert!(runner.cancel_flag.is_some());
+        assert!(runner.progress_sink.is_some());
+        runner.log_sink.as_ref().unwrap()("INFO", "runner-log-probe");
+        let lines = logger.read_recent_lines(5);
+        assert!(lines.iter().any(|l| l.contains("runner-log-probe")));
+
+        cfg.logs.verbose = false;
+        cli.verbose = true;
+        let runner_cli_verbose = build_cli_system_runner(
+            &cli,
+            &cfg,
+            Arc::new(AtomicBool::new(false)),
+            &stream_progress,
+            &logger,
+        );
+        assert!(runner_cli_verbose.verbose);
+
+        assert_eq!(dispatch_done_log_level(ExitCode::Ok), "INFO");
+        assert_eq!(dispatch_done_log_level(ExitCode::ConfirmRequired), "INFO");
+        assert_eq!(dispatch_done_log_level(ExitCode::GeneralError), "WARN");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

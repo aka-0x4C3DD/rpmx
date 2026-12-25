@@ -457,17 +457,16 @@ fn next_auth_header_match<'a>(
     cursor: usize,
     headers: &[&'a str],
 ) -> Option<(usize, &'a str, usize, bool)> {
-    let mut next_match: Option<(usize, &str, usize, bool)> = None;
-    for header in headers {
-        if let Some(abs) = find_next_bounded(lower, cursor, header, |haystack, abs| {
-            auth_header_colon_len(haystack, abs, header).is_some()
-        }) && let Some((hlen, key_quoted)) = auth_header_colon_len(lower, abs, header)
-            && next_match.is_none_or(|(best, _, _, _)| abs < best)
-        {
-            next_match = Some((abs, *header, hlen, key_quoted));
-        }
-    }
-    next_match
+    headers
+        .iter()
+        .filter_map(|header| {
+            let abs = find_next_bounded(lower, cursor, header, |haystack, pos| {
+                auth_header_colon_len(haystack, pos, header).is_some()
+            })?;
+            let (hlen, key_quoted) = auth_header_colon_len(lower, abs, header)?;
+            Some((abs, *header, hlen, key_quoted))
+        })
+        .min_by_key(|m| m.0)
 }
 
 fn emit_scrubbed_header_value(
@@ -516,39 +515,36 @@ fn scrub_auth_headers(input: &str) -> String {
         "cookie",
         "set-cookie",
     ];
-    let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-
-    while cursor < input.len() {
-        let Some((pos, header, hlen, key_quoted)) = next_auth_header_match(&lower, cursor, HEADERS)
+    let mut rest = input;
+    for _ in 0..=input.len() {
+        let lower = rest.to_ascii_lowercase();
+        let Some((pos, header, hlen, key_quoted)) = next_auth_header_match(&lower, 0, HEADERS)
         else {
-            out.push_str(&input[cursor..]);
             break;
         };
         let is_cookie = matches!(header, "cookie" | "set-cookie");
+        let (prefix, from_header) = rest.split_at(pos);
         let outer_quote = (!key_quoted)
             .then(|| {
-                input[..pos]
+                prefix
                     .chars()
                     .next_back()
-                    .filter(|c| *c == '"' || *c == '\'')
+                    .filter(|c| matches!(*c, '"' | '\''))
             })
             .flatten();
-
-        out.push_str(&input[cursor..pos + hlen]);
-        let after_colon = &input[pos + hlen..];
-        let ws_len = after_colon
-            .char_indices()
-            .take_while(|(_, c)| *c == ' ' || *c == '\t')
-            .map(|(i, c)| i + c.len_utf8())
-            .last()
-            .unwrap_or(0);
-        out.push_str(&after_colon[..ws_len]);
-        let val_consumed =
-            emit_scrubbed_header_value(&mut out, &after_colon[ws_len..], is_cookie, outer_quote);
-        cursor = pos + hlen + ws_len + val_consumed;
+        let (header_and_colon, after_colon) = from_header.split_at(hlen);
+        let ws_end = after_colon
+            .find(|c: char| c != ' ' && c != '\t')
+            .unwrap_or(after_colon.len());
+        let (ws, val_slice) = after_colon.split_at(ws_end);
+        out.push_str(prefix);
+        out.push_str(header_and_colon);
+        out.push_str(ws);
+        let val_consumed = emit_scrubbed_header_value(&mut out, val_slice, is_cookie, outer_quote);
+        rest = &val_slice[val_consumed..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -1283,7 +1279,7 @@ pub fn build_github_issue_url(
     report: &DiagnosticReport,
 ) -> String {
     let base = build_github_base_url(repo_url, template, report).unwrap_or_default();
-    if !matches!(template, IssueTemplate::BugReport) || base.len() >= MAX_GITHUB_URL_LEN {
+    if !matches!(template, IssueTemplate::BugReport) {
         return base;
     }
 
@@ -1411,6 +1407,22 @@ mod tests {
             scrub_auth_headers(empty_quoted),
             "Authorization: Bearer \"\""
         );
+        assert_eq!(
+            scrub_auth_headers("curl -H \"Cookie: sid=123; a=b\" tail"),
+            "curl -H \"Cookie: <REDACTED>\" tail"
+        );
+        assert_eq!(
+            scrub_auth_headers("curl -H 'Cookie: sid=123; a=b' tail"),
+            "curl -H 'Cookie: <REDACTED>' tail"
+        );
+        assert_eq!(
+            scrub_auth_headers("\"Cookie\": s=\"a b\"\nend"),
+            "\"Cookie\": <REDACTED>\nend"
+        );
+        assert_eq!(
+            scrub_auth_headers("\"Cookie\": s=\"a b\"'end"),
+            "\"Cookie\": <REDACTED>'end"
+        );
     }
 
     #[test]
@@ -1436,7 +1448,19 @@ mod tests {
             IssueTemplate::BugReport,
             &report,
         );
-        assert!(url_long_distro.len() <= MAX_GITHUB_URL_LEN);
+        assert!(url_long_distro.len() > 4000 && url_long_distro.len() <= MAX_GITHUB_URL_LEN);
+
+        let mut report_med = report.clone();
+        report_med.distro = "Fedora Linux 42 Workstation Edition x86_64 Desktop".to_owned();
+        let url_med = build_github_issue_url(
+            "https://github.com/example/rpmx",
+            IssueTemplate::BugReport,
+            &report_med,
+        );
+        assert!(
+            url_med.contains("Workstation%20Edition%20x86_64%20Desktop")
+                && url_med.len() <= MAX_GITHUB_URL_LEN
+        );
 
         let url_long_repo = build_github_issue_url(
             &format!("https://github.com/{}/rpmx", "o".repeat(4200)),
@@ -1452,5 +1476,24 @@ mod tests {
         );
         assert!(feat.contains("template=feature_request.yml"));
         assert!(!feat.contains("&diagnostics="));
+
+        let mut report_empty_distro = report;
+        report_empty_distro.distro.clear();
+        let prefix_len = build_github_base_url(
+            "https://github.com/example/rpmx",
+            IssueTemplate::BugReport,
+            &report_empty_distro,
+        )
+        .unwrap()
+        .len();
+        report_empty_distro.distro = "a".repeat(MAX_GITHUB_URL_LEN - prefix_len);
+        let exact_fit = build_github_base_url(
+            "https://github.com/example/rpmx",
+            IssueTemplate::BugReport,
+            &report_empty_distro,
+        )
+        .unwrap();
+        assert_eq!(exact_fit.len(), MAX_GITHUB_URL_LEN);
+        assert!(exact_fit.ends_with(&"a".repeat(64)));
     }
 }

@@ -777,9 +777,6 @@ fn check_flathub_repo_config_file(path: &Path) -> Option<bool> {
     let mut section_has_trusted_endpoint = false;
     for raw_line in contents.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
         if let Some(section) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             if in_flathub_section && !section_has_trusted_endpoint {
                 return None;
@@ -930,43 +927,26 @@ fn consume_appstream_component_block(
     target_ids: &HashSet<String>,
     out: &mut HashMap<String, bool>,
 ) -> bool {
+    const OPEN: &[u8] = b"<component";
+    const CLOSE: &[u8] = b"</component>";
     let Some(open_idx) = find_component_open(buf) else {
-        let keep = buf.len().min(b"<component".len() - 1);
-        let drain_len = buf.len() - keep;
-        if drain_len > 0 {
-            buf.drain(..drain_len);
-        }
+        let keep = buf.len().min(OPEN.len().saturating_sub(1));
+        buf.drain(..buf.len() - keep);
         return false;
     };
-    let after_open_kw = open_idx + b"<component".len();
-    let Some(&next_byte) = buf.get(after_open_kw) else {
-        if open_idx > 0 {
-            buf.drain(..open_idx);
-        }
+    let after_open = &buf[open_idx..];
+    let Some(gt_rel) = after_open.iter().position(|&b| b == b'>') else {
+        buf.drain(..open_idx);
         return false;
     };
-    if next_byte != b'>' && !next_byte.is_ascii_whitespace() {
-        buf.drain(..after_open_kw);
-        return true;
-    }
-    let Some(gt_rel) = buf[after_open_kw..].iter().position(|&b| b == b'>') else {
-        if open_idx > 0 {
-            buf.drain(..open_idx);
-        }
-        return false;
-    };
-    let body_start = after_open_kw + gt_rel + 1;
-    if buf[after_open_kw..after_open_kw + gt_rel]
-        .trim_ascii_end()
-        .ends_with(b"/")
-    {
+    let body_start_rel = gt_rel + 1;
+    let body_start = open_idx + body_start_rel;
+    if after_open[..gt_rel].trim_ascii_end().ends_with(b"/") {
         buf.drain(..body_start);
         return true;
     }
-    let Some(close_rel) = find_subslice(&buf[body_start..], b"</component>") else {
-        if open_idx > 0 {
-            buf.drain(..open_idx);
-        }
+    let Some(close_rel) = find_subslice(&buf[body_start..], CLOSE) else {
+        buf.drain(..open_idx);
         return false;
     };
     let body_end = body_start + close_rel;
@@ -980,7 +960,7 @@ fn consume_appstream_component_block(
             .and_modify(|v| *v |= verified)
             .or_insert(verified);
     }
-    buf.drain(..body_end + b"</component>".len());
+    buf.drain(..body_end + CLOSE.len());
     true
 }
 
@@ -1003,7 +983,11 @@ fn stream_flathub_appstream<R: Read>(
             return None;
         }
         buf.extend_from_slice(&chunk[..n]);
-        while consume_appstream_component_block(&mut buf, target_ids, &mut out) {}
+        for _ in 0..=buf.len() {
+            if !consume_appstream_component_block(&mut buf, target_ids, &mut out) {
+                break;
+            }
+        }
     }
 
     Some(out)
@@ -1306,7 +1290,7 @@ mod tests {
         let trusted_ini = dir.join("ok.repo");
         fs::write(
             &trusted_ini,
-            "# comment\n; semi\n[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\n\n[remote \"fedora\"]\nurl=https://pkgs.fedoraproject.org/\n",
+            "[remote \"flathub\"]\n# url=https://evil.example/r\n; metalink=https://evil.example/m\nurl=https://dl.flathub.org/repo/\n\n[remote \"fedora\"]\nurl=https://pkgs.fedoraproject.org/\n",
         )
         .unwrap();
         assert_eq!(check_flathub_repo_config_file(&trusted_ini), Some(true));
@@ -1335,8 +1319,118 @@ mod tests {
         let mut buf = Vec::new();
         for chunk in xml.as_bytes().chunks(3) {
             buf.extend_from_slice(chunk);
-            while consume_appstream_component_block(&mut buf, &targets, &mut out) {}
+            for _ in 0..=buf.len() {
+                if !consume_appstream_component_block(&mut buf, &targets, &mut out) {
+                    break;
+                }
+            }
         }
         assert_eq!(out.get("org.demo.App"), Some(&true));
+
+        let mut self_closing = b"<component />".to_vec();
+        assert!(consume_appstream_component_block(
+            &mut self_closing,
+            &targets,
+            &mut out
+        ));
+        assert_eq!(self_closing, b"");
+    }
+
+    #[test]
+    fn flathub_stream_reader_and_verification_entry_cover_all_guards() {
+        struct ChunkedReader<'a>(&'a [u8], usize);
+        impl Read for ChunkedReader<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let take = dst.len().min(self.1).min(self.0.len());
+                dst[..take].copy_from_slice(&self.0[..take]);
+                self.0 = &self.0[take..];
+                Ok(take)
+            }
+        }
+
+        let stream_xml = concat!(
+            "<component></component>",
+            "<component/>",
+            "<component type=\"desktop\"><id>org.a.One</id>",
+            "<custom><value key=\"flathub::verification::verified\">true</value></custom></component>",
+            "<component><id>org.b.Two</id></component>",
+            "tail</components>"
+        );
+        let stream_targets = HashSet::from(["org.a.One".to_owned(), "org.b.Two".to_owned()]);
+        let streamed =
+            stream_flathub_appstream(ChunkedReader(stream_xml.as_bytes(), 5), &stream_targets)
+                .expect("streamed appstream");
+        assert_eq!(streamed.get("org.a.One"), Some(&true));
+        assert_eq!(streamed.get("org.b.Two"), Some(&false));
+
+        let runner = crate::source::ScriptedRunner::from_ok(&[
+            r#"{"verification_verified":true}"#,
+            r#"{"verification_verified":false}"#,
+        ]);
+        let fp = FlatpakProvider::new(FlatpakScope::User, &runner);
+        let local_map = HashMap::new();
+        let make_pkg = |id: &str| PackageSummary {
+            name: id.to_owned(),
+            version: None,
+            source: "flatpak".to_owned(),
+            installed: false,
+            summary: None,
+            verified: None,
+            scope: Some("user".to_owned()),
+        };
+
+        let mut pkg_untrusted = make_pkg("org.a.One");
+        let mut lookups = 0usize;
+        fp.apply_flathub_verification_for_entry(
+            &mut pkg_untrusted,
+            &HashSet::from(["flathub".to_owned(), "untrusted".to_owned()]),
+            &local_map,
+            &mut lookups,
+        )
+        .unwrap();
+        assert_eq!(pkg_untrusted.verified, None);
+        assert_eq!(lookups, 0);
+
+        let mut pkg_other = make_pkg("org.a.One");
+        fp.apply_flathub_verification_for_entry(
+            &mut pkg_other,
+            &HashSet::from(["fedora".to_owned()]),
+            &local_map,
+            &mut lookups,
+        )
+        .unwrap();
+        assert_eq!(pkg_other.verified, None);
+        assert_eq!(lookups, 0);
+
+        let mut pkg_bad_id = make_pkg("../bad");
+        fp.apply_flathub_verification_for_entry(
+            &mut pkg_bad_id,
+            &HashSet::from(["flathub".to_owned()]),
+            &local_map,
+            &mut lookups,
+        )
+        .unwrap();
+        assert_eq!(pkg_bad_id.verified, None);
+        assert_eq!(lookups, 0);
+
+        let flathub_only = HashSet::from(["flathub".to_owned()]);
+        let mut pkg1 = make_pkg("org.a.One");
+        fp.apply_flathub_verification_for_entry(&mut pkg1, &flathub_only, &local_map, &mut lookups)
+            .unwrap();
+        assert_eq!(lookups, 1);
+
+        let mut pkg2 = make_pkg("org.b.Two");
+        fp.apply_flathub_verification_for_entry(&mut pkg2, &flathub_only, &local_map, &mut lookups)
+            .unwrap();
+        assert_eq!(lookups, 2);
+
+        let mut capped = MAX_FLATHUB_API_LOOKUPS;
+        let mut pkg3 = make_pkg("org.c.Three");
+        fp.apply_flathub_verification_for_entry(&mut pkg3, &flathub_only, &local_map, &mut capped)
+            .unwrap();
+        assert_eq!(capped, MAX_FLATHUB_API_LOOKUPS);
     }
 }

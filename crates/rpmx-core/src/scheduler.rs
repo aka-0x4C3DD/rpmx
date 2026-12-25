@@ -142,91 +142,88 @@ fn apply_scope_override(args: &mut Vec<String>, scope: ScopeChoice) {
     if args.first().map(String::as_str) == Some("--host") && rpmx_start == 0 {
         return;
     }
-    let mut flags_end = args[rpmx_start..]
+    let tail_start = args[rpmx_start..]
         .iter()
         .position(|a| a == "--")
         .map_or(args.len(), |offset| rpmx_start + offset);
-    let mut idx = rpmx_start;
-    while idx < flags_end {
-        if args[idx] == "--user" || args[idx] == "--system" {
-            args.remove(idx);
-            flags_end -= 1;
-        } else {
-            idx += 1;
-        }
-    }
+    let tail = args.split_off(tail_start);
+    let mut head: Vec<String> = args
+        .drain(rpmx_start..)
+        .filter(|a| a != "--user" && a != "--system")
+        .collect();
     let flag = match scope {
         ScopeChoice::User => "--user",
         ScopeChoice::System => "--system",
     };
-    let insert_pos = args[rpmx_start..flags_end]
+    let insert_rel = head
         .iter()
         .position(|a| a == "--output" || a.starts_with("--output="))
-        .map_or(rpmx_start, |rel| {
-            let pos = rpmx_start + rel;
-            if args[pos] == "--output" && pos + 1 < flags_end {
-                pos + 2
-            } else if args[pos].starts_with("--output=") {
+        .map_or(0, |pos| {
+            if head[pos].starts_with("--output=") {
                 pos + 1
+            } else if pos + 1 < head.len() {
+                pos + 2
             } else {
-                rpmx_start
+                0
             }
         });
-    args.insert(insert_pos, flag.to_owned());
+    head.insert(insert_rel, flag.to_owned());
+    args.extend(head);
+    args.extend(tail);
 }
 
 fn apply_sha256_override(args: &mut Vec<String>, hex: &str) {
     if crate::source::validate_sha256_hex(hex).is_err() {
         return;
     }
-    let mut idx = 0;
-    while idx < args.len() {
-        if args[idx] == "--sha256" {
-            args.remove(idx);
-            if idx < args.len() {
-                args.remove(idx);
+    let mut cleaned = Vec::with_capacity(args.len() + 2);
+    {
+        let mut iter = args.drain(..);
+        while let Some(arg) = iter.next() {
+            if arg == "--sha256" {
+                let _ = iter.next();
+            } else if !arg.starts_with("--sha256=") {
+                cleaned.push(arg);
             }
-        } else if args[idx].starts_with("--sha256=") {
-            args.remove(idx);
-        } else {
-            idx += 1;
         }
     }
-    if let Some(pos) = args.iter().position(|a| a == "install") {
-        args.insert(pos + 1, hex.to_owned());
-        args.insert(pos + 1, "--sha256".to_owned());
+    if let Some(pos) = cleaned.iter().position(|a| a == "install") {
+        let insert_at = pos + 1;
+        cleaned.splice(
+            insert_at..insert_at,
+            ["--sha256".to_owned(), hex.to_owned()],
+        );
     } else {
-        args.push("--sha256".to_owned());
-        args.push(hex.to_owned());
+        cleaned.push("--sha256".to_owned());
+        cleaned.push(hex.to_owned());
     }
+    *args = cleaned;
 }
 
 fn apply_delete_data_override(args: &mut Vec<String>, delete_data: bool) {
     let Some(pos) = remove_subcommand_pos(args) else {
         return;
     };
-    let mut flags_end = args[pos + 1..]
+    let after_remove = args.split_off(pos + 1);
+    let split_idx = after_remove
         .iter()
         .position(|a| a == "--")
-        .map_or(args.len(), |offset| pos + 1 + offset);
+        .unwrap_or(after_remove.len());
+    let mut iter = after_remove.into_iter();
+    let mut flags: Vec<String> = iter.by_ref().take(split_idx).collect();
+    let passthrough: Vec<String> = iter.collect();
     if delete_data {
-        let already_present = args[pos + 1..flags_end]
+        if !flags
             .iter()
-            .any(|a| a == "--delete-data" || a == "--purge-data");
-        if !already_present {
-            args.insert(pos + 1, "--delete-data".to_owned());
+            .any(|a| a == "--delete-data" || a == "--purge-data")
+        {
+            flags.insert(0, "--delete-data".to_owned());
         }
-        return;
+    } else {
+        flags.retain(|a| a != "--delete-data" && a != "--purge-data");
     }
-    let mut idx = pos + 1;
-    while idx < flags_end {
-        if args[idx] == "--delete-data" || args[idx] == "--purge-data" {
-            args.remove(idx);
-            flags_end -= 1;
-        } else {
-            idx += 1;
-        }
-    }
+    args.extend(flags);
+    args.extend(passthrough);
 }
 
 impl CommandInvocation {
@@ -2414,12 +2411,57 @@ mod tests {
             ]
         );
 
+        let mut host_scope = vec![
+            "--host".to_owned(),
+            "rpmx".to_owned(),
+            "--verbose".to_owned(),
+            "--output".to_owned(),
+            "json".to_owned(),
+            "install".to_owned(),
+            "pkg".to_owned(),
+            "--".to_owned(),
+            "--user".to_owned(),
+        ];
+        apply_scope_override(&mut host_scope, ScopeChoice::System);
+        assert_eq!(
+            host_scope,
+            vec![
+                "--host",
+                "rpmx",
+                "--verbose",
+                "--output",
+                "json",
+                "--system",
+                "install",
+                "pkg",
+                "--",
+                "--user",
+            ]
+        );
+
+        let mut eq_out = vec![
+            "--verbose".to_owned(),
+            "--output=json".to_owned(),
+            "install".to_owned(),
+            "pkg".to_owned(),
+        ];
+        apply_scope_override(&mut eq_out, ScopeChoice::User);
+        assert_eq!(
+            eq_out,
+            vec!["--verbose", "--output=json", "--user", "install", "pkg"]
+        );
+
         let mut dangling_out = vec!["--output".to_owned()];
         apply_scope_override(&mut dangling_out, ScopeChoice::User);
         assert_eq!(dangling_out, vec!["--user", "--output"]);
+    }
 
+    #[test]
+    fn sha256_and_delete_data_overrides_cover_multi_flag_positions() {
         let valid_hex = "a".repeat(64);
         let mut sha_args = vec![
+            "--output".to_owned(),
+            "json".to_owned(),
             "install".to_owned(),
             "--sha256".to_owned(),
             "b".repeat(64),
@@ -2427,15 +2469,20 @@ mod tests {
             "pkg".to_owned(),
         ];
         apply_sha256_override(&mut sha_args, "invalid");
-        assert_eq!(sha_args.len(), 5);
+        assert_eq!(sha_args.len(), 7);
         apply_sha256_override(&mut sha_args, &valid_hex);
-        assert_eq!(sha_args, vec!["install", "--sha256", &valid_hex, "pkg"]);
+        assert_eq!(
+            sha_args,
+            vec!["--output", "json", "install", "--sha256", &valid_hex, "pkg"]
+        );
 
         let mut no_install_sha = vec!["upgrade".to_owned()];
         apply_sha256_override(&mut no_install_sha, &valid_hex);
         assert_eq!(no_install_sha, vec!["upgrade", "--sha256", &valid_hex]);
 
         let mut del_args = vec![
+            "--output".to_owned(),
+            "json".to_owned(),
             "remove".to_owned(),
             "--purge-data".to_owned(),
             "app".to_owned(),
@@ -2443,12 +2490,169 @@ mod tests {
             "--delete-data".to_owned(),
         ];
         apply_delete_data_override(&mut del_args, true);
-        assert_eq!(del_args.len(), 5);
+        assert_eq!(del_args.len(), 7);
         apply_delete_data_override(&mut del_args, false);
-        assert_eq!(del_args, vec!["remove", "app", "--", "--delete-data"]);
+        assert_eq!(
+            del_args,
+            vec!["--output", "json", "remove", "app", "--", "--delete-data"]
+        );
 
-        let mut insert_del = vec!["remove".to_owned(), "app".to_owned()];
+        let mut insert_del = vec![
+            "--output".to_owned(),
+            "json".to_owned(),
+            "remove".to_owned(),
+            "app".to_owned(),
+        ];
         apply_delete_data_override(&mut insert_del, true);
-        assert_eq!(insert_del, vec!["remove", "--delete-data", "app"]);
+        assert_eq!(
+            insert_del,
+            vec!["--output", "json", "remove", "--delete-data", "app"]
+        );
+    }
+
+    fn make_test_scheduler_engine(state: TaskState) -> Arc<SharedEngine> {
+        let mut tasks = HashMap::new();
+        tasks.insert(
+            TaskId(1),
+            TaskRecord {
+                id: TaskId(1),
+                label: "t".to_owned(),
+                locks: Vec::new(),
+                requires_elevation: false,
+                state,
+                step: TaskStep::DirectRun,
+                plan_inv: None,
+                apply_inv: CommandInvocation {
+                    program: "true".to_owned(),
+                    args: Vec::new(),
+                    env: Vec::new(),
+                },
+                revalidate_before_commit: false,
+                confirmed_plan: None,
+                active_cancel: None,
+                cancel_mode: CancelMode::Normal,
+                progress_message: None,
+                progress_percent: None,
+            },
+        );
+        Arc::new(SharedEngine {
+            inner: Mutex::new(InnerState {
+                next_id: 2,
+                tasks,
+                queue_order: Vec::new(),
+                held_locks: HashMap::new(),
+                active_auth: None,
+                active_unprivileged_count: 0,
+                max_parallel_unprivileged: 1,
+                shutdown: true,
+            }),
+            subscribers: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+            executor: Arc::new(SubprocessExecutor),
+        })
+    }
+
+    #[test]
+    fn record_progress_and_promote_cover_auth_and_queued_edges() {
+        let engine = make_test_scheduler_engine(TaskState::AwaitingAuthorization);
+        let mut ev = Vec::new();
+        record_progress_event(
+            &engine,
+            &ProgressUpdate {
+                task_id: TaskId(1),
+                message: "auth",
+                percent: Some(10.0),
+                cancellable: Some(true),
+                promote_from_auth: false,
+            },
+            &mut ev,
+        );
+        {
+            let guard = lock_unpoisoned(&engine.inner);
+            let rec = guard.tasks.get(&TaskId(1)).unwrap();
+            assert_eq!(rec.state, TaskState::AwaitingAuthorization);
+            assert_eq!(rec.progress_message.as_deref(), Some("auth"));
+            assert_eq!(rec.progress_percent, Some(10.0));
+        }
+
+        record_progress_event(
+            &engine,
+            &ProgressUpdate {
+                task_id: TaskId(1),
+                message: "run",
+                percent: Some(25.0),
+                cancellable: None,
+                promote_from_auth: true,
+            },
+            &mut ev,
+        );
+        assert_eq!(
+            lock_unpoisoned(&engine.inner)
+                .tasks
+                .get(&TaskId(1))
+                .unwrap()
+                .state,
+            TaskState::Running
+        );
+
+        {
+            let mut guard = lock_unpoisoned(&engine.inner);
+            guard.tasks.get_mut(&TaskId(1)).unwrap().state = TaskState::Queued;
+        }
+        record_progress_event(
+            &engine,
+            &ProgressUpdate {
+                task_id: TaskId(1),
+                message: "queued",
+                percent: None,
+                cancellable: None,
+                promote_from_auth: true,
+            },
+            &mut ev,
+        );
+        assert_eq!(
+            lock_unpoisoned(&engine.inner)
+                .tasks
+                .get(&TaskId(1))
+                .unwrap()
+                .state,
+            TaskState::Queued
+        );
+    }
+
+    #[test]
+    fn record_progress_non_interruptible_and_resolve_terminal_state_edges() {
+        let engine = make_test_scheduler_engine(TaskState::Running);
+        let mut ev = Vec::new();
+        record_progress_event(
+            &engine,
+            &ProgressUpdate {
+                task_id: TaskId(1),
+                message: "commit",
+                percent: Some(90.0),
+                cancellable: Some(false),
+                promote_from_auth: false,
+            },
+            &mut ev,
+        );
+        {
+            let guard = lock_unpoisoned(&engine.inner);
+            let rec = guard.tasks.get(&TaskId(1)).unwrap();
+            assert_eq!(rec.state, TaskState::RunningNonInterruptible);
+            assert_eq!(rec.cancel_mode, CancelMode::NonInterruptible);
+        }
+
+        assert_eq!(
+            resolve_terminal_task_state(true, 0, false, false),
+            TaskState::Cancelled
+        );
+        assert_eq!(
+            resolve_terminal_task_state(false, 14, false, false),
+            TaskState::Cancelled
+        );
+        assert_eq!(
+            resolve_terminal_task_state(false, 0, false, false),
+            TaskState::Succeeded
+        );
     }
 }

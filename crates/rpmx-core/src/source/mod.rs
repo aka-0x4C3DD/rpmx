@@ -738,7 +738,7 @@ fn collect_verified_targets_under_base(
             )));
         }
     };
-    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+    if !base_meta.file_type().is_dir() {
         return Err(BackendError::UnsupportedOp(format!(
             "refusing symlinked or non-directory XDG base `{}`",
             base_dir.display()
@@ -773,7 +773,7 @@ fn collect_verified_targets_under_base(
                 )));
             }
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if !meta.file_type().is_dir() {
             return Err(BackendError::UnsupportedOp(format!(
                 "refusing symlinked or non-directory XDG path `{}`",
                 target.display()
@@ -785,9 +785,7 @@ fn collect_verified_targets_under_base(
                 target.display()
             ))
         })?;
-        if canon_target.parent() != Some(canon_base.as_path())
-            || !canon_target.starts_with(&canon_base)
-        {
+        if canon_target.parent() != Some(canon_base.as_path()) {
             return Err(BackendError::UnsupportedOp(format!(
                 "XDG target `{}` escapes `{}`",
                 canon_target.display(),
@@ -1039,5 +1037,22 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+
+        let base_root =
+            std::env::temp_dir().join(format!("rpmx-xdg-notdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_root);
+        std::fs::create_dir_all(&base_root).expect("mkdir base_root");
+        let regular_file = base_root.join("regular-file");
+        std::fs::write(&regular_file, b"x").expect("write regular file");
+        let mut out_targets = Vec::new();
+        assert!(matches!(
+            collect_verified_targets_under_base(
+                &regular_file.join("child"),
+                &["app".to_owned()],
+                &mut out_targets
+            ),
+            Err(BackendError::Io(_))
+        ));
+        let _ = std::fs::remove_dir_all(&base_root);
     }
 }

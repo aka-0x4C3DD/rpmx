@@ -976,12 +976,14 @@ const ELEVATED_BACKENDS: &[&str] = &[
 const FIXED_SYSTEM_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
 
 fn parse_percent_before(line: &str, pct_idx: usize) -> Option<f32> {
-    let bytes = line.as_bytes();
-    let mut start = pct_idx;
-    while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
-        start -= 1;
-    }
-    if start == pct_idx || (start > 0 && bytes[start - 1] == b'-') {
+    let prefix = &line.as_bytes()[..pct_idx];
+    let num_len = prefix
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_digit() || **b == b'.')
+        .count();
+    let start = pct_idx - num_len;
+    if num_len == 0 || start.checked_sub(1).is_some_and(|i| prefix[i] == b'-') {
         return None;
     }
     let num_str = &line[start..pct_idx];
@@ -1458,6 +1460,24 @@ fn resolve_elevated_program(program: &str) -> Result<PathBuf, BackendError> {
     resolve_elevated_backend_in(program, &dirs)
 }
 
+fn resolve_fallback_system_program(program: &str, in_path: bool, fixed_dirs: &[&str]) -> PathBuf {
+    let mut comps = Path::new(program).components();
+    let is_bare_name = matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !in_path
+        && is_bare_name
+        && let Some(found) = fixed_dirs
+            .iter()
+            .map(|dir| Path::new(dir).join(program))
+            .find(|cand| is_executable(cand))
+    {
+        return found;
+    }
+    PathBuf::from(program)
+}
+
 fn resolve_program(
     program: &str,
     needs_pkexec: bool,
@@ -1469,18 +1489,11 @@ fn resolve_program(
     if needs_pkexec {
         return resolve_elevated_program(program);
     }
-    let req_path = Path::new(program);
-    if !req_path.is_absolute()
-        && req_path.components().count() == 1
-        && !crate::distro::is_binary_available(program)
-        && let Some(found) = FIXED_SYSTEM_DIRS
-            .iter()
-            .map(|dir| Path::new(dir).join(program))
-            .find(|cand| is_executable(cand))
-    {
-        return Ok(found);
-    }
-    Ok(PathBuf::from(program))
+    Ok(resolve_fallback_system_program(
+        program,
+        crate::distro::is_binary_available(program),
+        FIXED_SYSTEM_DIRS,
+    ))
 }
 
 fn build_invocation(
@@ -2201,7 +2214,13 @@ mod tests {
         assert!(validate_non_flag("   ", "pkg").is_err());
         assert!(validate_non_flag("bad\npkg", "pkg").is_err());
         assert!(validate_query("bad\0query").is_err());
-        assert_eq!(parse_progress_percent(".5% 5.% -5% 120% 50%"), Some(50.0));
+        assert_eq!(
+            parse_progress_percent(".5% 5.% -5% eta -10% 101% % 120% 42.5% 50%"),
+            Some(42.5)
+        );
+        assert_eq!(parse_percent_before("eta -10%", 7), None);
+        assert_eq!(parse_percent_before("100%", 3), Some(100.0));
+        assert_eq!(parse_percent_before("%", 0), None);
         let scrubbed = format_exec_summary(
             Path::new("/usr/bin/curl"),
             &[
@@ -2273,5 +2292,77 @@ mod tests {
             resolve_program("sh", false, None).unwrap(),
             PathBuf::from("sh")
         );
+    }
+
+    #[test]
+    fn resolve_fallback_and_spawn_stdout_reader_cover_cancel_and_path_cases() {
+        let dir = env::temp_dir().join(format!("rpmx-adapter-mod-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let tool = dir.join("fake-tool");
+        fs::write(&tool, "#!/bin/sh\nexit 0\n").expect("write tool");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let dir_s = dir.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_fallback_system_program("fake-tool", false, &[dir_s.as_str()]),
+            tool
+        );
+        assert_eq!(
+            resolve_fallback_system_program("fake-tool", true, &[dir_s.as_str()]),
+            PathBuf::from("fake-tool")
+        );
+        assert_eq!(
+            resolve_fallback_system_program("sub/fake-tool", false, &[dir_s.as_str()]),
+            PathBuf::from("sub/fake-tool")
+        );
+        assert_eq!(
+            resolve_fallback_system_program("/abs/fake-tool", false, &[dir_s.as_str()]),
+            PathBuf::from("/abs/fake-tool")
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let cancel_abort = Arc::new(AtomicBool::new(true));
+        let mut child_abort = Command::new("/bin/sh")
+            .args(["-c", "printf 'commit-line\\n'"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let handle_abort = spawn_stdout_reader(
+            child_abort.stdout.take(),
+            StdoutReaderConfig {
+                stage: "install".to_owned(),
+                cancel_flag: Some(cancel_abort),
+                in_critical_commit: Arc::new(AtomicBool::new(false)),
+                progress_sink: None,
+                raw_v1_sink: None,
+            },
+        );
+        let _ = child_abort.wait();
+        let (acc_abort, _) = handle_abort.join().expect("join abort");
+        assert_eq!(acc_abort, "");
+
+        let cancel_commit = Arc::new(AtomicBool::new(true));
+        let mut child_commit = Command::new("/bin/sh")
+            .args(["-c", "printf 'commit-line\\n'"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let handle_commit = spawn_stdout_reader(
+            child_commit.stdout.take(),
+            StdoutReaderConfig {
+                stage: "install".to_owned(),
+                cancel_flag: Some(cancel_commit),
+                in_critical_commit: Arc::new(AtomicBool::new(true)),
+                progress_sink: None,
+                raw_v1_sink: None,
+            },
+        );
+        let _ = child_commit.wait();
+        let (acc_commit, _) = handle_commit.join().expect("join commit");
+        assert_eq!(acc_commit, "commit-line\n");
     }
 }

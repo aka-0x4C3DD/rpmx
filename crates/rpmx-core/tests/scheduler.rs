@@ -733,17 +733,23 @@ fn defers_cancellation_during_non_interruptible_commit_until_completion() {
     ));
     gate.wait_entered();
 
-    loop {
+    let mut entered_non_interruptible = false;
+    for _ in 0..300 {
         if scheduler
             .snapshot()
             .tasks
             .iter()
             .any(|t| t.id == id1 && t.state == TaskState::RunningNonInterruptible)
         {
+            entered_non_interruptible = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        entered_non_interruptible,
+        "task never entered RunningNonInterruptible"
+    );
 
     let outcome = scheduler
         .cancel(id1)

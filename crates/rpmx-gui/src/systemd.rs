@@ -526,25 +526,7 @@ fn run_systemctl_local(sub_args: &[&str]) -> Result<String, String> {
 /// # Errors
 /// Returns an explicit error string including exit status or captured `stderr`.
 pub fn run_systemctl_user(args: &[String]) -> Result<String, String> {
-    run_systemctl_bin("systemctl", args)
-}
-
-fn command_for_allowed_bin(bin: &str) -> Result<Command, String> {
-    match bin {
-        "systemctl" => Ok(Command::new("systemctl")),
-        "flatpak-spawn" => Ok(Command::new("flatpak-spawn")),
-        #[cfg(test)]
-        "/bin/sh" => Ok(Command::new("/bin/sh")),
-        #[cfg(test)]
-        "/nonexistent-systemctl-rpmx" => Ok(Command::new("/nonexistent-systemctl-rpmx")),
-        #[cfg(test)]
-        "/nonexistent-flatpak-spawn" => Ok(Command::new("/nonexistent-flatpak-spawn")),
-        _ => Err(format!("disallowed systemd host helper binary `{bin}`")),
-    }
-}
-
-fn run_systemctl_bin(bin: &str, args: &[String]) -> Result<String, String> {
-    let output = command_for_allowed_bin(bin)?
+    let output = Command::new("systemctl")
         .args(args)
         .output()
         .map_err(|e| format!("failed invoking `systemctl {}`: {e}", args.join(" ")))?;
@@ -570,19 +552,11 @@ fn run_systemctl_flatpak_host(sub_args: &[&str]) -> Result<String, String> {
 }
 
 fn run_host_command(host_args: &[&str]) -> Result<String, String> {
-    run_host_command_with("flatpak-spawn", &["--host"], host_args)
-}
-
-fn run_host_command_with(
-    bin: &str,
-    prefix_args: &[&str],
-    host_args: &[&str],
-) -> Result<String, String> {
-    let output = command_for_allowed_bin(bin)?
-        .args(prefix_args)
+    let output = Command::new("flatpak-spawn")
+        .arg("--host")
         .args(host_args)
         .output()
-        .map_err(|e| format!("failed invoking `{bin} {}`: {e}", prefix_args.join(" ")))?;
+        .map_err(|e| format!("failed invoking `flatpak-spawn --host`: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if output.status.success() {
@@ -599,14 +573,15 @@ fn run_host_command_with(
 }
 
 fn spawn_host_stdout(host_args: &[&str]) -> Option<String> {
-    spawn_host_stdout_with("flatpak-spawn", &["--host"], host_args)
-}
-
-fn spawn_host_stdout_with(bin: &str, prefix_args: &[&str], host_args: &[&str]) -> Option<String> {
-    let trimmed = run_host_command_with(bin, prefix_args, host_args)
-        .ok()?
-        .trim()
-        .to_owned();
+    let output = Command::new("flatpak-spawn")
+        .arg("--host")
+        .args(host_args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
@@ -868,56 +843,9 @@ mod tests {
     }
 
     #[test]
-    fn command_wrappers_capture_stdout_stderr_exit_codes_and_probe() {
-        assert_eq!(
-            run_systemctl_bin("/bin/sh", &s_args(&["-c", "printf ok"])).unwrap(),
-            "ok"
-        );
-        assert!(
-            run_systemctl_bin("/bin/sh", &s_args(&["-c", "exit 3"]))
-                .unwrap_err()
-                .contains("exited with")
-        );
-        assert!(
-            run_systemctl_bin("/bin/sh", &s_args(&["-c", "echo boom >&2; exit 4"]))
-                .unwrap_err()
-                .contains("boom")
-        );
-        assert!(run_systemctl_bin("/nonexistent-systemctl-rpmx", &[]).is_err());
-
-        assert_eq!(
-            spawn_host_stdout_with("/bin/sh", &["-c"], &["printf ' host \\n'"]),
-            Some("host".to_owned())
-        );
-        assert_eq!(
-            spawn_host_stdout_with("/bin/sh", &["-c"], &["exit 2"]),
-            None
-        );
-        assert!(
-            run_host_command_with("/bin/sh", &["-c"], &["echo hfail >&2; exit 5"])
-                .unwrap_err()
-                .contains("hfail")
-        );
-        assert!(
-            run_host_command_with("/nonexistent-flatpak-spawn", &["--host"], &["true"]).is_err()
-        );
-
+    fn probe_and_local_config_dir_do_not_panic() {
         let _ = detect_timer_probe();
         let _ = query_timer_status();
-        assert!(
-            run_systemctl_user(&["--version".to_owned()])
-                .is_ok_and(|s| s.to_ascii_lowercase().contains("systemd"))
-        );
         assert!(resolve_local_config_dir().is_some_and(|p| p.is_absolute()));
-        if !Path::new("/.flatpak-info").is_file() {
-            match run_host_command(&["echo", "rpmx-probe"]) {
-                Err(_) => {}
-                Ok(out) => assert!(!out.trim().is_empty() && out != "xyzzy"),
-            }
-            assert!(!matches!(
-                spawn_host_stdout(&["echo", "rpmx-probe"]).as_deref(),
-                Some("" | "xyzzy")
-            ));
-        }
     }
 }

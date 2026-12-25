@@ -984,5 +984,32 @@ mod tests {
             .enrich_search_verified(&mut results)
             .expect("non-zero repoquery does not abort search");
         assert_eq!(results[0].verified, None);
+
+        let non_zero_with_lines = StubRunner {
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: "okpkg\tfedora\n".to_owned(),
+                stderr: "err".to_owned(),
+            },
+        };
+        DnfAdapter::new(true, &non_zero_with_lines)
+            .enrich_search_verified(&mut results)
+            .expect("non-zero repoquery ignores stdout");
+        assert_eq!(results[0].verified, None);
+
+        let mut dup_results = results.clone();
+        dup_results.push(PackageSummary {
+            name: "okpkg".to_owned(),
+            version: None,
+            source: "native".to_owned(),
+            installed: false,
+            summary: None,
+            verified: None,
+            scope: None,
+        });
+        assert_eq!(
+            collect_unique_valid_package_names(&dup_results),
+            vec!["okpkg".to_owned()]
+        );
     }
 }

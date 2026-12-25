@@ -877,14 +877,7 @@ fn parse_release_json(stdout: &str, repo: &str) -> Result<ReleaseMeta, BackendEr
 }
 
 fn score_asset_extension(lower: &str, ext: Option<&str>) -> Option<u8> {
-    if lower.contains("windows")
-        || lower.contains("darwin")
-        || lower.contains("macos")
-        || matches!(
-            ext,
-            Some("sha256" | "sig" | "asc" | "zip" | "exe" | "msi" | "dmg")
-        )
-    {
+    if lower.contains("windows") || lower.contains("darwin") || lower.contains("macos") {
         return None;
     }
     if lower.ends_with(".tar.zst") {
@@ -899,7 +892,11 @@ fn score_asset_extension(lower: &str, ext: Option<&str>) -> Option<u8> {
 }
 
 fn score_asset_arch(lower: &str) -> Option<u8> {
-    if env::consts::ARCH == "aarch64" {
+    score_asset_arch_for(lower, env::consts::ARCH)
+}
+
+fn score_asset_arch_for(lower: &str, host_arch: &str) -> Option<u8> {
+    if host_arch == "aarch64" {
         if lower.contains("x86_64") || lower.contains("amd64") {
             return None;
         }
@@ -1006,6 +1003,17 @@ fn release_asset_scoring_and_update_plan_prefer_native_linux_formats() {
         assert!(score_asset_arch("app-aarch64").is_none());
         assert!(score_asset_arch("app-arm64").is_none());
     }
+    assert_eq!(score_asset_arch_for("app-x86_64", "x86_64"), Some(20));
+    assert_eq!(score_asset_arch_for("app-amd64", "x86_64"), Some(20));
+    assert_eq!(score_asset_arch_for("app-aarch64", "x86_64"), None);
+    assert_eq!(score_asset_arch_for("app-arm64", "x86_64"), None);
+    assert_eq!(score_asset_arch_for("app-i686", "x86_64"), None);
+    assert_eq!(score_asset_arch_for("app-generic", "x86_64"), Some(5));
+    assert_eq!(score_asset_arch_for("app-aarch64", "aarch64"), Some(20));
+    assert_eq!(score_asset_arch_for("app-arm64", "aarch64"), Some(20));
+    assert_eq!(score_asset_arch_for("app-x86_64", "aarch64"), None);
+    assert_eq!(score_asset_arch_for("app-amd64", "aarch64"), None);
+    assert_eq!(score_asset_arch_for("app-generic", "aarch64"), Some(5));
 
     let runner = ScriptedRunner::from_ok(&[
         r#"{"tag_name":"v1.2.3","assets":[{"name":"demo-linux-x86_64.tar.zst","browser_download_url":"https://github.com/acme/demo/releases/download/v1.2.3/demo-linux-x86_64.tar.zst"}]}"#,

@@ -482,19 +482,18 @@ fn extract_xml_elem_text(body: &str, tag: &str) -> Option<String> {
     (!raw.is_empty()).then(|| unescape_xml(raw))
 }
 
-fn parse_zypper_repo_entry(after: &str, tag_end: usize) -> (Option<RepoSource>, &str) {
-    let open_tag = &after[..=tag_end];
-    let id = xml_attr(open_tag, "alias").unwrap_or_default();
-    let name = xml_attr(open_tag, "name").unwrap_or_else(|| id.clone());
-    let enabled = xml_attr(open_tag, "enabled").is_none_or(|v| v == "1" || v == "true");
+fn parse_zypper_repo_entry(after: &str) -> Option<(Option<RepoSource>, &str)> {
+    let (open_inner, after_gt) = after.split_once('>')?;
+    let id = xml_attr(open_inner, "alias").unwrap_or_default();
+    let name = xml_attr(open_inner, "name").unwrap_or_else(|| id.clone());
+    let enabled = xml_attr(open_inner, "enabled").is_none_or(|v| v == "1" || v == "true");
 
-    let (uri, next_cursor) = if open_tag.ends_with("/>") {
-        (None, &after[tag_end + 1..])
-    } else if let Some(close_idx) = after.find("</repo>") {
-        let body = &after[tag_end + 1..close_idx];
-        (extract_xml_elem_text(body, "url"), &after[close_idx + 7..])
+    let (uri, next_cursor) = if open_inner.ends_with('/') {
+        (None, after_gt)
+    } else if let Some((body, rest)) = after_gt.split_once("</repo>") {
+        (extract_xml_elem_text(body, "url"), rest)
     } else {
-        (None, &after[tag_end + 1..])
+        (None, after_gt)
     };
 
     let repo = (!id.is_empty()).then_some(RepoSource {
@@ -504,7 +503,7 @@ fn parse_zypper_repo_entry(after: &str, tag_end: usize) -> (Option<RepoSource>, 
         uri,
         source: Some("native".to_owned()),
     });
-    (repo, next_cursor)
+    Some((repo, next_cursor))
 }
 
 /// Parses `zypper --xmlout lr` `<repo>` entries into [`RepoSource`] items.
@@ -513,10 +512,9 @@ pub(crate) fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
     let mut cursor = xml;
     while let Some(start) = find_xml_tag_start(cursor, "repo") {
         let after = &cursor[start..];
-        let Some(tag_end) = after.find('>') else {
+        let Some((repo, next)) = parse_zypper_repo_entry(after) else {
             break;
         };
-        let (repo, next) = parse_zypper_repo_entry(after, tag_end);
         if let Some(item) = repo {
             repos.push(item);
         }
@@ -835,9 +833,9 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn scan_xml_token_end(bytes: &[u8], mut i: usize, stop_on_eq: bool) -> usize {
+fn scan_xml_token_end(bytes: &[u8], mut i: usize) -> usize {
     while let Some(&c) = bytes.get(i) {
-        if c.is_ascii_whitespace() || c == b'>' || c == b'/' || (stop_on_eq && c == b'=') {
+        if c.is_ascii_whitespace() || matches!(c, b'>' | b'/' | b'=') {
             break;
         }
         i += 1;
@@ -848,45 +846,42 @@ fn scan_xml_token_end(bytes: &[u8], mut i: usize, stop_on_eq: bool) -> usize {
 fn xml_attr_body_start(bytes: &[u8]) -> usize {
     let mut i = bytes.iter().position(|&b| b == b'<').map_or(0, |p| p + 1);
     i = skip_ws(bytes, i);
-    scan_xml_token_end(bytes, i, false)
+    scan_xml_token_end(bytes, i)
 }
 
 fn read_xml_quoted_value<'a>(
     tag: &'a str,
     bytes: &[u8],
-    mut i: usize,
+    i: usize,
 ) -> Option<(Option<&'a str>, usize)> {
     let &quote = bytes.get(i)?;
     if quote != b'"' && quote != b'\'' {
-        return Some((None, scan_xml_token_end(bytes, i, false)));
+        return Some((None, scan_xml_token_end(bytes, i)));
     }
-    i += 1;
-    let val_start = i;
-    while bytes.get(i).is_some_and(|&c| c != quote) {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return None;
-    }
-    Some((Some(&tag[val_start..i]), i + 1))
+    let val_start = i + 1;
+    let end_rel = bytes[val_start..].iter().position(|&c| c == quote)?;
+    let quote_pos = val_start + end_rel;
+    Some((Some(&tag[val_start..quote_pos]), quote_pos + 1))
 }
 
 /// Extracts and decodes the value of attribute `name` from an `XML` tag slice.
 pub(crate) fn xml_attr(tag: &str, name: &str) -> Option<String> {
     let bytes = tag.as_bytes();
     let mut i = xml_attr_body_start(bytes);
-    while let Some(&b) = bytes.get(i) {
+    while bytes.get(i).is_some() {
         let ws_start = i;
         i = skip_ws(bytes, i);
-        let &next = bytes.get(i)?;
-        if next == b'>' || next == b'/' || (i == ws_start && b != b'>') {
+        if i == ws_start {
             break;
         }
-        let name_end = scan_xml_token_end(bytes, i, true);
+        let name_end = scan_xml_token_end(bytes, i);
+        if name_end == i {
+            break;
+        }
         let attr_name = &tag[i..name_end];
         i = skip_ws(bytes, name_end);
         if bytes.get(i) != Some(&b'=') {
-            continue;
+            break;
         }
         i = skip_ws(bytes, i + 1);
         let (val_opt, next_idx) = read_xml_quoted_value(tag, bytes, i)?;
@@ -1008,6 +1003,14 @@ root,7,pre,0,2026-11-29 04:00:00,number,zypper in tree
         assert_eq!(repos[1].uri, None);
 
         assert_eq!(xml_attr("notag name=\"v\" ", "name"), Some("v".to_owned()));
+        assert_eq!(
+            xml_attr("junk <repo name=\"ok\"/>", "name"),
+            Some("ok".to_owned())
+        );
+        assert_eq!(
+            xml_attr("<repo a='foo' b='bar'/>", "b"),
+            Some("bar".to_owned())
+        );
         assert_eq!(
             xml_attr("< repo name=\"v\"/>", "name"),
             Some("v".to_owned())

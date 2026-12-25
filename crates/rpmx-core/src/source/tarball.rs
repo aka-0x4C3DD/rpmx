@@ -2351,5 +2351,39 @@ mod tests {
         assert!(
             validate_tar_listing_text("-rwxr-xr-x 0/0 1024 2025-01-05 12:00 ../bad\n").is_err()
         );
+
+        assert_eq!(is_tar_mode_prefix("-rwxr-xr-x"), Some('-'));
+        assert_eq!(is_tar_mode_prefix("Zrwxr-xr-x"), None);
+        assert_eq!(is_tar_mode_prefix("-rwxZxr-xr"), None);
+        assert_eq!(
+            parse_tar_verbose_entry("-rwxr-xr-x user group 2048 2025-01-05 12:00 bin/iso_tool"),
+            Some(('-', Some(2048), "bin/iso_tool"))
+        );
+        assert_eq!(
+            parse_tar_verbose_entry("-rwxr-xr-x user group 2048 2025-01-05 12:00"),
+            Some(('-', None, ""))
+        );
+        assert_eq!(
+            parse_tar_verbose_entry("-rwxr-xr-x 1 user group 4096 Jan 5 2025 bin/bsd_tool"),
+            Some(('-', Some(4096), "bin/bsd_tool"))
+        );
+        assert_eq!(
+            parse_tar_verbose_entry("-rwxr-xr-x 1 user group 4096 Jan 5 2025"),
+            Some(('-', None, ""))
+        );
+        assert_eq!(
+            parse_tar_verbose_entry("-rwxr-xr-x 1 user group 4096 Janu 5 2025 bin/bsd_tool"),
+            Some(('-', None, ""))
+        );
+        assert_eq!(
+            parse_tar_verbose_entry("-rwxr-xr-x 1 user group 4096 J1n 5 2025 bin/bsd_tool"),
+            Some(('-', None, ""))
+        );
+        assert_eq!(
+            parse_tar_verbose_entry(
+                "-rwxr-xr-x user group 1024 2025-01-05 12:00 2048 2025-01-05 12:00 bin/ambig"
+            ),
+            Some(('-', None, ""))
+        );
     }
 }
