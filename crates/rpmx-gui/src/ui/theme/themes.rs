@@ -1,7 +1,7 @@
 //! Semantic palette tokens (`@define-color`) and structural CSS kit for `rpmx-gui`.
 //!
 //! All hex/alpha color literals are isolated inside this module (`render_token_css`).
-//! Screen builders and [`KIT_CSS`] reference only semantic `@...` tokens and CSS classes.
+//! Screen builders and `KIT_CSS` reference only semantic `@...` tokens and CSS classes.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -125,63 +125,80 @@ impl ThemeCssController {
     ) {
         let mgr = adw::StyleManager::default();
         if apply_scheme {
-            mgr.set_color_scheme(match cfg.ui.color_scheme {
-                UiColorScheme::System => adw::ColorScheme::Default,
-                UiColorScheme::Light => adw::ColorScheme::ForceLight,
-                UiColorScheme::Dark => adw::ColorScheme::ForceDark,
-            });
-        }
-        match cfg.ui.density {
-            rpmx_core::config::UiDensity::Comfortable => root.remove_css_class("rpmx-compact"),
-            rpmx_core::config::UiDensity::Compact => root.add_css_class("rpmx-compact"),
-        }
-        match cfg.ui.surface {
-            UiSurfaceStyle::Subtle => root.remove_css_class("rpmx-vivid"),
-            UiSurfaceStyle::Vivid => root.add_css_class("rpmx-vivid"),
+            mgr.set_color_scheme(color_scheme_for(cfg.ui.color_scheme));
         }
         let custom_accent = !matches!(resolve_theme_variant(cfg.ui.theme, distro), UiTheme::System)
             || cfg.ui.accent_color.is_some();
         self.sync_provider_priority(custom_accent);
-        if custom_accent {
-            root.add_css_class("rpmx-custom-accent");
-        } else {
-            root.remove_css_class("rpmx-custom-accent");
-        }
-        if is_implicit_distro_theme(cfg) {
-            root.add_css_class("rpmx-distro-theme");
-        } else {
-            root.remove_css_class("rpmx-distro-theme");
-        }
+        apply_root_theme_classes(root, cfg, custom_accent);
+
         let dark = mgr.is_dark();
         let css = render_token_css(cfg, distro, dark);
         self.inner.tokens.load_from_string(&css);
-        // Host user gtk.css themes (e.g. MacTahoe-Dark-solid) can pin dark surfaces and light fg even under ForceLight.
         if !dark {
-            let root_weak = root.downgrade();
-            let tokens_weak = self.inner.tokens.downgrade();
-            let cfg_snap = cfg.clone();
-            let distro_snap = distro.cloned();
-            glib::idle_add_local_once(move || {
-                let Some(win) = root_weak.upgrade() else {
-                    return;
-                };
-                let Some(provider) = tokens_weak.upgrade() else {
-                    return;
-                };
-                if adw::StyleManager::default().is_dark() {
-                    return;
-                }
-                let fg = win.color();
-                let lum = 0.2126 * f64::from(fg.red())
-                    + 0.7152 * f64::from(fg.green())
-                    + 0.0722 * f64::from(fg.blue());
-                if lum > 0.5 {
-                    let dark_css = render_token_css(&cfg_snap, distro_snap.as_ref(), true);
-                    provider.load_from_string(&dark_css);
-                }
-            });
+            self.schedule_host_dark_surface_check(root, cfg, distro);
         }
     }
+
+    // Host user gtk.css themes (e.g. MacTahoe-Dark-solid) can pin dark surfaces and light fg even under ForceLight.
+    fn schedule_host_dark_surface_check(
+        &self,
+        root: &adw::ApplicationWindow,
+        cfg: &RpmxConfig,
+        distro: Option<&DistroInfo>,
+    ) {
+        let root_weak = root.downgrade();
+        let tokens_weak = self.inner.tokens.downgrade();
+        let cfg_snap = cfg.clone();
+        let distro_snap = distro.cloned();
+        glib::idle_add_local_once(move || {
+            let (Some(win), Some(provider)) = (root_weak.upgrade(), tokens_weak.upgrade()) else {
+                return;
+            };
+            if adw::StyleManager::default().is_dark() {
+                return;
+            }
+            let fg = win.color();
+            let lum = 0.2126 * f64::from(fg.red())
+                + 0.7152 * f64::from(fg.green())
+                + 0.0722 * f64::from(fg.blue());
+            if lum > 0.5 {
+                let dark_css = render_token_css(&cfg_snap, distro_snap.as_ref(), true);
+                provider.load_from_string(&dark_css);
+            }
+        });
+    }
+}
+
+const fn color_scheme_for(scheme: UiColorScheme) -> adw::ColorScheme {
+    match scheme {
+        UiColorScheme::System => adw::ColorScheme::Default,
+        UiColorScheme::Light => adw::ColorScheme::ForceLight,
+        UiColorScheme::Dark => adw::ColorScheme::ForceDark,
+    }
+}
+
+fn toggle_css_class(root: &adw::ApplicationWindow, class_name: &str, active: bool) {
+    if active {
+        root.add_css_class(class_name);
+    } else {
+        root.remove_css_class(class_name);
+    }
+}
+
+fn apply_root_theme_classes(root: &adw::ApplicationWindow, cfg: &RpmxConfig, custom_accent: bool) {
+    toggle_css_class(
+        root,
+        "rpmx-compact",
+        matches!(cfg.ui.density, rpmx_core::config::UiDensity::Compact),
+    );
+    toggle_css_class(
+        root,
+        "rpmx-vivid",
+        matches!(cfg.ui.surface, UiSurfaceStyle::Vivid),
+    );
+    toggle_css_class(root, "rpmx-custom-accent", custom_accent);
+    toggle_css_class(root, "rpmx-distro-theme", is_implicit_distro_theme(cfg));
 }
 
 /// Returns `true` when automatic host-distro tinting is active without an explicit user accent override.
@@ -202,6 +219,18 @@ pub const fn resolve_theme_variant(theme: UiTheme, distro: Option<&DistroInfo>) 
     }
 }
 
+type Rgb = (u8, u8, u8);
+type AccentEntry = (UiTheme, Rgb, Rgb);
+
+const ACCENT_PALETTE: [AccentEntry; 6] = [
+    (UiTheme::Cobalt, (98, 160, 234), (28, 113, 216)),
+    (UiTheme::Sage, (87, 227, 137), (33, 133, 85)),
+    (UiTheme::Nord, (136, 192, 208), (76, 111, 156)),
+    (UiTheme::Catppuccin, (203, 166, 247), (136, 57, 239)),
+    (UiTheme::Sunset, (255, 190, 111), (198, 70, 0)),
+    (UiTheme::Graphite, (154, 153, 150), (94, 92, 100)),
+];
+
 /// Resolves the preview RGB triple shown in Preferences color swatches and hero accents.
 #[must_use]
 pub fn preview_accent_rgb(
@@ -210,55 +239,16 @@ pub fn preview_accent_rgb(
     custom_hex: Option<&str>,
     dark: bool,
 ) -> (u8, u8, u8) {
-    if let Some(hex) = custom_hex
-        && let Some(rgb) = parse_hex_rgb(hex)
-    {
+    if let Some(rgb) = custom_hex.and_then(parse_hex_rgb) {
         return rgb;
     }
-    match resolve_theme_variant(theme, distro) {
-        UiTheme::System | UiTheme::Distro | UiTheme::Cobalt => {
-            if dark {
-                (98, 160, 234)
-            } else {
-                (28, 113, 216)
-            }
-        }
-        UiTheme::Sage => {
-            if dark {
-                (87, 227, 137)
-            } else {
-                (33, 133, 85)
-            }
-        }
-        UiTheme::Nord => {
-            if dark {
-                (136, 192, 208)
-            } else {
-                (76, 111, 156)
-            }
-        }
-        UiTheme::Catppuccin => {
-            if dark {
-                (203, 166, 247)
-            } else {
-                (136, 57, 239)
-            }
-        }
-        UiTheme::Sunset => {
-            if dark {
-                (255, 190, 111)
-            } else {
-                (198, 70, 0)
-            }
-        }
-        UiTheme::Graphite => {
-            if dark {
-                (154, 153, 150)
-            } else {
-                (94, 92, 100)
-            }
-        }
-    }
+    let resolved = resolve_theme_variant(theme, distro);
+    let (_, dark_rgb, light_rgb) = ACCENT_PALETTE
+        .iter()
+        .copied()
+        .find(|(preset, _, _)| *preset == resolved)
+        .unwrap_or(ACCENT_PALETTE[0]);
+    if dark { dark_rgb } else { light_rgb }
 }
 
 /// Parses a `#RRGGBB` string into RGB bytes.
@@ -313,8 +303,6 @@ fn append_accent_and_surface_tokens(
     vivid: bool,
     dark: bool,
 ) {
-    use std::fmt::Write;
-
     let (ar, ag, ab) = accent_rgb;
     let accent_hex = format!("#{ar:02x}{ag:02x}{ab:02x}");
     let accent_fg = contrast_fg_for_bg(accent_rgb);
@@ -324,13 +312,30 @@ fn append_accent_and_surface_tokens(
     } else {
         "0.24"
     };
+    append_accent_scope_tokens(css, &accent_hex, accent_fg, accent_mix, scope);
+    if !matches!(scope, AccentScope::System) {
+        append_surface_tokens(css, vivid);
+    }
+}
+
+fn append_accent_scope_tokens(
+    css: &mut String,
+    accent_hex: &str,
+    accent_fg: &str,
+    accent_mix: &str,
+    scope: AccentScope,
+) {
+    use std::fmt::Write;
 
     match scope {
         AccentScope::System => {
-            let _ = writeln!(css, "@define-color rpmx_accent @accent_color;");
-            let _ = writeln!(css, "@define-color rpmx_accent_bg @accent_bg_color;");
-            let _ = writeln!(css, "@define-color rpmx_accent_fg @accent_fg_color;");
-            return;
+            for (name, val) in [
+                ("rpmx_accent", "@accent_color"),
+                ("rpmx_accent_bg", "@accent_bg_color"),
+                ("rpmx_accent_fg", "@accent_fg_color"),
+            ] {
+                let _ = writeln!(css, "@define-color {name} {val};");
+            }
         }
         AccentScope::ImplicitDistro => {
             let _ = writeln!(
@@ -347,48 +352,62 @@ fn append_accent_and_surface_tokens(
                 css,
                 "@define-color accent_color mix({accent_hex}, @window_fg_color, {accent_mix});"
             );
-            let _ = writeln!(css, ":root {{");
-            let _ = writeln!(css, "  --accent-bg-color: {accent_hex};");
-            let _ = writeln!(css, "  --accent-fg-color: {accent_fg};");
-            let _ = writeln!(css, "  --accent-color: @accent_color;");
-            let _ = writeln!(css, "}}");
-            let _ = writeln!(css, "@define-color rpmx_accent @accent_color;");
-            let _ = writeln!(css, "@define-color rpmx_accent_bg @accent_bg_color;");
-            let _ = writeln!(css, "@define-color rpmx_accent_fg @accent_fg_color;");
+            let _ = writeln!(
+                css,
+                ":root {{\n  --accent-bg-color: {accent_hex};\n  --accent-fg-color: {accent_fg};\n  --accent-color: @accent_color;\n}}"
+            );
+            for (name, val) in [
+                ("rpmx_accent", "@accent_color"),
+                ("rpmx_accent_bg", "@accent_bg_color"),
+                ("rpmx_accent_fg", "@accent_fg_color"),
+            ] {
+                let _ = writeln!(css, "@define-color {name} {val};");
+            }
         }
     }
+}
 
-    let hero_top_mix = if vivid { "0.18" } else { "0.10" };
-    let hero_bot_mix = if vivid { "0.08" } else { "0.03" };
+fn append_surface_tokens(css: &mut String, vivid: bool) {
+    use std::fmt::Write;
+
+    let mix_rules = [
+        (
+            "rpmx_hero_top",
+            "@card_bg_color",
+            if vivid { "0.18" } else { "0.10" },
+        ),
+        (
+            "rpmx_hero_bottom",
+            "@card_bg_color",
+            if vivid { "0.08" } else { "0.03" },
+        ),
+        (
+            "rpmx_sidebar_bg",
+            "@window_bg_color",
+            if vivid { "0.07" } else { "0.00" },
+        ),
+        (
+            "rpmx_header_bg",
+            "@headerbar_bg_color",
+            if vivid { "0.05" } else { "0.00" },
+        ),
+        (
+            "rpmx_card_tint",
+            "@card_bg_color",
+            if vivid { "0.05" } else { "0.00" },
+        ),
+    ];
     let hero_border_alpha = if vivid { "0.36" } else { "0.22" };
-    let sidebar_mix = if vivid { "0.07" } else { "0.00" };
-    let header_mix = if vivid { "0.05" } else { "0.00" };
-    let card_mix = if vivid { "0.05" } else { "0.00" };
-
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_hero_top mix(@card_bg_color, @rpmx_accent_bg, {hero_top_mix});"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_hero_bottom mix(@card_bg_color, @rpmx_accent_bg, {hero_bot_mix});"
-    );
     let _ = writeln!(
         css,
         "@define-color rpmx_hero_border alpha(@rpmx_accent_bg, {hero_border_alpha});"
     );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_sidebar_bg mix(@window_bg_color, @rpmx_accent_bg, {sidebar_mix});"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_header_bg mix(@headerbar_bg_color, @rpmx_accent_bg, {header_mix});"
-    );
-    let _ = writeln!(
-        css,
-        "@define-color rpmx_card_tint mix(@card_bg_color, @rpmx_accent_bg, {card_mix});"
-    );
+    for (name, base, pct) in mix_rules {
+        let _ = writeln!(
+            css,
+            "@define-color {name} mix({base}, @rpmx_accent_bg, {pct});"
+        );
+    }
     let _ = writeln!(css, "@define-color rpmx_hero_shadow alpha(#000000, 0.06);");
     let _ = writeln!(
         css,
@@ -1052,41 +1071,28 @@ mod tests {
         }
     }
 
+    const SRC_TOKENS: [&str; 9] = [
+        "rpmx_src_native",
+        "rpmx_src_flatpak",
+        "rpmx_src_homebrew",
+        "rpmx_src_copr",
+        "rpmx_src_obs",
+        "rpmx_src_appimage",
+        "rpmx_src_tarball",
+        "rpmx_src_cargo_binstall",
+        "rpmx_src_github_releases",
+    ];
+    const STATUS_TOKENS: [&str; 3] = ["rpmx_status_ok", "rpmx_status_warn", "rpmx_status_err"];
+
     #[test]
     fn semantic_tokens_meet_wcag_aa_in_light_and_dark() {
-        let tokens = [
-            "rpmx_src_native",
-            "rpmx_src_flatpak",
-            "rpmx_src_homebrew",
-            "rpmx_src_copr",
-            "rpmx_src_obs",
-            "rpmx_src_appimage",
-            "rpmx_src_tarball",
-            "rpmx_src_cargo_binstall",
-            "rpmx_src_github_releases",
-            "rpmx_status_ok",
-            "rpmx_status_warn",
-            "rpmx_status_err",
-        ];
         for (dark, card_bg, fg_rgb) in [
             (false, (255, 255, 255), (36, 36, 40)),
             (true, (52, 52, 56), (255, 255, 255)),
         ] {
             let css = render_token_css(&RpmxConfig::default(), None, dark);
-            for tok in tokens {
-                let prefix = format!("@define-color {tok} mix(");
-                let line = css
-                    .lines()
-                    .find(|l| l.starts_with(&prefix))
-                    .unwrap_or_else(|| panic!("missing token {tok} for dark={dark}"));
-                let inner = line
-                    .strip_prefix(&prefix)
-                    .and_then(|s| s.strip_suffix(");"))
-                    .expect("mix syntax");
-                let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-                assert_eq!(parts.len(), 3, "unexpected mix args for {tok}: {line}");
-                let base = super::parse_hex_rgb(parts[0]).expect("base hex");
-                let frac: f64 = parts[2].parse().expect("mix fraction");
+            for tok in SRC_TOKENS.into_iter().chain(STATUS_TOKENS) {
+                let (base, frac) = parse_mix_token(&css, tok);
                 let fg_effective = mix_rgb(base, fg_rgb, frac);
                 let pill_alpha = if matches!(tok, "rpmx_status_warn" | "rpmx_status_err") {
                     0.14
@@ -1124,24 +1130,13 @@ mod tests {
     /// Verifies all 9 source pill tokens emit identical neutral monochrome colors meeting `WCAG` `AA`.
     #[test]
     fn source_tokens_are_uniform_monochrome_and_meet_wcag_aa() {
-        let src_tokens = [
-            "rpmx_src_native",
-            "rpmx_src_flatpak",
-            "rpmx_src_homebrew",
-            "rpmx_src_copr",
-            "rpmx_src_obs",
-            "rpmx_src_appimage",
-            "rpmx_src_tarball",
-            "rpmx_src_cargo_binstall",
-            "rpmx_src_github_releases",
-        ];
         for (dark, card_bg, fg_rgb) in [
             (false, (255, 255, 255), (36, 36, 40)),
             (true, (52, 52, 56), (255, 255, 255)),
         ] {
             let css = render_token_css(&RpmxConfig::default(), None, dark);
             let mut expected: Option<((u8, u8, u8), f64)> = None;
-            for tok in src_tokens {
+            for tok in SRC_TOKENS {
                 let (base, frac) = parse_mix_token(&css, tok);
                 let first = *expected.get_or_insert((base, frac));
                 assert_eq!(base, first.0, "token {tok} base differs for dark={dark}");
@@ -1159,94 +1154,66 @@ mod tests {
         }
     }
 
+    fn assert_kit_contains_all(needles: &[&str], msg: &str) {
+        for needle in needles {
+            assert!(KIT_CSS.contains(needle), "{msg}: '{needle}'");
+        }
+    }
+
     #[test]
     fn kit_css_hygiene_radii_and_accent_vars() {
         assert!(
-            !KIT_CSS.contains('#'),
-            "KIT_CSS must not contain hex literals"
+            !KIT_CSS.contains('#')
+                && !KIT_CSS.contains("0.78em")
+                && !KIT_CSS.contains("border-radius: 14px")
         );
-        assert!(
-            KIT_CSS.contains(".rpmx-btn:disabled"),
-            "KIT_CSS must enforce accessible disabled button contrast"
+        assert_kit_contains_all(
+            &[
+                ".rpmx-btn:disabled",
+                ".rpmx-btn:disabled label",
+                "button.rpmx-btn:disabled label",
+                "button.rpmx-btn.suggested-action:disabled label",
+                "button.rpmx-btn.destructive-action:disabled label",
+                ".rpmx-btn:disabled image",
+                "button.rpmx-stat-cell:disabled label",
+                "opacity: 1;",
+                "switch > image",
+                ".rpmx-keycap",
+            ],
+            "KIT_CSS hygiene selector missing",
         );
-        for selector in [
-            ".rpmx-btn:disabled label",
-            "button.rpmx-btn:disabled label",
-            "button.rpmx-btn.suggested-action:disabled label",
-            "button.rpmx-btn.destructive-action:disabled label",
-            ".rpmx-btn:disabled image",
-            "button.rpmx-stat-cell:disabled label",
-            "opacity: 1;",
-        ] {
-            assert!(
-                KIT_CSS.contains(selector),
-                "KIT_CSS must override host label:disabled / image:disabled via '{selector}'"
-            );
-        }
         for (fg, bg) in [
-            ((36, 36, 40), (250, 250, 250)), // Adwaita Light
-            ((255, 255, 255), (52, 52, 56)), // Adwaita Dark
-            ((218, 218, 218), (31, 31, 31)), // Host dark-solid override
+            ((36, 36, 40), (250, 250, 250)),
+            ((255, 255, 255), (52, 52, 56)),
+            ((218, 218, 218), (31, 31, 31)),
         ] {
-            let disabled_ink = mix_rgb(bg, fg, 0.72);
-            let disabled_surface = mix_rgb(bg, fg, 0.06);
-            let cr = test_contrast_ratio(disabled_ink, disabled_surface);
-            assert!(cr >= 4.5, "disabled button contrast {cr:.2} < 4.5");
+            assert!(test_contrast_ratio(mix_rgb(bg, fg, 0.72), mix_rgb(bg, fg, 0.06)) >= 4.5);
         }
-        assert!(
-            !KIT_CSS.contains("0.78em"),
-            "badges must use >= 0.85em font size"
-        );
-        assert!(
-            !KIT_CSS.contains("border-radius: 14px"),
-            "cards must standardize on 12px radius instead of 14px"
-        );
-        assert!(
-            KIT_CSS.contains("switch > image"),
-            "KIT_CSS must reset switch > image font-size to prevent baseline warnings"
-        );
-        assert!(
-            KIT_CSS.contains(".rpmx-keycap"),
-            "KIT_CSS must define .rpmx-keycap for Shortcuts dialog"
-        );
-
         let mut cfg = RpmxConfig::default();
         cfg.ui.theme = UiTheme::System;
-        let sys_css = render_token_css(&cfg, None, false);
-        assert!(!sys_css.contains("--accent-bg-color"));
-
+        assert!(!render_token_css(&cfg, None, false).contains("--accent-bg-color"));
         cfg.ui.theme = UiTheme::Cobalt;
         let cobalt_css = render_token_css(&cfg, None, false);
-        assert!(cobalt_css.contains("--accent-bg-color:"));
-        assert!(cobalt_css.contains("--accent-fg-color:"));
-        assert!(cobalt_css.contains("--accent-color:"));
+        assert!(
+            cobalt_css.contains("--accent-bg-color:")
+                && cobalt_css.contains("--accent-fg-color:")
+                && cobalt_css.contains("--accent-color:")
+        );
     }
 
     #[test]
     fn system_selected_sidebar_badge_retains_high_contrast_css() {
-        assert!(
-            KIT_CSS.contains(".rpmx-sidebar-list row:selected .rpmx-nav-badge-accent")
-                && KIT_CSS.contains(".rpmx-sidebar-list row:selected .rpmx-nav-badge-muted"),
-            "System selected sidebar badge neutrality must be scoped under .rpmx-sidebar-list"
+        assert!(!KIT_CSS.contains("\nrow:selected .rpmx-nav-badge-accent"));
+        assert_kit_contains_all(
+            &[
+                ".rpmx-sidebar-list row:selected .rpmx-nav-badge-accent",
+                ".rpmx-sidebar-list row:selected .rpmx-nav-badge-muted",
+                ".rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-accent",
+                ".rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-muted",
+                "color: mix(@rpmx_accent, @window_fg_color, 0.45);",
+            ],
+            "System selected sidebar badge selector missing",
         );
-        assert!(
-            KIT_CSS.contains(
-                ".rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-accent"
-            ),
-            "selected accent badge override must be scoped under .rpmx-custom-accent .rpmx-sidebar-list"
-        );
-        assert!(
-            KIT_CSS.contains(
-                ".rpmx-custom-accent .rpmx-sidebar-list row:selected .rpmx-nav-badge-muted"
-            ),
-            "selected muted badge override must be scoped under .rpmx-custom-accent .rpmx-sidebar-list"
-        );
-        assert!(
-            !KIT_CSS.contains("\nrow:selected .rpmx-nav-badge-accent"),
-            "unscoped row:selected .rpmx-nav-badge-accent breaks System Light contrast"
-        );
-        // Verify mixing @rpmx_accent toward @window_fg_color (0.45) keeps System Light/Dark selected badge >= 4.5:1
-        assert!(KIT_CSS.contains("color: mix(@rpmx_accent, @window_fg_color, 0.45);"));
         for (accent, sel_bg, win_fg) in [
             ((28, 113, 216), (235, 235, 237), (51, 51, 51)), // GNOME Blue Light
             ((77, 153, 117), (235, 235, 237), (51, 51, 51)), // GNOME Teal Light
@@ -1263,100 +1230,125 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_tonal_selection_compact_scoping_geometry_and_cross_scheme_accent() {
-        assert!(KIT_CSS.contains(".rpmx-sidebar-list row {\n  min-height: 42px;"));
+    fn sidebar_tonal_selection_and_compact_scoping_geometry() {
         assert!(!KIT_CSS.contains("row:selected {\n  background-color: @rpmx_accent_bg;"));
-        assert!(KIT_CSS.contains("background-color: alpha(@rpmx_accent_bg, 0.16);"));
-        assert!(
-            KIT_CSS.contains(".rpmx-custom-accent .rpmx-sidebar-list row:selected:focus-visible")
+        assert!(!KIT_CSS.contains(".rpmx-compact row") && !KIT_CSS.contains("@media"));
+        assert_kit_contains_all(
+            &[
+                ".rpmx-sidebar-list row {\n  min-height: 42px;",
+                "background-color: alpha(@rpmx_accent_bg, 0.16);",
+                ".rpmx-custom-accent .rpmx-sidebar-list row:selected:focus-visible",
+                ".rpmx-compact list.boxed-list:not(.navigation-sidebar) > row",
+                ".rpmx-compact list.boxed-list:not(.navigation-sidebar) row.header",
+                ".rpmx-compact list.boxed-list:not(.navigation-sidebar) box.header > box.title",
+                ".rpmx-compact .rpmx-icon-frame",
+                ".rpmx-pill {\n  border-radius: 8px;",
+                "button.rpmx-category-card {\n  border-radius: 8px;",
+                "line-height: 1.35;",
+                "color: @window_fg_color;",
+            ],
+            "KIT_CSS geometry selector missing",
         );
+    }
 
-        assert!(!KIT_CSS.contains(".rpmx-compact row"));
-        assert!(KIT_CSS.contains(".rpmx-compact list.boxed-list:not(.navigation-sidebar) > row"));
-        assert!(
-            KIT_CSS.contains(".rpmx-compact list.boxed-list:not(.navigation-sidebar) row.header")
-        );
-        assert!(KIT_CSS.contains(
-            ".rpmx-compact list.boxed-list:not(.navigation-sidebar) box.header > box.title"
-        ));
-        assert!(KIT_CSS.contains(".rpmx-compact .rpmx-icon-frame"));
-
-        assert!(KIT_CSS.contains(".rpmx-pill {\n  border-radius: 8px;"));
-        assert!(KIT_CSS.contains("button.rpmx-category-card {\n  border-radius: 8px;"));
-        assert!(
-            !KIT_CSS.contains("@media"),
-            "KIT_CSS must not use @media rules unsupported on GTK < 4.22"
-        );
-        assert!(KIT_CSS.contains("line-height: 1.35;"));
-        assert!(KIT_CSS.contains("color: @window_fg_color;"));
-
+    #[test]
+    fn cross_scheme_accent_mix_and_wcag_contrast() {
         let mut cfg = RpmxConfig::default();
         cfg.ui.accent_color = Some("#57e389".to_owned());
-        let cross_light = render_token_css(&cfg, None, false);
-        let match_dark = render_token_css(&cfg, None, true);
         assert!(
-            cross_light
+            render_token_css(&cfg, None, false)
                 .contains("@define-color accent_color mix(#57e389, @window_fg_color, 0.48);")
         );
         assert!(
-            match_dark.contains("@define-color accent_color mix(#57e389, @window_fg_color, 0.24);")
+            render_token_css(&cfg, None, true)
+                .contains("@define-color accent_color mix(#57e389, @window_fg_color, 0.24);")
         );
-
         cfg.ui.accent_color = Some("#1a5fb4".to_owned());
-        let cross_dark = render_token_css(&cfg, None, true);
         assert!(
-            cross_dark.contains("@define-color accent_color mix(#1a5fb4, @window_fg_color, 0.48);")
+            render_token_css(&cfg, None, true)
+                .contains("@define-color accent_color mix(#1a5fb4, @window_fg_color, 0.48);")
         );
-
         for hex in [
             "#2ec27e", "#57e389", "#00b4d8", "#f5c211", "#2b7bd6", "#3584e4", "#1a5fb4",
         ] {
             let bg = super::parse_hex_rgb(hex).expect("sample hex");
             let fg = super::parse_hex_rgb(contrast_fg_for_bg(bg)).expect("fg hex");
-            let cr = test_contrast_ratio(fg, bg);
-            assert!(cr >= 4.5, "{hex} failed WCAG AA: {cr:.2}");
+            assert!(test_contrast_ratio(fg, bg) >= 4.5, "{hex} failed WCAG AA");
         }
     }
 
     #[test]
     fn kit_css_enforces_focus_rings_error_color_stat_cell_sizing_and_disabled_contrast() {
-        assert!(
-            KIT_CSS.contains(".rpmx-sidebar-list") && KIT_CSS.contains("outline: 2px solid"),
-            "KIT_CSS must enforce visible 2px focus-visible ring on sidebar rows"
-        );
-        assert!(
-            KIT_CSS.contains("button.rpmx-stat-cell:focus-visible")
-                && KIT_CSS.contains("button.rpmx-category-card:focus-visible")
-                && KIT_CSS.contains(".rpmx-btn:focus-visible"),
-            "KIT_CSS must define :focus-visible rings on stat cells, category cards, and buttons"
-        );
-        assert!(
-            KIT_CSS.contains("row.entry.error") && KIT_CSS.contains("@rpmx_status_err"),
-            "KIT_CSS must override host row.entry.error color with @rpmx_status_err"
-        );
-        assert!(
-            KIT_CSS.contains(".rpmx-stat-value {\n  font-size: 1.5em;\n  line-height: 1.35;")
-                && !KIT_CSS.contains("1.38em")
-                && KIT_CSS.contains("min-width: 0;"),
-            "KIT_CSS must set integer 1.5em font-size + 1.35 line-height on .rpmx-stat-value and min-width: 0 on stat cells"
-        );
-        assert!(
-            KIT_CSS.contains(".rpmx-btn:disabled"),
-            "KIT_CSS must raise disabled button contrast against host dark themes"
+        assert!(!KIT_CSS.contains("1.38em"));
+        assert_kit_contains_all(
+            &[
+                ".rpmx-sidebar-list",
+                "outline: 2px solid",
+                "button.rpmx-stat-cell:focus-visible",
+                "button.rpmx-category-card:focus-visible",
+                ".rpmx-btn:focus-visible",
+                "row.entry.error",
+                "@rpmx_status_err",
+                ".rpmx-stat-value {\n  font-size: 1.5em;\n  line-height: 1.35;",
+                "min-width: 0;",
+                ".rpmx-btn:disabled",
+            ],
+            "KIT_CSS focus/error/sizing rule missing",
         );
     }
 
     #[test]
     fn disabled_option_row_contrast_and_boxed_list_focus_ring() {
-        assert!(
-            KIT_CSS.contains(".rpmx-option-row:disabled")
-                && KIT_CSS.contains("list.boxed-list > row:focus-visible"),
-            "KIT_CSS must style disabled option rows for >=4.5:1 contrast and boxed-list focus-visible rings"
+        assert!(!KIT_CSS.contains('#') && !KIT_CSS.contains(".rpmx-compact row"));
+        assert_kit_contains_all(
+            &[
+                ".rpmx-option-row:disabled",
+                "list.boxed-list > row:focus-visible",
+            ],
+            "KIT_CSS disabled option row or boxed-list focus rule missing",
         );
-        assert!(
-            !KIT_CSS.contains('#') && !KIT_CSS.contains(".rpmx-compact row"),
-            "KIT_CSS hygiene invariants must still hold"
-        );
+    }
+
+    fn extract_kit_css_rule_headers() -> Vec<String> {
+        let mut header = String::new();
+        let mut in_block = false;
+        let mut headers = Vec::new();
+        for trimmed in KIT_CSS.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if in_block {
+                if trimmed == "}" {
+                    in_block = false;
+                }
+            } else if let Some(sel) = trimmed.strip_suffix('{') {
+                header.push_str(sel.trim());
+                headers.push(std::mem::take(&mut header).trim().to_owned());
+                in_block = true;
+            } else {
+                if !header.is_empty() {
+                    header.push(' ');
+                }
+                header.push_str(trimmed);
+            }
+        }
+        headers
+    }
+
+    fn is_visual_override_selector(sel: &str) -> bool {
+        const EXACT: [&str; 4] = [
+            ".rpmx-btn",
+            "row.entry.error",
+            "row.spin.error",
+            "label.error",
+        ];
+        const PREFIXES: [&str; 7] = [
+            ".rpmx-btn:",
+            "button.rpmx-btn",
+            "button.rpmx-stat-cell:disabled",
+            "button.rpmx-stat-cell:hover",
+            ".rpmx-option-row:disabled",
+            "row.rpmx-option-row:disabled",
+            ".rpmx-vivid",
+        ];
+        EXACT.contains(&sel) || PREFIXES.iter().any(|p| sel.starts_with(p))
     }
 
     #[test]
@@ -1364,105 +1356,65 @@ mod tests {
         assert!(
             KIT_CSS.contains(".rpmx-verified-badge")
                 && KIT_CSS.contains("@rpmx_accent_bg")
-                && KIT_CSS.contains("@rpmx_accent_fg"),
-            "KIT_CSS must style .rpmx-verified-badge using @rpmx_accent_bg/@rpmx_accent_fg"
+                && KIT_CSS.contains("@rpmx_accent_fg")
         );
-
-        let mut header = String::new();
-        let mut in_block = false;
-        let mut rule_headers = Vec::new();
-        for line in KIT_CSS.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !in_block {
-                if let Some(sel) = trimmed.strip_suffix('{') {
-                    header.push_str(sel.trim());
-                    rule_headers.push(header.trim().to_owned());
-                    header.clear();
-                    in_block = true;
-                } else {
-                    if !header.is_empty() {
-                        header.push(' ');
-                    }
-                    header.push_str(trimmed);
-                }
-            } else if trimmed == "}" {
-                in_block = false;
-            }
-        }
-
-        for hdr in &rule_headers {
+        for hdr in extract_kit_css_rule_headers() {
             for sel in hdr.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let is_visual_override = sel.starts_with(".rpmx-btn:")
-                    || sel == ".rpmx-btn"
-                    || sel.starts_with("button.rpmx-btn")
-                    || sel.starts_with("button.rpmx-stat-cell:disabled")
-                    || sel.starts_with("button.rpmx-stat-cell:hover")
-                    || sel.starts_with(".rpmx-option-row:disabled")
-                    || sel.starts_with("row.rpmx-option-row:disabled")
-                    || sel == "row.entry.error"
-                    || sel == "row.spin.error"
-                    || sel == "label.error"
-                    || sel.starts_with(".rpmx-vivid");
-                let is_unscoped_focus = sel.ends_with(":focus-visible");
-                if is_visual_override && !is_unscoped_focus {
+                if is_visual_override_selector(sel) && !sel.ends_with(":focus-visible") {
                     assert!(
                         sel.starts_with(".rpmx-custom-accent"),
-                        "visual override selector '{sel}' must be scoped under .rpmx-custom-accent"
+                        "unscoped override '{sel}'"
                     );
                 }
             }
         }
-
-        assert!(
-            KIT_CSS.contains(
-                ".rpmx-brand-badge {\n  border-radius: 0;\n  padding: 0;\n  background-color: transparent;\n  border: none;\n}"
-            ),
-            "KIT_CSS must keep .rpmx-brand-badge transparent and paddingless for the squircle app icon"
+        assert!(KIT_CSS.contains(".rpmx-brand-badge {\n  border-radius: 0;\n  padding: 0;\n  background-color: transparent;\n  border: none;\n}"));
+        assert_kit_contains_all(
+            &[
+                ".rpmx-custom-accent .rpmx-hero-card {",
+                ".rpmx-custom-accent .rpmx-hero-emblem {",
+                ".rpmx-custom-accent .rpmx-stat-strip {",
+                ".rpmx-custom-accent button.rpmx-stat-cell {",
+                ".rpmx-custom-accent .rpmx-pill {",
+                ".rpmx-custom-accent button.rpmx-category-card {",
+                ".rpmx-custom-accent .rpmx-terminal-card {",
+                ".rpmx-custom-accent.rpmx-vivid .rpmx-sidebar-bar",
+            ],
+            "KIT_CSS must scope under .rpmx-custom-accent",
         );
-        for scoped in [
-            ".rpmx-custom-accent .rpmx-hero-card {",
-            ".rpmx-custom-accent .rpmx-hero-emblem {",
-            ".rpmx-custom-accent .rpmx-stat-strip {",
-            ".rpmx-custom-accent button.rpmx-stat-cell {",
-            ".rpmx-custom-accent .rpmx-pill {",
-            ".rpmx-custom-accent button.rpmx-category-card {",
-            ".rpmx-custom-accent .rpmx-terminal-card {",
-            ".rpmx-custom-accent.rpmx-vivid .rpmx-sidebar-bar",
-        ] {
-            assert!(
-                KIT_CSS.contains(scoped),
-                "KIT_CSS must scope '{scoped}' under .rpmx-custom-accent"
-            );
-        }
+    }
 
+    #[test]
+    fn system_mode_omits_custom_accent_tokens() {
         let mut vivid_sys = RpmxConfig::default();
         vivid_sys.ui.theme = UiTheme::System;
         vivid_sys.ui.surface = UiSurfaceStyle::Vivid;
-        vivid_sys.ui.accent_color = None;
-        let fedora = sample_distro(DistroFamily::Fedora);
-        let sys_css = render_token_css(&vivid_sys, Some(&fedora), true);
-        assert!(sys_css.contains("@define-color rpmx_accent @accent_color;"));
-        assert!(sys_css.contains("@define-color rpmx_accent_bg @accent_bg_color;"));
-        assert!(sys_css.contains("@define-color rpmx_accent_fg @accent_fg_color;"));
-        assert!(sys_css.contains("@define-color rpmx_src_native"));
-        assert!(sys_css.contains("@define-color rpmx_status_ok"));
-        for forbidden in [
-            "@define-color accent_bg_color",
-            "--accent-bg-color",
-            "rpmx_hero_top",
-            "rpmx_sidebar_bg",
-            "rpmx_header_bg",
-            "rpmx_card_tint",
-            "rpmx_terminal_bg",
-        ] {
-            assert!(
-                !sys_css.contains(forbidden),
-                "System mode render_token_css must not emit '{forbidden}'"
-            );
-        }
+        let sys_css =
+            render_token_css(&vivid_sys, Some(&sample_distro(DistroFamily::Fedora)), true);
+        assert!(
+            [
+                "@define-color rpmx_accent @accent_color;",
+                "@define-color rpmx_accent_bg @accent_bg_color;",
+                "@define-color rpmx_accent_fg @accent_fg_color;",
+                "@define-color rpmx_src_native",
+                "@define-color rpmx_status_ok"
+            ]
+            .iter()
+            .all(|s| sys_css.contains(s))
+        );
+        assert!(
+            [
+                "@define-color accent_bg_color",
+                "--accent-bg-color",
+                "rpmx_hero_top",
+                "rpmx_sidebar_bg",
+                "rpmx_header_bg",
+                "rpmx_card_tint",
+                "rpmx_terminal_bg"
+            ]
+            .iter()
+            .all(|b| !sys_css.contains(b))
+        );
     }
 
     #[test]
@@ -1481,23 +1433,21 @@ mod tests {
         assert!(suse_css.contains("@define-color rpmx_hero_top"));
         assert!(!suse_css.contains("@define-color accent_color"));
         assert!(!suse_css.contains("--accent-color:"));
-        assert!(KIT_CSS.contains(".rpmx-distro-theme .rpmx-stat-value-accent"));
-        assert!(KIT_CSS.contains(".rpmx-distro-theme button.link"));
-        for selector in [
-            ".rpmx-custom-accent.rpmx-distro-theme dialog.about .main-page button.app-version",
-            ".rpmx-distro-theme dialog.about .main-page button.app-version",
-            ".rpmx-custom-accent.rpmx-distro-theme button.app-version",
-            ".rpmx-distro-theme button.app-version",
-            ".rpmx-custom-accent.rpmx-distro-theme button.app-version label",
-            ".rpmx-distro-theme button.app-version label",
-            ".rpmx-custom-accent.rpmx-distro-theme row.expander:checked image.expander-row-arrow",
-            ".rpmx-distro-theme row.expander:checked image.expander-row-arrow",
-        ] {
-            assert!(
-                KIT_CSS.contains(selector),
-                "KIT_CSS must neutralize '{selector}' under .rpmx-distro-theme"
-            );
-        }
+        assert_kit_contains_all(
+            &[
+                ".rpmx-distro-theme .rpmx-stat-value-accent",
+                ".rpmx-distro-theme button.link",
+                ".rpmx-custom-accent.rpmx-distro-theme dialog.about .main-page button.app-version",
+                ".rpmx-distro-theme dialog.about .main-page button.app-version",
+                ".rpmx-custom-accent.rpmx-distro-theme button.app-version",
+                ".rpmx-distro-theme button.app-version",
+                ".rpmx-custom-accent.rpmx-distro-theme button.app-version label",
+                ".rpmx-distro-theme button.app-version label",
+                ".rpmx-custom-accent.rpmx-distro-theme row.expander:checked image.expander-row-arrow",
+                ".rpmx-distro-theme row.expander:checked image.expander-row-arrow",
+            ],
+            "KIT_CSS must neutralize app-version/expander under .rpmx-distro-theme",
+        );
 
         // Explicit user accent override disables implicit calm mode.
         cfg.ui.accent_color = Some("#57e389".to_owned());

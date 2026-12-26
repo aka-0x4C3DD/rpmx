@@ -27,39 +27,71 @@ use crate::model::{
 
 /// UI callbacks emitted from content pages back into the main Relm4 controller.
 pub trait PageCallbacks: Clone + 'static {
+    /// Triggers a refresh of available package updates.
     fn on_check_updates(&self);
+    /// Starts a full system upgrade transaction.
     fn on_upgrade(&self);
+    /// Opens the local package/manifest file chooser dialog.
     fn on_open_local_file(&self);
+    /// Opens the active/queued Task Centre dialog.
     fn on_open_task_centre(&self);
+    /// Opens the Preferences dialog.
     fn on_open_preferences(&self);
+    /// Opens Preferences to manage ignored updates.
     fn on_manage_ignored(&self) {
         self.on_open_preferences();
     }
+    /// Switches the main view to `tab`.
     fn on_select_tab(&self, tab: ViewTab);
+    /// Refreshes the Installed packages listing.
     fn on_refresh_installed(&self);
+    /// Refreshes configured repositories and remotes.
     fn on_refresh_sources(&self);
+    /// Refreshes transaction history and redacted logs.
     fn on_refresh_history(&self);
+    /// Retries the most recent failed Browse search query.
     fn on_retry_browse(&self);
+    /// Submits a package/capability search query with optional source filter.
     fn on_search(&self, query: String, provides: bool, source: Option<String>);
+    /// Selects a Day-1 `AppStream` category chip on Browse.
     fn on_select_category(&self, category: String);
+    /// Clears active Browse search results and query text.
     fn on_clear_search(&self);
+    /// Navigates Browse pagination to zero-based `page`.
     fn on_browse_page(&self, page: usize);
+    /// Navigates Installed pagination to zero-based `page`.
     fn on_installed_page(&self, page: usize);
+    /// Navigates Updates pagination to zero-based `page`.
     fn on_updates_page(&self, page: usize);
+    /// Filters the Installed package list by `query`.
     fn on_installed_filter(&self, query: String);
+    /// Changes the Installed package sort order.
     fn on_installed_sort(&self, sort: PackageSortOrder);
+    /// Filters the Updates list by `query`.
     fn on_updates_filter(&self, query: String);
+    /// Changes the Updates sort order.
     fn on_updates_sort(&self, sort: PackageSortOrder);
+    /// Requests installation of `pkg` from `source` (and optional third-party `repo`).
     fn on_install(&self, source: String, pkg: String, repo: Option<String>);
+    /// Requests removal of `pkg` from `source` using optional `scope`.
     fn on_remove(&self, source: String, pkg: String, scope: Option<String>);
+    /// Requests updating a single `pkg` from `source`.
     fn on_update_pkg(&self, source: String, pkg: String);
+    /// Requests updating all eligible packages.
     fn on_update_all(&self);
+    /// Adds `pkg` to `updates.ignored`.
     fn on_ignore_update(&self, pkg: String);
+    /// Adds a repository/remote/tap `name` with optional `uri` under provider `from`.
     fn on_source_add(&self, from: String, name: String, uri: Option<String>);
+    /// Enables a disabled repository/remote `id` under provider `from`.
     fn on_source_enable(&self, from: String, id: String);
+    /// Disables or removes (`remove = true`) repository `id` under provider `from`.
     fn on_source_toggle(&self, from: String, id: String, remove: bool);
+    /// Moves source priority entry at `index` by `delta` (`-1` or `+1`).
     fn on_move_priority(&self, index: usize, delta: isize);
+    /// Initiates a transaction rollback for `tx_id` on `source`.
     fn on_rollback(&self, source: String, tx_id: String);
+    /// Opens the Feedback & Diagnostics export dialog.
     fn on_export_diagnostics(&self);
 }
 
@@ -120,36 +152,8 @@ pub fn populate_dashboard<C: PageCallbacks>(
     container.append(&build_dashboard_sources_and_actions(model, cb));
 }
 
-fn build_dashboard_hero<C: PageCallbacks>(
-    model: &GuiModel,
-    snap: &SchedulerSnapshot,
-    cb: &C,
-) -> gtk::Box {
-    let hero = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(14)
-        .css_classes(["rpmx-hero-card", "card"])
-        .build();
-
-    let top = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(14)
-        .build();
-    let emblem = gtk::Box::builder()
-        .css_classes(["rpmx-hero-emblem"])
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Start)
-        .build();
-    let display_theme = gtk::gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
-    let emblem_img = distro_logo_image_with_theme(model.distro(), display_theme.as_ref());
-    emblem.append(&emblem_img);
-
-    let info_col = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
-        .hexpand(true)
-        .build();
-    let (title_str, subtitle_str, immutable_text) = match model.distro() {
+fn dashboard_hero_copy(distro: Option<&DistroInfo>) -> (&str, String, &'static str) {
+    match distro {
         Some(info) => (
             info.pretty_name.as_str(),
             format!(
@@ -173,9 +177,17 @@ fn build_dashboard_hero<C: PageCallbacks>(
             "Checking OS and available package backends".to_owned(),
             "Probing Host",
         ),
-    };
+    }
+}
+
+fn build_hero_title_column(title: &str, subtitle: &str) -> gtk::Box {
+    let info_col = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .hexpand(true)
+        .build();
     let title_lbl = gtk::Label::builder()
-        .label(title_str)
+        .label(title)
         .css_classes(["rpmx-hero-title"])
         .xalign(0.0)
         .wrap(true)
@@ -183,18 +195,47 @@ fn build_dashboard_hero<C: PageCallbacks>(
         .use_markup(false)
         .build();
     let sub_lbl = gtk::Label::builder()
-        .label(&subtitle_str)
+        .label(subtitle)
         .css_classes(["dim-label"])
         .xalign(0.0)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         .use_markup(false)
         .build();
-
-    let badges = build_hero_status_badges(model, immutable_text);
-    let compact = model.layout() == LayoutMode::Compact;
     info_col.append(&title_lbl);
     info_col.append(&sub_lbl);
+    info_col
+}
+
+fn build_dashboard_hero<C: PageCallbacks>(
+    model: &GuiModel,
+    snap: &SchedulerSnapshot,
+    cb: &C,
+) -> gtk::Box {
+    let hero = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(14)
+        .css_classes(["rpmx-hero-card", "card"])
+        .build();
+    let top = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(14)
+        .build();
+    let emblem = gtk::Box::builder()
+        .css_classes(["rpmx-hero-emblem"])
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Start)
+        .build();
+    let display_theme = gtk::gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
+    emblem.append(&distro_logo_image_with_theme(
+        model.distro(),
+        display_theme.as_ref(),
+    ));
+
+    let (title_str, subtitle_str, immutable_text) = dashboard_hero_copy(model.distro());
+    let info_col = build_hero_title_column(title_str, &subtitle_str);
+    let badges = build_hero_status_badges(model, immutable_text);
+    let compact = model.layout() == LayoutMode::Compact;
     if !compact {
         info_col.append(&badges);
     }
@@ -283,6 +324,50 @@ fn build_hero_cta_bar<C: PageCallbacks>(
     cta_flow
 }
 
+fn dashboard_stat_specs(model: &GuiModel) -> [StatCellSpec<'_>; 4] {
+    let updates_n = model.updates_items().len();
+    let enabled_n = model.sources_items().iter().filter(|s| s.enabled).count();
+    let rollback_n = model
+        .history_items()
+        .iter()
+        .filter(|h| h.rollback_id.is_some())
+        .count();
+    [
+        StatCellSpec {
+            count: model.installed_items().len(),
+            queried: model.has_queried_installed(),
+            error: model.installed_error(),
+            label: "Installed",
+            emphasize: false,
+            tab: ViewTab::Installed,
+        },
+        StatCellSpec {
+            count: updates_n,
+            queried: model.has_queried_updates(),
+            error: model.updates_error(),
+            label: "Updates",
+            emphasize: updates_n > 0,
+            tab: ViewTab::Updates,
+        },
+        StatCellSpec {
+            count: enabled_n,
+            queried: model.has_queried_sources(),
+            error: model.sources_error(),
+            label: "Sources",
+            emphasize: false,
+            tab: ViewTab::Sources,
+        },
+        StatCellSpec {
+            count: rollback_n,
+            queried: model.has_queried_history(),
+            error: model.history_error(),
+            label: "Rollbacks",
+            emphasize: false,
+            tab: ViewTab::Activity,
+        },
+    ]
+}
+
 fn build_dashboard_stat_strip<C: PageCallbacks>(model: &GuiModel, cb: &C) -> gtk::Grid {
     let strip = gtk::Grid::builder()
         .column_homogeneous(true)
@@ -291,63 +376,9 @@ fn build_dashboard_stat_strip<C: PageCallbacks>(model: &GuiModel, cb: &C) -> gtk
         .column_spacing(4)
         .css_classes(["rpmx-stat-strip", "card"])
         .build();
-
-    let installed_n = model.installed_items().len();
-    let updates_n = model.updates_items().len();
-    let enabled_n = model.sources_items().iter().filter(|s| s.enabled).count();
-    let rollback_n = model
-        .history_items()
-        .iter()
-        .filter(|h| h.rollback_id.is_some())
-        .count();
-
-    let cells = [
-        (
-            installed_n,
-            model.has_queried_installed(),
-            model.installed_error(),
-            "Installed",
-            false,
-            ViewTab::Installed,
-        ),
-        (
-            updates_n,
-            model.has_queried_updates(),
-            model.updates_error(),
-            "Updates",
-            updates_n > 0,
-            ViewTab::Updates,
-        ),
-        (
-            enabled_n,
-            model.has_queried_sources(),
-            model.sources_error(),
-            "Sources",
-            false,
-            ViewTab::Sources,
-        ),
-        (
-            rollback_n,
-            model.has_queried_history(),
-            model.history_error(),
-            "Rollbacks",
-            false,
-            ViewTab::Activity,
-        ),
-    ];
     let compact = model.is_stat_strip_compact();
-    for (idx, (count, queried, error, label, emphasize, tab)) in cells.into_iter().enumerate() {
-        let btn = build_stat_cell(
-            &StatCellSpec {
-                count,
-                queried,
-                error,
-                label,
-                emphasize,
-                tab,
-            },
-            cb,
-        );
+    for (idx, spec) in dashboard_stat_specs(model).into_iter().enumerate() {
+        let btn = build_stat_cell(&spec, cb);
         let idx_i32 = i32::try_from(idx).unwrap_or(0);
         let (col, row) = if compact {
             (idx_i32 % 2, idx_i32 / 2)
@@ -368,7 +399,7 @@ struct StatCellSpec<'a> {
     tab: ViewTab,
 }
 
-fn build_stat_cell<C: PageCallbacks>(spec: &StatCellSpec<'_>, cb: &C) -> gtk::Button {
+fn stat_cell_value_and_classes(spec: &StatCellSpec<'_>) -> (String, &'static [&'static str]) {
     let val_text = if spec.error.is_some() {
         "!".to_owned()
     } else if spec.queried {
@@ -376,11 +407,32 @@ fn build_stat_cell<C: PageCallbacks>(spec: &StatCellSpec<'_>, cb: &C) -> gtk::Bu
     } else {
         "—".to_owned()
     };
-    let val_classes: Vec<&str> = if spec.queried && spec.emphasize && spec.error.is_none() {
-        vec!["rpmx-stat-value", "rpmx-stat-value-accent", "numeric"]
+    let classes: &'static [&'static str] = if spec.queried && spec.emphasize && spec.error.is_none()
+    {
+        &["rpmx-stat-value", "rpmx-stat-value-accent", "numeric"]
     } else {
-        vec!["rpmx-stat-value", "numeric"]
+        &["rpmx-stat-value", "numeric"]
     };
+    (val_text, classes)
+}
+
+fn apply_stat_cell_tooltip(btn: &gtk::Button, spec: &StatCellSpec<'_>, val_text: &str) {
+    if spec.error.is_some() {
+        btn.set_tooltip_text(Some(&format!(
+            "Last check failed — open {} to retry",
+            spec.label
+        )));
+    } else if !spec.queried {
+        btn.set_tooltip_text(Some(&format!("Open {} to load", spec.label)));
+    }
+    btn.update_property(&[gtk::accessible::Property::Label(&format!(
+        "Open {} ({val_text})",
+        spec.label
+    ))]);
+}
+
+fn build_stat_cell<C: PageCallbacks>(spec: &StatCellSpec<'_>, cb: &C) -> gtk::Button {
+    let (val_text, val_classes) = stat_cell_value_and_classes(spec);
     let vbox = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(2)
@@ -392,7 +444,7 @@ fn build_stat_cell<C: PageCallbacks>(spec: &StatCellSpec<'_>, cb: &C) -> gtk::Bu
     vbox.append(
         &gtk::Label::builder()
             .label(&val_text)
-            .css_classes(val_classes)
+            .css_classes(val_classes.to_vec())
             .xalign(0.5)
             .justify(gtk::Justification::Center)
             .valign(gtk::Align::Center)
@@ -412,18 +464,7 @@ fn build_stat_cell<C: PageCallbacks>(spec: &StatCellSpec<'_>, cb: &C) -> gtk::Bu
         .child(&vbox)
         .hexpand(true)
         .build();
-    if spec.error.is_some() {
-        btn.set_tooltip_text(Some(&format!(
-            "Last check failed — open {} to retry",
-            spec.label
-        )));
-    } else if !spec.queried {
-        btn.set_tooltip_text(Some(&format!("Open {} to load", spec.label)));
-    }
-    btn.update_property(&[gtk::accessible::Property::Label(&format!(
-        "Open {} ({val_text})",
-        spec.label
-    ))]);
+    apply_stat_cell_tooltip(&btn, spec, &val_text);
     let c = cb.clone();
     let tab = spec.tab;
     btn.connect_clicked(move |_| c.on_select_tab(tab));
@@ -511,6 +552,40 @@ fn build_dashboard_sources_and_actions<C: PageCallbacks>(
     group
 }
 
+fn build_browse_results_group<C: PageCallbacks>(
+    visible: &[rpmx_core::adapter::PackageSummary],
+    ctx: &BrowseRowCtx<'_>,
+    cb: &C,
+) -> adw::PreferencesGroup {
+    let total_results = ctx.model.browse_total_items();
+    let noun = if total_results == 1 {
+        "Result"
+    } else {
+        "Results"
+    };
+    let group = adw::PreferencesGroup::builder()
+        .title(format!("{total_results} {noun}"))
+        .build();
+    let clear_btn = styled_button("Clear");
+    clear_btn.set_valign(gtk::Align::Center);
+    set_button_a11y_label(&clear_btn, "Clear search results", None);
+    let c = cb.clone();
+    clear_btn.connect_clicked(move |_| c.on_clear_search());
+    group.set_header_suffix(Some(&clear_btn));
+
+    for pkg in visible {
+        group.add(&build_browse_package_row(pkg, ctx, cb));
+    }
+    group
+}
+
+fn begin_list_rebuild(container: &gtk::Box) -> HashSet<String> {
+    let mut expanded = HashSet::new();
+    collect_expanded_rows(container.upcast_ref(), &mut expanded);
+    clear_children(container);
+    expanded
+}
+
 /// Rebuilds the paginated Browse & Search list (`--provides`, `AppStream` icons, Day-1 suggestions, lock checks).
 pub fn populate_browse<C: PageCallbacks>(
     container: &gtk::Box,
@@ -519,9 +594,7 @@ pub fn populate_browse<C: PageCallbacks>(
     icon_dirs: &[PathBuf],
     cb: &C,
 ) {
-    let mut expanded = HashSet::new();
-    collect_expanded_rows(container.upcast_ref(), &mut expanded);
-    clear_children(container);
+    let expanded = begin_list_rebuild(container);
 
     if model.is_browse_loading() {
         container.append(&loading_status_page(
@@ -530,7 +603,6 @@ pub fn populate_browse<C: PageCallbacks>(
         ));
         return;
     }
-
     let visible = model.browse_visible_page();
     if visible.is_empty() {
         if let Some(err) = model.browse_error() {
@@ -538,45 +610,19 @@ pub fn populate_browse<C: PageCallbacks>(
             container.append(&error_status_page("Search Failed", err, move || {
                 c.on_retry_browse();
             }));
-            return;
+        } else {
+            container.append(&build_browse_empty_view(model, cb));
         }
-        container.append(&build_browse_empty_view(model, cb));
         return;
     }
-
-    let total_results = model.browse_total_items();
-    let group = adw::PreferencesGroup::builder()
-        .title(format!(
-            "{total_results} {}",
-            if total_results == 1 {
-                "Result"
-            } else {
-                "Results"
-            }
-        ))
-        .build();
-    let clear_btn = styled_button("Clear");
-    clear_btn.set_valign(gtk::Align::Center);
-    set_button_a11y_label(&clear_btn, "Clear search results", None);
-    {
-        let c = cb.clone();
-        clear_btn.connect_clicked(move |_| c.on_clear_search());
-    }
-    group.set_header_suffix(Some(&clear_btn));
-
-    let compact = model.layout() == LayoutMode::Compact;
     let browse_ctx = BrowseRowCtx {
         model,
         snap,
         icon_dirs,
         expanded: &expanded,
-        compact,
+        compact: model.layout() == LayoutMode::Compact,
     };
-    for pkg in visible {
-        group.add(&build_browse_package_row(pkg, &browse_ctx, cb));
-    }
-    container.append(&group);
-
+    container.append(&build_browse_results_group(visible, &browse_ctx, cb));
     let c = cb.clone();
     append_pagination(
         container,
@@ -594,49 +640,61 @@ struct BrowseRowCtx<'a> {
     compact: bool,
 }
 
-fn build_browse_package_row<C: PageCallbacks>(
+fn build_browse_install_button<C: PageCallbacks>(
     pkg: &rpmx_core::adapter::PackageSummary,
+    display_name: &str,
     ctx: &BrowseRowCtx<'_>,
     cb: &C,
-) -> adw::ExpanderRow {
-    let comp = ctx.model.catalog().find_for_package(&pkg.name);
+) -> (gtk::Button, String) {
     let locks = infer_locks_for_action(
         &pkg.source,
         ctx.model.config().flatpak_scope_setting,
         ctx.model.config().tarball_scope_setting,
         &pkg.name,
     );
+    let is_copr_repo = pkg.source.eq_ignore_ascii_case("copr") && pkg.name.contains('/');
+    let btn = styled_button_compact(
+        if is_copr_repo {
+            "Enable Repo"
+        } else {
+            "Install"
+        },
+        ctx.compact && is_copr_repo,
+    );
+    btn.add_css_class("suggested-action");
+    btn.set_valign(gtk::Align::Center);
+    let a11y_label = if is_copr_repo {
+        format!("Enable COPR repository {display_name}")
+    } else {
+        format!(
+            "Install {display_name} ({})",
+            source_badge_label(&pkg.source)
+        )
+    };
+    apply_lock_state(&btn, action_availability_for_locks(ctx.snap, &locks));
+    let (c, src, name, repo_opt) = (
+        cb.clone(),
+        pkg.source.clone(),
+        pkg.name.clone(),
+        third_party_repo_id(pkg),
+    );
+    btn.connect_clicked(move |_| c.on_install(src.clone(), name.clone(), repo_opt.clone()));
+    (btn, a11y_label)
+}
+
+fn build_browse_package_row<C: PageCallbacks>(
+    pkg: &rpmx_core::adapter::PackageSummary,
+    ctx: &BrowseRowCtx<'_>,
+    cb: &C,
+) -> adw::ExpanderRow {
+    let comp = ctx.model.catalog().find_for_package(&pkg.name);
     let display_name = comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
-    let mut install_btn_a11y: Option<(gtk::Button, String)> = None;
+    let mut install_btn_a11y = None;
     let suffix: gtk::Widget = if pkg.installed {
         pill_tag("Installed", "rpmx-status-ok").upcast()
     } else {
-        let is_copr_repo = pkg.source.eq_ignore_ascii_case("copr") && pkg.name.contains('/');
-        let btn = styled_button_compact(
-            if is_copr_repo {
-                "Enable Repo"
-            } else {
-                "Install"
-            },
-            ctx.compact && is_copr_repo,
-        );
-        btn.add_css_class("suggested-action");
-        btn.set_valign(gtk::Align::Center);
-        let a11y_label = if is_copr_repo {
-            format!("Enable COPR repository {display_name}")
-        } else {
-            format!(
-                "Install {display_name} ({})",
-                source_badge_label(&pkg.source)
-            )
-        };
-        apply_lock_state(&btn, action_availability_for_locks(ctx.snap, &locks));
-        let c = cb.clone();
-        let src = pkg.source.clone();
-        let name = pkg.name.clone();
-        let repo_opt = third_party_repo_id(pkg);
-        btn.connect_clicked(move |_| c.on_install(src.clone(), name.clone(), repo_opt.clone()));
-        install_btn_a11y = Some((btn.clone(), a11y_label));
+        let (btn, a11y) = build_browse_install_button(pkg, display_name, ctx, cb);
+        install_btn_a11y = Some((btn.clone(), a11y));
         btn.upcast()
     };
     let row = build_package_expander_row(&PackageRowSpec {
@@ -655,6 +713,94 @@ fn build_browse_package_row<C: PageCallbacks>(
     row
 }
 
+fn resolve_pkg_scope(scope: Option<&str>, fallback: ScopeSetting) -> ScopeSetting {
+    match scope {
+        Some("user") => ScopeSetting::User,
+        Some("system") => ScopeSetting::System,
+        _ => fallback,
+    }
+}
+
+struct InstalledGroupCtx<'a> {
+    model: &'a GuiModel,
+    snap: &'a SchedulerSnapshot,
+    icon_dirs: &'a [PathBuf],
+    expanded: &'a HashSet<String>,
+}
+
+fn build_installed_row<C: PageCallbacks>(
+    pkg: &rpmx_core::adapter::PackageSummary,
+    ctx: &InstalledGroupCtx<'_>,
+    is_dup: bool,
+    cb: &C,
+) -> adw::ExpanderRow {
+    let comp = ctx.model.catalog().find_for_package(&pkg.name);
+    let cfg = ctx.model.config();
+    let fp_scope = resolve_pkg_scope(pkg.scope.as_deref(), cfg.flatpak_scope_setting);
+    let tb_scope = resolve_pkg_scope(pkg.scope.as_deref(), cfg.tarball_scope_setting);
+    let locks = infer_locks_for_action(&pkg.source, fp_scope, tb_scope, &pkg.name);
+    let display_name = comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
+    let btn = styled_button("Remove");
+    btn.set_valign(gtk::Align::Center);
+    apply_lock_state(&btn, action_availability_for_locks(ctx.snap, &locks));
+    let (c, src, name, scope) = (
+        cb.clone(),
+        pkg.source.clone(),
+        pkg.name.clone(),
+        pkg.scope.clone(),
+    );
+    btn.connect_clicked(move |_| c.on_remove(src.clone(), name.clone(), scope.clone()));
+    let row = build_package_expander_row(&PackageRowSpec {
+        pkg,
+        comp,
+        icon_dirs: ctx.icon_dirs,
+        model: ctx.model,
+        suffix: btn.upcast_ref(),
+        expanded: ctx.expanded,
+        scoped_dup_key: is_dup,
+        show_scope_pill: true,
+    });
+    let a11y_label = match pkg.scope.as_deref() {
+        Some(sc) if !sc.is_empty() => format!("Remove {display_name} ({sc})"),
+        _ => format!("Remove {display_name}"),
+    };
+    set_button_a11y_label(&btn, &a11y_label, Some(row.upcast_ref()));
+    row
+}
+
+fn build_installed_group<C: PageCallbacks>(
+    inst_count: usize,
+    ctx: &InstalledGroupCtx<'_>,
+    cb: &C,
+) -> adw::PreferencesGroup {
+    let noun = if inst_count == 1 {
+        "Package"
+    } else {
+        "Packages"
+    };
+    let group = adw::PreferencesGroup::builder()
+        .title(format!("{inst_count} Installed {noun}"))
+        .build();
+    let refresh_btn = styled_button("Refresh");
+    refresh_btn.set_valign(gtk::Align::Center);
+    set_button_a11y_label(&refresh_btn, "Refresh installed packages", None);
+    apply_loading_state(
+        &refresh_btn,
+        ctx.model.is_installed_loading(),
+        "Refreshing installed packages…",
+    );
+    let c = cb.clone();
+    refresh_btn.connect_clicked(move |_| c.on_refresh_installed());
+    group.set_header_suffix(Some(&refresh_btn));
+
+    let mut seen_row_pairs: HashSet<(&str, &str)> = HashSet::new();
+    for pkg in ctx.model.installed_visible_page() {
+        let is_dup = !seen_row_pairs.insert((pkg.source.as_str(), pkg.name.as_str()));
+        group.add(&build_installed_row(pkg, ctx, is_dup, cb));
+    }
+    group
+}
+
 /// Rebuilds the paginated Installed packages view with `AppStream` icons, filter state, and details.
 pub fn populate_installed<C: PageCallbacks>(
     container: &gtk::Box,
@@ -663,9 +809,7 @@ pub fn populate_installed<C: PageCallbacks>(
     icon_dirs: &[PathBuf],
     cb: &C,
 ) {
-    let mut expanded = HashSet::new();
-    collect_expanded_rows(container.upcast_ref(), &mut expanded);
-    clear_children(container);
+    let expanded = begin_list_rebuild(container);
 
     if model.is_installed_loading() && model.installed_total_raw_items() == 0 {
         container.append(&loading_status_page(
@@ -674,90 +818,93 @@ pub fn populate_installed<C: PageCallbacks>(
         ));
         return;
     }
-
     let items = model.installed_items();
     if items.is_empty() {
         container.append(&build_installed_empty_view(model, cb));
         return;
     }
-
-    let inst_count = items.len();
-    let group = adw::PreferencesGroup::builder()
-        .title(format!(
-            "{inst_count} Installed {}",
-            if inst_count == 1 {
-                "Package"
-            } else {
-                "Packages"
-            }
-        ))
-        .build();
-    let refresh_btn = styled_button("Refresh");
-    refresh_btn.set_valign(gtk::Align::Center);
-    set_button_a11y_label(&refresh_btn, "Refresh installed packages", None);
-    apply_loading_state(
-        &refresh_btn,
-        model.is_installed_loading(),
-        "Refreshing installed packages…",
-    );
-    {
-        let c = cb.clone();
-        refresh_btn.connect_clicked(move |_| c.on_refresh_installed());
-    }
-    group.set_header_suffix(Some(&refresh_btn));
-
-    let mut seen_row_pairs: HashSet<(&str, &str)> = HashSet::new();
-    for pkg in model.installed_visible_page() {
-        let comp = model.catalog().find_for_package(&pkg.name);
-        let explicit_fp_scope = match pkg.scope.as_deref() {
-            Some("user") => ScopeSetting::User,
-            Some("system") => ScopeSetting::System,
-            _ => model.config().flatpak_scope_setting,
-        };
-        let explicit_tb_scope = match pkg.scope.as_deref() {
-            Some("user") => ScopeSetting::User,
-            Some("system") => ScopeSetting::System,
-            _ => model.config().tarball_scope_setting,
-        };
-        let locks =
-            infer_locks_for_action(&pkg.source, explicit_fp_scope, explicit_tb_scope, &pkg.name);
-        let display_name = comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
-        let btn = styled_button("Remove");
-        btn.set_valign(gtk::Align::Center);
-        apply_lock_state(&btn, action_availability_for_locks(snap, &locks));
-        let c = cb.clone();
-        let src = pkg.source.clone();
-        let name = pkg.name.clone();
-        let scope = pkg.scope.clone();
-        btn.connect_clicked(move |_| c.on_remove(src.clone(), name.clone(), scope.clone()));
-        let is_dup = !seen_row_pairs.insert((pkg.source.as_str(), pkg.name.as_str()));
-        let row = build_package_expander_row(&PackageRowSpec {
-            pkg,
-            comp,
-            icon_dirs,
-            model,
-            suffix: btn.upcast_ref(),
-            expanded: &expanded,
-            scoped_dup_key: is_dup,
-            show_scope_pill: true,
-        });
-        let remove_a11y_label = match pkg.scope.as_deref() {
-            Some(scope_label) if !scope_label.is_empty() => {
-                format!("Remove {display_name} ({scope_label})")
-            }
-            _ => format!("Remove {display_name}"),
-        };
-        set_button_a11y_label(&btn, &remove_a11y_label, Some(row.upcast_ref()));
-        group.add(&row);
-    }
-    container.append(&group);
-
+    let ctx = InstalledGroupCtx {
+        model,
+        snap,
+        icon_dirs,
+        expanded: &expanded,
+    };
+    container.append(&build_installed_group(items.len(), &ctx, cb));
     let c = cb.clone();
     append_pagination(
         container,
         model.installed_page(),
         model.installed_total_pages(),
         move |p| c.on_installed_page(p),
+    );
+}
+
+fn attach_updates_top_actions(
+    container: &gtk::Box,
+    group: &adw::PreferencesGroup,
+    update_all_btn: &gtk::Button,
+    check_btn: &gtk::Button,
+    compact: bool,
+) {
+    if compact {
+        let top_actions = adw::WrapBox::builder()
+            .child_spacing(8)
+            .line_spacing(8)
+            .build();
+        top_actions.append(update_all_btn);
+        top_actions.append(check_btn);
+        container.append(&top_actions);
+    } else {
+        let top_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .valign(gtk::Align::Center)
+            .build();
+        top_box.append(update_all_btn);
+        top_box.append(check_btn);
+        group.set_header_suffix(Some(&top_box));
+    }
+}
+
+fn append_updates_empty_or_error<C: PageCallbacks>(
+    container: &gtk::Box,
+    model: &GuiModel,
+    hidden_ignored: usize,
+    cb: &C,
+) {
+    if let Some(err) = model.updates_error() {
+        let c = cb.clone();
+        container.append(&error_status_page(
+            "Could Not Check for Updates",
+            err,
+            move || c.on_check_updates(),
+        ));
+    } else {
+        container.append(&build_updates_empty_view(model, hidden_ignored, cb));
+    }
+}
+
+fn append_updates_list<C: PageCallbacks>(
+    container: &gtk::Box,
+    updates: &[rpmx_core::adapter::PackageSummary],
+    hidden_ignored: usize,
+    ctx: &UpdatesGroupCtx<'_>,
+    cb: &C,
+) {
+    let (update_all_btn, check_btn) = build_updates_top_actions(updates, ctx.model, ctx.snap, cb);
+    let compact = ctx.model.layout() == LayoutMode::Compact;
+    let group = build_updates_group(ctx, cb);
+    attach_updates_top_actions(container, &group, &update_all_btn, &check_btn, compact);
+    if hidden_ignored > 0 {
+        container.append(&build_ignored_notice_group(hidden_ignored, compact, cb));
+    }
+    container.append(&group);
+    let c = cb.clone();
+    append_pagination(
+        container,
+        ctx.model.updates_page(),
+        ctx.model.updates_total_pages(),
+        move |p| c.on_updates_page(p),
     );
 }
 
@@ -769,10 +916,7 @@ pub fn populate_updates<C: PageCallbacks>(
     icon_dirs: &[PathBuf],
     cb: &C,
 ) {
-    let mut expanded = HashSet::new();
-    collect_expanded_rows(container.upcast_ref(), &mut expanded);
-    clear_children(container);
-
+    let expanded = begin_list_rebuild(container);
     if model.is_updates_loading()
         && model.updates_items().is_empty()
         && model.updates_filter().trim().is_empty()
@@ -787,66 +931,18 @@ pub fn populate_updates<C: PageCallbacks>(
     let updates = model.updates_items();
     let hidden_ignored = model.hidden_ignored_updates_count();
     if updates.is_empty() {
-        if let Some(err) = model.updates_error() {
-            let c = cb.clone();
-            container.append(&error_status_page(
-                "Could Not Check for Updates",
-                err,
-                move || c.on_check_updates(),
-            ));
-            return;
-        }
-        container.append(&build_updates_empty_view(model, hidden_ignored, cb));
+        append_updates_empty_or_error(container, model, hidden_ignored, cb);
         return;
     }
-
-    let (update_all_btn, check_btn) = build_updates_top_actions(updates, model, snap, cb);
-
-    let compact = model.layout() == LayoutMode::Compact;
-    if compact {
-        let top_actions = adw::WrapBox::builder()
-            .child_spacing(8)
-            .line_spacing(8)
-            .build();
-        top_actions.append(&update_all_btn);
-        top_actions.append(&check_btn);
-        container.append(&top_actions);
-    }
-
-    if hidden_ignored > 0 {
-        container.append(&build_ignored_notice_group(hidden_ignored, compact, cb));
-    }
-
-    let group = build_updates_group(
-        &UpdatesGroupCtx {
-            total_count: updates.len(),
-            visible: model.updates_visible_page(),
-            model,
-            snap,
-            icon_dirs,
-            expanded: &expanded,
-        },
-        cb,
-    );
-    if !compact {
-        let top_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
-            .valign(gtk::Align::Center)
-            .build();
-        top_box.append(&update_all_btn);
-        top_box.append(&check_btn);
-        group.set_header_suffix(Some(&top_box));
-    }
-    container.append(&group);
-
-    let c = cb.clone();
-    append_pagination(
-        container,
-        model.updates_page(),
-        model.updates_total_pages(),
-        move |p| c.on_updates_page(p),
-    );
+    let ctx = UpdatesGroupCtx {
+        total_count: updates.len(),
+        visible: model.updates_visible_page(),
+        model,
+        snap,
+        icon_dirs,
+        expanded: &expanded,
+    };
+    append_updates_list(container, updates, hidden_ignored, &ctx, cb);
 }
 
 fn build_updates_top_actions<C: PageCallbacks>(
@@ -1190,15 +1286,13 @@ fn build_updates_group<C: PageCallbacks>(
     group
 }
 
-fn build_update_row<C: PageCallbacks>(
+fn build_update_action_buttons<C: PageCallbacks>(
     idx: usize,
     pkg: &rpmx_core::adapter::PackageSummary,
     ctx: &UpdatesGroupCtx<'_>,
     compact: bool,
     cb: &C,
-) -> adw::ExpanderRow {
-    let comp = ctx.model.catalog().find_for_package(&pkg.name);
-    let display_name = comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
+) -> (gtk::Box, gtk::Button, gtk::Button) {
     let locks = infer_locks_for_action(
         &pkg.source,
         ctx.model.config().flatpak_scope_setting,
@@ -1214,26 +1308,31 @@ fn build_update_row<C: PageCallbacks>(
         .spacing(if compact { 4 } else { 6 })
         .valign(gtk::Align::Center)
         .build();
-
     let ignore_btn = styled_button("Ignore");
     ignore_btn.set_widget_name(&format!("ignore-btn:{idx}"));
-    {
-        let c = cb.clone();
-        let name = pkg.name.clone();
-        ignore_btn.connect_clicked(move |_| c.on_ignore_update(name.clone()));
-    }
+    let (c, name) = (cb.clone(), pkg.name.clone());
+    ignore_btn.connect_clicked(move |_| c.on_ignore_update(name.clone()));
 
     let btn = styled_button("Update");
     btn.add_css_class("suggested-action");
     apply_lock_state(&btn, action_availability_for_locks(ctx.snap, &locks));
-    {
-        let c = cb.clone();
-        let src = pkg.source.clone();
-        let name = pkg.name.clone();
-        btn.connect_clicked(move |_| c.on_update_pkg(src.clone(), name.clone()));
-    }
+    let (c, src, name) = (cb.clone(), pkg.source.clone(), pkg.name.clone());
+    btn.connect_clicked(move |_| c.on_update_pkg(src.clone(), name.clone()));
     btn_box.append(&ignore_btn);
     btn_box.append(&btn);
+    (btn_box, ignore_btn, btn)
+}
+
+fn build_update_row<C: PageCallbacks>(
+    idx: usize,
+    pkg: &rpmx_core::adapter::PackageSummary,
+    ctx: &UpdatesGroupCtx<'_>,
+    compact: bool,
+    cb: &C,
+) -> adw::ExpanderRow {
+    let comp = ctx.model.catalog().find_for_package(&pkg.name);
+    let display_name = comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
+    let (btn_box, ignore_btn, btn) = build_update_action_buttons(idx, pkg, ctx, compact, cb);
     let row = build_package_expander_row(&PackageRowSpec {
         pkg,
         comp,
@@ -1257,6 +1356,34 @@ fn build_update_row<C: PageCallbacks>(
     row
 }
 
+fn populate_configured_sources_slot<C: PageCallbacks>(
+    slot: &gtk::Box,
+    model: &GuiModel,
+    snap: &SchedulerSnapshot,
+    cb: &C,
+) {
+    clear_children(slot);
+    if model.is_sources_loading() && model.sources_items().is_empty() {
+        slot.append(&inline_loading_group(
+            "Loading Configured Sources…",
+            "Querying active repositories and remotes.",
+        ));
+    } else if model.sources_items().is_empty()
+        && let Some(err) = model.sources_error()
+    {
+        let c = cb.clone();
+        slot.append(&inline_error_group(
+            "Could Not Load Sources",
+            err,
+            move || {
+                c.on_refresh_sources();
+            },
+        ));
+    } else {
+        slot.append(&build_configured_sources_group(model, snap, cb));
+    }
+}
+
 /// Rebuilds the Sources view with priority ordering, persistent add repository form, and provider-routed rows.
 pub fn populate_sources<C: PageCallbacks>(
     container: &gtk::Box,
@@ -1271,7 +1398,6 @@ pub fn populate_sources<C: PageCallbacks>(
         container.append(&sw.add_group);
         container.append(&sw.configured_slot);
     }
-
     *sw.lock_ctx.borrow_mut() = (
         model.config().flatpak_scope_setting,
         model.config().tarball_scope_setting,
@@ -1285,31 +1411,9 @@ pub fn populate_sources<C: PageCallbacks>(
         snap,
     );
     set_button_wrap(&sw.add_btn, model.layout() == LayoutMode::Compact);
-
     clear_children(&sw.priority_slot);
     sw.priority_slot.append(&build_priority_group(model, cb));
-
-    clear_children(&sw.configured_slot);
-    if model.is_sources_loading() && model.sources_items().is_empty() {
-        sw.configured_slot.append(&inline_loading_group(
-            "Loading Configured Sources…",
-            "Querying active repositories and remotes.",
-        ));
-        return;
-    }
-    if model.sources_items().is_empty()
-        && let Some(err) = model.sources_error()
-    {
-        let c = cb.clone();
-        sw.configured_slot.append(&inline_error_group(
-            "Could Not Load Sources",
-            err,
-            move || c.on_refresh_sources(),
-        ));
-        return;
-    }
-    sw.configured_slot
-        .append(&build_configured_sources_group(model, snap, cb));
+    populate_configured_sources_slot(&sw.configured_slot, model, snap, cb);
 }
 
 #[derive(Clone, Copy)]
@@ -1465,11 +1569,31 @@ fn sync_add_source_btn_lock(
     apply_lock_state(btn, action_availability_for_locks(snap, &locks));
 }
 
-/// Builds the persistent `Add Repository or Remote` preferences group for adding repositories and taps.
-fn build_add_source_group<C: PageCallbacks>(
-    cb: &C,
-    lock_ctx: &SourcesLockContext,
-) -> (adw::PreferencesGroup, adw::ComboRow, gtk::Button) {
+fn build_add_source_error_row() -> (gtk::Label, adw::PreferencesRow) {
+    let err_lbl = gtk::Label::new(None);
+    err_lbl.add_css_class("error");
+    err_lbl.set_halign(gtk::Align::Start);
+    err_lbl.set_margin_top(6);
+    err_lbl.set_margin_bottom(6);
+    err_lbl.set_margin_start(12);
+    err_lbl.set_margin_end(12);
+    err_lbl.set_wrap(true);
+    let err_row = adw::PreferencesRow::builder()
+        .activatable(false)
+        .focusable(false)
+        .visible(false)
+        .child(&err_lbl)
+        .build();
+    (err_lbl, err_row)
+}
+
+fn build_add_source_inputs() -> (
+    adw::PreferencesGroup,
+    adw::ComboRow,
+    adw::EntryRow,
+    adw::EntryRow,
+    gtk::Button,
+) {
     let add_group = adw::PreferencesGroup::builder()
         .title("Add Repository or Remote")
         .build();
@@ -1493,37 +1617,32 @@ fn build_add_source_group<C: PageCallbacks>(
         .build();
     uri_entry.set_widget_name("sources-uri-entry");
     apply_add_source_provider_copy(0, &add_group, &name_entry, &uri_entry);
-
     let add_btn = styled_button("Add Source");
     add_btn.add_css_class("suggested-action");
     add_btn.set_valign(gtk::Align::Center);
-    {
-        let ag = add_group.clone();
-        let ne = name_entry.clone();
-        let ue = uri_entry.clone();
-        let btn_lock = add_btn.clone();
-        let ctx_ref = Rc::clone(lock_ctx);
-        src_combo.connect_selected_notify(move |c| {
-            let sel = c.selected();
-            apply_add_source_provider_copy(sel, &ag, &ne, &ue);
-            let (fp_scope, tb_scope, ref snap) = *ctx_ref.borrow();
-            sync_add_source_btn_lock(&btn_lock, sel, fp_scope, tb_scope, snap);
-        });
-    }
-    let err_lbl = gtk::Label::new(None);
-    err_lbl.add_css_class("error");
-    err_lbl.set_halign(gtk::Align::Start);
-    err_lbl.set_margin_top(6);
-    err_lbl.set_margin_bottom(6);
-    err_lbl.set_margin_start(12);
-    err_lbl.set_margin_end(12);
-    err_lbl.set_wrap(true);
-    let err_row = adw::PreferencesRow::builder()
-        .activatable(false)
-        .focusable(false)
-        .visible(false)
-        .child(&err_lbl)
-        .build();
+    (add_group, src_combo, name_entry, uri_entry, add_btn)
+}
+
+/// Builds the persistent `Add Repository or Remote` preferences group for adding repositories and taps.
+fn build_add_source_group<C: PageCallbacks>(
+    cb: &C,
+    lock_ctx: &SourcesLockContext,
+) -> (adw::PreferencesGroup, adw::ComboRow, gtk::Button) {
+    let (add_group, src_combo, name_entry, uri_entry, add_btn) = build_add_source_inputs();
+    let (ag, ne, ue, btn_lock, ctx_ref) = (
+        add_group.clone(),
+        name_entry.clone(),
+        uri_entry.clone(),
+        add_btn.clone(),
+        Rc::clone(lock_ctx),
+    );
+    src_combo.connect_selected_notify(move |c| {
+        let sel = c.selected();
+        apply_add_source_provider_copy(sel, &ag, &ne, &ue);
+        let (fp_scope, tb_scope, ref snap) = *ctx_ref.borrow();
+        sync_add_source_btn_lock(&btn_lock, sel, fp_scope, tb_scope, snap);
+    });
+    let (err_lbl, err_row) = build_add_source_error_row();
     link_entry_error_relation(&name_entry, &err_lbl);
     wire_add_source_form(
         cb,
@@ -1536,18 +1655,21 @@ fn build_add_source_group<C: PageCallbacks>(
             err_row: &err_row,
         },
     );
-
     let submit_row = adw::ActionRow::builder()
         .title("Verify and Add Repository")
         .subtitle("COPR/OBS repos prompt two-step confirmation when enabled")
         .build();
     submit_row.set_focusable(false);
     bind_row_action_button(&submit_row, &add_btn, "Add Source");
-    add_group.add(&src_combo);
-    add_group.add(&name_entry);
-    add_group.add(&uri_entry);
-    add_group.add(&submit_row);
-    add_group.add(&err_row);
+    for w in [
+        src_combo.upcast_ref::<gtk::Widget>(),
+        name_entry.upcast_ref(),
+        uri_entry.upcast_ref(),
+        submit_row.upcast_ref(),
+        err_row.upcast_ref(),
+    ] {
+        add_group.add(w);
+    }
     (add_group, src_combo, add_btn)
 }
 
@@ -1560,60 +1682,70 @@ struct AddSourceFormRefs<'a> {
     err_row: &'a adw::PreferencesRow,
 }
 
+fn clear_source_error_on_change(
+    entry: &adw::EntryRow,
+    err_row: &adw::PreferencesRow,
+    name_entry: &adw::EntryRow,
+) {
+    let er = err_row.clone();
+    let ne = name_entry.clone();
+    entry.connect_changed(move |_| {
+        er.set_visible(false);
+        ne.remove_css_class("error");
+    });
+}
+
+#[derive(Clone)]
+struct OwnedAddSourceRefs {
+    src_combo: adw::ComboRow,
+    name_entry: adw::EntryRow,
+    uri_entry: adw::EntryRow,
+    add_btn: gtk::Button,
+    err_lbl: gtk::Label,
+    err_row: adw::PreferencesRow,
+}
+
+fn submit_add_source_form<C: PageCallbacks>(cb: &C, form: &OwnedAddSourceRefs) {
+    if !form.add_btn.is_sensitive() {
+        return;
+    }
+    let from = add_source_provider_id(form.src_combo.selected()).to_owned();
+    let name = form.name_entry.text().trim().to_owned();
+    if name.is_empty() {
+        form.err_lbl
+            .set_text("Enter a repository name or URL before adding a source.");
+        form.err_row.set_visible(true);
+        form.name_entry.add_css_class("error");
+        form.name_entry.grab_focus();
+        return;
+    }
+    form.err_row.set_visible(false);
+    form.name_entry.remove_css_class("error");
+    let u_raw = form.uri_entry.text().trim().to_owned();
+    cb.on_source_add(from, name, (!u_raw.is_empty()).then_some(u_raw));
+}
+
 /// Wires form validation, enter-key submission, and click handlers for adding a source.
 fn wire_add_source_form<C: PageCallbacks>(cb: &C, refs: &AddSourceFormRefs<'_>) {
-    {
-        let er_n = refs.err_row.clone();
-        let ne_c = refs.name_entry.clone();
-        refs.name_entry.connect_changed(move |_| {
-            er_n.set_visible(false);
-            ne_c.remove_css_class("error");
-        });
-        let er_u = refs.err_row.clone();
-        let ne_u = refs.name_entry.clone();
-        refs.uri_entry.connect_changed(move |_| {
-            er_u.set_visible(false);
-            ne_u.remove_css_class("error");
-        });
-    }
-    let submit_add_source = {
+    clear_source_error_on_change(refs.name_entry, refs.err_row, refs.name_entry);
+    clear_source_error_on_change(refs.uri_entry, refs.err_row, refs.name_entry);
+    let submit = {
         let c = cb.clone();
-        let sc = refs.src_combo.clone();
-        let ne = refs.name_entry.clone();
-        let ue = refs.uri_entry.clone();
-        let err = refs.err_lbl.clone();
-        let er = refs.err_row.clone();
-        let btn_ref = refs.add_btn.clone();
-        move || {
-            if !btn_ref.is_sensitive() {
-                return;
-            }
-            let from = add_source_provider_id(sc.selected()).to_owned();
-            let name = ne.text().trim().to_owned();
-            if name.is_empty() {
-                err.set_text("Enter a repository name or URL before adding a source.");
-                er.set_visible(true);
-                ne.add_css_class("error");
-                ne.grab_focus();
-                return;
-            }
-            er.set_visible(false);
-            ne.remove_css_class("error");
-            let u_raw = ue.text().trim().to_owned();
-            let uri = if u_raw.is_empty() { None } else { Some(u_raw) };
-            c.on_source_add(from, name, uri);
-        }
+        let form = OwnedAddSourceRefs {
+            src_combo: refs.src_combo.clone(),
+            name_entry: refs.name_entry.clone(),
+            uri_entry: refs.uri_entry.clone(),
+            add_btn: refs.add_btn.clone(),
+            err_lbl: refs.err_lbl.clone(),
+            err_row: refs.err_row.clone(),
+        };
+        move || submit_add_source_form(&c, &form)
     };
-    {
-        let sub = submit_add_source.clone();
-        refs.add_btn.connect_clicked(move |_| sub());
-    }
-    {
-        let sub = submit_add_source.clone();
-        refs.name_entry.connect_entry_activated(move |_| sub());
-    }
-    refs.uri_entry
-        .connect_entry_activated(move |_| submit_add_source());
+    let s1 = submit.clone();
+    refs.add_btn.connect_clicked(move |_| s1());
+    let s2 = submit.clone();
+    refs.name_entry.connect_entry_activated(move |_| s2());
+    refs.uri_entry.connect_entry_activated(move |_| submit());
 }
 
 fn build_configured_sources_group<C: PageCallbacks>(
@@ -1713,6 +1845,36 @@ struct ConfiguredSourceRowCtx<'a> {
     row: &'a adw::ActionRow,
 }
 
+fn build_source_state_button<C: PageCallbacks>(
+    ctx: &ConfiguredSourceRowCtx<'_>,
+    cb: &C,
+) -> gtk::Button {
+    let (c, id, prov) = (cb.clone(), ctx.src.id.clone(), ctx.provider.to_owned());
+    let (title, verb, suggested) = if ctx.src.enabled {
+        ("Disable", "Disable", false)
+    } else {
+        ("Enable", "Enable", true)
+    };
+    let a11y = format!("{verb} source {}", ctx.src.name);
+    let enabled = ctx.src.enabled;
+    configured_source_btn(
+        &SourceBtnStyle {
+            title,
+            a11y_label: &a11y,
+            suggested,
+        },
+        ctx.avail,
+        ctx.row,
+        move || {
+            if enabled {
+                c.on_source_toggle(prov.clone(), id.clone(), false);
+            } else {
+                c.on_source_enable(prov.clone(), id.clone());
+            }
+        },
+    )
+}
+
 /// Builds the suffix action button box for a toggleable configured repository `row`.
 fn build_configured_source_actions<C: PageCallbacks>(
     ctx: &ConfiguredSourceRowCtx<'_>,
@@ -1728,32 +1890,7 @@ fn build_configured_source_actions<C: PageCallbacks>(
         .spacing(if ctx.compact { 4 } else { 6 })
         .valign(gtk::Align::Center)
         .build();
-    let (c, id, prov) = (cb.clone(), ctx.src.id.clone(), ctx.provider.to_owned());
-    let state_btn = if ctx.src.enabled {
-        let a11y = format!("Disable source {}", ctx.src.name);
-        configured_source_btn(
-            &SourceBtnStyle {
-                title: "Disable",
-                a11y_label: &a11y,
-                suggested: false,
-            },
-            ctx.avail,
-            ctx.row,
-            move || c.on_source_toggle(prov.clone(), id.clone(), false),
-        )
-    } else {
-        let a11y = format!("Enable source {}", ctx.src.name);
-        configured_source_btn(
-            &SourceBtnStyle {
-                title: "Enable",
-                a11y_label: &a11y,
-                suggested: true,
-            },
-            ctx.avail,
-            ctx.row,
-            move || c.on_source_enable(prov.clone(), id.clone()),
-        )
-    };
+    let state_btn = build_source_state_button(ctx, cb);
     let (c, id, prov) = (cb.clone(), ctx.src.id.clone(), ctx.provider.to_owned());
     let rm_a11y = format!("Remove source {}", ctx.src.name);
     let rm_btn = configured_source_btn(
@@ -1777,6 +1914,16 @@ pub fn configured_source_a11y_description(provider: &str) -> String {
     format!("Provider: {}", source_badge_label(provider))
 }
 
+fn configured_source_subtitle(src: &rpmx_core::adapter::RepoSource, compact: bool) -> String {
+    let raw_sub = src.uri.as_deref().unwrap_or(&src.id);
+    if compact {
+        let state = if src.enabled { "Enabled" } else { "Disabled" };
+        format!("{raw_sub} • {state}")
+    } else {
+        raw_sub.to_owned()
+    }
+}
+
 /// Builds a `Configured Repositories` row with its provider logo, status pill, and action buttons.
 fn build_configured_source_row<C: PageCallbacks>(
     src: &rpmx_core::adapter::RepoSource,
@@ -1786,16 +1933,7 @@ fn build_configured_source_row<C: PageCallbacks>(
     cb: &C,
 ) -> adw::ActionRow {
     let provider = source_provider_id(src);
-    let raw_sub = src.uri.as_deref().unwrap_or(&src.id);
-    let sub = if compact {
-        format!(
-            "{raw_sub} • {}",
-            if src.enabled { "Enabled" } else { "Disabled" }
-        )
-    } else {
-        raw_sub.to_owned()
-    };
-    let row = plain_row(&src.name, Some(&sub));
+    let row = plain_row(&src.name, Some(&configured_source_subtitle(src, compact)));
     row.upcast_ref::<gtk::Widget>()
         .update_property(&[gtk::accessible::Property::Description(
             &configured_source_a11y_description(provider),
@@ -1805,12 +1943,12 @@ fn build_configured_source_row<C: PageCallbacks>(
     logo.set_tooltip_text(Some(source_badge_label(provider)));
     row.add_prefix(&icon_frame(&logo));
     if !compact {
-        let status_pill = if src.enabled {
-            pill_tag("Enabled", "rpmx-status-ok")
+        let (label, cls) = if src.enabled {
+            ("Enabled", "rpmx-status-ok")
         } else {
-            pill_tag("Disabled", "rpmx-status-muted")
+            ("Disabled", "rpmx-status-muted")
         };
-        row.add_suffix(&status_pill);
+        row.add_suffix(&pill_tag(label, cls));
     }
     if source_supports_toggle(src) {
         let locks = configured_source_locks(provider, &src.id, model);
@@ -2212,6 +2350,36 @@ fn append_package_detail_rows(
     }
 }
 
+fn package_row_widget_key(
+    pkg: &rpmx_core::adapter::PackageSummary,
+    scoped_dup_key: bool,
+) -> String {
+    if scoped_dup_key {
+        let sc = pkg.scope.as_deref().unwrap_or("dup");
+        format!("pkg-row::{}::{}::{sc}", pkg.source, pkg.name)
+    } else {
+        format!("pkg-row::{}::{}", pkg.source, pkg.name)
+    }
+}
+
+fn append_package_row_pills(
+    row: &adw::ExpanderRow,
+    pkg: &rpmx_core::adapter::PackageSummary,
+    show_scope_pill: bool,
+    compact: bool,
+) {
+    if compact {
+        return;
+    }
+    if show_scope_pill
+        && matches!(pkg.source.as_str(), "flatpak" | "tarball")
+        && let Some(ref sc) = pkg.scope
+    {
+        row.add_suffix(&scope_pill(sc));
+    }
+    row.add_suffix(&source_pill(&pkg.source));
+}
+
 fn build_package_expander_row(spec: &PackageRowSpec<'_>) -> adw::ExpanderRow {
     let pkg = spec.pkg;
     let display_name = spec.comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
@@ -2232,12 +2400,7 @@ fn build_package_expander_row(spec: &PackageRowSpec<'_>) -> adw::ExpanderRow {
         .title_lines(2)
         .subtitle_lines(2)
         .build();
-    let key = if spec.scoped_dup_key {
-        let sc = pkg.scope.as_deref().unwrap_or("dup");
-        format!("pkg-row::{}::{}::{sc}", pkg.source, pkg.name)
-    } else {
-        format!("pkg-row::{}::{}", pkg.source, pkg.name)
-    };
+    let key = package_row_widget_key(pkg, spec.scoped_dup_key);
     row.set_widget_name(&key);
     if spec.expanded.contains(&key) {
         row.set_expanded(true);
@@ -2247,15 +2410,7 @@ fn build_package_expander_row(spec: &PackageRowSpec<'_>) -> adw::ExpanderRow {
     let icon = package_icon_widget(&pkg.name, &pkg.source, spec.icon_dirs, spec.model, compact);
     row.add_prefix(&icon_frame(&icon));
     row.add_suffix(spec.suffix);
-    if !compact {
-        if spec.show_scope_pill
-            && matches!(pkg.source.as_str(), "flatpak" | "tarball")
-            && let Some(ref sc) = pkg.scope
-        {
-            row.add_suffix(&scope_pill(sc));
-        }
-        row.add_suffix(&source_pill(&pkg.source));
-    }
+    append_package_row_pills(&row, pkg, spec.show_scope_pill, compact);
     if verification_badge_label(pkg.verified).is_some() {
         attach_expander_title_badge(&row, &verified_badge());
     }

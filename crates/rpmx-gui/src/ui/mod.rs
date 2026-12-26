@@ -1,13 +1,18 @@
 //! Relm4 `0.11.0` + GTK4 + libadwaita (`gnome_48`) graphical shell for `rpmx-gui`.
 
+/// Runtime staging for the bundled desktop entry and `hicolor` application icon.
 #[path = "resources/desktop_icon.rs"]
 pub mod desktop_icon;
+/// Libadwaita dialogs (Task Centre, confirmation sheet, preferences, feedback, about, shortcuts).
 #[path = "views/dialogs.rs"]
 pub mod dialogs;
+/// Content page builders for Dashboard, Browse, Installed, Updates, Sources, and Activity.
 #[path = "views/pages.rs"]
 pub mod pages;
+/// Distribution and repository source logo widgets.
 #[path = "resources/source_logos.rs"]
 pub mod source_logos;
+/// Semantic CSS palette tokens and structural CSS kit.
 #[path = "theme/themes.rs"]
 pub mod themes;
 
@@ -459,7 +464,7 @@ impl Component for AppModel {
     }
 
     fn init(
-        init: Self::Init,
+        mut init: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -470,60 +475,28 @@ impl Component for AppModel {
             let _ = dark_tx.send(AppMsg::ThemeAppearanceChanged);
         });
 
-        let model = init.model.unwrap_or_else(|| {
-            GuiModel::new_with_startup(
-                RpmxConfig::load().unwrap_or_default(),
-                detect_cli_bridge(),
-                init.initial_tab,
-                init.force_offline,
-            )
-        });
-        let scheduler = init.scheduler.unwrap_or_else(|| {
-            Arc::new(ExecutionScheduler::new(
-                Arc::new(SubprocessExecutor),
-                SchedulerConfig::default(),
-            ))
-        });
-        let icon_cache_dirs = init.icon_cache_dirs.unwrap_or_else(default_icon_cache_dirs);
-
+        let (model, scheduler, icon_cache_dirs) = init_runtime_deps(&mut init);
         let widgets = build_shell_widgets(&root, &sender);
         subscribe_scheduler_batches(&scheduler, &sender);
         let run_startup = !init.headless_smoke && !init.skip_startup_queries;
-        let headless_smoke = init.headless_smoke;
-        let open_file = init.open_file;
-        let open_settings = init.open_settings;
-
-        let mut app = Self {
-            model,
-            scheduler,
-            icon_cache_dirs,
-            in_flight_icon_urls: HashSet::new(),
-            attempted_flathub_ids: HashSet::new(),
+        let mut app = build_app_model(
+            &init,
+            (model, scheduler, icon_cache_dirs),
             theme_css,
-            content_dirty: true,
-            pending_show_content: true,
-            prev_held_locks: BTreeSet::new(),
-            toast_queue: Vec::new(),
-            config_path: init.config_path,
-            cache_dir: init.cache_dir,
-            skip_startup_queries: init.skip_startup_queries,
-            sender: sender.clone(),
-        };
+            &sender,
+        );
 
         if run_startup {
-            dispatch_startup_queries(&mut app, open_file.as_deref(), open_settings, &sender);
+            dispatch_startup_queries(
+                &mut app,
+                init.open_file.as_deref(),
+                init.open_settings,
+                &sender,
+            );
         }
-
         app.theme_css
             .apply(&root, app.model.config(), app.model.distro(), true);
-
-        if headless_smoke {
-            let win_close = root.clone();
-            glib::timeout_add_local_once(Duration::from_millis(100), move || {
-                win_close.close();
-            });
-        }
-
+        schedule_headless_smoke_close(&root, init.headless_smoke);
         app.update_view(&mut widgets_clone_ref(&widgets), sender);
         ComponentParts {
             model: app,
@@ -2175,16 +2148,37 @@ fn register_app_accels(app: &gtk::Application) {
     app.set_accels_for_action("win.tab-6", &["<Alt>6"]);
 }
 
-fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::HeaderBar {
-    let header_bar = adw::HeaderBar::new();
-    header_bar.add_css_class("rpmx-content-header");
-    let menu_model = gio::Menu::new();
-    menu_model.append(Some("_Task Centre"), Some("win.tasks"));
-    menu_model.append(Some("_Preferences"), Some("win.preferences"));
-    menu_model.append(Some("_Keyboard Shortcuts"), Some("win.shortcuts"));
-    menu_model.append(Some("_Report Issue or Feedback"), Some("win.feedback"));
-    menu_model.append(Some("_About YAPA"), Some("win.about"));
+type MsgFactory = fn() -> AppMsg;
 
+const HEADER_ACTIONS: [(&str, MsgFactory); 15] = [
+    ("tasks", || AppMsg::OpenTaskCentre),
+    ("preferences", || AppMsg::OpenPreferences),
+    ("shortcuts", || AppMsg::OpenShortcuts),
+    ("feedback", || AppMsg::OpenFeedback),
+    ("about", || AppMsg::OpenAbout),
+    ("refresh", || AppMsg::RefreshActiveTab),
+    ("open-local", || AppMsg::OpenLocalFileChooser),
+    ("focus-search", || AppMsg::FocusSearch),
+    ("quit", || AppMsg::QuitApp),
+    ("tab-1", || AppMsg::SelectTab(ViewTab::Dashboard)),
+    ("tab-2", || AppMsg::SelectTab(ViewTab::Browse)),
+    ("tab-3", || AppMsg::SelectTab(ViewTab::Installed)),
+    ("tab-4", || AppMsg::SelectTab(ViewTab::Updates)),
+    ("tab-5", || AppMsg::SelectTab(ViewTab::Sources)),
+    ("tab-6", || AppMsg::SelectTab(ViewTab::Activity)),
+];
+
+fn build_main_menu_button() -> gtk::MenuButton {
+    let menu_model = gio::Menu::new();
+    for (label, action) in [
+        ("_Task Centre", "win.tasks"),
+        ("_Preferences", "win.preferences"),
+        ("_Keyboard Shortcuts", "win.shortcuts"),
+        ("_Report Issue or Feedback", "win.feedback"),
+        ("_About YAPA", "win.about"),
+    ] {
+        menu_model.append(Some(label), Some(action));
+    }
     let menu_btn = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .menu_model(&menu_model)
@@ -2192,49 +2186,25 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
         .tooltip_text("Main Menu")
         .build();
     menu_btn.update_property(&[gtk::accessible::Property::Label("Main menu")]);
+    menu_btn
+}
 
-    let actions: [(&str, u8); 15] = [
-        ("tasks", 0),
-        ("preferences", 1),
-        ("shortcuts", 2),
-        ("feedback", 3),
-        ("about", 4),
-        ("refresh", 5),
-        ("open-local", 6),
-        ("focus-search", 7),
-        ("quit", 8),
-        ("tab-1", 9),
-        ("tab-2", 10),
-        ("tab-3", 11),
-        ("tab-4", 12),
-        ("tab-5", 13),
-        ("tab-6", 14),
-    ];
-    for (name, kind) in actions {
+fn wire_window_actions(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) {
+    for (name, build_msg) in HEADER_ACTIONS {
         let act = gio::SimpleAction::new(name, None);
         let t = tx.clone();
         act.connect_activate(move |_, _| {
-            let msg = match kind {
-                0 => AppMsg::OpenTaskCentre,
-                1 => AppMsg::OpenPreferences,
-                2 => AppMsg::OpenShortcuts,
-                3 => AppMsg::OpenFeedback,
-                4 => AppMsg::OpenAbout,
-                5 => AppMsg::RefreshActiveTab,
-                6 => AppMsg::OpenLocalFileChooser,
-                7 => AppMsg::FocusSearch,
-                9 => AppMsg::SelectTab(ViewTab::Dashboard),
-                10 => AppMsg::SelectTab(ViewTab::Browse),
-                11 => AppMsg::SelectTab(ViewTab::Installed),
-                12 => AppMsg::SelectTab(ViewTab::Updates),
-                13 => AppMsg::SelectTab(ViewTab::Sources),
-                14 => AppMsg::SelectTab(ViewTab::Activity),
-                _ => AppMsg::QuitApp,
-            };
-            let _ = t.send(msg);
+            let _ = t.send(build_msg());
         });
         root.add_action(&act);
     }
+}
+
+fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::HeaderBar {
+    let header_bar = adw::HeaderBar::new();
+    header_bar.add_css_class("rpmx-content-header");
+    let menu_btn = build_main_menu_button();
+    wire_window_actions(root, tx);
     if let Some(app) = root.application() {
         register_app_accels(&app);
     }
@@ -2243,7 +2213,6 @@ fn build_header_bar(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> adw::
             register_app_accels(&app);
         }
     });
-
     header_bar.pack_end(&menu_btn);
     header_bar
 }
@@ -2361,6 +2330,64 @@ fn new_named_navigation_page(
     page
 }
 
+fn build_sidebar_nav_row(
+    title: &str,
+    icon_name: &str,
+    tab: ViewTab,
+    updates_badge: &gtk::Label,
+    activity_badge: &gtk::Label,
+) -> gtk::Box {
+    let row_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    let icon = gtk::Image::builder()
+        .icon_name(icon_name)
+        .pixel_size(16)
+        .valign(gtk::Align::Center)
+        .build();
+    icon.set_accessible_role(gtk::AccessibleRole::Presentation);
+    let lbl = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    row_box.append(&icon);
+    row_box.append(&lbl);
+    if tab == ViewTab::Updates {
+        row_box.append(updates_badge);
+    } else if tab == ViewTab::Activity {
+        row_box.append(activity_badge);
+    }
+    row_box
+}
+
+fn build_sidebar_header() -> adw::HeaderBar {
+    let brand_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .valign(gtk::Align::Center)
+        .build();
+    let emblem = gtk::Box::builder()
+        .css_classes(["rpmx-brand-badge"])
+        .valign(gtk::Align::Center)
+        .build();
+    emblem.append(&desktop_icon::bundled_app_icon_image(24));
+    let brand_lbl = gtk::Label::builder()
+        .label("YAPA")
+        .css_classes(["heading"])
+        .build();
+    brand_box.append(&emblem);
+    brand_box.append(&brand_lbl);
+    let side_hb = adw::HeaderBar::builder().title_widget(&brand_box).build();
+    side_hb.add_css_class("rpmx-sidebar-bar");
+    side_hb
+}
+
 fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox, gtk::Label, gtk::Label) {
     let nav_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
@@ -2383,60 +2410,21 @@ fn build_sidebar_page() -> (adw::NavigationPage, gtk::ListBox, gtk::Label, gtk::
         .build();
 
     for (idx, (title, icon_name, tab)) in TABS.into_iter().enumerate() {
-        let row_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(10)
-            .margin_top(6)
-            .margin_bottom(6)
-            .margin_start(8)
-            .margin_end(8)
-            .build();
-        let icon = gtk::Image::builder()
-            .icon_name(icon_name)
-            .pixel_size(16)
-            .valign(gtk::Align::Center)
-            .build();
-        icon.set_accessible_role(gtk::AccessibleRole::Presentation);
-        let lbl = gtk::Label::builder()
-            .label(title)
-            .xalign(0.0)
-            .hexpand(true)
-            .build();
-        row_box.append(&icon);
-        row_box.append(&lbl);
-        if tab == ViewTab::Updates {
-            row_box.append(&nav_updates_badge);
-        } else if tab == ViewTab::Activity {
-            row_box.append(&nav_activity_badge);
-        }
+        let row_box = build_sidebar_nav_row(
+            title,
+            icon_name,
+            tab,
+            &nav_updates_badge,
+            &nav_activity_badge,
+        );
         nav_list.append(&row_box);
         if let Some(row) = nav_list.row_at_index(i32::try_from(idx).unwrap_or(0)) {
             row.update_property(&[gtk::accessible::Property::Label(title)]);
         }
     }
 
-    let brand_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .valign(gtk::Align::Center)
-        .build();
-    let emblem = gtk::Box::builder()
-        .css_classes(["rpmx-brand-badge"])
-        .valign(gtk::Align::Center)
-        .build();
-    let brand_img = desktop_icon::bundled_app_icon_image(24);
-    emblem.append(&brand_img);
-    let brand_lbl = gtk::Label::builder()
-        .label("YAPA")
-        .css_classes(["heading"])
-        .build();
-    brand_box.append(&emblem);
-    brand_box.append(&brand_lbl);
-    let side_hb = adw::HeaderBar::builder().title_widget(&brand_box).build();
-    side_hb.add_css_class("rpmx-sidebar-bar");
-
     let sidebar_toolbar = adw::ToolbarView::new();
-    sidebar_toolbar.add_top_bar(&side_hb);
+    sidebar_toolbar.add_top_bar(&build_sidebar_header());
     sidebar_toolbar.set_content(Some(&nav_list));
     let sidebar_page = new_named_navigation_page("nav-page-sidebar", "YAPA", &sidebar_toolbar);
     (
@@ -2652,14 +2640,63 @@ struct ShellContentParts {
     pill_progress: gtk::ProgressBar,
 }
 
-fn finish_shell_content(sender: &ComponentSender<AppModel>) -> ShellContentParts {
-    let main_col = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .build();
-    let banner = adw::Banner::new("");
-    banner.set_use_markup(false);
-    main_col.append(&banner);
+fn init_runtime_deps(init: &mut AppInit) -> (GuiModel, Arc<ExecutionScheduler>, Vec<PathBuf>) {
+    let model = init.model.take().unwrap_or_else(|| {
+        GuiModel::new_with_startup(
+            RpmxConfig::load().unwrap_or_default(),
+            detect_cli_bridge(),
+            init.initial_tab,
+            init.force_offline,
+        )
+    });
+    let scheduler = init.scheduler.take().unwrap_or_else(|| {
+        Arc::new(ExecutionScheduler::new(
+            Arc::new(SubprocessExecutor),
+            SchedulerConfig::default(),
+        ))
+    });
+    let icon_cache_dirs = init
+        .icon_cache_dirs
+        .take()
+        .unwrap_or_else(default_icon_cache_dirs);
+    (model, scheduler, icon_cache_dirs)
+}
 
+fn build_app_model(
+    init: &AppInit,
+    deps: (GuiModel, Arc<ExecutionScheduler>, Vec<PathBuf>),
+    theme_css: themes::ThemeCssController,
+    sender: &ComponentSender<AppModel>,
+) -> AppModel {
+    let (model, scheduler, icon_cache_dirs) = deps;
+    AppModel {
+        model,
+        scheduler,
+        icon_cache_dirs,
+        in_flight_icon_urls: HashSet::new(),
+        attempted_flathub_ids: HashSet::new(),
+        theme_css,
+        content_dirty: true,
+        pending_show_content: true,
+        prev_held_locks: BTreeSet::new(),
+        toast_queue: Vec::new(),
+        config_path: init.config_path.clone(),
+        cache_dir: init.cache_dir.clone(),
+        skip_startup_queries: init.skip_startup_queries,
+        sender: sender.clone(),
+    }
+}
+
+fn schedule_headless_smoke_close(root: &adw::ApplicationWindow, headless_smoke: bool) {
+    if headless_smoke {
+        let win_close = root.clone();
+        glib::timeout_add_local_once(Duration::from_millis(100), move || {
+            win_close.close();
+        });
+    }
+}
+
+fn build_shell_content_stack() -> (gtk::Box, gtk::Stack, gtk::ScrolledWindow, gtk::Box) {
     let content_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
@@ -2668,7 +2705,6 @@ fn finish_shell_content(sender: &ComponentSender<AppModel>) -> ShellContentParts
         .margin_start(12)
         .margin_end(12)
         .build();
-    let sources_widgets = pages::build_sources_widgets(&UiCallbacks(sender.input_sender().clone()));
     let clamp = adw::Clamp::builder()
         .maximum_size(860)
         .tightening_threshold(600)
@@ -2687,6 +2723,19 @@ fn finish_shell_content(sender: &ComponentSender<AppModel>) -> ShellContentParts
     let content_stack = gtk::Stack::builder().vexpand(true).build();
     content_stack.add_named(&content_scroll, Some("content"));
     content_stack.set_visible_child_name("content");
+    (content_box, content_stack, content_scroll, status_box)
+}
+
+fn finish_shell_content(sender: &ComponentSender<AppModel>) -> ShellContentParts {
+    let main_col = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    let banner = adw::Banner::new("");
+    banner.set_use_markup(false);
+    main_col.append(&banner);
+
+    let sources_widgets = pages::build_sources_widgets(&UiCallbacks(sender.input_sender().clone()));
+    let (content_box, content_stack, content_scroll, status_box) = build_shell_content_stack();
     main_col.append(&content_stack);
 
     let (pill_revealer, pill_btn, pill_row, pill_label, pill_progress) = build_progress_pill();
@@ -2707,103 +2756,184 @@ fn finish_shell_content(sender: &ComponentSender<AppModel>) -> ShellContentParts
     }
 }
 
-fn build_shell_widgets(
+fn attach_shell_split_view(
     root: &adw::ApplicationWindow,
-    sender: &ComponentSender<AppModel>,
-) -> AppWidgets {
+    sidebar_page: &adw::NavigationPage,
+    content_toolbar: &adw::ToolbarView,
+    main_col: &gtk::Box,
+    tx: &Sender<AppMsg>,
+) -> (
+    adw::NavigationSplitView,
+    adw::NavigationPage,
+    adw::ToastOverlay,
+) {
     let split_view = adw::NavigationSplitView::new();
-    let (sidebar_page, nav_list, nav_updates_badge, nav_activity_badge) = build_sidebar_page();
+    let content_overlay = build_stat_strip_breakpoint_overlay(main_col, tx);
+    content_toolbar.set_content(Some(&content_overlay));
+    let toast_overlay = adw::ToastOverlay::new();
+    toast_overlay.set_child(Some(content_toolbar));
 
+    let content_page = new_named_navigation_page("nav-page-content", "Dashboard", &toast_overlay);
+    split_view.set_sidebar(Some(sidebar_page));
+    split_view.set_content(Some(&content_page));
+    split_view.set_show_content(true);
+    ensure_back_button_a11y(split_view.upcast_ref());
+    root.set_content(Some(&split_view));
+    (split_view, content_page, toast_overlay)
+}
+
+struct ShellBarParts {
+    content_toolbar: adw::ToolbarView,
+    search_bar: gtk::SearchBar,
+    search_box: gtk::Box,
+    search_entry: gtk::SearchEntry,
+    provides_toggle: gtk::ToggleButton,
+    source_dropdown: gtk::DropDown,
+    list_filter_bar: gtk::SearchBar,
+    list_filter_box: gtk::Box,
+    list_filter_entry: gtk::SearchEntry,
+    list_sort_dropdown: gtk::DropDown,
+    top_bar_slot: adw::Bin,
+}
+
+fn build_shell_toolbars(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) -> ShellBarParts {
     let content_toolbar = adw::ToolbarView::new();
-    content_toolbar.add_top_bar(&build_header_bar(root, sender.input_sender()));
+    content_toolbar.add_top_bar(&build_header_bar(root, tx));
     let (search_bar, search_box, search_entry, provides_toggle, source_dropdown) =
         build_search_widgets();
     search_bar.set_visible(false);
     let (list_filter_bar, list_filter_box, list_filter_entry, list_sort_dropdown) =
         build_list_filter_bar();
-    let syncing_search_entry = Rc::new(Cell::new(false));
-    let syncing_list_bar = Rc::new(Cell::new(false));
-    let syncing_nav_list = Rc::new(Cell::new(false));
     let top_bar_slot = adw::Bin::builder().visible(false).build();
     content_toolbar.add_top_bar(&top_bar_slot);
-
-    let parts = finish_shell_content(sender);
-    connect_split_collapse_sync(
-        root,
-        &split_view,
-        CollapsedLayoutTargets {
-            search_box,
-            list_filter_box,
-            content_box: parts.content_box.clone(),
-            pill_row: parts.pill_row,
-            pill_label: parts.pill_label.clone(),
-            pill_progress: parts.pill_progress.clone(),
-        },
-        sender.input_sender(),
-    );
-
-    let content_overlay =
-        build_stat_strip_breakpoint_overlay(&parts.main_col, sender.input_sender());
-    content_toolbar.set_content(Some(&content_overlay));
-    let toast_overlay = adw::ToastOverlay::new();
-    toast_overlay.set_child(Some(&content_toolbar));
-
-    let content_page = new_named_navigation_page("nav-page-content", "Dashboard", &toast_overlay);
-    split_view.set_sidebar(Some(&sidebar_page));
-    split_view.set_content(Some(&content_page));
-    split_view.set_show_content(true);
-    ensure_back_button_a11y(split_view.upcast_ref());
-    root.set_content(Some(&split_view));
-
-    wire_shell_events(&ShellEventBindings {
-        root,
-        split_view: &split_view,
-        nav_list: &nav_list,
-        syncing_nav_list: &syncing_nav_list,
-        filters: ShellFilterWidgets {
-            search_entry: &search_entry,
-            syncing_search_entry: &syncing_search_entry,
-            provides_toggle: &provides_toggle,
-            source_dropdown: &source_dropdown,
-            list_filter_entry: &list_filter_entry,
-            list_sort_dropdown: &list_sort_dropdown,
-            syncing_list_bar: &syncing_list_bar,
-        },
-        banner: &parts.banner,
-        pill_btn: &parts.pill_btn,
-        tx: sender.input_sender(),
-    });
-    install_shortcuts(root, sender.input_sender());
-
-    AppWidgets {
-        window: root.clone(),
-        split_view,
-        content_page,
-        nav_list,
-        nav_updates_badge,
-        nav_activity_badge,
-        top_bar_slot,
+    ShellBarParts {
+        content_toolbar,
         search_bar,
+        search_box,
         search_entry,
-        syncing_search_entry,
         provides_toggle,
         source_dropdown,
         list_filter_bar,
+        list_filter_box,
         list_filter_entry,
         list_sort_dropdown,
+        top_bar_slot,
+    }
+}
+
+type SyncFlags = (Rc<Cell<bool>>, Rc<Cell<bool>>, Rc<Cell<bool>>);
+
+struct ShellScaffold {
+    root: adw::ApplicationWindow,
+    split_view: adw::NavigationSplitView,
+    content_page: adw::NavigationPage,
+    nav: (gtk::ListBox, gtk::Label, gtk::Label),
+    bars: ShellBarParts,
+    sync_flags: SyncFlags,
+    parts: ShellContentParts,
+    toast_overlay: adw::ToastOverlay,
+}
+
+fn connect_shell_events(s: &ShellScaffold, tx: &Sender<AppMsg>) {
+    connect_split_collapse_sync(
+        &s.root,
+        &s.split_view,
+        CollapsedLayoutTargets {
+            search_box: s.bars.search_box.clone(),
+            list_filter_box: s.bars.list_filter_box.clone(),
+            content_box: s.parts.content_box.clone(),
+            pill_row: s.parts.pill_row.clone(),
+            pill_label: s.parts.pill_label.clone(),
+            pill_progress: s.parts.pill_progress.clone(),
+        },
+        tx,
+    );
+    wire_shell_events(&ShellEventBindings {
+        root: &s.root,
+        split_view: &s.split_view,
+        nav_list: &s.nav.0,
+        syncing_nav_list: &s.sync_flags.2,
+        filters: ShellFilterWidgets {
+            search_entry: &s.bars.search_entry,
+            syncing_search_entry: &s.sync_flags.0,
+            provides_toggle: &s.bars.provides_toggle,
+            source_dropdown: &s.bars.source_dropdown,
+            list_filter_entry: &s.bars.list_filter_entry,
+            list_sort_dropdown: &s.bars.list_sort_dropdown,
+            syncing_list_bar: &s.sync_flags.1,
+        },
+        banner: &s.parts.banner,
+        pill_btn: &s.parts.pill_btn,
+        tx,
+    });
+}
+
+fn build_shell_widgets(
+    root: &adw::ApplicationWindow,
+    sender: &ComponentSender<AppModel>,
+) -> AppWidgets {
+    let tx = sender.input_sender();
+    let (sidebar_page, nav_list, nav_updates_badge, nav_activity_badge) = build_sidebar_page();
+    let bars = build_shell_toolbars(root, tx);
+    let parts = finish_shell_content(sender);
+    let (split_view, content_page, toast_overlay) = attach_shell_split_view(
+        root,
+        &sidebar_page,
+        &bars.content_toolbar,
+        &parts.main_col,
+        tx,
+    );
+    let scaffold = ShellScaffold {
+        root: root.clone(),
+        split_view,
+        content_page,
+        nav: (nav_list, nav_updates_badge, nav_activity_badge),
+        bars,
+        sync_flags: (
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+            Rc::new(Cell::new(false)),
+        ),
+        parts,
+        toast_overlay,
+    };
+    connect_shell_events(&scaffold, tx);
+    install_shortcuts(root, tx);
+    assemble_app_widgets(scaffold)
+}
+
+fn assemble_app_widgets(s: ShellScaffold) -> AppWidgets {
+    let (nav_list, nav_updates_badge, nav_activity_badge) = s.nav;
+    let (syncing_search_entry, syncing_list_bar, syncing_nav_list) = s.sync_flags;
+    AppWidgets {
+        window: s.root,
+        split_view: s.split_view,
+        content_page: s.content_page,
+        nav_list,
+        nav_updates_badge,
+        nav_activity_badge,
+        top_bar_slot: s.bars.top_bar_slot,
+        search_bar: s.bars.search_bar,
+        search_entry: s.bars.search_entry,
+        syncing_search_entry,
+        provides_toggle: s.bars.provides_toggle,
+        source_dropdown: s.bars.source_dropdown,
+        list_filter_bar: s.bars.list_filter_bar,
+        list_filter_entry: s.bars.list_filter_entry,
+        list_sort_dropdown: s.bars.list_sort_dropdown,
         syncing_list_bar,
         syncing_nav_list,
-        banner: parts.banner,
-        content_stack: parts.content_stack,
-        content_scroll: parts.content_scroll,
-        status_box: parts.status_box,
-        content_box: parts.content_box,
-        sources_widgets: parts.sources_widgets,
-        pill_revealer: parts.pill_revealer,
-        pill_btn: parts.pill_btn,
-        pill_label: parts.pill_label,
-        pill_progress: parts.pill_progress,
-        toast_overlay,
+        banner: s.parts.banner,
+        content_stack: s.parts.content_stack,
+        content_scroll: s.parts.content_scroll,
+        status_box: s.parts.status_box,
+        content_box: s.parts.content_box,
+        sources_widgets: s.parts.sources_widgets,
+        pill_revealer: s.parts.pill_revealer,
+        pill_btn: s.parts.pill_btn,
+        pill_label: s.parts.pill_label,
+        pill_progress: s.parts.pill_progress,
+        toast_overlay: s.toast_overlay,
     }
 }
 
@@ -3062,43 +3192,30 @@ fn install_escape_stop_search_guard(entry: &gtk::SearchEntry) {
     entry.add_controller(key_ctrl);
 }
 
+const SHORTCUT_ACTIONS: [(&str, MsgFactory); 14] = [
+    ("<Primary>f", || AppMsg::FocusSearch),
+    ("<Primary>comma", || AppMsg::OpenPreferences),
+    ("F5", || AppMsg::RefreshActiveTab),
+    ("<Primary>r", || AppMsg::RefreshActiveTab),
+    ("<Primary>o", || AppMsg::OpenLocalFileChooser),
+    ("<Primary>question", || AppMsg::OpenShortcuts),
+    ("<Primary><Shift>slash", || AppMsg::OpenShortcuts),
+    ("<Primary>q", || AppMsg::QuitApp),
+    ("<Alt>1", || AppMsg::SelectTab(ViewTab::Dashboard)),
+    ("<Alt>2", || AppMsg::SelectTab(ViewTab::Browse)),
+    ("<Alt>3", || AppMsg::SelectTab(ViewTab::Installed)),
+    ("<Alt>4", || AppMsg::SelectTab(ViewTab::Updates)),
+    ("<Alt>5", || AppMsg::SelectTab(ViewTab::Sources)),
+    ("<Alt>6", || AppMsg::SelectTab(ViewTab::Activity)),
+];
+
 fn install_shortcuts(root: &adw::ApplicationWindow, tx: &Sender<AppMsg>) {
     let ctrl = gtk::ShortcutController::new();
     ctrl.set_scope(gtk::ShortcutScope::Global);
-    let pairs: [(&str, u8); 14] = [
-        ("<Primary>f", 0),
-        ("<Primary>comma", 1),
-        ("F5", 2),
-        ("<Primary>r", 2),
-        ("<Primary>o", 3),
-        ("<Primary>question", 4),
-        ("<Primary><Shift>slash", 4),
-        ("<Primary>q", 5),
-        ("<Alt>1", 6),
-        ("<Alt>2", 7),
-        ("<Alt>3", 8),
-        ("<Alt>4", 9),
-        ("<Alt>5", 10),
-        ("<Alt>6", 11),
-    ];
-    for (accel, variant) in pairs {
+    for (accel, build_msg) in SHORTCUT_ACTIONS {
         let t = tx.clone();
         let action = gtk::CallbackAction::new(move |_, _| {
-            let next = match variant {
-                0 => AppMsg::FocusSearch,
-                1 => AppMsg::OpenPreferences,
-                2 => AppMsg::RefreshActiveTab,
-                3 => AppMsg::OpenLocalFileChooser,
-                4 => AppMsg::OpenShortcuts,
-                6 => AppMsg::SelectTab(ViewTab::Dashboard),
-                7 => AppMsg::SelectTab(ViewTab::Browse),
-                8 => AppMsg::SelectTab(ViewTab::Installed),
-                9 => AppMsg::SelectTab(ViewTab::Updates),
-                10 => AppMsg::SelectTab(ViewTab::Sources),
-                11 => AppMsg::SelectTab(ViewTab::Activity),
-                _ => AppMsg::QuitApp,
-            };
-            let _ = t.send(next);
+            let _ = t.send(build_msg());
             glib::Propagation::Stop
         });
         if let Some(trigger) = gtk::ShortcutTrigger::parse_string(accel) {
@@ -3455,6 +3572,29 @@ fn compute_priority_focus_name(index: usize, delta: isize, len: usize) -> Option
         })
 }
 
+fn resolve_pagination_focus(root_widget: &gtk::Widget, prev: &str) -> String {
+    if find_descendant_by_name(root_widget, prev).is_some_and(|w| w.is_sensitive()) {
+        return prev.to_owned();
+    }
+    if prev == "page-prev" {
+        "page-next".to_owned()
+    } else {
+        "page-prev".to_owned()
+    }
+}
+
+fn resolve_ignore_focus(prev: &str, rem: usize) -> Option<String> {
+    if rem == 0 {
+        return None;
+    }
+    let idx = prev
+        .strip_prefix("ignore-btn:")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(rem - 1);
+    Some(format!("ignore-btn:{idx}"))
+}
+
 fn resolve_fallback_focus_name(
     root_widget: &gtk::Widget,
     prev: &str,
@@ -3463,39 +3603,22 @@ fn resolve_fallback_focus_name(
 ) -> Option<String> {
     match ctx {
         FocusContext::MovePriority { index, delta }
-            if prev.starts_with("prio-up:") || prev.starts_with("prio-dn:") =>
+            if ["prio-up:", "prio-dn:"].iter().any(|p| prev.starts_with(p)) =>
         {
             compute_priority_focus_name(index, delta, model.config().priority.len())
         }
-        FocusContext::Pagination if prev == "page-prev" || prev == "page-next" => {
-            if find_descendant_by_name(root_widget, prev).is_some_and(|w| w.is_sensitive()) {
-                Some(prev.to_owned())
-            } else {
-                let sibling = if prev == "page-prev" {
-                    "page-next"
-                } else {
-                    "page-prev"
-                };
-                Some(sibling.to_owned())
-            }
+        FocusContext::Pagination if ["page-prev", "page-next"].contains(&prev) => {
+            Some(resolve_pagination_focus(root_widget, prev))
         }
         FocusContext::IgnoreUpdate if prev.starts_with("ignore-btn:") => {
-            let rem = model.updates_visible_page().len();
-            if rem == 0 {
-                return None;
-            }
-            let idx = prev
-                .strip_prefix("ignore-btn:")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0)
-                .min(rem - 1);
-            Some(format!("ignore-btn:{idx}"))
+            resolve_ignore_focus(prev, model.updates_visible_page().len())
         }
-        FocusContext::Preserved
-        | FocusContext::MovePriority { .. }
-        | FocusContext::Pagination
-        | FocusContext::IgnoreUpdate => Some(prev.to_owned()),
+        _ => Some(prev.to_owned()),
     }
+}
+
+fn can_keep_existing_focus(w: &gtk::Widget, container: &gtk::Widget) -> bool {
+    w.is_ancestor(container) && w.is_mapped() && w.is_visible() && w.is_sensitive()
 }
 
 fn restore_focus_after_rebuild(
@@ -3505,12 +3628,7 @@ fn restore_focus_after_rebuild(
     ctx: FocusContext,
     model: &GuiModel,
 ) {
-    if let Some(w) = prev_focus
-        && w.is_ancestor(container)
-        && w.is_mapped()
-        && w.is_visible()
-        && w.is_sensitive()
-    {
+    if let Some(w) = prev_focus.filter(|w| can_keep_existing_focus(w, container)) {
         if !w.is_focus() {
             let _ = w.grab_focus();
         }

@@ -39,8 +39,8 @@ fn should_write_hicolor_svg(svg_path: &Path) -> bool {
     existing != BUNDLED_APP_ICON_SVG
 }
 
-/// Writes `BUNDLED_APP_ICON_SVG` under `icons_root/hicolor/scalable/apps/{APP_ID}.svg` when missing or stale.
-fn write_hicolor_app_svg_if_stale(icons_root: &Path) -> io::Result<bool> {
+/// Validates that `icons_root` is non-empty and contains no parent-directory traversal.
+fn validate_icons_root(icons_root: &Path) -> io::Result<()> {
     if icons_root.as_os_str().is_empty()
         || icons_root
             .components()
@@ -51,13 +51,17 @@ fn write_hicolor_app_svg_if_stale(icons_root: &Path) -> io::Result<bool> {
             "invalid icons root path",
         ));
     }
+    Ok(())
+}
+
+/// Ensures `icons_root/hicolor/scalable/apps` exists without symlinks and stays inside `icons_root`.
+fn ensure_canonical_svg_dir(icons_root: &Path) -> io::Result<PathBuf> {
     let hicolor_dir = icons_root.join("hicolor");
     let scalable_dir = hicolor_dir.join("scalable");
     let svg_dir = scalable_dir.join("apps");
     for dir in [icons_root, &hicolor_dir, &scalable_dir, &svg_dir] {
         reject_symlink_or_non_dir(dir)?;
     }
-
     fs::create_dir_all(&svg_dir)?;
     let canon_root = fs::canonicalize(icons_root)?;
     let canon_svg_dir = fs::canonicalize(&svg_dir)?;
@@ -67,7 +71,49 @@ fn write_hicolor_app_svg_if_stale(icons_root: &Path) -> io::Result<bool> {
             "icon directory escapes icons root",
         ));
     }
+    Ok(canon_svg_dir)
+}
 
+fn refresh_existing_svg(canon_svg_dir: &Path, safe_svg_path: &Path) -> io::Result<bool> {
+    let canon_svg = fs::canonicalize(safe_svg_path)?;
+    if !canon_svg.starts_with(canon_svg_dir) || canon_svg.parent() != Some(canon_svg_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "icon path escapes target directory",
+        ));
+    }
+    if !should_write_hicolor_svg(&canon_svg) {
+        return Ok(false);
+    }
+    fs::write(&canon_svg, BUNDLED_APP_ICON_SVG)?;
+    Ok(true)
+}
+
+fn create_new_svg(safe_svg_path: &Path) -> io::Result<bool> {
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(safe_svg_path)?;
+    out.write_all(BUNDLED_APP_ICON_SVG.as_bytes())?;
+    Ok(true)
+}
+
+fn write_canonical_svg_file(canon_svg_dir: &Path, safe_svg_path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(safe_svg_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing symlinked or non-regular icon file",
+        )),
+        Ok(_) => refresh_existing_svg(canon_svg_dir, safe_svg_path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => create_new_svg(safe_svg_path),
+        Err(err) => Err(err),
+    }
+}
+
+/// Writes `BUNDLED_APP_ICON_SVG` under `icons_root/hicolor/scalable/apps/{APP_ID}.svg` when missing or stale.
+fn write_hicolor_app_svg_if_stale(icons_root: &Path) -> io::Result<bool> {
+    validate_icons_root(icons_root)?;
+    let canon_svg_dir = ensure_canonical_svg_dir(icons_root)?;
     let safe_svg_path = canon_svg_dir.join(HICOLOR_APP_ICON_FILE);
     if safe_svg_path.parent() != Some(canon_svg_dir.as_path()) {
         return Err(io::Error::new(
@@ -75,38 +121,7 @@ fn write_hicolor_app_svg_if_stale(icons_root: &Path) -> io::Result<bool> {
             "invalid icon target parent",
         ));
     }
-
-    match fs::symlink_metadata(&safe_svg_path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing symlinked or non-regular icon file",
-        )),
-        Ok(_) => {
-            let canon_svg = fs::canonicalize(&safe_svg_path)?;
-            if !canon_svg.starts_with(&canon_svg_dir)
-                || canon_svg.parent() != Some(canon_svg_dir.as_path())
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "icon path escapes target directory",
-                ));
-            }
-            if !should_write_hicolor_svg(&canon_svg) {
-                return Ok(false);
-            }
-            fs::write(&canon_svg, BUNDLED_APP_ICON_SVG)?;
-            Ok(true)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let mut out = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&safe_svg_path)?;
-            out.write_all(BUNDLED_APP_ICON_SVG.as_bytes())?;
-            Ok(true)
-        }
-        Err(err) => Err(err),
-    }
+    write_canonical_svg_file(&canon_svg_dir, &safe_svg_path)
 }
 
 /// Stages or refreshes `assets/app/icon.svg` under `cache_root/icons/hicolor/scalable/apps/{APP_ID}.svg`.
@@ -150,26 +165,37 @@ pub(crate) fn bundled_app_icon_image(pixel_size: i32) -> gtk::Image {
     img
 }
 
-/// Ensures `APP_ID` is resolvable in `theme` by staging or refreshing `assets/app/icon.svg` under `cache_root`.
-pub(crate) fn ensure_bundled_app_icon_at(theme: &gtk::IconTheme, cache_root: &Path) {
-    let icons_root = cache_root.join("icons");
-    let cached_svg = icons_root.join(HICOLOR_APP_ICON_REL);
-    let already_registered = theme.search_path().iter().any(|p| p == &icons_root);
-    let has_cached_svg = fs::symlink_metadata(&cached_svg)
-        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
-    if theme.has_icon(APP_ID) && !already_registered && !has_cached_svg {
-        return;
-    }
-    let Ok((_, updated)) = stage_bundled_app_icon_status_at(cache_root) else {
-        return;
-    };
+fn has_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+}
+
+fn sync_theme_search_path(
+    theme: &gtk::IconTheme,
+    icons_root: &Path,
+    already_registered: bool,
+    updated: bool,
+) {
     if !already_registered {
-        theme.add_search_path(&icons_root);
+        theme.add_search_path(icons_root);
     } else if updated || !theme.has_icon(APP_ID) {
         let paths = theme.search_path();
         let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
         theme.set_search_path(&refs);
     }
+}
+
+/// Ensures `APP_ID` is resolvable in `theme` by staging or refreshing `assets/app/icon.svg` under `cache_root`.
+pub(crate) fn ensure_bundled_app_icon_at(theme: &gtk::IconTheme, cache_root: &Path) {
+    let icons_root = cache_root.join("icons");
+    let cached_svg = icons_root.join(HICOLOR_APP_ICON_REL);
+    let already_registered = theme.search_path().iter().any(|p| p == &icons_root);
+    if theme.has_icon(APP_ID) && !already_registered && !has_non_symlink_file(&cached_svg) {
+        return;
+    }
+    let Ok((_, updated)) = stage_bundled_app_icon_status_at(cache_root) else {
+        return;
+    };
+    sync_theme_search_path(theme, &icons_root, already_registered, updated);
 }
 
 /// Registers the bundled YAPA icon with the active display's default `gtk::IconTheme`.
