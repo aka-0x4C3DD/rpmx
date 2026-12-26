@@ -506,4 +506,13 @@ mod tests {
             (Some(64), Some(48), Some(2))
         );
     }
+
+    #[test]
+    fn yaml_locale_rank_ranks_c_english_and_fallback() {
+        assert_eq!(yaml_locale_rank("C"), 3);
+        assert_eq!(yaml_locale_rank("en"), 2);
+        assert_eq!(yaml_locale_rank("en_US"), 2);
+        assert_eq!(yaml_locale_rank("en-GB"), 2);
+        assert_eq!(yaml_locale_rank("fr"), 1);
+    }
 }

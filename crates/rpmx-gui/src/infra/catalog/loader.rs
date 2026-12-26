@@ -222,6 +222,10 @@ fn ingest_catalog_file(
 }
 
 fn read_gzip_bounded(path: &Path) -> Option<String> {
+    read_gzip_bounded_with_max(path, MAX_XML_BYTES)
+}
+
+fn read_gzip_bounded_with_max(path: &Path, max_bytes: u64) -> Option<String> {
     let mut child = Command::new("gzip")
         .arg("-dc")
         .arg(path)
@@ -231,10 +235,10 @@ fn read_gzip_bounded(path: &Path) -> Option<String> {
         .ok()?;
     let stdout = child.stdout.take()?;
     let mut buf = Vec::new();
-    let max_plus_one = MAX_XML_BYTES + 1;
+    let max_plus_one = max_bytes + 1;
     let read_ok = stdout.take(max_plus_one).read_to_end(&mut buf).is_ok();
     let status = child.wait().ok()?;
-    if !read_ok || !status.success() || (buf.len() as u64) > MAX_XML_BYTES {
+    if !read_ok || !status.success() || (buf.len() as u64) > max_bytes {
         return None;
     }
     String::from_utf8(buf).ok()
@@ -499,5 +503,48 @@ mod tests {
             safe_exec_basename("\"/usr/bin/my-app\" %u").as_deref(),
             Some("my-app")
         );
+        assert_eq!((MAX_XML_BYTES, MAX_DESKTOP_BYTES), (128 << 20, 1 << 20));
+    }
+
+    #[test]
+    fn read_gzip_bounded_and_classify_entries_enforce_limits() {
+        let dir = crate::catalog::scratch_test_dir("loader-gzip-classify");
+        fs::create_dir_all(dir.join("sub")).expect("mkdir sub");
+        let plain = dir.join("App.XML");
+        fs::write(&plain, b"<components/>").expect("write xml");
+        let gz_ok = Command::new("gzip").arg("-kf").arg(&plain).status();
+        assert!(gz_ok.expect("run gzip").success());
+        let gz = dir.join("App.XML.gz");
+        let xml = Some("<components/>");
+        assert_eq!(read_gzip_bounded(&gz).as_deref(), xml);
+        assert_eq!(read_gzip_bounded_with_max(&gz, 13).as_deref(), xml);
+        assert_eq!(read_gzip_bounded_with_max(&gz, 12), None);
+        let bad_gz = dir.join("bad.xml.gz");
+        fs::write(&bad_gz, b"not-gzip").expect("write bad");
+        assert_eq!(read_gzip_bounded(&bad_gz), None);
+        let (subs, files, names) = classify_catalog_entries(fs::read_dir(&dir).expect("read_dir"));
+        assert!(subs == [dir.join("sub")] && files.len() == 3);
+        assert!(names.contains("app.xml") && !names.contains("app.xml.gz"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_desktop_icon_entry_prefers_visible_without_overwriting_same_visibility() {
+        let mut map = HashMap::new();
+        let entry = |icon: &str, no_display| DesktopIconEntry {
+            icon: icon.to_owned(),
+            is_path: false,
+            no_display,
+        };
+        for (key, first_hidden, second_hidden, expected) in [
+            ("ff", false, false, "a"),
+            ("tt", true, true, "a"),
+            ("ft", false, true, "a"),
+            ("tf", true, false, "b"),
+        ] {
+            insert_desktop_icon_entry(&mut map, key, entry("a", first_hidden));
+            insert_desktop_icon_entry(&mut map, key, entry("b", second_hidden));
+            assert_eq!(map[key].icon, expected);
+        }
     }
 }

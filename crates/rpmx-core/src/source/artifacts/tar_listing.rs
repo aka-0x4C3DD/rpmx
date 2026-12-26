@@ -330,6 +330,9 @@ mod tests {
         assert!(!is_iso_tar_stamp("bad-date", "12:00"));
         assert!(!is_iso_tar_stamp("2025-01-05", "bad-time"));
         assert_eq!(is_tar_mode_prefix("-rwxr-xr-x"), Some('-'));
+        assert_eq!(is_tar_mode_prefix("-rwxr-xr-x."), Some('-'));
+        assert!(is_tar_mode_prefix("-rwxr-xr-xx").is_none());
+        assert!(is_tar_mode_prefix("-rwxr-xr-x.x").is_none());
         assert!(is_tar_mode_prefix("Zrwxr-xr-x").is_none());
         assert!(is_tar_mode_prefix("-rwxZxr-xr").is_none());
         for (line, expected) in [

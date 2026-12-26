@@ -181,22 +181,12 @@ fn is_safe_https_url(url: &str) -> bool {
         && !url.bytes().any(|b| b.is_ascii_control())
 }
 
-fn run_curl_with_retry(
-    curl_program: &str,
-    base_args: &[&str],
-    extra_args: &[&OsStr],
+fn run_with_busy_retry(
+    mut spawn: impl FnMut() -> std::io::Result<std::process::Output>,
 ) -> Option<std::process::Output> {
-    if !is_valid_curl_program(curl_program) {
-        return None;
-    }
     let mut attempts = 0_u8;
     loop {
-        // nosemgrep: AIK_Rust-command-injection
-        match Command::new(curl_program)
-            .args(base_args)
-            .args(extra_args)
-            .output()
-        {
+        match spawn() {
             Ok(out) => return Some(out),
             Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 3 => {
                 attempts += 1;
@@ -205,6 +195,23 @@ fn run_curl_with_retry(
             Err(_) => return None,
         }
     }
+}
+
+fn run_curl_with_retry(
+    curl_program: &str,
+    base_args: &[&str],
+    extra_args: &[&OsStr],
+) -> Option<std::process::Output> {
+    if !is_valid_curl_program(curl_program) {
+        return None;
+    }
+    run_with_busy_retry(|| {
+        // nosemgrep: AIK_Rust-command-injection
+        Command::new(curl_program)
+            .args(base_args)
+            .args(extra_args)
+            .output()
+    })
 }
 
 fn resolve_flathub_icon_url(curl_program: &str, api_base: &str, app_id: &str) -> Option<String> {
@@ -476,6 +483,52 @@ mod tests {
         assert!(
             fetch_https_to_atomic_path(&ok_s, icon_url, &dir.join("t2"), &dir.join("d2")).is_some()
         );
+        let fail_out = dir.join("fail-with-out.sh");
+        fs::write(
+            &fail_out,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output ] && out=$2; shift; done\nprintf '<svg xmlns=\"http://www.w3.org/2000/svg\"/>' > \"$out\"\nexit 22\n",
+        )
+        .expect("write fail-out");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fail_out, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let (t3, d3) = (dir.join("t3"), dir.join("d3"));
+        assert!(
+            fetch_https_to_atomic_path(&fail_out.to_string_lossy(), icon_url, &t3, &d3).is_none()
+        );
+        assert!(!t3.exists() && !d3.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_with_busy_retry_handles_etxtbsy_and_fatal_errors() {
+        let ok_out = Command::new("true").output().expect("run true");
+
+        let mut fatal_calls = 0_u8;
+        let fatal = run_with_busy_retry(|| {
+            fatal_calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert!(fatal.is_none() && fatal_calls == 1);
+
+        let mut rec_calls = 0_u8;
+        let recovered = run_with_busy_retry(|| {
+            rec_calls += 1;
+            if rec_calls <= 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+            } else {
+                Ok(ok_out.clone())
+            }
+        });
+        assert!(recovered.is_some() && rec_calls == 4);
+
+        let mut exhaust_calls = 0_u8;
+        let exhausted = run_with_busy_retry(|| {
+            exhaust_calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+        });
+        assert!(exhausted.is_none() && exhaust_calls == 4);
     }
 }
