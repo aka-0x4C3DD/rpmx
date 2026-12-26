@@ -1332,3 +1332,31 @@ fn format_toml_array(items: &[String]) -> String {
         .collect();
     format!("[{}]", quoted.join(", "))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appimage_auto_update_parses_updates_and_rejects_invalid_bools() {
+        let defaults = RpmxConfig::default();
+        assert!(defaults.appimage.dir.is_none());
+        assert!(defaults.appimage.desktop_entry);
+        assert!(defaults.appimage.auto_update);
+
+        let mut cfg = RpmxConfig::parse("[appimage]\nauto_update = true\n")
+            .expect("parse appimage.auto_update");
+        assert!(cfg.appimage.auto_update);
+
+        let disabled = RpmxConfig::parse("[appimage]\nauto_update = false\n")
+            .expect("parse appimage.auto_update false");
+        assert!(!disabled.appimage.auto_update);
+
+        cfg.set("appimage.auto_update", "false")
+            .expect("set appimage.auto_update false");
+        assert!(!cfg.appimage.auto_update);
+
+        assert!(cfg.set("appimage.auto_update", "invalid").is_err());
+        assert!(!cfg.appimage.auto_update);
+    }
+}

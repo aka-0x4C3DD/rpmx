@@ -2417,4 +2417,15 @@ mod tests {
         assert!(!should_emit_stdout_progress(&cfg, "Downloading 10%", false));
         assert!(should_emit_stdout_progress(&cfg, "Installing", true));
     }
+
+    #[test]
+    fn is_iso_date_and_is_hms_time_validate_exact_digit_segments() {
+        assert!(is_iso_date("2026-12-26"));
+        assert!(!is_iso_date("abcd-ef-gh"));
+        assert!(!is_iso_date("202-12-26"));
+        assert!(!is_iso_date("2026-12-26-01"));
+        assert!(is_hms_time("12:34:56"));
+        assert!(!is_hms_time("ab:cd:ef"));
+        assert!(!is_hms_time("1:23:45"));
+    }
 }
