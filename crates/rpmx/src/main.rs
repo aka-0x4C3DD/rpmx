@@ -3651,4 +3651,91 @@ mod tests {
             Some(ExitCode::NotFound)
         );
     }
+
+    #[test]
+    fn text_item_printing_and_delete_data_elevation_error_emit_expected_stdout() {
+        if std::env::var_os("RPMX_MAIN_TEXT_CHILD").is_some() {
+            assert!(print_text_item(
+                "source",
+                &serde_json::json!({"id": "obs", "name": "OBS", "enabled": false})
+            ));
+            assert!(print_text_item(
+                "source",
+                &serde_json::json!({"id": "fedora", "name": "Fedora", "enabled": true})
+            ));
+            assert!(print_text_item(
+                "history-entry",
+                &serde_json::json!({"id": "h1", "timestamp": "2026-12-01", "command": "rpmx install bat"})
+            ));
+            assert!(print_text_item(
+                "package-info",
+                &serde_json::json!({"name": "bat"})
+            ));
+            assert!(print_text_item(
+                "config-entry",
+                &serde_json::json!({"key": "downloads.accelerator", "value": "auto"})
+            ));
+            assert!(print_text_item(
+                "diagnostics",
+                &serde_json::json!({
+                    "issue_url": "https://example.invalid/new",
+                    "exported_path": "/tmp/diag.md",
+                    "report": {"distro": "Fedora", "package_manager": "dnf5", "log_dir": "/tmp/log"}
+                })
+            ));
+            #[cfg(feature = "provider-tarball")]
+            {
+                let cli_json = Cli::try_parse_from(["rpmx", "--output", "json", "detect"]).unwrap();
+                assert_eq!(
+                    build_elevated_worker_args(
+                        &cli_json,
+                        &MutatingOp::Remove {
+                            pkg: "demo".into(),
+                            delete_data: true,
+                        },
+                    ),
+                    Err(ExitCode::CliUsage)
+                );
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::text_item_printing_and_delete_data_elevation_error_emit_expected_stdout",
+                "--nocapture",
+            ])
+            .env("RPMX_MAIN_TEXT_CHILD", "1")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for expected in [
+            "obs [disabled]  OBS",
+            "fedora [enabled]  Fedora",
+            "h1  2026-12-01  rpmx install bat",
+            "\"name\": \"bat\"",
+            "downloads.accelerator = auto",
+            "Distro: Fedora (dnf5)",
+            "Log dir: /tmp/log",
+            "Issue URL: https://example.invalid/new",
+            "Exported: /tmp/diag.md",
+        ] {
+            assert!(
+                stdout.contains(expected),
+                "missing `{expected}` in:\n{stdout}"
+            );
+        }
+        #[cfg(feature = "provider-tarball")]
+        assert!(
+            stdout.contains("--delete-data"),
+            "missing --delete-data error in:\n{stdout}"
+        );
+    }
 }

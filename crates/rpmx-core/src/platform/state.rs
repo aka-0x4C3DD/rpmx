@@ -1254,10 +1254,14 @@ mod tests {
         );
         assert_eq!(
             lookup_passwd_identity(
-                "# comment\nbadline\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n",
+                "# comment\n# alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\nbadline\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n",
                 1000
             ),
             Some(("alice".to_owned(), PathBuf::from("/home/alice")))
+        );
+        assert_eq!(
+            lookup_passwd_identity("# alice:x:1000:1000:Alice:/home/alice:/bin/bash\n", 1000),
+            None
         );
     }
 

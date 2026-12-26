@@ -1115,4 +1115,34 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+    #[test]
+    fn safe_component_xdg_dir_and_version_suffix_cover_boundaries() {
+        assert!(safe_single_component("", "item").is_err());
+        assert!(safe_single_component(".", "item").is_err());
+        assert!(safe_single_component("..", "item").is_err());
+        assert!(safe_single_component("a/b", "item").is_err());
+        assert!(safe_single_component("a\\b", "item").is_err());
+        assert!(safe_single_component("a\0b", "item").is_err());
+        assert!(safe_single_component("valid_item-1", "item").is_ok());
+
+        assert!(!is_safe_xdg_app_dir_name(""));
+        assert!(!is_safe_xdg_app_dir_name("a"));
+        assert!(is_safe_xdg_app_dir_name("ab"));
+        assert!(!is_safe_xdg_app_dir_name("-app"));
+        assert!(!is_safe_xdg_app_dir_name(".app"));
+        assert!(!is_safe_xdg_app_dir_name("my app"));
+        assert!(!is_safe_xdg_app_dir_name("my\x1bapp"));
+        assert!(!is_safe_xdg_app_dir_name("config"));
+
+        assert!(!is_version_suffix_token("", "1.2.3"));
+        assert!(!is_version_suffix_token("app", ""));
+        assert!(!is_version_suffix_token("app", "v"));
+        assert!(!is_version_suffix_token("app", "a1.2"));
+        assert!(!is_version_suffix_token("app", "123"));
+        assert!(!is_version_suffix_token("app", "1.2-rc1"));
+        assert!(is_version_suffix_token("app", "v1.2+git"));
+        assert!(is_version_suffix_token("app", "V2.0.1"));
+    }
 }

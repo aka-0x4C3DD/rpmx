@@ -2670,4 +2670,147 @@ mod tests {
             TaskState::Succeeded
         );
     }
+
+    fn make_queue_task(
+        id: u64,
+        step: TaskStep,
+        requires_elevation: bool,
+        revalidate_before_commit: bool,
+    ) -> TaskRecord {
+        TaskRecord {
+            id: TaskId(id),
+            label: format!("t{id}"),
+            locks: Vec::new(),
+            requires_elevation,
+            state: TaskState::Queued,
+            step,
+            plan_inv: None,
+            apply_inv: CommandInvocation {
+                program: "true".to_owned(),
+                args: Vec::new(),
+                env: Vec::new(),
+            },
+            revalidate_before_commit,
+            confirmed_plan: None,
+            active_cancel: None,
+            cancel_mode: CancelMode::Normal,
+            progress_message: None,
+            progress_percent: None,
+        }
+    }
+
+    #[test]
+    fn pop_next_ready_grant_covers_steps_auth_revalidate_and_counters() {
+        let mut tasks = HashMap::new();
+        for (id, step, elev, reval) in [
+            (1, TaskStep::InitialPlan, true, false),
+            (2, TaskStep::RevalidateAndApply, true, true),
+            (3, TaskStep::RevalidateAndApply, true, false),
+            (4, TaskStep::DirectRun, false, false),
+            (5, TaskStep::DirectRun, false, false),
+        ] {
+            tasks.insert(TaskId(id), make_queue_task(id, step, elev, reval));
+        }
+        let mut state = InnerState {
+            next_id: 6,
+            tasks,
+            queue_order: vec![TaskId(1), TaskId(2), TaskId(3), TaskId(4), TaskId(5)],
+            held_locks: HashMap::new(),
+            active_auth: None,
+            active_unprivileged_count: 0,
+            max_parallel_unprivileged: 5,
+            shutdown: false,
+        };
+
+        let (g1, ev1) = state.pop_next_ready_grant().expect("pop initial plan");
+        assert_eq!(g1.id, TaskId(1));
+        assert!(!g1.uses_auth);
+        assert!(matches!(
+            ev1,
+            SchedulerEvent::StateChanged {
+                to: TaskState::ValidatingPlan,
+                ..
+            }
+        ));
+        assert_eq!(state.active_auth, None);
+        assert_eq!(state.active_unprivileged_count, 1);
+
+        let (g2, ev2) = state.pop_next_ready_grant().expect("pop revalidate=true");
+        assert_eq!(g2.id, TaskId(2));
+        assert!(g2.uses_auth);
+        assert!(matches!(
+            ev2,
+            SchedulerEvent::StateChanged {
+                to: TaskState::ValidatingPlan,
+                ..
+            }
+        ));
+        assert_eq!(state.active_auth, Some(TaskId(2)));
+
+        state.active_auth = None;
+        let (g3, ev3) = state.pop_next_ready_grant().expect("pop revalidate=false");
+        assert_eq!(g3.id, TaskId(3));
+        assert!(g3.uses_auth);
+        assert!(matches!(
+            ev3,
+            SchedulerEvent::StateChanged {
+                to: TaskState::AwaitingAuthorization,
+                ..
+            }
+        ));
+        assert_eq!(state.active_auth, Some(TaskId(3)));
+
+        state.active_auth = None;
+        let (g4, ev4) = state.pop_next_ready_grant().expect("pop direct unpriv 1");
+        assert_eq!(g4.id, TaskId(4));
+        assert!(!g4.uses_auth);
+        assert!(matches!(
+            ev4,
+            SchedulerEvent::StateChanged {
+                to: TaskState::Running,
+                ..
+            }
+        ));
+        assert_eq!(state.active_unprivileged_count, 2);
+
+        let (g5, _) = state.pop_next_ready_grant().expect("pop direct unpriv 2");
+        assert_eq!(g5.id, TaskId(5));
+        assert_eq!(state.active_unprivileged_count, 3);
+    }
+
+    #[test]
+    fn promote_task_from_auth_transitions_only_awaiting_authorization() {
+        let engine_auth = make_test_scheduler_engine(TaskState::AwaitingAuthorization);
+        let mut ev = Vec::new();
+        promote_task_from_auth(&engine_auth, TaskId(1), &mut ev);
+        assert_eq!(
+            lock_unpoisoned(&engine_auth.inner)
+                .tasks
+                .get(&TaskId(1))
+                .unwrap()
+                .state,
+            TaskState::Running
+        );
+        assert!(matches!(
+            ev.as_slice(),
+            [SchedulerEvent::StateChanged {
+                task_id: TaskId(1),
+                from: TaskState::AwaitingAuthorization,
+                to: TaskState::Running,
+            }]
+        ));
+
+        let engine_queued = make_test_scheduler_engine(TaskState::Queued);
+        let mut ev_none = Vec::new();
+        promote_task_from_auth(&engine_queued, TaskId(1), &mut ev_none);
+        assert_eq!(
+            lock_unpoisoned(&engine_queued.inner)
+                .tasks
+                .get(&TaskId(1))
+                .unwrap()
+                .state,
+            TaskState::Queued
+        );
+        assert!(ev_none.is_empty());
+    }
 }

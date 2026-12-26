@@ -1356,4 +1356,147 @@ number,type,pre-number,date,cleanup,description
             "9..10"
         );
     }
+
+    #[test]
+    fn zypper_mutation_and_repo_verification_cover_privilege_and_exact_match_guards() {
+        let cmd_err = |exit_code: i32, stderr: &str| {
+            Ok(CommandOutput {
+                exit_code,
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+            })
+        };
+        let runner = ZypperSeqRunner::new(vec![
+            cmd_err(5, "Root privileges are required for this operation."),
+            cmd_err(5, "Root privileges are required for this operation."),
+            cmd_err(5, "Lock held by another process"),
+            cmd_err(104, "unknown repository"),
+        ]);
+        let adapter = ZypperAdapter::new(UpgradeMode::Up, &runner);
+
+        assert!(
+            adapter
+                .run_zypper_mutation(&["in".into(), "--dry-run".into()], false, true)
+                .is_ok()
+        );
+        assert!(matches!(
+            adapter.run_zypper_mutation(&["in".into(), "-y".into()], true, false),
+            Err(BackendError::CommandFailed { exit_code: 5, .. })
+        ));
+        assert!(matches!(
+            adapter.run_zypper_mutation(&["in".into(), "--dry-run".into()], false, true),
+            Err(BackendError::CommandFailed { exit_code: 5, .. })
+        ));
+        assert!(matches!(
+            adapter.run_zypper_mutation(&["in".into()], true, false),
+            Err(BackendError::NotFound(_))
+        ));
+
+        let mk_pair = |name: &str, repo: Option<&str>| {
+            (
+                PackageSummary {
+                    name: name.to_owned(),
+                    version: None,
+                    source: "native".to_owned(),
+                    installed: false,
+                    summary: None,
+                    verified: None,
+                    scope: None,
+                },
+                repo.map(str::to_owned),
+            )
+        };
+        let skip_runner = ZypperSeqRunner::new(vec![Err(BackendError::Cancelled(
+            "unexpected sources_list".to_owned(),
+        ))]);
+        let skip_adapter = ZypperAdapter::new(UpgradeMode::Up, &skip_runner);
+        let mut skipped = [
+            mk_pair("a", Some("   ")),
+            mk_pair("b", Some("@System")),
+            mk_pair("c", None),
+        ];
+        skip_adapter
+            .annotate_opensuse_repo_verification(&mut skipped)
+            .expect("skip empty and @-prefixed repos without sources_list");
+
+        let lookup_runner = ZypperSeqRunner::new(vec![Ok(CommandOutput {
+            exit_code: 0,
+            stdout: concat!(
+                r#"<stream><repo-list>"#,
+                r#"<repo alias="official" name="MainUnofficial" enabled="1"><url>https://mirror.example/unofficial/</url></repo>"#,
+                r#"<repo alias="Official" name="MainOfficial" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo>"#,
+                r#"<repo alias="@System" name="System" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo>"#,
+                r#"</repo-list></stream>"#,
+            )
+            .to_owned(),
+            stderr: String::new(),
+        })]);
+        let lookup_adapter = ZypperAdapter::new(UpgradeMode::Up, &lookup_runner);
+        let mut mixed = [
+            mk_pair("vim", Some("Official")),
+            mk_pair("sys", Some("@System")),
+            mk_pair("blank", Some("  ")),
+        ];
+        lookup_adapter
+            .annotate_opensuse_repo_verification(&mut mixed)
+            .expect("annotate mixed repos");
+        assert_eq!(mixed[0].0.verified, Some(true));
+        assert_eq!(mixed[1].0.verified, None);
+        assert_eq!(mixed[2].0.verified, None);
+    }
+
+    #[test]
+    fn snapper_layout_and_explicit_range_enforce_type_and_endpoint_checks() {
+        let typeless = "\
+number,pre-number,date,cleanup,description
+10,9,2026-11-29 03:05:00,number,update
+";
+        let typeless_rows = parse_snapper_rows(typeless);
+        assert_eq!(typeless_rows.len(), 1);
+        assert_eq!(typeless_rows[0].pre_number.as_deref(), Some("9"));
+        assert_eq!(
+            typeless_rows[0].record.rollback_id.as_deref(),
+            Some("9..10")
+        );
+
+        let typed = "\
+number,type,pre-number,date,cleanup,description
+7,single,5,2026-11-29 02:00:00,number,single-with-pre
+8,post,0,2026-11-29 02:30:00,number,zero-pre
+9,post,abc,2026-11-29 02:45:00,number,bad-pre
+10,post,9,2026-11-29 03:05:00,number,good-post
+";
+        let typed_rows = parse_snapper_rows(typed);
+        assert_eq!(typed_rows.len(), 4);
+        assert_eq!(typed_rows[0].pre_number, None);
+        assert_eq!(typed_rows[0].record.rollback_id.as_deref(), Some("7"));
+        assert_eq!(typed_rows[1].pre_number, None);
+        assert_eq!(typed_rows[1].record.rollback_id.as_deref(), Some("8"));
+        assert_eq!(typed_rows[2].pre_number, None);
+        assert_eq!(typed_rows[2].record.rollback_id.as_deref(), Some("9"));
+        assert_eq!(typed_rows[3].pre_number.as_deref(), Some("9"));
+        assert_eq!(typed_rows[3].record.rollback_id.as_deref(), Some("9..10"));
+
+        let pair_candidates = &typed_rows[2..4];
+        assert_eq!(
+            resolve_explicit_snapper_range(pair_candidates, "9..10").unwrap(),
+            "9..10"
+        );
+        assert!(matches!(
+            resolve_explicit_snapper_range(pair_candidates, "9..99"),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            resolve_explicit_snapper_range(pair_candidates, "99..10"),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            resolve_explicit_snapper_range(pair_candidates, "99..100"),
+            Err(BackendError::NotFound(_))
+        ));
+        assert_eq!(
+            resolve_explicit_snapper_range(&typed_rows[0..1], "7..7").unwrap(),
+            "7..7"
+        );
+    }
 }

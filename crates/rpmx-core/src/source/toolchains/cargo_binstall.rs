@@ -630,7 +630,13 @@ mod tests {
         ));
         assert!(validate_crate_name("-bad").is_err());
         assert!(validate_crate_name("bad/name").is_err());
+        assert!(validate_crate_name("bad.name").is_err());
+        assert!(validate_crate_name("bad name").is_err());
         assert!(validate_crate_name("").is_err());
+        assert_eq!(
+            validate_crate_name(" ripgrep_1 ").ok().as_deref(),
+            Some("ripgrep_1")
+        );
         assert_ne!(crates_api_base(), "");
         let _ = fs::remove_dir_all(&base);
     }

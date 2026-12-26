@@ -506,4 +506,96 @@ mod tests {
             .expect("plan remove");
         assert!(rem.summary.contains("Remove"));
     }
+
+    #[test]
+    fn copr_api_base_and_outcome_cover_env_and_all_ops() {
+        if let Ok(mode) = env::var("RPMX_COPR_API_CHILD") {
+            match mode.as_str() {
+                "default" | "blank" => assert_eq!(copr_api_base(), DEFAULT_COPR_API),
+                "custom" => {
+                    assert_eq!(copr_api_base(), "https://custom.copr.example/api_3");
+                }
+                other => panic!("unexpected child mode: {other}"),
+            }
+            return;
+        }
+
+        let exe = env::current_exe().expect("current test binary");
+        let test_name = "source::copr::tests::copr_api_base_and_outcome_cover_env_and_all_ops";
+        for (mode, val) in [
+            ("default", None),
+            ("custom", Some("https://custom.copr.example/api_3")),
+            ("blank", Some("   ")),
+        ] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", test_name, "--nocapture"])
+                .env("RPMX_COPR_API_CHILD", mode);
+            match val {
+                Some(v) => {
+                    cmd.env("RPMX_COPR_API", v);
+                }
+                None => {
+                    cmd.env_remove("RPMX_COPR_API");
+                }
+            }
+            let out = cmd.output().expect("spawn copr_api_base child");
+            assert!(
+                out.status.success(),
+                "child {mode} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let add = copr_outcome(
+            &MutatingOp::SourceAdd {
+                name: "alice/tool".into(),
+                uri: None,
+            },
+            "alice/tool",
+            false,
+        );
+        assert_eq!(add.summary, "Enable COPR repository alice/tool");
+        assert_eq!(
+            copr_outcome(
+                &MutatingOp::SourceAdd {
+                    name: "alice/tool".into(),
+                    uri: None,
+                },
+                "alice/tool",
+                true,
+            )
+            .summary,
+            "Enabled COPR repository alice/tool"
+        );
+        assert_eq!(
+            copr_outcome(
+                &MutatingOp::SourceDisable {
+                    name: "alice/tool".into(),
+                },
+                "alice/tool",
+                true,
+            )
+            .summary,
+            "Disabled COPR repository alice/tool"
+        );
+        assert_eq!(
+            copr_outcome(
+                &MutatingOp::SourceRemove {
+                    name: "alice/tool".into(),
+                },
+                "alice/tool",
+                true,
+            )
+            .summary,
+            "Removed COPR repository alice/tool"
+        );
+
+        assert!(validate_copr_spec("owner/project").is_ok());
+        assert!(validate_copr_spec("hub/owner/project").is_ok());
+        for bad in [
+            "", " a/b", "a/b ", "-a/b", "a b/c", "a\0/b", "a/b/c/d", "a//b", "a/.", "a/..",
+        ] {
+            assert!(validate_copr_spec(bad).is_err(), "expected err for {bad:?}");
+        }
+    }
 }
