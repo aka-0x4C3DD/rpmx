@@ -220,6 +220,17 @@ pub fn load_catalog_from_env(
     xdg_data_home: Option<&str>,
     home: Option<&str>,
 ) -> AppStreamCatalog {
+    let (dirs, desktop_dirs) = resolve_catalog_search_dirs(mock_backend, xdg_data_home, home);
+    let mut catalog = load_catalog_from_dirs(&dirs);
+    catalog.load_desktop_icons_from_dirs(&desktop_dirs);
+    catalog
+}
+
+fn resolve_catalog_search_dirs(
+    mock_backend: Option<&OsStr>,
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let xdg = xdg_data_home
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -232,9 +243,7 @@ pub fn load_catalog_from_env(
             mock_dirs.push(xdg_dir.join("flatpak/appstream"));
             desktop_dirs.push(xdg_dir.join("applications"));
         }
-        let mut catalog = load_catalog_from_dirs(&mock_dirs);
-        catalog.load_desktop_icons_from_dirs(&desktop_dirs);
-        return catalog;
+        return (mock_dirs, desktop_dirs);
     }
     let mut dirs = vec![
         PathBuf::from("/var/cache/swcatalog/xml"),
@@ -262,9 +271,7 @@ pub fn load_catalog_from_env(
         desktop_dirs.push(base.join("applications"));
         desktop_dirs.push(base.join("flatpak/exports/share/applications"));
     }
-    let mut catalog = load_catalog_from_dirs(&dirs);
-    catalog.load_desktop_icons_from_dirs(&desktop_dirs);
-    catalog
+    (dirs, desktop_dirs)
 }
 
 /// Loads `AppStream` XML and DEP-11 YAML files (uncompressed and `.gz`) from `dirs`.
@@ -530,7 +537,7 @@ fn parse_desktop_entry(
     for line in content
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| !l.starts_with('#'))
     {
         if line.starts_with('[') && line.ends_with(']') {
             if line == "[Desktop Entry]" {
@@ -2338,5 +2345,662 @@ Icon:
         assert_eq!(no_base[0].name, "Plain Scalar Name");
         assert_eq!(no_base[0].summary.as_deref(), Some("Plain Scalar Summary"));
         assert_eq!(no_base[0].remote_icon, None);
+    }
+
+    fn write_gzip_file(path: &Path, content: &[u8]) {
+        use std::io::Write;
+        let mut child = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn gzip");
+        child
+            .stdin
+            .take()
+            .expect("gzip stdin")
+            .write_all(content)
+            .expect("write gzip stdin");
+        let output = child.wait_with_output().expect("wait gzip");
+        assert!(output.status.success());
+        fs::write(path, output.stdout).expect("write gz file");
+    }
+
+    #[test]
+    fn index_single_component_and_desktop_entry_edge_cases() {
+        let mut cat = AppStreamCatalog::default();
+        cat.insert_components(vec![
+            AppStreamComponent {
+                id: ".desktop".to_owned(),
+                name: "DotDesktop".to_owned(),
+                launchables: vec![".desktop".to_owned(), "FooLaunch.desktop".to_owned()],
+                ..AppStreamComponent::default()
+            },
+            AppStreamComponent {
+                id: "org.example.StemApp.desktop".to_owned(),
+                name: "StemApp".to_owned(),
+                ..AppStreamComponent::default()
+            },
+        ]);
+        assert!(cat.by_launchable.contains_key("foolaunch"));
+        assert!(!cat.by_launchable.contains_key(""));
+        assert!(cat.by_stem.contains_key("org.example.stemapp"));
+        assert!(!cat.by_stem.contains_key(""));
+
+        let (no_display_entry, _, _) = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nNoDisplay=true\nIcon=no-display-icon\n",
+        )
+        .expect("no_display entry");
+        assert!(no_display_entry.no_display);
+
+        assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\nIcon=\n").is_none());
+        let (kept_icon, kept_fp, kept_exec) = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=App [Beta]\nComment=[unclosed\nIcon=keep-ico\nIcon=   \nX-Flatpak=org.example.KeepFp\nX-Flatpak=\nExec=/usr/bin/keep-bin %u\nExec=  \n",
+        )
+        .expect("non-empty fields kept");
+        assert_eq!(kept_icon.icon, "keep-ico");
+        assert_eq!(kept_fp.as_deref(), Some("org.example.KeepFp"));
+        assert_eq!(kept_exec.as_deref(), Some("keep-bin"));
+
+        let (_, empty_fp, empty_exec) = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nIcon=only-ico\nX-Flatpak=\nExec=\n",
+        )
+        .expect("empty optional fields remain None");
+        assert_eq!(empty_fp, None);
+        assert_eq!(empty_exec, None);
+    }
+
+    #[test]
+    fn catalog_and_desktop_dir_recursion_gzip_and_size_guards() {
+        let dir = catalog_test_dir("dir-rec");
+        let cat_root = dir.join("cat");
+        let d4 = cat_root.join("d1/d2/d3/d4");
+        let d5 = d4.join("d5");
+        fs::create_dir_all(&d5).expect("mkdir d5");
+        fs::write(
+            d4.join("depth4.xml"),
+            "<components><component><id>org.example.D4</id><pkgname>depth4-ok</pkgname></component></components>",
+        )
+        .expect("write d4");
+        fs::write(
+            d5.join("depth5.xml"),
+            "<components><component><id>org.example.D5</id><pkgname>depth5-skip</pkgname></component></components>",
+        )
+        .expect("write d5");
+        write_gzip_file(
+            &cat_root.join("only.yml.gz"),
+            b"---\nType: desktop-application\nID: org.example.GzYml\nPackage: gz-yml-pkg\n",
+        );
+        write_gzip_file(
+            &cat_root.join("only.yaml.gz"),
+            b"---\nType: desktop-application\nID: org.example.GzYaml\nPackage: gz-yaml-pkg\n",
+        );
+        fs::write(
+            cat_root.join("dup.yaml"),
+            "---\nID: org.example.DupPlain\nPackage: dup-plain\n",
+        )
+        .expect("write dup.yaml");
+        write_gzip_file(
+            &cat_root.join("dup.yaml.gz"),
+            b"---\nID: org.example.DupGz\nPackage: dup-gz\n",
+        );
+        write_gzip_file(
+            &cat_root.join("notes.txt.gz"),
+            b"---\nType: desktop-application\nID: org.example.BogusTxtGz\nPackage: bogus-txt-gz\n",
+        );
+
+        let desk_root = dir.join("apps");
+        let sub2 = desk_root.join("sub1/sub2");
+        let sub3 = sub2.join("sub3");
+        fs::create_dir_all(&sub3).expect("mkdir sub3");
+        fs::write(
+            sub2.join("depth2-ok.desktop"),
+            "[Desktop Entry]\nType=Application\nIcon=d2-ico\n",
+        )
+        .expect("write d2 desktop");
+        fs::write(
+            sub3.join("depth3-skip.desktop"),
+            "[Desktop Entry]\nType=Application\nIcon=d3-ico\n",
+        )
+        .expect("write d3 desktop");
+        fs::write(
+            desk_root.join("not-a-desktop.txt"),
+            "[Desktop Entry]\nType=Application\nIcon=txt-ico\n",
+        )
+        .expect("write txt");
+        let mut padded = String::from("[Desktop Entry]\nType=Application\nIcon=big-ico\n");
+        padded.push_str(&"# padded desktop comment line\n".repeat(120));
+        assert!(padded.len() > 2048);
+        fs::write(desk_root.join("big-desktop.desktop"), padded).expect("write big desktop");
+
+        let mut catalog = load_catalog_from_dirs(std::slice::from_ref(&cat_root));
+        catalog.load_desktop_icons_from_dirs(std::slice::from_ref(&desk_root));
+
+        assert!(catalog.find_for_package("depth4-ok").is_some());
+        assert!(catalog.find_for_package("depth5-skip").is_none());
+        assert!(catalog.find_for_package("gz-yml-pkg").is_some());
+        assert!(catalog.find_for_package("gz-yaml-pkg").is_some());
+        assert!(catalog.find_for_package("dup-plain").is_some());
+        assert!(catalog.find_for_package("dup-gz").is_none());
+        assert!(catalog.find_for_package("bogus-txt-gz").is_none());
+        assert!(catalog.find_desktop_icon("depth2-ok").is_some());
+        assert!(catalog.find_desktop_icon("depth3-skip").is_none());
+        assert!(catalog.find_desktop_icon("not-a-desktop.txt").is_none());
+        assert!(catalog.desktop_icons.contains_key("big-desktop"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "child helper for load_default_catalog_reads_mock_backend_env"]
+    fn load_default_catalog_child_helper() {
+        if env::var_os("RPMX_CAT_DEFAULT_CHILD").is_none() {
+            return;
+        }
+        let cat = load_default_catalog();
+        assert!(cat.find_for_package("rpmx-default-cat-pkg").is_some());
+        assert!(cat.find_desktop_icon("rpmx-default-cat").is_some());
+    }
+
+    #[test]
+    fn load_catalog_from_env_filters_and_load_default_catalog_child() {
+        let dir = catalog_test_dir("env-filters");
+        let mock = dir.join("mock");
+        let xdg = dir.join("xdg");
+        fs::create_dir_all(mock.join("appstream")).expect("mkdir mock app");
+        fs::create_dir_all(mock.join("applications")).expect("mkdir mock desk");
+        fs::create_dir_all(xdg.join("flatpak/appstream")).expect("mkdir xdg app");
+        fs::create_dir_all(xdg.join("applications")).expect("mkdir xdg desk");
+
+        fs::write(
+            mock.join("appstream/def.xml"),
+            "<components><component><id>org.example.DefCat</id><pkgname>rpmx-default-cat-pkg</pkgname></component></components>",
+        )
+        .expect("write mock def");
+        fs::write(
+            mock.join("applications/rpmx-default-cat.desktop"),
+            "[Desktop Entry]\nType=Application\nIcon=def-ico\n",
+        )
+        .expect("write mock desktop");
+        fs::write(
+            xdg.join("flatpak/appstream/xdg.xml"),
+            "<components><component><id>org.example.XdgOnly</id><pkgname>xdg-unique-pkg-91</pkgname></component></components>",
+        )
+        .expect("write xdg xml");
+        fs::write(
+            xdg.join("applications/xdg-unique-91.desktop"),
+            "[Desktop Entry]\nType=Application\nIcon=xdg-ico\n",
+        )
+        .expect("write xdg desktop");
+
+        let with_xdg = load_catalog_from_env(Some(mock.as_os_str()), xdg.to_str(), None);
+        assert!(with_xdg.find_for_package("xdg-unique-pkg-91").is_some());
+        assert!(with_xdg.find_desktop_icon("xdg-unique-91").is_some());
+
+        let (mock_only_dirs, mock_only_desk) =
+            resolve_catalog_search_dirs(Some(mock.as_os_str()), Some("   "), Some("/home/ignored"));
+        assert_eq!(mock_only_dirs, vec![mock.join("appstream")]);
+        assert_eq!(mock_only_desk, vec![mock.join("applications")]);
+
+        let (home_dirs, home_desk) =
+            resolve_catalog_search_dirs(None, Some("   "), Some(" /home/tester "));
+        assert!(home_dirs.contains(&PathBuf::from(
+            "/home/tester/.local/share/flatpak/appstream"
+        )));
+        assert!(home_desk.contains(&PathBuf::from("/home/tester/.local/share/applications")));
+        assert!(home_desk.contains(&PathBuf::from(
+            "/home/tester/.local/share/flatpak/exports/share/applications"
+        )));
+
+        let (empty_dirs, empty_desk) =
+            resolve_catalog_search_dirs(Some(OsStr::new("")), Some("   "), Some("   "));
+        assert_eq!(empty_dirs.len(), 9);
+        assert_eq!(empty_desk.len(), 3);
+        assert!(!empty_dirs.contains(&PathBuf::from("/appstream")));
+
+        let (xdg_sys_dirs, xdg_sys_desk) =
+            resolve_catalog_search_dirs(None, Some(" /xdg-base "), Some("/home/ignored"));
+        assert!(xdg_sys_dirs.contains(&PathBuf::from("/xdg-base/flatpak/appstream")));
+        assert!(xdg_sys_desk.contains(&PathBuf::from("/xdg-base/applications")));
+        assert!(!xdg_sys_dirs.contains(&PathBuf::from(
+            "/home/ignored/.local/share/flatpak/appstream"
+        )));
+
+        let exe = env::current_exe().expect("current_exe");
+        let out = Command::new(exe)
+            .args([
+                "--exact",
+                "catalog::tests::load_default_catalog_child_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("RPMX_CAT_DEFAULT_CHILD", "1")
+            .env("MOCK_BACKEND", &mock)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("HOME")
+            .output()
+            .expect("spawn default catalog child");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn yaml_parser_tiebreaks_empty_guards_local_icons_and_separators() {
+        assert_eq!(
+            split_yaml_docs("ID: a\n...\nID: b\n--- # tagged\nID: c\n").len(),
+            3
+        );
+
+        let yaml = r"---
+ID: org.example.YamlEdge
+ID:
+Package: keep-pkg
+Package:
+ProjectLicense: Apache-2.0
+License:
+Name:
+  # comment: BogusName
+  en_US: First English
+  en_GB: Second English
+Summary:
+  de_DE: Erste Deutsch
+  fr_FR: Deuxieme Francais
+Categories: []
+  - BogusAfterEmptyList
+Icon:
+  cached:
+    - name: cached-first.png
+      width: 64
+      height: 64
+    - name: cached-second.png
+      width: 64
+      height: 64
+  local:
+    - name: /usr/share/icons/local-override.png
+      width: 128
+      height: 128
+  remote:
+    - url: http://insecure.example.org/only-insecure.png
+      width: 128
+      height: 128
+...
+ID: org.example.YamlCatsAndTie
+Categories:
+  - ''
+  - Network
+  - Network
+Name:
+  # comment-only: BadCommentName
+Icon:
+  remote:
+    - url: https://cdn.example.org/first-64.png
+      width: 64
+      height: 64
+    - url: https://cdn.example.org/second-64.png
+      width: 64
+      height: 64
+--- # tag-after-sep
+ID: org.example.AfterTaggedSep
+Categories: [Audio, Video]
+";
+        let comps = parse_appstream_yaml(yaml);
+        assert_eq!(comps.len(), 3);
+
+        assert_eq!(comps[0].id, "org.example.YamlEdge");
+        assert_eq!(comps[0].pkgname.as_deref(), Some("keep-pkg"));
+        assert_eq!(comps[0].license.as_deref(), Some("Apache-2.0"));
+        assert_eq!(comps[0].name, "First English");
+        assert_eq!(comps[0].summary.as_deref(), Some("Erste Deutsch"));
+        assert_eq!(comps[0].categories, Vec::<String>::new());
+        assert_eq!(comps[0].cached_icon.as_deref(), Some("cached-first.png"));
+        assert_eq!(comps[0].remote_icon, None);
+
+        assert_eq!(comps[1].categories, vec!["Network".to_owned()]);
+        assert_eq!(comps[1].name, "org.example.YamlCatsAndTie");
+        assert_eq!(
+            comps[1].remote_icon.as_deref(),
+            Some("https://cdn.example.org/first-64.png")
+        );
+
+        assert_eq!(comps[2].id, "org.example.AfterTaggedSep");
+        assert_eq!(
+            comps[2].categories,
+            vec!["Audio".to_owned(), "Video".to_owned()]
+        );
+    }
+
+    #[test]
+    fn security_and_format_guards_cover_url_magic_svg_and_flatpak_id() {
+        const JXL_BOX: [u8; 12] = [
+            0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A,
+        ];
+
+        assert!(is_valid_flatpak_app_id("org.example.App_1"));
+        assert!(is_valid_flatpak_app_id("  org.example.App-2  "));
+        for bad in [
+            "",
+            "   ",
+            "-bad.app",
+            ".bad.app",
+            "bad.app.",
+            "bad..app",
+            "nodot",
+            "bad/app.id",
+            "bad app.id",
+        ] {
+            assert!(!is_valid_flatpak_app_id(bad), "expected invalid id: {bad}");
+        }
+
+        assert!(has_binary_image_magic(&JXL_BOX));
+        assert!(!has_binary_image_magic(&JXL_BOX[..11]));
+        assert!(has_binary_image_magic(b"RIFF\x00\x00\x00\x00WEBP"));
+        assert!(!has_binary_image_magic(b"RIFF\x00\x00\x00\x00WEB"));
+        assert!(has_binary_image_magic(b"\x89PNG\r\n\x1a\n"));
+        assert!(has_binary_image_magic(&[0xFF, 0xD8, 0xFF]));
+        assert!(has_binary_image_magic(&[0xFF, 0x0A]));
+
+        assert!(looks_like_svg_header(
+            b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"
+        ));
+        assert!(looks_like_svg_header(
+            b"\xef\xbb\xbf <?xml version='1.0'?><svg/>"
+        ));
+        assert!(looks_like_svg_header(b"<!-- comment --><svg/>"));
+        assert!(looks_like_svg_header(b"<!DOCTYPE svg PUBLIC '' ''><svg/>"));
+        assert!(!looks_like_svg_header(
+            b"<?xml version='1.0'?><not-an-svg/>"
+        ));
+        assert!(!looks_like_svg_header(b"<!-- comment --><div/>"));
+        assert!(!looks_like_svg_header(b"<html><svg/></html>"));
+
+        assert!(is_safe_https_url("https://flathub.org/api/v2/appstream"));
+        for bad in [
+            "",
+            "http://flathub.org/icon.png",
+            "-https://flathub.org/icon.png",
+            "https://flathub.org/icon\n.png",
+            "https://flathub.org/icon\0.png",
+        ] {
+            assert!(!is_safe_https_url(bad), "expected unsafe url: {bad}");
+        }
+    }
+
+    #[test]
+    fn icon_resolution_covers_cached_desktop_and_theme_probe_guards() {
+        let dir = catalog_test_dir("resolve-desk");
+        let sub_dir = dir.join("sub");
+        fs::create_dir_all(&sub_dir).expect("mkdir sub");
+        fs::write(sub_dir.join("slash.png"), b"\x89PNG\r\n\x1a\n").expect("write slash");
+        fs::write(dir.join("..dots.png"), b"\x89PNG\r\n\x1a\n").expect("write dots");
+
+        let slash_comp = AppStreamComponent {
+            id: "org.example.Slash".to_owned(),
+            cached_icon: Some("sub/slash.png".to_owned()),
+            ..AppStreamComponent::default()
+        };
+        let dots_comp = AppStreamComponent {
+            id: "org.example.Dots".to_owned(),
+            cached_icon: Some("..dots.png".to_owned()),
+            ..AppStreamComponent::default()
+        };
+        assert_eq!(
+            resolve_appstream_cached_icon(
+                Some(&slash_comp),
+                std::slice::from_ref(&dir),
+                &mut |_| true
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_appstream_cached_icon(
+                Some(&dots_comp),
+                std::slice::from_ref(&dir),
+                &mut |_| true
+            ),
+            None
+        );
+
+        let apps_dir = dir.join("apps");
+        fs::create_dir_all(&apps_dir).expect("mkdir apps");
+        let real_path_icon = dir.join("real-desk.png");
+        fs::write(&real_path_icon, b"PNG").expect("write desk png");
+        fs::write(
+            apps_dir.join("missing-path.desktop"),
+            "[Desktop Entry]\nType=Application\nIcon=/nonexistent/rpmx-missing-icon-999.png\n",
+        )
+        .expect("write missing path desktop");
+        fs::write(
+            apps_dir.join("corrupt-path.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nIcon={}\n",
+                real_path_icon.display()
+            ),
+        )
+        .expect("write corrupt path desktop");
+        fs::write(
+            apps_dir.join("pixmap-miss.desktop"),
+            "[Desktop Entry]\nType=Application\nIcon=rpmx-no-such-pixmap-999\n",
+        )
+        .expect("write pixmap miss desktop");
+
+        let mut catalog = AppStreamCatalog::default();
+        catalog.load_desktop_icons_from_dirs(std::slice::from_ref(&apps_dir));
+        assert_eq!(
+            resolve_desktop_entry_icon(&catalog, "missing-path", None, &mut |_| true, &mut |_| {
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_desktop_entry_icon(&catalog, "corrupt-path", None, &mut |_| false, &mut |_| {
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_desktop_entry_icon(&catalog, "pixmap-miss", None, &mut |_| true, &mut |_| {
+                None
+            }),
+            None
+        );
+
+        let probe_comp = AppStreamComponent {
+            id: "org.example.ThemeProbe.desktop".to_owned(),
+            launchables: vec!["LaunchProbe.desktop".to_owned()],
+            ..AppStreamComponent::default()
+        };
+        assert_eq!(
+            resolve_theme_probe_icon("ProbePkg.desktop", Some(&probe_comp), &mut |n| {
+                (n == "launchprobe").then(|| n.to_owned())
+            }),
+            Some(IconResolution::ThemeIcon("launchprobe".to_owned()))
+        );
+        let probe_res = resolve_package_icon_with(
+            IconResolveQuery {
+                catalog: &AppStreamCatalog::default(),
+                pkg_name: "ProbePkg.desktop",
+                icon_dirs: &[],
+                config: &RpmxConfig::default(),
+                force_offline: true,
+            },
+            |_| false,
+            |n| (n == "probepkg").then(|| n.to_owned()),
+        );
+        assert_eq!(probe_res, IconResolution::ThemeIcon("probepkg".to_owned()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_resolution_covers_remote_and_flathub_cache_guards() {
+        let dir = catalog_test_dir("resolve-remote-fh");
+        let catalog = AppStreamCatalog::default();
+        let remote_url = "https://example.invalid/missing-remote-999.png";
+        let remote_comp = AppStreamComponent {
+            id: "org.example.RemoteGuard".to_owned(),
+            remote_icon: Some(remote_url.to_owned()),
+            ..AppStreamComponent::default()
+        };
+        let offline_query = IconResolveQuery {
+            catalog: &catalog,
+            pkg_name: "remote-guard",
+            icon_dirs: &[],
+            config: &RpmxConfig::default(),
+            force_offline: true,
+        };
+        assert_eq!(
+            resolve_remote_cached_or_download(
+                Some(&remote_comp),
+                &dir,
+                &[],
+                &offline_query,
+                &mut |_| true,
+            ),
+            None
+        );
+        let cached_remote_path = dir.join(cached_icon_filename(remote_url));
+        fs::write(&cached_remote_path, b"BAD").expect("write corrupt remote cache");
+        let online_cfg = RpmxConfig {
+            offline: false,
+            downloads: DownloadsConfig {
+                icons: true,
+                ..DownloadsConfig::default()
+            },
+            ..RpmxConfig::default()
+        };
+        let online_query = IconResolveQuery {
+            config: &online_cfg,
+            force_offline: false,
+            ..offline_query
+        };
+        assert_eq!(
+            resolve_remote_cached_or_download(
+                Some(&remote_comp),
+                &dir,
+                &[],
+                &online_query,
+                &mut |_| false,
+            ),
+            Some(IconResolution::RemoteDownload(remote_url.to_owned()))
+        );
+
+        assert_eq!(collect_flathub_app_ids("no_dot", None), Vec::<&str>::new());
+        let fh_comp = AppStreamComponent {
+            id: "org.example.FromComp.desktop".to_owned(),
+            ..AppStreamComponent::default()
+        };
+        assert_eq!(
+            collect_flathub_app_ids("org.example.FromPkg", Some(&fh_comp)),
+            vec!["org.example.FromPkg", "org.example.FromComp"]
+        );
+
+        assert_eq!(
+            resolve_cached_flathub_icon("org.example.AbsentFlathub", None, &dir, &[], &mut |_| {
+                true
+            }),
+            None
+        );
+        let corrupt_fh = dir.join("flathub-org.example.corruptflathub.png");
+        fs::write(&corrupt_fh, b"CORRUPT").expect("write corrupt flathub");
+        assert_eq!(
+            resolve_cached_flathub_icon("org.example.CorruptFlathub", None, &dir, &[], &mut |_| {
+                false
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_cached_flathub_icon("org.example.CorruptFlathub", None, &dir, &[], &mut |_| {
+                true
+            }),
+            Some(corrupt_fh)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_jobs_batch_download_and_flathub_curl_status_checks() {
+        let dir = catalog_test_dir("fetch-jobs");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).expect("mkdir cache");
+        let valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let url1 = "https://example.invalid/job-1.png";
+        let url2 = "https://example.invalid/job-2.png";
+        fs::write(cache.join(cached_icon_filename(url1)), valid_png).expect("write job-1");
+        fs::write(cache.join(cached_icon_filename(url2)), valid_png).expect("write job-2");
+        fs::write(cache.join("flathub-org.example.cachedjob.png"), valid_png)
+            .expect("write cached flathub");
+
+        assert!(run_fetch_job(&FetchJob::Url(url1.to_owned()), &cache));
+        assert!(!run_fetch_job(
+            &FetchJob::Url("http://insecure.invalid/job.png".to_owned()),
+            &cache
+        ));
+        assert!(run_fetch_job(
+            &FetchJob::Flathub("org.example.CachedJob".to_owned()),
+            &cache
+        ));
+        assert!(!run_fetch_job(
+            &FetchJob::Flathub("invalid_id".to_owned()),
+            &cache
+        ));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_remote_and_flathub_icon_downloads(
+            vec![
+                url1.to_owned(),
+                url2.to_owned(),
+                "http://insecure.invalid/skip.png".to_owned(),
+            ],
+            vec!["org.example.CachedJob".to_owned()],
+            cache.clone(),
+            2,
+            move |count| {
+                let _ = tx.send(count);
+            },
+        );
+        let downloaded = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("batch worker finished");
+        assert_eq!(downloaded, 3);
+
+        let fail_json_curl = dir.join("fail-json-curl.sh");
+        let script = [
+            "#!/bin/sh",
+            "out=\"\"",
+            "while [ \"$#\" -gt 0 ]; do",
+            "  if [ \"$1\" = \"--output\" ]; then shift; out=\"$1\"; fi",
+            "  shift",
+            "done",
+            "if [ -n \"$out\" ]; then",
+            "  printf '%s' '<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>' > \"$out\"",
+            "  exit 0",
+            "fi",
+            "printf '%s' '{\"icon\":\"https://dl.flathub.org/media/fail-status.svg\"}'",
+            "exit 22",
+        ];
+        fs::write(&fail_json_curl, format!("{}\n", script.join("\n")))
+            .expect("write fail-json curl");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fail_json_curl, fs::Permissions::from_mode(0o755))
+                .expect("chmod fail-json curl");
+        }
+        assert_eq!(
+            fetch_flathub_appstream_icon_with_program(
+                fail_json_curl.to_str().expect("utf8 path"),
+                "https://flathub.org/api/v2/appstream",
+                "org.example.FailStatus",
+                &cache,
+            ),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

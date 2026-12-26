@@ -966,4 +966,133 @@ mod tests {
             .expect_err("missing bin");
         assert!(spawn_err.contains("failed invoking"));
     }
+
+    #[test]
+    fn detect_timer_probe_native_distinguishes_rpm_exec_and_cmd_ok() {
+        let false_then_true = detect_timer_probe_with(&TimerProbeEnv {
+            flatpak_info_exists: false,
+            current_exe: Some(PathBuf::from("/tmp/target/debug/rpmx-gui")),
+            current_exe_is_executable: true,
+            user_xdg_config_home: Some(PathBuf::from("/tmp/cfg")),
+            host_stdout: &|_| None,
+            cmd_ok: &|prog, _| prog == "rpm" || prog == "systemctl",
+            rpm_bin_executable: false,
+        });
+        assert!(!false_then_true.rpm_binary_valid);
+        assert!(false_then_true.local_systemd_available);
+
+        let true_then_false = detect_timer_probe_with(&TimerProbeEnv {
+            flatpak_info_exists: false,
+            current_exe: None,
+            current_exe_is_executable: false,
+            user_xdg_config_home: None,
+            host_stdout: &|_| None,
+            cmd_ok: &|_, _| false,
+            rpm_bin_executable: true,
+        });
+        assert!(!true_then_false.rpm_binary_valid);
+        assert!(!true_then_false.local_systemd_available);
+
+        let both_true = detect_timer_probe_with(&TimerProbeEnv {
+            flatpak_info_exists: false,
+            current_exe: None,
+            current_exe_is_executable: false,
+            user_xdg_config_home: None,
+            host_stdout: &|_| None,
+            cmd_ok: &|prog, _| prog == "rpm",
+            rpm_bin_executable: true,
+        });
+        assert!(both_true.rpm_binary_valid);
+        assert!(!both_true.local_systemd_available);
+    }
+
+    #[cfg(unix)]
+    fn write_mock_script(dir: &Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write mock script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod mock script");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "child helper for fake_path_covers_notification_systemctl_and_host_command"]
+    fn fake_path_child_helper() {
+        if env::var_os("RPMX_SD_FAKE_PATH_CHILD").is_none() {
+            return;
+        }
+        send_headless_update_notification(0);
+        send_headless_update_notification(4);
+
+        let ctl_ok = run_systemctl_user(&s_args(&["--user", "is-enabled", TIMER_UNIT_NAME]))
+            .expect("mock systemctl ok");
+        assert_eq!(
+            ctl_ok,
+            "mock-systemctl:--user is-enabled rpmx-update-check.timer\n"
+        );
+        let ctl_err =
+            run_systemctl_user(&s_args(&["--user", "fail-now"])).expect_err("mock systemctl err");
+        assert!(ctl_err.contains("mock-ctl-err"));
+
+        let host_ok = run_host_command(&["echo", "probe"]).expect("mock flatpak-spawn ok");
+        assert_eq!(host_ok, "mock-flatpak-spawn:--host echo probe\n");
+        let host_err = run_host_command(&["fail-host"]).expect_err("mock flatpak-spawn err");
+        assert!(host_err.contains("mock-host-err"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_path_covers_notification_systemctl_and_host_command() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("rpmx-sd-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir fake bin");
+
+        write_mock_script(
+            &dir,
+            "gdbus",
+            "printf '%s\\n' \"$*\" >> \"${0%/*}/gdbus.log\"",
+        );
+        write_mock_script(
+            &dir,
+            "systemctl",
+            "case \"$*\" in *fail-now*) printf 'mock-ctl-err\\n' >&2; exit 3;; esac\nprintf 'mock-systemctl:%s\\n' \"$*\"",
+        );
+        write_mock_script(
+            &dir,
+            "flatpak-spawn",
+            "case \"$*\" in *fail-host*) printf 'mock-host-err\\n' >&2; exit 4;; esac\nprintf 'mock-flatpak-spawn:%s\\n' \"$*\"",
+        );
+
+        let exe = env::current_exe().expect("current_exe");
+        let out = Command::new(exe)
+            .args([
+                "--exact",
+                "systemd::tests::fake_path_child_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("RPMX_SD_FAKE_PATH_CHILD", "1")
+            .env("PATH", &dir)
+            .output()
+            .expect("spawn child test");
+        let gdbus_log = fs::read_to_string(dir.join("gdbus.log")).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            out.status.success(),
+            "child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            gdbus_log.lines().count(),
+            1,
+            "count=0 must not call gdbus: {gdbus_log}"
+        );
+        assert!(gdbus_log.contains("org.freedesktop.Notifications.Notify"));
+        assert!(gdbus_log.contains("4 software update(s) ready in YAPA."));
+    }
 }
