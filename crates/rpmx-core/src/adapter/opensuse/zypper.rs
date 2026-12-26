@@ -153,6 +153,89 @@ impl<'r> ZypperAdapter<'r> {
         }
         Ok(args)
     }
+
+    fn run_zypper_mutation(
+        &self,
+        args: &[String],
+        elevate: bool,
+        ignore_unprivileged_dry_run: bool,
+    ) -> Result<(), BackendError> {
+        match run_checked(self.runner, "zypper", args, elevate) {
+            Ok(_) => Ok(()),
+            Err(BackendError::CommandFailed {
+                exit_code: 104,
+                stderr,
+                ..
+            }) => Err(BackendError::NotFound(stderr)),
+            // `zypper in/rm/up/dup --dry-run` exits 5 when unprivileged; fall back cleanly to
+            // the validated confirmation plan and enforce real elevation during `apply()`.
+            Err(BackendError::CommandFailed {
+                exit_code: 5,
+                ref stderr,
+                ..
+            }) if ignore_unprivileged_dry_run
+                && stderr
+                    .to_ascii_lowercase()
+                    .contains("root privileges are required") =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn annotate_opensuse_repo_verification(
+        &self,
+        pairs: &mut [(PackageSummary, Option<String>)],
+    ) -> Result<(), BackendError> {
+        let needs_repo_lookup = pairs.iter().any(|(_, repo)| {
+            repo.as_deref()
+                .is_some_and(|r| !r.trim().is_empty() && !r.trim_start().starts_with('@'))
+        });
+        if !needs_repo_lookup {
+            return Ok(());
+        }
+        let repos = match self.sources_list() {
+            Ok(repos) => repos,
+            Err(BackendError::Cancelled(msg)) => return Err(BackendError::Cancelled(msg)),
+            Err(_) => return Ok(()),
+        };
+        for (pkg, repo_ref) in pairs {
+            let Some(repo_key) = repo_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty() && !r.starts_with('@'))
+            else {
+                continue;
+            };
+            let matched = repos
+                .iter()
+                .find(|r| r.id == repo_key || r.name == repo_key)
+                .or_else(|| {
+                    repos.iter().find(|r| {
+                        r.id.eq_ignore_ascii_case(repo_key) || r.name.eq_ignore_ascii_case(repo_key)
+                    })
+                });
+            if let Some(uri) = matched.and_then(|repo| repo.uri.as_deref()) {
+                pkg.verified = classify_opensuse_repo_url(uri);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn snapper_rollback_outcome(summary: String, range: String) -> ActionOutcome {
+    ActionOutcome {
+        staged: false,
+        reboot_required: false,
+        summary,
+        changes: vec![PlannedChange {
+            action: "rollback".to_owned(),
+            name: format!("snapper:{range}"),
+            version: Some(range),
+            source: "native".to_owned(),
+        }],
+    }
 }
 
 impl DistroAdapter for ZypperAdapter<'_> {
@@ -179,41 +262,7 @@ impl DistroAdapter for ZypperAdapter<'_> {
             false,
         )?;
         let mut pairs = parse_zypper_solvables_with_repos(&stdout);
-        let needs_repo_lookup = pairs.iter().any(|(_, repo)| {
-            repo.as_deref()
-                .is_some_and(|r| !r.trim().is_empty() && !r.trim_start().starts_with('@'))
-        });
-        if needs_repo_lookup {
-            match self.sources_list() {
-                Ok(repos) => {
-                    for (pkg, repo_ref) in &mut pairs {
-                        let Some(repo_key) = repo_ref
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|r| !r.is_empty() && !r.starts_with('@'))
-                        else {
-                            continue;
-                        };
-                        let matched = repos
-                            .iter()
-                            .find(|r| r.id == repo_key || r.name == repo_key)
-                            .or_else(|| {
-                                repos.iter().find(|r| {
-                                    r.id.eq_ignore_ascii_case(repo_key)
-                                        || r.name.eq_ignore_ascii_case(repo_key)
-                                })
-                            });
-                        if let Some(repo) = matched
-                            && let Some(uri) = repo.uri.as_deref()
-                        {
-                            pkg.verified = classify_opensuse_repo_url(uri);
-                        }
-                    }
-                }
-                Err(BackendError::Cancelled(msg)) => return Err(BackendError::Cancelled(msg)),
-                Err(_) => {}
-            }
-        }
+        self.annotate_opensuse_repo_verification(&mut pairs)?;
         Ok(pairs.into_iter().map(|(pkg, _)| pkg).collect())
     }
 
@@ -274,40 +323,16 @@ impl DistroAdapter for ZypperAdapter<'_> {
         reject_delete_data_if_requested(op, self.backend().as_str())?;
         if let MutatingOp::Rollback { tx_id } = op {
             let range = resolve_snapper_undo_range(self.runner, tx_id.as_deref())?;
-            return Ok(ActionOutcome {
-                staged: false,
-                reboot_required: false,
-                summary: format!("Plan: snapper undochange {range}"),
-                changes: vec![PlannedChange {
-                    action: "rollback".to_owned(),
-                    name: format!("snapper:{range}"),
-                    version: Some(range),
-                    source: "native".to_owned(),
-                }],
-            });
+            return Ok(snapper_rollback_outcome(
+                format!("Plan: snapper undochange {range}"),
+                range,
+            ));
         }
         let mut args = self.build_mutating_args(op, true)?;
         if self.offline && !args.iter().any(|a| a == "--no-refresh") {
             args.insert(1, "--no-refresh".to_owned());
         }
-        match run_checked(self.runner, "zypper", &args, false) {
-            Ok(_) => {}
-            Err(BackendError::CommandFailed {
-                exit_code: 104,
-                stderr,
-                ..
-            }) => return Err(BackendError::NotFound(stderr)),
-            // `zypper in/rm/up/dup --dry-run` exits 5 when unprivileged; fall back cleanly to
-            // the validated confirmation plan and enforce real elevation during `apply()`.
-            Err(BackendError::CommandFailed {
-                exit_code: 5,
-                ref stderr,
-                ..
-            }) if stderr
-                .to_ascii_lowercase()
-                .contains("root privileges are required") => {}
-            Err(err) => return Err(err),
-        }
+        self.run_zypper_mutation(&args, false, true)?;
         let (_action, summary, changes) = op_action_and_changes(op, "native");
         Ok(ActionOutcome {
             staged: false,
@@ -329,28 +354,13 @@ impl DistroAdapter for ZypperAdapter<'_> {
                 &["undochange".to_owned(), range.clone()],
                 true,
             )?;
-            return Ok(ActionOutcome {
-                staged: false,
-                reboot_required: false,
-                summary: format!("Rolled back snapper snapshot range {range}"),
-                changes: vec![PlannedChange {
-                    action: "rollback".to_owned(),
-                    name: format!("snapper:{range}"),
-                    version: Some(range),
-                    source: "native".to_owned(),
-                }],
-            });
+            return Ok(snapper_rollback_outcome(
+                format!("Rolled back snapper snapshot range {range}"),
+                range,
+            ));
         }
         let args = self.build_mutating_args(op, false)?;
-        match run_checked(self.runner, "zypper", &args, true) {
-            Ok(_) => {}
-            Err(BackendError::CommandFailed {
-                exit_code: 104,
-                stderr,
-                ..
-            }) => return Err(BackendError::NotFound(stderr)),
-            Err(err) => return Err(err),
-        }
+        self.run_zypper_mutation(&args, true, false)?;
         let (_action, base_summary, changes) = op_action_and_changes(op, "native");
         let summary = if matches!(op, MutatingOp::Upgrade) {
             upgrade_summary(self.upgrade_mode, false).to_owned()
@@ -398,16 +408,18 @@ pub(crate) fn parse_zypper_solvables(xml: &str) -> Vec<PackageSummary> {
         .collect()
 }
 
+fn has_safe_opensuse_repo_path(path: &str) -> bool {
+    if path.contains('\\') || path.contains("%2e") || path.contains("%2f") || path.contains("%5c") {
+        return false;
+    }
+    !path
+        .split('/')
+        .any(|seg| matches!(seg, "." | ".." | "repositories"))
+}
+
 /// Classifies whether a repository `URI` points to an official openSUSE host and channel.
 fn is_official_opensuse_host_and_path(host: &str, path: &str) -> bool {
-    let safe_path = !path.contains('\\')
-        && !path.contains("%2e")
-        && !path.contains("%2f")
-        && !path.contains("%5c")
-        && !path
-            .split('/')
-            .any(|seg| matches!(seg, "." | ".." | "repositories"));
-    if !safe_path {
+    if !has_safe_opensuse_repo_path(path) {
         return false;
     }
     if matches!(host, "download.opensuse.org" | "cdn.opensuse.org") {
@@ -523,31 +535,38 @@ pub(crate) fn parse_zypper_repos(xml: &str) -> Vec<RepoSource> {
     repos
 }
 
+fn ingest_zypper_info_line(
+    raw_line: &str,
+    fields: &mut BTreeMap<String, String>,
+    last_key: &mut Option<String>,
+) {
+    let trimmed = raw_line.trim();
+    if raw_line.starts_with(' ') {
+        if let Some(existing) = last_key.as_deref().and_then(|k| fields.get_mut(k))
+            && !trimmed.is_empty()
+        {
+            if !existing.is_empty() {
+                existing.push(' ');
+            }
+            existing.push_str(trimmed);
+        }
+        return;
+    }
+    if let Some((raw_k, raw_v)) = raw_line.split_once(':') {
+        let key = raw_k.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            fields.insert(key.clone(), raw_v.trim().to_owned());
+            *last_key = Some(key);
+        }
+    }
+}
+
 /// Parses key-value output from `zypper info` into [`PackageDetails`].
 fn parse_zypper_info(stdout: &str) -> Option<PackageDetails> {
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut last_key: Option<String> = None;
     for raw_line in stdout.lines() {
-        let trimmed = raw_line.trim();
-        if raw_line.starts_with(' ') {
-            if let Some(ref key) = last_key
-                && let Some(existing) = fields.get_mut(key)
-                && !trimmed.is_empty()
-            {
-                if !existing.is_empty() {
-                    existing.push(' ');
-                }
-                existing.push_str(trimmed);
-            }
-            continue;
-        }
-        if let Some((raw_k, raw_v)) = raw_line.split_once(':') {
-            let key = raw_k.trim().to_ascii_lowercase();
-            if !key.is_empty() {
-                fields.insert(key.clone(), raw_v.trim().to_owned());
-                last_key = Some(key);
-            }
-        }
+        ingest_zypper_info_line(raw_line, &mut fields, &mut last_key);
     }
     let name = fields.get("name")?.clone();
     let installed = fields
@@ -634,82 +653,108 @@ pub(crate) struct SnapperCsvRow {
     pre_number: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct SnapperCsvLayout {
+    id: usize,
+    snap_type: usize,
+    pre_number: usize,
+    timestamp: usize,
+    summary: usize,
+    command: usize,
+}
+
+impl Default for SnapperCsvLayout {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            snap_type: 1,
+            pre_number: 2,
+            timestamp: 4,
+            summary: 5,
+            command: 6,
+        }
+    }
+}
+
+impl SnapperCsvLayout {
+    fn from_header(cols: &[&str]) -> Option<Self> {
+        let is_header = cols.iter().enumerate().any(|(idx, c)| {
+            let col = c.trim().to_ascii_lowercase();
+            matches!(
+                col.as_str(),
+                "config" | "subvolume" | "pre-number" | "pre-#" | "userdata"
+            ) || (idx <= 1 && matches!(col.as_str(), "number" | "#"))
+        });
+        if !is_header {
+            return None;
+        }
+        let find_col = |names: &[&str]| {
+            cols.iter()
+                .position(|c| names.iter().any(|n| c.trim().eq_ignore_ascii_case(n)))
+        };
+        Some(Self {
+            id: find_col(&["number", "#"]).unwrap_or(1),
+            snap_type: find_col(&["type"]).unwrap_or(usize::MAX),
+            pre_number: find_col(&["pre-number", "pre-#", "pre"]).unwrap_or(usize::MAX),
+            timestamp: find_col(&["date", "pre-date"]).unwrap_or(4),
+            summary: find_col(&["cleanup"]).unwrap_or(5),
+            command: find_col(&["description"]).unwrap_or(6),
+        })
+    }
+
+    fn parse_row(self, cols: &[&str]) -> Option<SnapperCsvRow> {
+        let id = non_empty_csv_cell(cols, self.id)?;
+        let snap_type = cols.get(self.snap_type).map_or("", |s| s.trim());
+        let allow_pre = self.snap_type == usize::MAX || snap_type.eq_ignore_ascii_case("post");
+        let pre_number = non_empty_csv_cell(cols, self.pre_number)
+            .filter(|s| allow_pre && s != "0" && is_ascii_digits(s));
+        let rollback_id = (id != "0").then(|| {
+            pre_number
+                .as_deref()
+                .map_or_else(|| id.clone(), |pre| format!("{pre}..{id}"))
+        });
+        Some(SnapperCsvRow {
+            record: HistoryRecord {
+                id,
+                timestamp: non_empty_csv_cell(cols, self.timestamp),
+                command: cols.get(self.command).map_or("", |s| s.trim()).to_owned(),
+                summary: non_empty_csv_cell(cols, self.summary),
+                source: Some("zypper".to_owned()),
+                rollback_id,
+            },
+            pre_number,
+        })
+    }
+}
+
+fn non_empty_csv_cell(cols: &[&str], idx: usize) -> Option<String> {
+    cols.get(idx)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// Parses modern and legacy `snapper --csvout list` output into [`SnapperCsvRow`] entries.
 pub(crate) fn parse_snapper_rows(csv: &str) -> Vec<SnapperCsvRow> {
     let mut rows = Vec::new();
-    let (mut id_col, mut type_col, mut pre_col, mut ts_col, mut sum_col, mut cmd_col) =
-        (1_usize, 1_usize, 2_usize, 4_usize, 5_usize, 6_usize);
-    let mut header_seen = false;
+    let mut layout = SnapperCsvLayout::default();
+    let mut header_checked = false;
     for line in csv.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let cols: Vec<&str> = trimmed.split(',').collect();
-        if !header_seen {
-            header_seen = true;
-            let is_header = cols.iter().enumerate().any(|(idx, c)| {
-                let col = c.trim().to_ascii_lowercase();
-                matches!(
-                    col.as_str(),
-                    "config" | "subvolume" | "pre-number" | "pre-#" | "userdata"
-                ) || (idx <= 1 && matches!(col.as_str(), "number" | "#"))
-            });
-            if is_header {
-                let find_col = |names: &[&str]| {
-                    cols.iter()
-                        .position(|c| names.iter().any(|n| c.trim().eq_ignore_ascii_case(n)))
-                };
-                id_col = find_col(&["number", "#"]).unwrap_or(1);
-                type_col = find_col(&["type"]).unwrap_or(usize::MAX);
-                pre_col = find_col(&["pre-number", "pre-#", "pre"]).unwrap_or(usize::MAX);
-                ts_col = find_col(&["date", "pre-date"]).unwrap_or(4);
-                sum_col = find_col(&["cleanup"]).unwrap_or(5);
-                cmd_col = find_col(&["description"]).unwrap_or(6);
+        if !header_checked {
+            header_checked = true;
+            if let Some(parsed_layout) = SnapperCsvLayout::from_header(&cols) {
+                layout = parsed_layout;
                 continue;
             }
         }
-        let Some(id) = cols.get(id_col).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let snap_type = cols.get(type_col).map_or("", |s| s.trim());
-        let pre_number = cols
-            .get(pre_col)
-            .map(|s| s.trim())
-            .filter(|s| {
-                !s.is_empty()
-                    && *s != "0"
-                    && s.bytes().all(|b| b.is_ascii_digit())
-                    && (type_col == usize::MAX || snap_type.eq_ignore_ascii_case("post"))
-            })
-            .map(str::to_owned);
-        let command = cols.get(cmd_col).map_or("", |s| s.trim());
-        let timestamp = cols
-            .get(ts_col)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let summary = cols
-            .get(sum_col)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let rollback_id = (id != "0").then(|| {
-            pre_number
-                .as_deref()
-                .map_or_else(|| id.to_owned(), |pre| format!("{pre}..{id}"))
-        });
-        rows.push(SnapperCsvRow {
-            record: HistoryRecord {
-                id: id.to_owned(),
-                timestamp,
-                command: command.to_owned(),
-                summary,
-                source: Some("zypper".to_owned()),
-                rollback_id,
-            },
-            pre_number,
-        });
+        if let Some(row) = layout.parse_row(&cols) {
+            rows.push(row);
+        }
     }
     rows
 }
@@ -725,6 +770,45 @@ pub(crate) fn parse_snapper_csv(csv: &str) -> Vec<HistoryRecord> {
 /// Returns `true` when `raw` is non-empty and consists only of `ASCII` digits.
 pub(crate) fn is_ascii_digits(raw: &str) -> bool {
     !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn format_snapper_row_range(row: &SnapperCsvRow) -> String {
+    row.pre_number.as_deref().map_or_else(
+        || format!("{}..0", row.record.id),
+        |pre| format!("{pre}..{}", row.record.id),
+    )
+}
+
+fn resolve_explicit_snapper_range(
+    candidates: &[SnapperCsvRow],
+    raw_id: &str,
+) -> Result<String, BackendError> {
+    let trimmed = raw_id.trim();
+    if let Some((start, end)) = trimmed.split_once("..") {
+        if !is_ascii_digits(start) || !is_ascii_digits(end) {
+            return Err(BackendError::UnsupportedOp(format!(
+                "invalid snapper snapshot range `{trimmed}`"
+            )));
+        }
+        let has_both = candidates.iter().any(|r| r.record.id == start)
+            && candidates.iter().any(|r| r.record.id == end);
+        if !has_both {
+            return Err(BackendError::NotFound(format!(
+                "snapper snapshot range `{trimmed}`"
+            )));
+        }
+        return Ok(format!("{start}..{end}"));
+    }
+    if !is_ascii_digits(trimmed) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "invalid snapper snapshot ID `{trimmed}`"
+        )));
+    }
+    candidates
+        .iter()
+        .find(|r| r.record.id == trimmed)
+        .map(format_snapper_row_range)
+        .ok_or_else(|| BackendError::NotFound(format!("snapper snapshot `{trimmed}`")))
 }
 
 /// Validates and resolves a `snapper undochange` snapshot range for rollback.
@@ -747,49 +831,16 @@ fn resolve_snapper_undo_range(
             "no snapper snapshots available for rollback".to_owned(),
         ));
     }
-
     if let Some(raw_id) = tx_id {
-        let trimmed = raw_id.trim();
-        if let Some((start, end)) = trimmed.split_once("..") {
-            if !is_ascii_digits(start) || !is_ascii_digits(end) {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "invalid snapper snapshot range `{trimmed}`"
-                )));
-            }
-            if !candidates.iter().any(|r| r.record.id == start)
-                || !candidates.iter().any(|r| r.record.id == end)
-            {
-                return Err(BackendError::NotFound(format!(
-                    "snapper snapshot range `{trimmed}`"
-                )));
-            }
-            return Ok(format!("{start}..{end}"));
-        }
-        if !is_ascii_digits(trimmed) {
-            return Err(BackendError::UnsupportedOp(format!(
-                "invalid snapper snapshot ID `{trimmed}`"
-            )));
-        }
-        let row = candidates
-            .iter()
-            .find(|r| r.record.id == trimmed)
-            .ok_or_else(|| BackendError::NotFound(format!("snapper snapshot `{trimmed}`")))?;
-        return Ok(row.pre_number.as_deref().map_or_else(
-            || format!("{trimmed}..0"),
-            |pre| format!("{pre}..{trimmed}"),
-        ));
+        return resolve_explicit_snapper_range(&candidates, raw_id);
     }
-
     let latest = candidates
         .iter()
         .max_by_key(|row| row.record.id.parse::<u64>().unwrap_or(0))
         .ok_or_else(|| {
             BackendError::NotFound("no snapper snapshots available for rollback".to_owned())
         })?;
-    Ok(latest.pre_number.as_deref().map_or_else(
-        || format!("{}..0", latest.record.id),
-        |pre| format!("{pre}..{}", latest.record.id),
-    ))
+    Ok(format_snapper_row_range(latest))
 }
 
 /// Finds the byte offset of the first opening `XML` tag matching `tag_name`.
@@ -1019,5 +1070,433 @@ root,7,pre,0,2026-11-29 04:00:00,number,zypper in tree
         assert_eq!(xml_attr("<repo a='1'b='2'/>", "b"), None);
         assert_eq!(xml_attr("<repo a='1'>", "missing"), None);
         assert_eq!(xml_attr("<repo a='1'/>", "missing"), None);
+    }
+
+    struct ZypperSeqRunner(
+        std::cell::RefCell<std::collections::VecDeque<Result<CommandOutput, BackendError>>>,
+    );
+
+    impl ZypperSeqRunner {
+        fn new(items: Vec<Result<CommandOutput, BackendError>>) -> Self {
+            Self(std::cell::RefCell::new(items.into()))
+        }
+    }
+
+    impl CommandRunner for ZypperSeqRunner {
+        fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            self.0.borrow_mut().pop_front().unwrap_or_else(|| {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn zypper_search_annotation_info_updates_and_history_edge_cases() {
+        let search_xml = r#"<stream><solvable-list><solvable type="package" name="vim" edition="9.1" status="not-installed" repository="Official"/><solvable type="package" name="extra" edition="1.0" status="not-installed" repository="Unknown"/></solvable-list></stream>"#;
+        let repos_xml = r#"<stream><repo-list><repo alias="official" name="Main" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo></repo-list></stream>"#;
+        let info_txt = "Name           : ripgrep\nVersion        : 14.1.0\nInstalled      : Yes\nDescription    : Fast line search\n                 written in Rust\nSummary        : line grep\n";
+        let updates_fallback_xml = r#"<stream><solvable-list><solvable type="package" name="curl" edition="8.10" status="not-installed"/></solvable-list></stream>"#;
+        let runner = ZypperSeqRunner::new(vec![
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: search_xml.to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: repos_xml.to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: search_xml.to_owned(),
+                stderr: String::new(),
+            }),
+            Err(BackendError::Cancelled("user cancelled".to_owned())),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: info_txt.to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: "no name here".to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: search_xml.to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 100,
+                stdout: updates_fallback_xml.to_owned(),
+                stderr: String::new(),
+            }),
+        ]);
+        let adapter = ZypperAdapter::new(UpgradeMode::Up, &runner).with_offline(true);
+
+        let pkgs = adapter
+            .search("vim")
+            .expect("search with case-insensitive repo match");
+        assert_eq!(pkgs[0].verified, Some(true));
+        assert_eq!(pkgs[1].verified, None);
+        assert!(matches!(
+            adapter.search("vim"),
+            Err(BackendError::Cancelled(_))
+        ));
+
+        let info = adapter.info("ripgrep").expect("multiline description info");
+        assert_eq!(
+            info.description.as_deref(),
+            Some("Fast line search written in Rust")
+        );
+        assert!(info.installed);
+        assert!(matches!(
+            adapter.info("missing"),
+            Err(BackendError::NotFound(_))
+        ));
+        assert_eq!(
+            adapter
+                .list(ListFilter::Installed)
+                .expect("installed")
+                .len(),
+            2
+        );
+        assert_eq!(
+            adapter.list(ListFilter::Updates).expect("updates fallback")[0].name,
+            "curl"
+        );
+
+        let zypp = "\
+# comment
+short|row
+2026-11-29 10:00:00|command|root@host|zypper in bat
+2026-11-29 10:01:00|install|bat|0.25.0|x86_64|root@host|oss
+2026-11-29 10:02:00|remove|oldpkg|1.0|noarch|root@host
+2026-11-29 10:03:00|other|ignored|0
+";
+        let records = parse_zypp_history(zypp);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].command, "zypper in bat");
+        assert_eq!(records[1].command, "install bat");
+        assert_eq!(records[1].summary.as_deref(), Some("0.25.0"));
+        assert_eq!(records[2].command, "remove oldpkg");
+        assert_eq!(records[2].summary.as_deref(), Some("1.0"));
+    }
+
+    #[test]
+    fn zypper_mutating_args_and_snapper_range_resolution_cover_all_variants() {
+        let runner = ZypperSeqRunner::new(vec![]);
+        let up = ZypperAdapter::new(UpgradeMode::Up, &runner);
+        let dup = ZypperAdapter::new(UpgradeMode::Dup, &runner);
+        assert_eq!(
+            up.build_mutating_args(
+                &MutatingOp::Update {
+                    pkg: Some("bat".into())
+                },
+                false
+            )
+            .unwrap(),
+            vec!["--non-interactive", "up", "-y", "bat"]
+        );
+        assert_eq!(
+            up.build_mutating_args(&MutatingOp::Update { pkg: None }, true)
+                .unwrap(),
+            vec!["--non-interactive", "up", "--dry-run"]
+        );
+        assert_eq!(
+            dup.build_mutating_args(&MutatingOp::Upgrade, false)
+                .unwrap(),
+            vec!["--non-interactive", "dup", "-y"]
+        );
+        assert!(
+            up.build_mutating_args(
+                &MutatingOp::SourceAdd {
+                    name: "r".into(),
+                    uri: None
+                },
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            up.build_mutating_args(
+                &MutatingOp::SourceAdd {
+                    name: "r".into(),
+                    uri: Some("https://e.org/r".into())
+                },
+                true
+            )
+            .unwrap(),
+            vec!["--non-interactive", "lr"]
+        );
+        assert_eq!(
+            up.build_mutating_args(
+                &MutatingOp::SourceAdd {
+                    name: "r".into(),
+                    uri: Some("https://e.org/r".into())
+                },
+                false
+            )
+            .unwrap(),
+            vec!["--non-interactive", "ar", "https://e.org/r", "r"]
+        );
+        assert_eq!(
+            up.build_mutating_args(&MutatingOp::SourceDisable { name: "r".into() }, true)
+                .unwrap(),
+            vec!["--non-interactive", "lr"]
+        );
+        assert_eq!(
+            up.build_mutating_args(&MutatingOp::SourceDisable { name: "r".into() }, false)
+                .unwrap(),
+            vec!["--non-interactive", "mr", "-d", "r"]
+        );
+        assert_eq!(
+            up.build_mutating_args(&MutatingOp::SourceRemove { name: "r".into() }, true)
+                .unwrap(),
+            vec!["--non-interactive", "lr"]
+        );
+        assert_eq!(
+            up.build_mutating_args(&MutatingOp::SourceRemove { name: "r".into() }, false)
+                .unwrap(),
+            vec!["--non-interactive", "rr", "r"]
+        );
+        assert!(
+            up.build_mutating_args(&MutatingOp::Rollback { tx_id: None }, false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn snapper_range_resolution_covers_all_variants() {
+        let csv_out = "\
+number,type,pre-number,date,cleanup,description
+0,single,,2026-11-29 01:00:00,,current
+7,single,,2026-11-29 02:00:00,number,single-only
+9,pre,,2026-11-29 03:00:00,number,pre-snap
+10,post,9,2026-11-29 03:05:00,number,post-snap
+";
+        let snap_runner = ZypperSeqRunner::new(vec![
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: "number,type\n0,single\n".to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: csv_out.to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: csv_out.to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: csv_out.to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: csv_out.to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: csv_out.to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: csv_out.to_owned(),
+                stderr: String::new(),
+            }),
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: csv_out.to_owned(),
+                stderr: String::new(),
+            }),
+        ]);
+        assert!(matches!(
+            resolve_snapper_undo_range(&snap_runner, None),
+            Err(BackendError::NotFound(_))
+        ));
+        assert_eq!(
+            resolve_snapper_undo_range(&snap_runner, Some("9..10")).unwrap(),
+            "9..10"
+        );
+        assert!(matches!(
+            resolve_snapper_undo_range(&snap_runner, Some("bad..10")),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(matches!(
+            resolve_snapper_undo_range(&snap_runner, Some("99..100")),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            resolve_snapper_undo_range(&snap_runner, Some("abc")),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert_eq!(
+            resolve_snapper_undo_range(&snap_runner, Some("7")).unwrap(),
+            "7..0"
+        );
+        assert!(matches!(
+            resolve_snapper_undo_range(&snap_runner, Some("999")),
+            Err(BackendError::NotFound(_))
+        ));
+        assert_eq!(
+            resolve_snapper_undo_range(&snap_runner, None).unwrap(),
+            "9..10"
+        );
+    }
+
+    #[test]
+    fn zypper_mutation_and_repo_verification_cover_privilege_and_exact_match_guards() {
+        let cmd_err = |exit_code: i32, stderr: &str| {
+            Ok(CommandOutput {
+                exit_code,
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+            })
+        };
+        let runner = ZypperSeqRunner::new(vec![
+            cmd_err(5, "Root privileges are required for this operation."),
+            cmd_err(5, "Root privileges are required for this operation."),
+            cmd_err(5, "Lock held by another process"),
+            cmd_err(104, "unknown repository"),
+        ]);
+        let adapter = ZypperAdapter::new(UpgradeMode::Up, &runner);
+
+        assert!(
+            adapter
+                .run_zypper_mutation(&["in".into(), "--dry-run".into()], false, true)
+                .is_ok()
+        );
+        assert!(matches!(
+            adapter.run_zypper_mutation(&["in".into(), "-y".into()], true, false),
+            Err(BackendError::CommandFailed { exit_code: 5, .. })
+        ));
+        assert!(matches!(
+            adapter.run_zypper_mutation(&["in".into(), "--dry-run".into()], false, true),
+            Err(BackendError::CommandFailed { exit_code: 5, .. })
+        ));
+        assert!(matches!(
+            adapter.run_zypper_mutation(&["in".into()], true, false),
+            Err(BackendError::NotFound(_))
+        ));
+
+        let mk_pair = |name: &str, repo: Option<&str>| {
+            (
+                PackageSummary {
+                    name: name.to_owned(),
+                    version: None,
+                    source: "native".to_owned(),
+                    installed: false,
+                    summary: None,
+                    verified: None,
+                    scope: None,
+                },
+                repo.map(str::to_owned),
+            )
+        };
+        let skip_runner = ZypperSeqRunner::new(vec![Err(BackendError::Cancelled(
+            "unexpected sources_list".to_owned(),
+        ))]);
+        let skip_adapter = ZypperAdapter::new(UpgradeMode::Up, &skip_runner);
+        let mut skipped = [
+            mk_pair("a", Some("   ")),
+            mk_pair("b", Some("@System")),
+            mk_pair("c", None),
+        ];
+        skip_adapter
+            .annotate_opensuse_repo_verification(&mut skipped)
+            .expect("skip empty and @-prefixed repos without sources_list");
+
+        let lookup_runner = ZypperSeqRunner::new(vec![Ok(CommandOutput {
+            exit_code: 0,
+            stdout: concat!(
+                r#"<stream><repo-list>"#,
+                r#"<repo alias="official" name="MainUnofficial" enabled="1"><url>https://mirror.example/unofficial/</url></repo>"#,
+                r#"<repo alias="Official" name="MainOfficial" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo>"#,
+                r#"<repo alias="@System" name="System" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo>"#,
+                r#"</repo-list></stream>"#,
+            )
+            .to_owned(),
+            stderr: String::new(),
+        })]);
+        let lookup_adapter = ZypperAdapter::new(UpgradeMode::Up, &lookup_runner);
+        let mut mixed = [
+            mk_pair("vim", Some("Official")),
+            mk_pair("sys", Some("@System")),
+            mk_pair("blank", Some("  ")),
+        ];
+        lookup_adapter
+            .annotate_opensuse_repo_verification(&mut mixed)
+            .expect("annotate mixed repos");
+        assert_eq!(mixed[0].0.verified, Some(true));
+        assert_eq!(mixed[1].0.verified, None);
+        assert_eq!(mixed[2].0.verified, None);
+    }
+
+    #[test]
+    fn snapper_layout_and_explicit_range_enforce_type_and_endpoint_checks() {
+        let typeless = "\
+number,pre-number,date,cleanup,description
+10,9,2026-11-29 03:05:00,number,update
+";
+        let typeless_rows = parse_snapper_rows(typeless);
+        assert_eq!(typeless_rows.len(), 1);
+        assert_eq!(typeless_rows[0].pre_number.as_deref(), Some("9"));
+        assert_eq!(
+            typeless_rows[0].record.rollback_id.as_deref(),
+            Some("9..10")
+        );
+
+        let typed = "\
+number,type,pre-number,date,cleanup,description
+7,single,5,2026-11-29 02:00:00,number,single-with-pre
+8,post,0,2026-11-29 02:30:00,number,zero-pre
+9,post,abc,2026-11-29 02:45:00,number,bad-pre
+10,post,9,2026-11-29 03:05:00,number,good-post
+";
+        let typed_rows = parse_snapper_rows(typed);
+        assert_eq!(typed_rows.len(), 4);
+        assert_eq!(typed_rows[0].pre_number, None);
+        assert_eq!(typed_rows[0].record.rollback_id.as_deref(), Some("7"));
+        assert_eq!(typed_rows[1].pre_number, None);
+        assert_eq!(typed_rows[1].record.rollback_id.as_deref(), Some("8"));
+        assert_eq!(typed_rows[2].pre_number, None);
+        assert_eq!(typed_rows[2].record.rollback_id.as_deref(), Some("9"));
+        assert_eq!(typed_rows[3].pre_number.as_deref(), Some("9"));
+        assert_eq!(typed_rows[3].record.rollback_id.as_deref(), Some("9..10"));
+
+        let pair_candidates = &typed_rows[2..4];
+        assert_eq!(
+            resolve_explicit_snapper_range(pair_candidates, "9..10").unwrap(),
+            "9..10"
+        );
+        assert!(matches!(
+            resolve_explicit_snapper_range(pair_candidates, "9..99"),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            resolve_explicit_snapper_range(pair_candidates, "99..10"),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            resolve_explicit_snapper_range(pair_candidates, "99..100"),
+            Err(BackendError::NotFound(_))
+        ));
+        assert_eq!(
+            resolve_explicit_snapper_range(&typed_rows[0..1], "7..7").unwrap(),
+            "7..7"
+        );
     }
 }

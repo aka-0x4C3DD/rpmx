@@ -156,23 +156,25 @@ pub fn lookup_passwd_identity(passwd_content: &str, uid: u32) -> Option<(String,
     if uid == 0 {
         return None;
     }
-    for line in passwd_content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut fields = trimmed.split(':');
-        let user = fields.next()?.trim();
-        let _pw = fields.next()?;
-        let parsed_uid = fields.next()?.trim().parse::<u32>().ok()?;
-        let _gid = fields.next()?;
-        let _gecos = fields.next()?;
-        let home = fields.next()?.trim();
-        if parsed_uid == uid && !user.is_empty() && home.starts_with('/') {
-            return Some((user.to_owned(), PathBuf::from(home)));
-        }
+    passwd_content
+        .lines()
+        .find_map(|line| parse_passwd_entry(line, uid))
+}
+
+fn parse_passwd_entry(line: &str, uid: u32) -> Option<(String, PathBuf)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
     }
-    None
+    let mut fields = trimmed.split(':');
+    let user = fields.next()?.trim();
+    let _pw = fields.next()?;
+    let parsed_uid = fields.next()?.trim().parse::<u32>().ok()?;
+    let _gid = fields.next()?;
+    let _gecos = fields.next()?;
+    let home = fields.next()?.trim();
+    (parsed_uid == uid && !user.is_empty() && home.starts_with('/'))
+        .then(|| (user.to_owned(), PathBuf::from(home)))
 }
 
 /// Parses an `/etc/passwd`-formatted string to find a non-root user's absolute home directory.
@@ -1209,5 +1211,213 @@ fn map_sqlite_err(path: &Path, err: &rusqlite::Error) -> BackendError {
             _ => BackendError::Io(format!("SQLite error on {}: {err}", path.display())),
         },
         _ => BackendError::Io(format!("SQLite error on {}: {err}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("state-ut-{label}-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir scratch");
+        dir
+    }
+
+    #[test]
+    fn sqlite_helpers_validate_inputs_and_passwd() {
+        assert_eq!(safe_source_segment(""), "unknown");
+        assert_eq!(safe_source_segment("a/b:c_1-2"), "a_b_c_1-2");
+        assert!(check_no_nul("clean").is_ok());
+        assert!(matches!(
+            check_no_nul("bad\0id"),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert_eq!(to_sqlite_i64(i64::MAX as u64).ok(), Some(i64::MAX));
+        assert!(matches!(
+            to_sqlite_i64(u64::MAX),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+
+        let non_existent = Path::new("/nonexistent-rpmx-parent-dir/state.db");
+        assert_eq!(normalize_lock_key(non_existent), non_existent);
+        assert_eq!(
+            lookup_passwd_identity("root:x:0:0:root:/root:/bin/sh\n", 0),
+            None
+        );
+        assert_eq!(
+            lookup_passwd_identity(
+                "# comment\n# alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\nbadline\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n",
+                1000
+            ),
+            Some(("alice".to_owned(), PathBuf::from("/home/alice")))
+        );
+        assert_eq!(
+            lookup_passwd_identity("# alice:x:1000:1000:Alice:/home/alice:/bin/bash\n", 1000),
+            None
+        );
+    }
+
+    #[test]
+    fn sqlite_error_mapper_covers_sqlite_failure_codes() {
+        let fake_db = Path::new("/tmp/fake-state.db");
+        let ffi_err = |code: ErrorCode, msg: Option<&str>| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code,
+                    extended_code: std::num::NonZero::new(1).expect("non-zero"),
+                },
+                msg.map(str::to_owned),
+            )
+        };
+        let assert_io_contains = |err: BackendError, needle: &str| match err {
+            BackendError::Io(msg) => {
+                assert!(msg.contains(needle), "expected `{needle}` inside `{msg}`");
+            }
+            other => panic!("expected BackendError::Io, got {other:?}"),
+        };
+        assert_io_contains(
+            map_sqlite_err(fake_db, &ffi_err(ErrorCode::NotADatabase, Some("bad"))),
+            "corrupt state database",
+        );
+        assert_io_contains(
+            map_sqlite_err(fake_db, &ffi_err(ErrorCode::DatabaseCorrupt, None)),
+            "invalid SQLite file",
+        );
+        assert_io_contains(
+            map_sqlite_err(fake_db, &ffi_err(ErrorCode::DatabaseBusy, None)),
+            "busy/locked",
+        );
+        assert_io_contains(
+            map_sqlite_err(fake_db, &ffi_err(ErrorCode::DatabaseLocked, Some("held"))),
+            "held",
+        );
+        assert_io_contains(
+            map_sqlite_err(fake_db, &ffi_err(ErrorCode::ConstraintViolation, None)),
+            "SQLite error on",
+        );
+        assert_io_contains(
+            map_sqlite_err(fake_db, &rusqlite::Error::InvalidQuery),
+            "SQLite error on",
+        );
+        assert!(is_missing_table(&ffi_err(
+            ErrorCode::Unknown,
+            Some("no such table: history")
+        )));
+    }
+
+    #[test]
+    fn state_store_rejects_corrupt_dir_and_nul_fields_and_prunes_safely() {
+        let base = scratch_dir("errors");
+        let user_db = base.join("user.db");
+        let sys_db = base.join("sys.db");
+        let store = StateStore::with_paths(user_db.clone(), sys_db);
+
+        // Missing DB paths succeed cleanly as no-ops / empty queries.
+        assert_eq!(
+            store
+                .prune_backup_dirs(StateScope::User, "tarball", 1)
+                .expect("missing prune"),
+            0
+        );
+        assert!(
+            store
+                .remove_manifest_for_source(StateScope::User, "tarball", "demo")
+                .is_ok()
+        );
+        assert_eq!(
+            store.list_tarballs(Some(StateScope::User)).expect("empty"),
+            Vec::new()
+        );
+
+        // NUL validation prevents writing invalid metadata.
+        assert!(matches!(
+            store.record_history(StateScope::User, "tar\0", 1, "cmd", None),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+
+        // Directory at DB path is rejected by open_readonly.
+        fs::create_dir_all(&user_db).expect("create dir db");
+        assert!(matches!(
+            store.list_tarballs(Some(StateScope::User)),
+            Err(BackendError::Io(msg)) if msg.contains("regular file")
+        ));
+        fs::remove_dir_all(&user_db).expect("remove dir db");
+
+        // Corrupt bytes in DB path surface contextual corrupt-DB error.
+        fs::write(&user_db, b"not-a-sqlite-database").expect("write corrupt db");
+        assert!(matches!(
+            store.list_tarballs(Some(StateScope::User)),
+            Err(BackendError::Io(msg)) if msg.contains("corrupt")
+        ));
+        let _ = fs::remove_file(&user_db);
+
+        // Journal backup pruning deletes old backup dirs while ignoring missing dirs.
+        let id1 = store
+            .record_journal(
+                StateScope::User,
+                &NewJournalEntry {
+                    source: "tarball",
+                    op: "install",
+                    target: "demo",
+                    previous_ref: None,
+                    backup_dir: None,
+                    metadata_json: Some("{\"v\":1}"),
+                    ts: 10,
+                },
+            )
+            .expect("journal 1");
+        let b1 = store.backup_dir_for(StateScope::User, "tarball", id1);
+        fs::create_dir_all(&b1).expect("mkdir backup 1");
+        store
+            .update_journal_backup(
+                StateScope::User,
+                id1,
+                Some(&b1.to_string_lossy()),
+                Some("{\"v\":1}"),
+            )
+            .expect("set b1");
+
+        let id2 = store
+            .record_journal(
+                StateScope::User,
+                &NewJournalEntry {
+                    source: "tarball",
+                    op: "install",
+                    target: "demo",
+                    previous_ref: Some("v1"),
+                    backup_dir: None,
+                    metadata_json: None,
+                    ts: 20,
+                },
+            )
+            .expect("journal 2");
+        let b2_missing = store.backup_dir_for(StateScope::User, "tarball", id2);
+        store
+            .update_journal_backup(
+                StateScope::User,
+                id2,
+                Some(&b2_missing.to_string_lossy()),
+                None,
+            )
+            .expect("set b2");
+        store
+            .mark_journal_rolled_back(StateScope::User, id2)
+            .expect("mark rolled back");
+
+        let pruned = store
+            .prune_backup_dirs(StateScope::User, "tarball", 0)
+            .expect("prune all");
+        assert_eq!(pruned, 1);
+        assert!(!b1.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

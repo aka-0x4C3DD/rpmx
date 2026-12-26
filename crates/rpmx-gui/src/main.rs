@@ -229,4 +229,15 @@ mod tests {
         assert_eq!(power.tab, Some(GuiTabArg::Updates));
         assert!(power.reset_cache);
     }
+
+    #[test]
+    fn maps_all_gui_tab_args_and_rejects_invalid_tab() {
+        assert_eq!(ViewTab::from(GuiTabArg::Dashboard), ViewTab::Dashboard);
+        assert_eq!(ViewTab::from(GuiTabArg::Browse), ViewTab::Browse);
+        assert_eq!(ViewTab::from(GuiTabArg::Installed), ViewTab::Installed);
+        assert_eq!(ViewTab::from(GuiTabArg::Updates), ViewTab::Updates);
+        assert_eq!(ViewTab::from(GuiTabArg::Sources), ViewTab::Sources);
+        assert_eq!(ViewTab::from(GuiTabArg::Activity), ViewTab::Activity);
+        assert!(GuiArgs::try_parse_from(["rpmx-gui", "--tab", "invalid"]).is_err());
+    }
 }

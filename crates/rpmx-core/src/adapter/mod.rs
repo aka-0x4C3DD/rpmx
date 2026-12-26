@@ -1337,102 +1337,97 @@ pub(crate) fn strip_rpm_arch(token: &str) -> String {
     token.to_owned()
 }
 
+fn is_separated_digits(token: &str, sep: char, widths: &[usize]) -> bool {
+    let mut parts = token.split(sep);
+    widths.iter().all(|&w| {
+        parts
+            .next()
+            .is_some_and(|p| p.len() == w && p.bytes().all(|b| b.is_ascii_digit()))
+    }) && parts.next().is_none()
+}
+
+pub(crate) fn is_iso_date(token: &str) -> bool {
+    is_separated_digits(token, '-', &[4, 2, 2])
+}
+
+pub(crate) fn is_hms_time(token: &str) -> bool {
+    is_separated_digits(token, ':', &[2, 2, 2])
+}
+
+#[cfg(feature = "provider-tarball")]
+pub(crate) fn is_hm_time(token: &str) -> bool {
+    is_separated_digits(token, ':', &[2, 2])
+}
+
 pub(crate) fn op_action_and_changes(
     op: &MutatingOp,
     source: &str,
 ) -> (String, String, Vec<PlannedChange>) {
-    match op {
+    let (action, change_action, summary, name) = match op {
         MutatingOp::Install { target } => (
-            "install".to_owned(),
+            "install",
+            "install",
             format!("Install {target}"),
-            vec![PlannedChange {
-                action: "install".to_owned(),
-                name: target.clone(),
-                version: None,
-                source: source.to_owned(),
-            }],
+            target.clone(),
         ),
         MutatingOp::Remove { pkg, delete_data } => (
-            "remove".to_owned(),
+            "remove",
+            "remove",
             if *delete_data {
                 format!("Remove {pkg} and user data/cache")
             } else {
                 format!("Remove {pkg}")
             },
-            vec![PlannedChange {
-                action: "remove".to_owned(),
-                name: pkg.clone(),
-                version: None,
-                source: source.to_owned(),
-            }],
+            pkg.clone(),
         ),
         MutatingOp::Update { pkg } => {
             let target = pkg.clone().unwrap_or_else(|| "all packages".to_owned());
-            (
-                "update".to_owned(),
-                format!("Update {target}"),
-                vec![PlannedChange {
-                    action: "update".to_owned(),
-                    name: target,
-                    version: None,
-                    source: source.to_owned(),
-                }],
-            )
+            ("update", "update", format!("Update {target}"), target)
         }
         MutatingOp::Upgrade => (
-            "upgrade".to_owned(),
+            "upgrade",
+            "upgrade",
             "Upgrade all system packages".to_owned(),
-            vec![PlannedChange {
-                action: "upgrade".to_owned(),
-                name: "system".to_owned(),
-                version: None,
-                source: source.to_owned(),
-            }],
+            "system".to_owned(),
         ),
         MutatingOp::SourceAdd { name, .. } => (
-            "sources-add".to_owned(),
+            "sources-add",
+            "source-add",
             format!("Add source {name}"),
-            vec![PlannedChange {
-                action: "source-add".to_owned(),
-                name: name.clone(),
-                version: None,
-                source: source.to_owned(),
-            }],
+            name.clone(),
         ),
         MutatingOp::SourceDisable { name } => (
-            "sources-disable".to_owned(),
+            "sources-disable",
+            "source-disable",
             format!("Disable source {name}"),
-            vec![PlannedChange {
-                action: "source-disable".to_owned(),
-                name: name.clone(),
-                version: None,
-                source: source.to_owned(),
-            }],
+            name.clone(),
         ),
         MutatingOp::SourceRemove { name } => (
-            "sources-remove".to_owned(),
+            "sources-remove",
+            "source-remove",
             format!("Remove source {name}"),
-            vec![PlannedChange {
-                action: "source-remove".to_owned(),
-                name: name.clone(),
-                version: None,
-                source: source.to_owned(),
-            }],
+            name.clone(),
         ),
         MutatingOp::Rollback { tx_id } => {
             let target = tx_id.clone().unwrap_or_else(|| "previous".to_owned());
             (
-                "rollback".to_owned(),
+                "rollback",
+                "rollback",
                 format!("Roll back transaction {target}"),
-                vec![PlannedChange {
-                    action: "rollback".to_owned(),
-                    name: target,
-                    version: None,
-                    source: source.to_owned(),
-                }],
+                target,
             )
         }
-    }
+    };
+    (
+        action.to_owned(),
+        summary,
+        vec![PlannedChange {
+            action: change_action.to_owned(),
+            name,
+            version: None,
+            source: source.to_owned(),
+        }],
+    )
 }
 
 pub(crate) fn upgrade_summary(mode: UpgradeMode, imm: bool) -> &'static str {
@@ -2421,5 +2416,16 @@ mod tests {
         cancel_flag.store(true, Ordering::Relaxed);
         assert!(!should_emit_stdout_progress(&cfg, "Downloading 10%", false));
         assert!(should_emit_stdout_progress(&cfg, "Installing", true));
+    }
+
+    #[test]
+    fn is_iso_date_and_is_hms_time_validate_exact_digit_segments() {
+        assert!(is_iso_date("2026-12-26"));
+        assert!(!is_iso_date("abcd-ef-gh"));
+        assert!(!is_iso_date("202-12-26"));
+        assert!(!is_iso_date("2026-12-26-01"));
+        assert!(is_hms_time("12:34:56"));
+        assert!(!is_hms_time("ab:cd:ef"));
+        assert!(!is_hms_time("1:23:45"));
     }
 }

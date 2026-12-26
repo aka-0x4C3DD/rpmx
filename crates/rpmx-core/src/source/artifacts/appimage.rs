@@ -15,7 +15,7 @@ use crate::events::{PlannedChange, unix_now_secs};
 use crate::source::staging::ArchiveStage;
 use crate::source::{
     SourceProvider, UserXdgDirs, cleanup_user_xdg_dirs, compute_sha256,
-    copy_regular_file_no_symlinks, ensure_unprivileged_for_data_cleanup, metadata_uri,
+    copy_regular_file_no_symlinks, ensure_unprivileged_for_data_cleanup, is_http_url, metadata_uri,
     parse_rollback_id, preflight_user_xdg_dirs, regular_file_exists, reserve_backup_dir,
     resolve_user_xdg_dirs, safe_single_component, strip_version_and_arch_suffix,
     validate_sha256_hex, verified_backup_dir, xdg_candidates_for_name,
@@ -461,83 +461,10 @@ impl SourceProvider for AppImageProvider<'_> {
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         match op {
-            MutatingOp::Install { target } => {
-                let id = derive_app_id(&metadata_uri(target))?;
-                let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
-                self.ensure_not_github_owned(&dest_bin)?;
-                if !is_http_url(target) {
-                    let src = Path::new(target);
-                    if !src.is_file() {
-                        return Err(BackendError::NotFound(format!(
-                            "AppImage file not found: {target}"
-                        )));
-                    }
-                    validate_appimage_payload(src)?;
-                }
-                let (_action, _, mut changes) = op_action_and_changes(op, "appimage");
-                if let Some(first) = changes.first_mut() {
-                    id.clone_into(&mut first.name);
-                }
-                Ok(ActionOutcome {
-                    staged: false,
-                    reboot_required: false,
-                    summary: format!("Install AppImage {id} to user directory"),
-                    changes,
-                })
-            }
-            MutatingOp::Remove { pkg, delete_data } => {
-                let (id, bin_path, _) = self.removal_files(pkg)?;
-                if *delete_data {
-                    ensure_unprivileged_for_data_cleanup()?;
-                    let candidates = self.appimage_xdg_candidates(&id, &bin_path)?;
-                    preflight_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
-                    let _ = self.collect_verified_portable_sidecars(&id)?;
-                }
-                let (_action, _, changes) = op_action_and_changes(op, "appimage");
-                let summary = if *delete_data {
-                    format!("Remove AppImage {id} and user data/cache")
-                } else {
-                    format!("Remove AppImage {id}")
-                };
-                Ok(ActionOutcome {
-                    staged: false,
-                    reboot_required: false,
-                    summary,
-                    changes,
-                })
-            }
-            MutatingOp::Update { pkg } => {
-                if !self.has_updater {
-                    return Err(BackendError::UnsupportedOp(
-                        "AppImageUpdate not found in PATH; download an updated .AppImage manually"
-                            .to_owned(),
-                    ));
-                }
-                if let Some(name) = pkg {
-                    self.find_installed(name)?;
-                }
-                let (_action, base_summary, changes) = op_action_and_changes(op, "appimage");
-                Ok(ActionOutcome {
-                    staged: false,
-                    reboot_required: false,
-                    summary: format!("{base_summary} (via AppImageUpdate)"),
-                    changes,
-                })
-            }
-            MutatingOp::Rollback { tx_id } => {
-                let (_store, entry, meta, _dir) = self.resolve_rollback(tx_id.as_deref())?;
-                Ok(ActionOutcome {
-                    staged: false,
-                    reboot_required: false,
-                    summary: format!("Rollback AppImage {} from backup", meta.id),
-                    changes: vec![PlannedChange {
-                        action: "rollback".to_owned(),
-                        name: meta.id,
-                        version: entry.previous_ref,
-                        source: "appimage".to_owned(),
-                    }],
-                })
-            }
+            MutatingOp::Install { target } => self.plan_install(target, op),
+            MutatingOp::Remove { pkg, delete_data } => self.plan_remove(pkg, *delete_data, op),
+            MutatingOp::Update { pkg } => self.plan_update(pkg.as_deref(), op),
+            MutatingOp::Rollback { tx_id } => self.plan_rollback(tx_id.as_deref()),
             _ => Err(BackendError::UnsupportedOp(
                 "AppImage provider supports install, remove, update, and rollback".to_owned(),
             )),
@@ -571,6 +498,96 @@ struct AppImageBackupMeta {
 }
 
 impl AppImageProvider<'_> {
+    fn plan_install(&self, target: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        let id = derive_app_id(&metadata_uri(target))?;
+        let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
+        self.ensure_not_github_owned(&dest_bin)?;
+        if !is_http_url(target) {
+            let src = Path::new(target);
+            if !src.is_file() {
+                return Err(BackendError::NotFound(format!(
+                    "AppImage file not found: {target}"
+                )));
+            }
+            validate_appimage_payload(src)?;
+        }
+        let (_action, _, mut changes) = op_action_and_changes(op, "appimage");
+        if let Some(first) = changes.first_mut() {
+            id.clone_into(&mut first.name);
+        }
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!("Install AppImage {id} to user directory"),
+            changes,
+        })
+    }
+
+    fn plan_remove(
+        &self,
+        pkg: &str,
+        delete_data: bool,
+        op: &MutatingOp,
+    ) -> Result<ActionOutcome, BackendError> {
+        let (id, bin_path, _) = self.removal_files(pkg)?;
+        if delete_data {
+            ensure_unprivileged_for_data_cleanup()?;
+            let candidates = self.appimage_xdg_candidates(&id, &bin_path)?;
+            preflight_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
+            let _ = self.collect_verified_portable_sidecars(&id)?;
+        }
+        let (_action, _, changes) = op_action_and_changes(op, "appimage");
+        let summary = if delete_data {
+            format!("Remove AppImage {id} and user data/cache")
+        } else {
+            format!("Remove AppImage {id}")
+        };
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary,
+            changes,
+        })
+    }
+
+    fn plan_update(
+        &self,
+        pkg: Option<&str>,
+        op: &MutatingOp,
+    ) -> Result<ActionOutcome, BackendError> {
+        if !self.has_updater {
+            return Err(BackendError::UnsupportedOp(
+                "AppImageUpdate not found in PATH; download an updated .AppImage manually"
+                    .to_owned(),
+            ));
+        }
+        if let Some(name) = pkg {
+            self.find_installed(name)?;
+        }
+        let (_action, base_summary, changes) = op_action_and_changes(op, "appimage");
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!("{base_summary} (via AppImageUpdate)"),
+            changes,
+        })
+    }
+
+    fn plan_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
+        let (_store, entry, meta, _dir) = self.resolve_rollback(tx_id)?;
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!("Rollback AppImage {} from backup", meta.id),
+            changes: vec![PlannedChange {
+                action: "rollback".to_owned(),
+                name: meta.id,
+                version: entry.previous_ref,
+                source: "appimage".to_owned(),
+            }],
+        })
+    }
+
     /// Verifies that every backup blob recorded in `meta` exists and matches its `SHA256` digest.
     fn verify_backup(&self, dir: &Path, meta: &AppImageBackupMeta) -> Result<(), BackendError> {
         if meta.bin_sha256.is_none() || meta.desktop_blob.is_some() != meta.desktop_sha256.is_some()
@@ -639,6 +656,37 @@ impl AppImageProvider<'_> {
         Ok((store, entry, meta, dir))
     }
 
+    fn snapshot_appimage_backup(
+        &self,
+        id: &str,
+        bin_path: &Path,
+        dir: &Path,
+    ) -> Result<AppImageBackupMeta, BackendError> {
+        let bin_blob = "app.AppImage".to_owned();
+        let desktop_path = self.desktop_path(id);
+        let mode = copy_regular_file_no_symlinks(bin_path, &dir.join(&bin_blob), None)?;
+        let (desktop_blob, desktop_sha256) = if regular_file_exists(&desktop_path)? {
+            let dname = "app.desktop".to_owned();
+            let _ = copy_regular_file_no_symlinks(&desktop_path, &dir.join(&dname), None)?;
+            (
+                Some(dname),
+                Some(compute_sha256(self.runner, &desktop_path)?),
+            )
+        } else {
+            (None, None)
+        };
+        let meta = AppImageBackupMeta {
+            id: id.to_owned(),
+            bin_blob,
+            bin_sha256: Some(compute_sha256(self.runner, bin_path)?),
+            desktop_blob,
+            desktop_sha256,
+            mode,
+        };
+        self.verify_backup(dir, &meta)?;
+        Ok(meta)
+    }
+
     /// Backs up an existing `AppImage` binary and optional `.desktop` file before overwrite or removal.
     fn save_backup(
         &self,
@@ -652,7 +700,6 @@ impl AppImageProvider<'_> {
         }
         safe_single_component(id, "AppImage ID")?;
         let store = self.state_store();
-        let ts = unix_now_secs();
         let jid = store.record_journal(
             StateScope::User,
             &NewJournalEntry {
@@ -662,36 +709,11 @@ impl AppImageProvider<'_> {
                 previous_ref: origin_hint,
                 backup_dir: None,
                 metadata_json: None,
-                ts,
+                ts: unix_now_secs(),
             },
         )?;
         let dir = reserve_backup_dir(&store, StateScope::User, "appimage", jid)?;
-        let bin_blob = "app.AppImage".to_owned();
-        let desktop_path = self.desktop_path(id);
-        let backup_res = (|| -> Result<AppImageBackupMeta, BackendError> {
-            let mode = copy_regular_file_no_symlinks(bin_path, &dir.join(&bin_blob), None)?;
-            let (desktop_blob, desktop_sha256) = if regular_file_exists(&desktop_path)? {
-                let dname = "app.desktop".to_owned();
-                let _ = copy_regular_file_no_symlinks(&desktop_path, &dir.join(&dname), None)?;
-                (
-                    Some(dname),
-                    Some(compute_sha256(self.runner, &desktop_path)?),
-                )
-            } else {
-                (None, None)
-            };
-            let meta = AppImageBackupMeta {
-                id: id.to_owned(),
-                bin_blob,
-                bin_sha256: Some(compute_sha256(self.runner, bin_path)?),
-                desktop_blob,
-                desktop_sha256,
-                mode,
-            };
-            self.verify_backup(&dir, &meta)?;
-            Ok(meta)
-        })();
-        let meta = match backup_res {
+        let meta = match self.snapshot_appimage_backup(id, bin_path, &dir) {
             Ok(m) => m,
             Err(err) => {
                 let _ = fs::remove_dir_all(&dir);
@@ -751,19 +773,13 @@ impl AppImageProvider<'_> {
             .join(format!("rpmx-appimage-{id}.desktop"))
     }
 
-    /// Stages, validates, backs up, installs, and optionally registers a desktop entry for an `AppImage`.
-    fn apply_install(&self, target: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
-        let origin = metadata_uri(target);
-        let id = derive_app_id(&origin)?;
-        let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
-        self.ensure_not_github_owned(&dest_bin)?;
+    fn prepare_install_dirs(&self, desktop_dest: &Path) -> Result<(), BackendError> {
         fs::create_dir_all(&self.paths.appimages_dir).map_err(|e| {
             BackendError::Io(format!(
                 "failed creating {}: {e}",
                 self.paths.appimages_dir.display()
             ))
         })?;
-        let desktop_dest = self.desktop_path(&id);
         if self.desktop_entry {
             fs::create_dir_all(&self.paths.applications_dir).map_err(|e| {
                 BackendError::Io(format!(
@@ -771,10 +787,12 @@ impl AppImageProvider<'_> {
                     self.paths.applications_dir.display()
                 ))
             })?;
-            regular_file_exists(&desktop_dest)?;
+            regular_file_exists(desktop_dest)?;
         }
+        Ok(())
+    }
 
-        regular_file_exists(&dest_bin)?;
+    fn stage_validated_appimage(&self, target: &str) -> Result<ArchiveStage, BackendError> {
         // Always validate and install the same bytes, even on a self-reinstall.
         let stage = ArchiveStage::new(StateScope::User)?;
         let source_file = stage.payload();
@@ -793,8 +811,21 @@ impl AppImageProvider<'_> {
         } else {
             stage.copy_local(Path::new(target))?;
         }
-
         validate_appimage_payload(&source_file)?;
+        Ok(stage)
+    }
+
+    /// Stages, validates, backs up, installs, and optionally registers a desktop entry for an `AppImage`.
+    fn apply_install(&self, target: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        let origin = metadata_uri(target);
+        let id = derive_app_id(&origin)?;
+        let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
+        self.ensure_not_github_owned(&dest_bin)?;
+        let desktop_dest = self.desktop_path(&id);
+        self.prepare_install_dirs(&desktop_dest)?;
+        regular_file_exists(&dest_bin)?;
+
+        let stage = self.stage_validated_appimage(target)?;
         let prev_origin = read_desktop_origin(&desktop_dest);
         self.save_backup(
             &id,
@@ -802,7 +833,7 @@ impl AppImageProvider<'_> {
             "install",
             prev_origin.as_deref().or(Some("overwritten")),
         )?;
-        copy_regular_file_no_symlinks(&source_file, &dest_bin, Some(0o755))?;
+        copy_regular_file_no_symlinks(&stage.payload(), &dest_bin, Some(0o755))?;
 
         // AppImage binaries must remain executable (`0o755`) for the installing user and launchers.
         #[cfg(unix)]
@@ -816,8 +847,7 @@ impl AppImageProvider<'_> {
 
         if self.desktop_entry {
             regular_file_exists(&desktop_dest)?;
-            let desktop = render_desktop_entry(&id, &dest_bin, &origin);
-            fs::write(&desktop_dest, desktop)
+            fs::write(&desktop_dest, render_desktop_entry(&id, &dest_bin, &origin))
                 .map_err(|e| BackendError::Io(format!("failed writing .desktop entry: {e}")))?;
         }
 
@@ -933,11 +963,6 @@ impl AppImageProvider<'_> {
             changes,
         })
     }
-}
-
-/// Returns `true` when `target` starts with `https://` or `http://`.
-fn is_http_url(target: &str) -> bool {
-    target.starts_with("https://") || target.starts_with("http://")
 }
 
 /// Returns `true` when `name` ends with an `.appimage` extension (case-insensitive).
@@ -1128,6 +1153,277 @@ mod tests {
             !apps_dir.join("rpmx-appimage-DemoTool.desktop").exists(),
             "desktop_entry = false must skip .desktop shortcut creation"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    struct HttpDownloadRunner;
+    #[cfg(unix)]
+    impl CommandRunner for HttpDownloadRunner {
+        fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            if req.program == "curl"
+                && let Some(pos) = req.args.iter().position(|a| a == "-o")
+                && let Some(dest) = req.args.get(pos + 1)
+            {
+                fs::write(dest, b"\x7fELF\x02\x01\x01http-payload").expect("write dl");
+            }
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: "0".repeat(64) + "  blob\n",
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn appimage_discovery_search_and_payload_validation_edge_cases() {
+        let root = env::temp_dir().join(format!("rpmx-ai-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let appimages_dir = root.join("appimages");
+        let apps_dir = root.join("applications");
+        fs::create_dir_all(&appimages_dir).expect("mkdir appimages");
+        fs::create_dir_all(&apps_dir).expect("mkdir apps");
+
+        assert_eq!(
+            expand_tilde_path("/opt/A.AppImage"),
+            PathBuf::from("/opt/A.AppImage")
+        );
+        let tilde = expand_tilde_path("~/A.AppImage");
+        if env::var_os("HOME").is_some_and(|h| !h.is_empty()) {
+            assert_ne!(tilde, PathBuf::from("~/A.AppImage"));
+        }
+
+        let empty_file = root.join("Empty.AppImage");
+        fs::write(&empty_file, b"").expect("write empty");
+        assert!(matches!(
+            validate_appimage_payload(&root.join("Missing.AppImage")),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            validate_appimage_payload(&empty_file),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+
+        let runner = NoopRunner;
+        let base_paths = AppImagePaths {
+            appimages_dir: appimages_dir.clone(),
+            applications_dir: apps_dir.clone(),
+            state: StatePaths {
+                user_db: root.join("user.db"),
+                system_db: root.join("sys.db"),
+            },
+        };
+        let provider = AppImageProvider::with_paths(base_paths, true, &runner);
+        assert!(matches!(
+            provider.apply(&MutatingOp::Update { pkg: None }),
+            Err(BackendError::NotFound(_))
+        ));
+
+        fs::write(appimages_dir.join("Demo.AppImage"), b"\x7fELFdemo").expect("write Demo");
+        fs::write(appimages_dir.join("demo.AppImage"), b"\x7fELFdemo2").expect("write demo");
+        fs::write(appimages_dir.join("notes.txt"), b"skip").expect("write notes");
+        fs::create_dir_all(appimages_dir.join("SubDir.AppImage")).expect("mkdir ignore");
+        fs::write(
+            apps_dir.join("rpmx-appimage-Demo.desktop"),
+            render_desktop_entry(
+                "Demo",
+                &appimages_dir.join("Demo.AppImage"),
+                "https://example.invalid/Demo.AppImage",
+            ),
+        )
+        .expect("write desktop");
+
+        assert!(matches!(
+            provider.find_installed("DEMO"),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert_eq!(provider.find_installed("Demo").expect("exact").0, "Demo");
+        assert_eq!(
+            provider
+                .search("example.invalid")
+                .expect("summary search")
+                .len(),
+            1
+        );
+        assert!(
+            provider
+                .info("demo")
+                .expect("info without desktop")
+                .summary
+                .unwrap()
+                .starts_with("Installed at ")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn appimage_update_and_unsupported_op_checks() {
+        let root = env::temp_dir().join(format!("rpmx-ai-upd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let appimages_dir = root.join("appimages");
+        fs::create_dir_all(&appimages_dir).expect("mkdir appimages");
+        fs::write(appimages_dir.join("Demo.AppImage"), b"\x7fELFdemo").expect("write Demo");
+
+        let base_paths = AppImagePaths {
+            appimages_dir,
+            applications_dir: root.join("applications"),
+            state: StatePaths {
+                user_db: root.join("user.db"),
+                system_db: root.join("sys.db"),
+            },
+        };
+        let noop = NoopRunner;
+        let no_upd = AppImageProvider::with_paths(base_paths.clone(), false, &noop);
+        assert!(matches!(
+            no_upd.plan(&MutatingOp::Update { pkg: None }),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(matches!(
+            no_upd.apply(&MutatingOp::Update { pkg: None }),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(matches!(
+            no_upd.plan(&MutatingOp::Upgrade),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(matches!(
+            no_upd.apply(&MutatingOp::Upgrade),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+
+        let ok_runner = OkRunner;
+        let upd_provider = AppImageProvider::with_paths(base_paths, true, &ok_runner);
+        assert!(
+            upd_provider
+                .plan(&MutatingOp::Update {
+                    pkg: Some("Demo".into())
+                })
+                .is_ok()
+        );
+        assert!(matches!(
+            upd_provider.plan(&MutatingOp::Update {
+                pkg: Some("missing".into())
+            }),
+            Err(BackendError::NotFound(_))
+        ));
+        let applied = upd_provider
+            .apply(&MutatingOp::Update { pkg: None })
+            .expect("update all");
+        assert!(applied.summary.contains("1 AppImage(s)"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appimage_sidecars_http_install_and_rollback_metadata_errors() {
+        let root = env::temp_dir().join(format!("rpmx-ai-sidecar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let appimages_dir = root.join("appimages");
+        let apps_dir = root.join("applications");
+        fs::create_dir_all(&appimages_dir).expect("mkdir appimages");
+
+        let paths = AppImagePaths {
+            appimages_dir: appimages_dir.clone(),
+            applications_dir: apps_dir,
+            state: StatePaths {
+                user_db: root.join("user.db"),
+                system_db: root.join("sys.db"),
+            },
+        };
+        let dl_runner = HttpDownloadRunner;
+        let provider = AppImageProvider::with_paths(paths.clone(), false, &dl_runner)
+            .with_desktop_entry(false);
+        let http_plan = provider
+            .plan(&MutatingOp::Install {
+                target: "https://example.invalid/CloudTool.AppImage".into(),
+            })
+            .expect("plan http");
+        assert!(http_plan.summary.contains("CloudTool"));
+        provider
+            .apply(&MutatingOp::Install {
+                target: "https://example.invalid/CloudTool.AppImage".into(),
+            })
+            .expect("apply http");
+        assert!(appimages_dir.join("CloudTool.AppImage").is_file());
+
+        let sym_sc = appimages_dir.join("CloudTool.AppImage.home");
+        std::os::unix::fs::symlink(&root, &sym_sc).expect("symlink sidecar");
+        assert!(matches!(
+            provider.collect_verified_portable_sidecars("CloudTool"),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        let _ = fs::remove_file(&sym_sc);
+        fs::write(&sym_sc, b"file-not-dir").expect("file sidecar");
+        assert!(matches!(
+            provider.collect_verified_portable_sidecars("CloudTool"),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        let _ = fs::remove_file(&sym_sc);
+
+        let store = provider.state_store();
+        let j1 = store
+            .record_journal(
+                StateScope::User,
+                &crate::state::NewJournalEntry {
+                    source: "appimage",
+                    op: "remove",
+                    target: "CloudTool",
+                    previous_ref: None,
+                    backup_dir: None,
+                    metadata_json: None,
+                    ts: 100,
+                },
+            )
+            .expect("journal no meta");
+        let b1 = store.backup_dir_for(StateScope::User, "appimage", j1);
+        fs::create_dir_all(&b1).expect("mkdir b1");
+        store
+            .update_journal_backup(StateScope::User, j1, Some(&b1.to_string_lossy()), None)
+            .expect("set b1");
+        assert!(matches!(
+            provider.resolve_rollback(Some(&j1.to_string())),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        let j2 = store
+            .record_journal(
+                StateScope::User,
+                &crate::state::NewJournalEntry {
+                    source: "appimage",
+                    op: "remove",
+                    target: "CloudTool",
+                    previous_ref: None,
+                    backup_dir: None,
+                    metadata_json: Some("{bad"),
+                    ts: 101,
+                },
+            )
+            .expect("journal bad meta");
+        let b2 = store.backup_dir_for(StateScope::User, "appimage", j2);
+        fs::create_dir_all(&b2).expect("mkdir b2");
+        store
+            .update_journal_backup(
+                StateScope::User,
+                j2,
+                Some(&b2.to_string_lossy()),
+                Some("{bad"),
+            )
+            .expect("set b2");
+        assert!(matches!(
+            provider.resolve_rollback(Some(&j2.to_string())),
+            Err(BackendError::Io(_))
+        ));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

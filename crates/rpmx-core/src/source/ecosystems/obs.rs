@@ -11,7 +11,7 @@ use crate::adapter::{
     validate_non_flag, validate_query,
 };
 use crate::distro::{DistroInfo, UpgradeMode};
-use crate::source::{SourceProvider, encode_query_component};
+use crate::source::{SourceProvider, encode_query_component, is_http_url};
 
 const DEFAULT_OBS_REPO_BASE: &str = "https://download.opensuse.org/repositories";
 
@@ -175,38 +175,35 @@ impl SourceProvider for ObsProvider<'_> {
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_obs_mutating_op(op, &self.distro_target)?;
         let _ = self.run_zypper(&["--xmlout".to_owned(), "lr".to_owned()], false)?;
-        let (_action, base_summary, changes) = op_action_and_changes(op, "obs");
-        let summary = match op {
-            MutatingOp::SourceAdd { name, .. } => format!("Add OBS repository {name}"),
-            MutatingOp::SourceDisable { name } => format!("Disable OBS repository {name}"),
-            MutatingOp::SourceRemove { name } => format!("Remove OBS repository {name}"),
-            _ => base_summary,
-        };
-        Ok(ActionOutcome {
-            staged: false,
-            reboot_required: false,
-            summary,
-            changes,
-        })
+        Ok(obs_outcome(op, false))
     }
 
     /// Validates and applies an OBS repository add, disable, or remove operation via elevated `zypper`.
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         let zypper_args = validate_obs_mutating_op(op, &self.distro_target)?;
         let _ = self.run_zypper(&zypper_args, true)?;
-        let (_action, base_summary, changes) = op_action_and_changes(op, "obs");
-        let summary = match op {
-            MutatingOp::SourceAdd { name, .. } => format!("Added OBS repository {name}"),
-            MutatingOp::SourceDisable { name } => format!("Disabled OBS repository {name}"),
-            MutatingOp::SourceRemove { name } => format!("Removed OBS repository {name}"),
-            _ => base_summary,
-        };
-        Ok(ActionOutcome {
-            staged: false,
-            reboot_required: false,
-            summary,
-            changes,
-        })
+        Ok(obs_outcome(op, true))
+    }
+}
+
+fn obs_outcome(op: &MutatingOp, applied: bool) -> ActionOutcome {
+    let (_action, base_summary, changes) = op_action_and_changes(op, "obs");
+    let (add_verb, dis_verb, rem_verb) = if applied {
+        ("Added", "Disabled", "Removed")
+    } else {
+        ("Add", "Disable", "Remove")
+    };
+    let summary = match op {
+        MutatingOp::SourceAdd { name, .. } => format!("{add_verb} OBS repository {name}"),
+        MutatingOp::SourceDisable { name } => format!("{dis_verb} OBS repository {name}"),
+        MutatingOp::SourceRemove { name } => format!("{rem_verb} OBS repository {name}"),
+        _ => base_summary,
+    };
+    ActionOutcome {
+        staged: false,
+        reboot_required: false,
+        summary,
+        changes,
     }
 }
 
@@ -284,6 +281,10 @@ fn normalize_obs_add_target(
     Ok((name.to_owned(), repo_url))
 }
 
+fn has_invalid_obs_token_chars(s: &str) -> bool {
+    s.is_empty() || s.starts_with('-') || s.contains(char::is_whitespace) || s.contains('\0')
+}
+
 /// Extracts a validated OBS project name from `build.opensuse.org` or `software.opensuse.org` `URL`s.
 fn parse_obs_web_project(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -291,12 +292,7 @@ fn parse_obs_web_project(raw: &str) -> Option<String> {
         .strip_prefix("https://build.opensuse.org/project/show/")
         .or_else(|| trimmed.strip_prefix("https://software.opensuse.org/download.html?project="))?;
     let project = rest.split(['/', '&', '#']).next()?.trim();
-    if project.is_empty()
-        || project.starts_with('-')
-        || project.contains(char::is_whitespace)
-        || project.contains('\0')
-        || project.contains("..")
-    {
+    if has_invalid_obs_token_chars(project) || project.contains("..") {
         return None;
     }
     Some(project.to_owned())
@@ -305,12 +301,7 @@ fn parse_obs_web_project(raw: &str) -> Option<String> {
 /// Rejects empty, padded, flag-like, whitespace-containing, or `NUL`-containing OBS tokens.
 fn validate_obs_token(token: &str, label: &str) -> Result<(), BackendError> {
     let trimmed = token.trim();
-    if trimmed.is_empty()
-        || trimmed != token
-        || trimmed.starts_with('-')
-        || trimmed.contains(char::is_whitespace)
-        || trimmed.contains('\0')
-    {
+    if trimmed != token || has_invalid_obs_token_chars(trimmed) {
         return Err(BackendError::UnsupportedOp(format!(
             "invalid {label}: `{token}`"
         )));
@@ -320,7 +311,7 @@ fn validate_obs_token(token: &str, label: &str) -> Result<(), BackendError> {
 
 /// Builds the OBS `.repo` `URL` for `project` and `distro_target` using `RPMX_OBS_REPO_BASE` if set.
 fn derive_obs_repo_url(project: &str, distro_target: &str) -> Result<String, BackendError> {
-    if project.starts_with("http://") || project.starts_with("https://") {
+    if is_http_url(project) {
         return Ok(project.to_owned());
     }
     if project.contains('/') || project.contains("..") {
@@ -449,5 +440,121 @@ mod tests {
             })
             .expect("plan rm");
         assert!(plan_rm.summary.contains("Remove"));
+    }
+
+    struct ObsSeqRunner(
+        std::cell::RefCell<
+            std::collections::VecDeque<Result<crate::adapter::CommandOutput, BackendError>>,
+        >,
+    );
+
+    impl CommandRunner for ObsSeqRunner {
+        fn run(
+            &self,
+            _req: &crate::adapter::CommandRequest,
+        ) -> Result<crate::adapter::CommandOutput, BackendError> {
+            self.0.borrow_mut().pop_front().unwrap_or_else(|| {
+                Ok(crate::adapter::CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn obs_target_normalization_and_distro_fallback_cover_urls() {
+        assert_eq!(
+            obs_distro_target(&crate::distro::DistroInfo {
+                id: "opensuse".to_owned(),
+                family: crate::distro::DistroFamily::OpenSuse,
+                variant: None,
+                version_id: Some(String::new()),
+                pretty_name: "openSUSE".to_owned(),
+                logo: None,
+                is_immutable: false,
+                package_manager: crate::distro::PackageManager::Zypper,
+                upgrade_mode: crate::distro::UpgradeMode::Up,
+                supports_rollback: true,
+            }),
+            "15.6"
+        );
+        let (sw_alias, sw_uri) = normalize_obs_add_target(
+            "https://software.opensuse.org/download.html?project=shells:zsh&package=zsh",
+            None,
+            "openSUSE_Tumbleweed",
+        )
+        .expect("software.opensuse.org project");
+        assert_eq!(sw_alias, "shells:zsh");
+        assert!(sw_uri.contains("shells:/zsh/openSUSE_Tumbleweed/shells:zsh.repo"));
+        assert!(validate_obs_token(" padded ", "repo").is_err());
+
+        let parsed = parse_obs_collection_xml(
+            r#"<collection><package name="ripgrep" project="devel:tools"/></collection>"#,
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "ripgrep");
+        assert_eq!(
+            parsed[0].summary.as_deref(),
+            Some("OBS project devel:tools")
+        );
+    }
+
+    #[test]
+    fn obs_apply_and_not_found_repo_search_cover_mutations() {
+        let xml_repos = r#"<stream><repo-list><repo alias="obs:tools" name="obs:tools" enabled="1" url="https://download.opensuse.org/repositories/devel:/tools/15.6/"/></repo-list></stream>"#;
+        let runner = ObsSeqRunner(std::cell::RefCell::new(
+            vec![
+                Ok(crate::adapter::CommandOutput {
+                    exit_code: 0,
+                    stdout: xml_repos.to_owned(),
+                    stderr: String::new(),
+                }),
+                Err(BackendError::NotFound("no match in repo".to_owned())),
+                Ok(crate::adapter::CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+                Ok(crate::adapter::CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+                Ok(crate::adapter::CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+            ]
+            .into(),
+        ));
+
+        let provider = ObsProvider::new("15.6", &runner).with_offline(true);
+        let err_or_ok = provider
+            .search("ripgrep")
+            .expect("offline search ignores NotFound");
+        assert_eq!(err_or_ok, Vec::new());
+
+        let apply_add = provider
+            .apply(&MutatingOp::SourceAdd {
+                name: "devel:tools".into(),
+                uri: None,
+            })
+            .expect("apply add");
+        assert!(apply_add.summary.contains("Added OBS repository"));
+        let apply_dis = provider
+            .apply(&MutatingOp::SourceDisable {
+                name: "devel:tools".into(),
+            })
+            .expect("apply disable");
+        assert!(apply_dis.summary.contains("Disabled OBS repository"));
+        let apply_rm = provider
+            .apply(&MutatingOp::SourceRemove {
+                name: "devel:tools".into(),
+            })
+            .expect("apply remove");
+        assert!(apply_rm.summary.contains("Removed OBS repository"));
     }
 }

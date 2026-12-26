@@ -182,7 +182,7 @@ jobs:
           gui_tar="/tmp/release-bins/yapa-gui-${TAG}-linux-${ARCH}.tar.gz"
           tar -C /tmp/pkg-gui -czf "$gui_tar" .
           gui_listing="$(tar -tzf "$gui_tar")"
-          for f in rpmx rpmx-gui io.github.aka_0x4C3DD.rpmx.policy io.github.aka_0x4C3DD.rpmx.desktop io.github.aka_0x4C3DD.rpmx.metainfo.xml LICENSE-MIT LICENSE-APACHE; do
+          for f in rpmx rpmx-gui icon.svg io.github.aka_0x4C3DD.rpmx.policy io.github.aka_0x4C3DD.rpmx.desktop io.github.aka_0x4C3DD.rpmx.metainfo.xml LICENSE-MIT LICENSE-APACHE; do
             grep -qE "(^|/)${f}$" <<< "$gui_listing"
           done
 

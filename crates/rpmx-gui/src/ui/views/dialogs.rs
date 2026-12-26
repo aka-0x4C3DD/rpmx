@@ -21,7 +21,9 @@ use rpmx_core::diagnostics::{
 };
 use rpmx_core::distro::DistroInfo;
 use rpmx_core::events::unix_now_secs;
-use rpmx_core::scheduler::{ExecutionScheduler, PlanDelta, ScopeChoice, TaskState};
+use rpmx_core::scheduler::{
+    ExecutionScheduler, PlanDelta, ScopeChoice, TaskId, TaskSnapshot, TaskState,
+};
 
 use super::pages::{
     bind_row_action_button, build_priority_row_shell, icon_frame, link_entry_error_relation,
@@ -127,6 +129,99 @@ pub fn present_task_centre_dialog(
     }
 }
 
+struct TaskCentreViews<'a> {
+    stack: &'a gtk::Stack,
+    content: &'a gtk::Box,
+    scheduler: &'a Arc<ExecutionScheduler>,
+}
+
+fn append_task_centre_row(
+    group: &adw::PreferencesGroup,
+    views: &TaskCentreViews<'_>,
+    task: &TaskSnapshot,
+    has_cancellable_after: bool,
+) -> Option<gtk::Button> {
+    let state_label = format_task_state_label(task.state);
+    let subtitle = task.progress_message.as_deref().map_or_else(
+        || state_label.to_owned(),
+        |msg| format!("{state_label} — {msg}"),
+    );
+    let row = adw::ActionRow::builder()
+        .title(&task.label)
+        .subtitle(&subtitle)
+        .use_markup(false)
+        .build();
+    row.set_focusable(false);
+    if let Some(pct) = task.progress_percent {
+        let pct_lbl = gtk::Label::new(Some(&format!("{pct:.0}%")));
+        pct_lbl.add_css_class("dim-label");
+        pct_lbl.set_valign(gtk::Align::Center);
+        row.add_suffix(&pct_lbl);
+        row.upcast_ref::<gtk::Widget>()
+            .update_relation(&[gtk::accessible::Relation::DescribedBy(&[
+                pct_lbl.upcast_ref()
+            ])]);
+    }
+    let cancel_focus_out = if task.state.is_terminal() {
+        if has_cancellable_after {
+            row.set_title_selectable(true);
+        }
+        None
+    } else {
+        let btn = build_task_cancel_button(&row, views, task, has_cancellable_after);
+        let focus_candidate = (task.state != TaskState::RunningNonInterruptible
+            && task.cancellable)
+            .then(|| btn.clone());
+        row.add_suffix(&btn);
+        focus_candidate
+    };
+    group.add(&row);
+    cancel_focus_out
+}
+
+fn build_task_cancel_button(
+    row: &adw::ActionRow,
+    views: &TaskCentreViews<'_>,
+    task: &TaskSnapshot,
+    has_cancellable_after: bool,
+) -> gtk::Button {
+    let btn = gtk::Button::with_label("Cancel");
+    btn.add_css_class("rpmx-btn");
+    btn.set_valign(gtk::Align::Center);
+    set_button_a11y_label(
+        &btn,
+        &format!("Cancel {}", task.label),
+        Some(row.upcast_ref()),
+    );
+    if task.state == TaskState::RunningNonInterruptible || !task.cancellable {
+        let reason = "Transaction is committing cleanly and cannot be interrupted safely.";
+        btn.set_sensitive(false);
+        btn.set_tooltip_text(Some(reason));
+        btn.update_property(&[gtk::accessible::Property::Description(reason)]);
+        if has_cancellable_after {
+            row.set_title_selectable(true);
+        }
+        return btn;
+    }
+    let sched = Arc::clone(views.scheduler);
+    let id = task.id;
+    let stack_ref = views.stack.clone();
+    let content_ref = views.content.clone();
+    btn.connect_clicked(move |_| {
+        let _ = sched.cancel(id);
+        let _ = rebuild_task_centre_content(&stack_ref, &content_ref, &sched);
+        let sched2 = Arc::clone(&sched);
+        let stack2 = stack_ref.clone();
+        let content2 = content_ref.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(40), move || {
+            if stack2.root().is_some() {
+                let _ = rebuild_task_centre_content(&stack2, &content2, &sched2);
+            }
+        });
+    });
+    btn
+}
+
 fn rebuild_task_centre_content(
     stack: &gtk::Stack,
     content: &gtk::Box,
@@ -147,76 +242,20 @@ fn rebuild_task_centre_content(
         .title("Scheduled and Active Operations")
         .build();
     let visible_tasks: Vec<_> = snap.tasks.iter().rev().take(20).collect();
+    let views = TaskCentreViews {
+        stack,
+        content,
+        scheduler,
+    };
     let mut first_cancel: Option<gtk::Button> = None;
     for (idx, task) in visible_tasks.iter().enumerate() {
         let has_cancellable_after = visible_tasks[idx + 1..].iter().any(|t| {
             !t.state.is_terminal() && t.state != TaskState::RunningNonInterruptible && t.cancellable
         });
-        let state_label = format_task_state_label(task.state);
-        let subtitle = task.progress_message.as_deref().map_or_else(
-            || state_label.to_owned(),
-            |msg| format!("{state_label} — {msg}"),
-        );
-        let row = adw::ActionRow::builder()
-            .title(&task.label)
-            .subtitle(&subtitle)
-            .use_markup(false)
-            .build();
-        row.set_focusable(false);
-        if let Some(pct) = task.progress_percent {
-            let pct_lbl = gtk::Label::new(Some(&format!("{pct:.0}%")));
-            pct_lbl.add_css_class("dim-label");
-            pct_lbl.set_valign(gtk::Align::Center);
-            row.add_suffix(&pct_lbl);
-            row.upcast_ref::<gtk::Widget>().update_relation(&[
-                gtk::accessible::Relation::DescribedBy(&[pct_lbl.upcast_ref()]),
-            ]);
+        let candidate = append_task_centre_row(&group, &views, task, has_cancellable_after);
+        if first_cancel.is_none() {
+            first_cancel = candidate;
         }
-        if task.state.is_terminal() {
-            if has_cancellable_after {
-                row.set_title_selectable(true);
-            }
-        } else {
-            let btn = gtk::Button::with_label("Cancel");
-            btn.add_css_class("rpmx-btn");
-            btn.set_valign(gtk::Align::Center);
-            set_button_a11y_label(
-                &btn,
-                &format!("Cancel {}", task.label),
-                Some(row.upcast_ref()),
-            );
-            if task.state == TaskState::RunningNonInterruptible || !task.cancellable {
-                let reason = "Transaction is committing cleanly and cannot be interrupted safely.";
-                btn.set_sensitive(false);
-                btn.set_tooltip_text(Some(reason));
-                btn.update_property(&[gtk::accessible::Property::Description(reason)]);
-                if has_cancellable_after {
-                    row.set_title_selectable(true);
-                }
-            } else {
-                if first_cancel.is_none() {
-                    first_cancel = Some(btn.clone());
-                }
-                let sched = Arc::clone(scheduler);
-                let id = task.id;
-                let stack_ref = stack.clone();
-                let content_ref = content.clone();
-                btn.connect_clicked(move |_| {
-                    let _ = sched.cancel(id);
-                    let _ = rebuild_task_centre_content(&stack_ref, &content_ref, &sched);
-                    let sched2 = Arc::clone(&sched);
-                    let stack2 = stack_ref.clone();
-                    let content2 = content_ref.clone();
-                    glib::timeout_add_local_once(std::time::Duration::from_millis(40), move || {
-                        if stack2.root().is_some() {
-                            let _ = rebuild_task_centre_content(&stack2, &content2, &sched2);
-                        }
-                    });
-                });
-            }
-            row.add_suffix(&btn);
-        }
-        group.add(&row);
     }
     content.append(&group);
     first_cancel
@@ -301,14 +340,16 @@ pub fn present_confirmation_dialog<F>(
     let (sha_err_lbl, sha_err_row, sha_row) =
         append_confirmation_options(&body, &header_row, draft, &state);
     let actions = build_confirmation_actions(
-        &dialog,
-        draft,
-        &state,
-        sha_err_lbl,
-        sha_err_row,
-        sha_row.as_ref(),
-        scheduler,
-        is_narrow_parent(parent),
+        ConfirmActionCtx {
+            dialog: &dialog,
+            draft,
+            state: &state,
+            sha_err_lbl,
+            sha_err_row,
+            sha_row: sha_row.as_ref(),
+            scheduler,
+            narrow: is_narrow_parent(parent),
+        },
         on_complete,
     );
 
@@ -490,6 +531,72 @@ fn sync_delete_data_row_state(sw: &adw::SwitchRow, can_delete: bool, source: &st
         .update_property(&[gtk::accessible::Property::Description(msg)]);
 }
 
+fn build_delete_data_switch(
+    draft: &ConfirmationDraft,
+    state: &Rc<RefCell<ConfirmationDraft>>,
+) -> Option<adw::SwitchRow> {
+    if !draft.supports_delete_data() {
+        return None;
+    }
+    let sw = adw::SwitchRow::builder()
+        .title("Also remove application data and cache")
+        .active(false)
+        .use_markup(false)
+        .build();
+    sw.add_css_class("rpmx-option-row");
+    sw.add_css_class("rpmx-switch-row");
+    sw.set_widget_name("confirm-delete-data-switch");
+    sync_delete_data_row_state(&sw, draft.can_delete_data(), &draft.plan.source);
+    let st_ref = Rc::clone(state);
+    sw.connect_active_notify(move |row| {
+        st_ref.borrow_mut().set_delete_data(row.is_active());
+    });
+    Some(sw)
+}
+
+fn append_confirm_scope_combo(
+    opts_group: &adw::PreferencesGroup,
+    header: &adw::ActionRow,
+    draft: &ConfirmationDraft,
+    state: &Rc<RefCell<ConfirmationDraft>>,
+    delete_sw: Option<&adw::SwitchRow>,
+) {
+    if !draft.allow_scope_choice {
+        return;
+    }
+    let scope_labels = confirmation_scope_labels(&draft.plan.source);
+    let model = gtk::StringList::new(&scope_labels);
+    let combo = adw::ComboRow::builder()
+        .title("Transaction Scope")
+        .subtitle("Configured to ask per transaction")
+        .model(&model)
+        .build();
+    if draft.selected_scope == Some(ScopeChoice::System) {
+        combo.set_selected(1);
+    }
+    let st_ref = Rc::clone(state);
+    let sw_opt = delete_sw.cloned();
+    let hdr_ref = header.clone();
+    let src_owned = draft.plan.source.clone();
+    combo.connect_selected_notify(move |c| {
+        let scope = if c.selected() == 1 {
+            ScopeChoice::System
+        } else {
+            ScopeChoice::User
+        };
+        let (can_del, subtitle) = {
+            let mut st = st_ref.borrow_mut();
+            st.set_selected_scope(Some(scope));
+            (st.can_delete_data(), st.header_subtitle())
+        };
+        hdr_ref.set_subtitle(&subtitle);
+        if let Some(ref sw) = sw_opt {
+            sync_delete_data_row_state(sw, can_del, &src_owned);
+        }
+    });
+    opts_group.add(&combo);
+}
+
 fn append_confirmation_options(
     body: &gtk::Box,
     header: &adw::ActionRow,
@@ -497,58 +604,8 @@ fn append_confirmation_options(
     state: &Rc<RefCell<ConfirmationDraft>>,
 ) -> (gtk::Label, adw::PreferencesRow, Option<adw::EntryRow>) {
     let opts_group = adw::PreferencesGroup::new();
-    let delete_sw = if draft.supports_delete_data() {
-        let sw = adw::SwitchRow::builder()
-            .title("Also remove application data and cache")
-            .active(false)
-            .use_markup(false)
-            .build();
-        sw.add_css_class("rpmx-option-row");
-        sw.add_css_class("rpmx-switch-row");
-        sw.set_widget_name("confirm-delete-data-switch");
-        sync_delete_data_row_state(&sw, draft.can_delete_data(), &draft.plan.source);
-        let st_ref = Rc::clone(state);
-        sw.connect_active_notify(move |row| {
-            st_ref.borrow_mut().set_delete_data(row.is_active());
-        });
-        Some(sw)
-    } else {
-        None
-    };
-
-    if draft.allow_scope_choice {
-        let scope_labels = confirmation_scope_labels(&draft.plan.source);
-        let model = gtk::StringList::new(&scope_labels);
-        let combo = adw::ComboRow::builder()
-            .title("Transaction Scope")
-            .subtitle("Configured to ask per transaction")
-            .model(&model)
-            .build();
-        if draft.selected_scope == Some(ScopeChoice::System) {
-            combo.set_selected(1);
-        }
-        let st_ref = Rc::clone(state);
-        let sw_opt = delete_sw.clone();
-        let hdr_ref = header.clone();
-        let src_owned = draft.plan.source.clone();
-        combo.connect_selected_notify(move |c| {
-            let scope = if c.selected() == 1 {
-                ScopeChoice::System
-            } else {
-                ScopeChoice::User
-            };
-            let (can_del, subtitle) = {
-                let mut st = st_ref.borrow_mut();
-                st.set_selected_scope(Some(scope));
-                (st.can_delete_data(), st.header_subtitle())
-            };
-            hdr_ref.set_subtitle(&subtitle);
-            if let Some(ref sw) = sw_opt {
-                sync_delete_data_row_state(sw, can_del, &src_owned);
-            }
-        });
-        opts_group.add(&combo);
-    }
+    let delete_sw = build_delete_data_switch(draft, state);
+    append_confirm_scope_combo(&opts_group, header, draft, state, delete_sw.as_ref());
 
     let sha_err_lbl = gtk::Label::new(None);
     sha_err_lbl.add_css_class("error");
@@ -597,18 +654,55 @@ fn append_confirmation_options(
     (sha_err_lbl, sha_err_row, sha_row_out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_confirmation_actions<F>(
-    dialog: &adw::Dialog,
-    draft: &ConfirmationDraft,
-    state: &Rc<RefCell<ConfirmationDraft>>,
+struct ConfirmActionCtx<'a> {
+    dialog: &'a adw::Dialog,
+    draft: &'a ConfirmationDraft,
+    state: &'a Rc<RefCell<ConfirmationDraft>>,
     sha_err_lbl: gtk::Label,
     sha_err_row: adw::PreferencesRow,
-    sha_row: Option<&adw::EntryRow>,
-    scheduler: &Arc<ExecutionScheduler>,
+    sha_row: Option<&'a adw::EntryRow>,
+    scheduler: &'a Arc<ExecutionScheduler>,
     narrow: bool,
-    on_complete: F,
-) -> adw::WrapBox
+}
+
+struct ConfirmCancelTarget<'a> {
+    dialog: &'a adw::Dialog,
+    cancel_btn: &'a gtk::Button,
+    scheduler: &'a Arc<ExecutionScheduler>,
+    tid: TaskId,
+}
+
+fn wire_confirm_cancel_handlers(
+    target: &ConfirmCancelTarget<'_>,
+    resolved: &Rc<Cell<bool>>,
+    on_done: &Rc<dyn Fn(bool)>,
+) {
+    let sched = Arc::clone(target.scheduler);
+    let tid = target.tid;
+    let res = Rc::clone(resolved);
+    let done_cb = Rc::clone(on_done);
+    target.dialog.connect_closed(move |_| {
+        if !res.replace(true) {
+            let _ = sched.cancel(tid);
+            done_cb(false);
+        }
+    });
+
+    let sched = Arc::clone(target.scheduler);
+    let dlg = target.dialog.clone();
+    let res = Rc::clone(resolved);
+    let done_cb = Rc::clone(on_done);
+    target.cancel_btn.connect_clicked(move |_| {
+        if res.replace(true) {
+            return;
+        }
+        let _ = sched.cancel(tid);
+        dlg.close();
+        done_cb(false);
+    });
+}
+
+fn build_confirmation_actions<F>(ctx: ConfirmActionCtx<'_>, on_complete: F) -> adw::WrapBox
 where
     F: Fn(bool) + 'static,
 {
@@ -622,9 +716,9 @@ where
         .build();
     let cancel_btn = gtk::Button::with_label("Cancel");
     cancel_btn.add_css_class("rpmx-btn");
-    configure_button_wrap(&cancel_btn, narrow);
+    configure_button_wrap(&cancel_btn, ctx.narrow);
     set_button_a11y_label(&cancel_btn, "Cancel transaction", None);
-    let (confirm_label, is_destructive) = confirmation_action_style(&draft.plan.action);
+    let (confirm_label, is_destructive) = confirmation_action_style(&ctx.draft.plan.action);
     let confirm_btn = gtk::Button::with_label(confirm_label);
     confirm_btn.add_css_class(if is_destructive {
         "destructive-action"
@@ -632,46 +726,34 @@ where
         "suggested-action"
     });
     confirm_btn.add_css_class("rpmx-btn");
-    configure_button_wrap(&confirm_btn, narrow);
+    configure_button_wrap(&confirm_btn, ctx.narrow);
     set_button_a11y_label(&confirm_btn, confirm_label, None);
-    confirm_btn.update_property(&[gtk::accessible::Property::Description(&draft.plan.summary)]);
+    confirm_btn.update_property(&[gtk::accessible::Property::Description(
+        &ctx.draft.plan.summary,
+    )]);
 
     let resolved = Rc::new(Cell::new(false));
     let on_done: Rc<dyn Fn(bool)> = Rc::new(on_complete);
-    let tid = draft.task_id;
-    {
-        let sched = Arc::clone(scheduler);
-        let res = Rc::clone(&resolved);
-        let done_cb = Rc::clone(&on_done);
-        dialog.connect_closed(move |_| {
-            if !res.replace(true) {
-                let _ = sched.cancel(tid);
-                done_cb(false);
-            }
-        });
-    }
-    {
-        let sched = Arc::clone(scheduler);
-        let dlg = dialog.clone();
-        let res = Rc::clone(&resolved);
-        let done_cb = Rc::clone(&on_done);
-        cancel_btn.connect_clicked(move |_| {
-            if res.replace(true) {
-                return;
-            }
-            let _ = sched.cancel(tid);
-            dlg.close();
-            done_cb(false);
-        });
-    }
+    wire_confirm_cancel_handlers(
+        &ConfirmCancelTarget {
+            dialog: ctx.dialog,
+            cancel_btn: &cancel_btn,
+            scheduler: ctx.scheduler,
+            tid: ctx.draft.task_id,
+        },
+        &resolved,
+        &on_done,
+    );
 
     let submit_confirm = {
-        let sched = Arc::clone(scheduler);
-        let dlg = dialog.clone();
+        let sched = Arc::clone(ctx.scheduler);
+        let dlg = ctx.dialog.clone();
         let res = Rc::clone(&resolved);
         let done_cb = Rc::clone(&on_done);
-        let st_ref = Rc::clone(state);
-        let sr = sha_row.cloned();
+        let st_ref = Rc::clone(ctx.state);
+        let sr = ctx.sha_row.cloned();
+        let sha_err_lbl = ctx.sha_err_lbl;
+        let sha_err_row = ctx.sha_err_row;
         move || {
             let current = st_ref.borrow();
             match current.validate_before_confirm() {
@@ -702,13 +784,13 @@ where
         let sub = submit_confirm.clone();
         confirm_btn.connect_clicked(move |_| sub());
     }
-    if let Some(row) = sha_row {
+    if let Some(row) = ctx.sha_row {
         row.connect_entry_activated(move |_| submit_confirm());
     }
     actions.append(&cancel_btn);
     actions.append(&confirm_btn);
     if !is_destructive {
-        dialog.set_default_widget(Some(&confirm_btn));
+        ctx.dialog.set_default_widget(Some(&confirm_btn));
     }
     actions
 }
@@ -998,19 +1080,21 @@ where
         &dialog,
         &controls,
         &state,
-        &upd_parts.widgets.ai_choose_btn,
-        &upd_parts.widgets.ignored_add_entry,
-        &upd_parts.widgets.ignored_add_btn,
-        &upd_parts.widgets.ignored_err_lbl,
-        &upd_parts.widgets.ignored_err_row,
-        &adv_parts.export_btn,
-        &adv_parts.import_btn,
-        [
-            (&src_parts.reset_btn, PreferencesPageId::Sources),
-            (&app_parts.reset_btn, PreferencesPageId::Appearance),
-            (&upd_parts.reset_btn, PreferencesPageId::UpdatesAndBehavior),
-            (&adv_parts.reset_btn, PreferencesPageId::Advanced),
-        ],
+        &PrefWiringExtras {
+            ai_choose_btn: &upd_parts.widgets.ai_choose_btn,
+            ignored_add_entry: &upd_parts.widgets.ignored_add_entry,
+            ignored_add_btn: &upd_parts.widgets.ignored_add_btn,
+            ignored_err_lbl: &upd_parts.widgets.ignored_err_lbl,
+            ignored_err_row: &upd_parts.widgets.ignored_err_row,
+            export_btn: &adv_parts.export_btn,
+            import_btn: &adv_parts.import_btn,
+            resets: [
+                (&src_parts.reset_btn, PreferencesPageId::Sources),
+                (&app_parts.reset_btn, PreferencesPageId::Appearance),
+                (&upd_parts.reset_btn, PreferencesPageId::UpdatesAndBehavior),
+                (&adv_parts.reset_btn, PreferencesPageId::Advanced),
+            ],
+        },
     );
     controls.sync_from_config(initial_config, &state);
     connect_preferences_dark_notify(&dialog, &controls, &state);
@@ -1080,28 +1164,40 @@ fn new_named_combo_row(
     row
 }
 
-fn new_named_spin_row(
-    id: &str,
-    title: &str,
-    subtitle: Option<&str>,
+struct SpinRowSpec<'a> {
+    id: &'a str,
+    title: &'a str,
+    subtitle: Option<&'a str>,
     min: f64,
     max: f64,
     step: f64,
     value: f64,
-) -> adw::SpinRow {
+}
+
+fn new_named_spin_row(spec: &SpinRowSpec<'_>) -> adw::SpinRow {
     let _ = adw::SpinRow::static_type();
-    let xml = format!(r#"<interface><object class="AdwSpinRow" id="{id}"/></interface>"#);
+    let xml = format!(
+        r#"<interface><object class="AdwSpinRow" id="{}"/></interface>"#,
+        spec.id
+    );
     let row: adw::SpinRow = gtk::Builder::from_string(&xml)
-        .object(id)
+        .object(spec.id)
         .expect("valid AdwSpinRow builder XML");
-    let adj = gtk::Adjustment::new(value, min, max, step, step * 10.0, 0.0);
+    let adj = gtk::Adjustment::new(
+        spec.value,
+        spec.min,
+        spec.max,
+        spec.step,
+        spec.step * 10.0,
+        0.0,
+    );
     row.set_adjustment(Some(&adj));
     row.set_digits(0);
-    row.set_title(title);
-    if let Some(sub) = subtitle {
+    row.set_title(spec.title);
+    if let Some(sub) = spec.subtitle {
         row.set_subtitle(sub);
     }
-    row.set_value(value);
+    row.set_value(spec.value);
     row
 }
 
@@ -1126,54 +1222,77 @@ fn new_named_expander_row(id: &str, title: &str, subtitle: &str) -> adw::Expande
     row
 }
 
+fn sync_preferences_accent_from_style_manager(
+    state: &Rc<RefCell<PrefState>>,
+    row: &adw::ActionRow,
+    btn: &gtk::ColorDialogButton,
+    reset_btn: &gtk::Button,
+) {
+    let snapshot = {
+        let mut guard = state.borrow_mut();
+        if guard.syncing {
+            return;
+        }
+        guard.syncing = true;
+        (guard.cfg.clone(), guard.distro.clone())
+    };
+    sync_accent_controls(row, btn, reset_btn, &snapshot.0, snapshot.1.as_ref());
+    state.borrow_mut().syncing = false;
+}
+
 fn connect_preferences_dark_notify(
     dialog: &adw::PreferencesDialog,
     controls: &PrefControls,
     state: &Rc<RefCell<PrefState>>,
 ) {
+    let mgr = adw::StyleManager::default();
     let st_dark = Rc::clone(state);
     let row_dark = controls.accent_row.clone();
     let btn_dark = controls.accent_btn.clone();
     let rst_dark = controls.accent_reset_btn.clone();
-    let dark_handler = adw::StyleManager::default().connect_dark_notify(move |_| {
-        let snapshot = {
-            let mut guard = st_dark.borrow_mut();
-            if guard.syncing {
-                return;
-            }
-            guard.syncing = true;
-            (guard.cfg.clone(), guard.distro.clone())
-        };
-        sync_accent_controls(
-            &row_dark,
-            &btn_dark,
-            &rst_dark,
-            &snapshot.0,
-            snapshot.1.as_ref(),
-        );
-        st_dark.borrow_mut().syncing = false;
+    let dark_handler = mgr.connect_dark_notify(move |_| {
+        sync_preferences_accent_from_style_manager(&st_dark, &row_dark, &btn_dark, &rst_dark);
     });
-    let dark_sig = Rc::new(RefCell::new(Some(dark_handler)));
+
+    let st_accent = Rc::clone(state);
+    let row_accent = controls.accent_row.clone();
+    let btn_accent = controls.accent_btn.clone();
+    let rst_accent = controls.accent_reset_btn.clone();
+    let accent_handler = mgr.connect_accent_color_rgba_notify(move |_| {
+        sync_preferences_accent_from_style_manager(
+            &st_accent,
+            &row_accent,
+            &btn_accent,
+            &rst_accent,
+        );
+    });
+
+    let handlers = Rc::new(RefCell::new(Some((dark_handler, accent_handler))));
     dialog.connect_closed(move |_| {
-        if let Some(id) = dark_sig.borrow_mut().take() {
-            adw::StyleManager::default().disconnect(id);
+        if let Some((dark_id, accent_id)) = handlers.borrow_mut().take() {
+            let mgr = adw::StyleManager::default();
+            mgr.disconnect(dark_id);
+            mgr.disconnect(accent_id);
         }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+struct PrefWiringExtras<'a> {
+    ai_choose_btn: &'a gtk::Button,
+    ignored_add_entry: &'a adw::EntryRow,
+    ignored_add_btn: &'a gtk::Button,
+    ignored_err_lbl: &'a gtk::Label,
+    ignored_err_row: &'a adw::PreferencesRow,
+    export_btn: &'a gtk::Button,
+    import_btn: &'a gtk::Button,
+    resets: [(&'a gtk::Button, PreferencesPageId); 4],
+}
+
 fn wire_all_preferences(
     dialog: &adw::PreferencesDialog,
     controls: &PrefControls,
     state: &Rc<RefCell<PrefState>>,
-    ai_choose_btn: &gtk::Button,
-    ignored_add_entry: &adw::EntryRow,
-    ignored_add_btn: &gtk::Button,
-    ignored_err_lbl: &gtk::Label,
-    ignored_err_row: &adw::PreferencesRow,
-    export_btn: &gtk::Button,
-    import_btn: &gtk::Button,
-    resets: [(&gtk::Button, PreferencesPageId); 4],
+    extras: &PrefWiringExtras<'_>,
 ) {
     wire_instant_apply(controls, state);
     wire_accent_buttons(
@@ -1184,21 +1303,29 @@ fn wire_all_preferences(
     );
     wire_appimage_folder_buttons(
         dialog,
-        ai_choose_btn,
+        extras.ai_choose_btn,
         &controls.ai_reset_btn,
         &controls.ai_dir_row,
         state,
     );
     wire_ignored_add(
-        ignored_add_entry,
-        ignored_add_btn,
-        ignored_err_lbl,
-        ignored_err_row,
+        &IgnoredAddCtx {
+            entry: extras.ignored_add_entry,
+            add_btn: extras.ignored_add_btn,
+            err_lbl: extras.ignored_err_lbl,
+            err_row: extras.ignored_err_row,
+        },
         controls,
         state,
     );
-    wire_import_export(dialog, export_btn, import_btn, controls, state);
-    for (btn, page) in resets {
+    wire_import_export(
+        dialog,
+        extras.export_btn,
+        extras.import_btn,
+        controls,
+        state,
+    );
+    for (btn, page) in extras.resets {
         wire_section_reset(btn, state, controls, page);
     }
 }
@@ -1444,16 +1571,7 @@ fn build_updates_page(cfg: &RpmxConfig, narrow: bool) -> UpdatesPageParts {
         "software-update-available-symbolic",
     );
 
-    let (
-        scope_group,
-        fp_scope,
-        tb_scope,
-        ai_dir_row,
-        ai_choose_btn,
-        ai_reset_btn,
-        ai_desktop,
-        ai_auto,
-    ) = build_scopes_appimage_group(cfg, narrow);
+    let scopes = build_scopes_appimage_group(cfg, narrow);
     let (upd_group, check_on_startup, interval, notif, reboot) = build_schedule_group(cfg, narrow);
     let (ignored_group, ignored_add_entry, ignored_add_btn, ignored_err_lbl, ignored_err_row) =
         build_ignored_group();
@@ -1471,7 +1589,7 @@ fn build_updates_page(cfg: &RpmxConfig, narrow: bool) -> UpdatesPageParts {
     let reset_group = new_named_preferences_group("pref-grp-updates-reset", None, None);
     reset_group.add(&reset_row);
 
-    page.add(&scope_group);
+    page.add(&scopes.group);
     page.add(&upd_group);
     page.add(&ignored_group);
     page.add(&reset_group);
@@ -1479,13 +1597,13 @@ fn build_updates_page(cfg: &RpmxConfig, narrow: bool) -> UpdatesPageParts {
     UpdatesPageParts {
         page,
         widgets: UpdatesWidgets {
-            fp_scope,
-            tb_scope,
-            ai_dir_row,
-            ai_choose_btn,
-            ai_reset_btn,
-            ai_desktop,
-            ai_auto,
+            fp_scope: scopes.fp_scope,
+            tb_scope: scopes.tb_scope,
+            ai_dir_row: scopes.ai_dir_row,
+            ai_choose_btn: scopes.ai_choose_btn,
+            ai_reset_btn: scopes.ai_reset_btn,
+            ai_desktop: scopes.ai_desktop,
+            ai_auto: scopes.ai_auto,
             check_on_startup,
             interval,
             notif,
@@ -1514,7 +1632,53 @@ struct AppearanceGroupParts {
     browse_suggestions: adw::SwitchRow,
 }
 
-#[allow(clippy::too_many_lines)]
+fn build_accent_override_row(
+    cfg: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+    narrow: bool,
+) -> (adw::ActionRow, gtk::ColorDialogButton, gtk::Button) {
+    let color_dlg = gtk::ColorDialog::builder()
+        .title("Custom Accent Color")
+        .with_alpha(false)
+        .build();
+    let accent_btn = gtk::ColorDialogButton::new(Some(color_dlg));
+    accent_btn.set_valign(gtk::Align::Center);
+    accent_btn.set_tooltip_text(Some("Pick custom accent color"));
+    accent_btn.update_property(&[gtk::accessible::Property::Label("Pick custom accent color")]);
+    if let Some(inner) = accent_btn.first_child() {
+        inner.set_tooltip_text(Some("Pick custom accent color"));
+        inner.update_property(&[gtk::accessible::Property::Label("Pick custom accent color")]);
+    }
+    let accent_reset_btn = gtk::Button::with_label("Default");
+    accent_reset_btn.add_css_class("rpmx-btn");
+    accent_reset_btn.set_valign(gtk::Align::Center);
+    accent_reset_btn.set_tooltip_text(Some("Reset custom accent color to theme default"));
+    let accent_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Center)
+        .build();
+    configure_row_suffix_button(&accent_reset_btn, narrow);
+    accent_box.append(&accent_btn);
+    accent_box.append(&accent_reset_btn);
+    let accent_row = adw::ActionRow::builder()
+        .title("Custom Accent Color")
+        .title_lines(2)
+        .subtitle_lines(2)
+        .use_markup(false)
+        .build();
+    accent_row.set_focusable(false);
+    accent_row.add_suffix(&accent_box);
+    set_button_a11y_label(
+        &accent_reset_btn,
+        "Reset custom accent color to theme default",
+        Some(accent_row.upcast_ref()),
+    );
+    sync_accent_controls(&accent_row, &accent_btn, &accent_reset_btn, cfg, distro);
+    (accent_row, accent_btn, accent_reset_btn)
+}
+
 fn build_appearance_group(
     cfg: &RpmxConfig,
     distro: Option<&DistroInfo>,
@@ -1570,45 +1734,7 @@ fn build_appearance_group(
         "Select subtle tonal or vivid tinted surface style",
     );
 
-    let color_dlg = gtk::ColorDialog::builder()
-        .title("Custom Accent Color")
-        .with_alpha(false)
-        .build();
-    let accent_btn = gtk::ColorDialogButton::new(Some(color_dlg));
-    accent_btn.set_valign(gtk::Align::Center);
-    accent_btn.set_tooltip_text(Some("Pick custom accent color"));
-    accent_btn.update_property(&[gtk::accessible::Property::Label("Pick custom accent color")]);
-    if let Some(inner) = accent_btn.first_child() {
-        inner.set_tooltip_text(Some("Pick custom accent color"));
-        inner.update_property(&[gtk::accessible::Property::Label("Pick custom accent color")]);
-    }
-    let accent_reset_btn = gtk::Button::with_label("Default");
-    accent_reset_btn.add_css_class("rpmx-btn");
-    accent_reset_btn.set_valign(gtk::Align::Center);
-    accent_reset_btn.set_tooltip_text(Some("Reset custom accent color to theme default"));
-    let accent_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
-        .halign(gtk::Align::End)
-        .valign(gtk::Align::Center)
-        .build();
-    configure_row_suffix_button(&accent_reset_btn, narrow);
-    accent_box.append(&accent_btn);
-    accent_box.append(&accent_reset_btn);
-    let accent_row = adw::ActionRow::builder()
-        .title("Custom Accent Color")
-        .title_lines(2)
-        .subtitle_lines(2)
-        .use_markup(false)
-        .build();
-    accent_row.set_focusable(false);
-    accent_row.add_suffix(&accent_box);
-    set_button_a11y_label(
-        &accent_reset_btn,
-        "Reset custom accent color to theme default",
-        Some(accent_row.upcast_ref()),
-    );
-    sync_accent_controls(&accent_row, &accent_btn, &accent_reset_btn, cfg, distro);
+    let (accent_row, accent_btn, accent_reset_btn) = build_accent_override_row(cfg, distro, narrow);
 
     let density = new_named_combo_row(
         "pref-layout-density",
@@ -1644,20 +1770,18 @@ fn build_appearance_group(
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn build_scopes_appimage_group(
-    cfg: &RpmxConfig,
-    narrow: bool,
-) -> (
-    adw::PreferencesGroup,
-    adw::ComboRow,
-    adw::ComboRow,
-    adw::ActionRow,
-    gtk::Button,
-    gtk::Button,
-    adw::SwitchRow,
-    adw::SwitchRow,
-) {
+struct ScopeAppImageGroupParts {
+    group: adw::PreferencesGroup,
+    fp_scope: adw::ComboRow,
+    tb_scope: adw::ComboRow,
+    ai_dir_row: adw::ActionRow,
+    ai_choose_btn: gtk::Button,
+    ai_reset_btn: gtk::Button,
+    ai_desktop: adw::SwitchRow,
+    ai_auto: adw::SwitchRow,
+}
+
+fn build_scopes_appimage_group(cfg: &RpmxConfig, narrow: bool) -> ScopeAppImageGroupParts {
     let scope_group = new_named_preferences_group(
         "pref-grp-scopes",
         Some("Scopes and AppImage Integration"),
@@ -1736,8 +1860,8 @@ fn build_scopes_appimage_group(
     scope_group.add(&ai_dir_row);
     scope_group.add(&ai_desktop);
     scope_group.add(&ai_auto);
-    (
-        scope_group,
+    ScopeAppImageGroupParts {
+        group: scope_group,
         fp_scope,
         tb_scope,
         ai_dir_row,
@@ -1745,7 +1869,7 @@ fn build_scopes_appimage_group(
         ai_reset_btn,
         ai_desktop,
         ai_auto,
-    )
+    }
 }
 
 fn build_schedule_group(
@@ -1768,15 +1892,17 @@ fn build_schedule_group(
         .subtitle("Refresh updates automatically on startup when cached results expire")
         .active(cfg.updates.check_on_startup)
         .build();
-    let interval = new_named_spin_row(
-        "pref-check-interval",
-        "Check Interval (minutes)",
-        Some("0 disables background checks; background timers require at least 15 minutes"),
-        0.0,
-        10080.0,
-        30.0,
-        f64::from(cfg.updates.check_interval),
-    );
+    let interval = new_named_spin_row(&SpinRowSpec {
+        id: "pref-check-interval",
+        title: "Check Interval (minutes)",
+        subtitle: Some(
+            "0 disables background checks; background timers require at least 15 minutes",
+        ),
+        min: 0.0,
+        max: 10080.0,
+        step: 30.0,
+        value: f64::from(cfg.updates.check_interval),
+    });
     set_row_a11y_description(
         &interval,
         "Configure background update check interval in minutes",
@@ -2054,21 +2180,22 @@ fn build_timer_row_with_wrap(interval: &adw::SpinRow, narrow: bool) -> adw::Acti
         }
     });
 
-    for (trigger, is_install, is_remove) in [
-        (&install_btn, true, false),
-        (&disable_btn, false, false),
-        (&remove_btn, false, true),
+    for (trigger, kind) in [
+        (&install_btn, TimerActionKind::Install),
+        (&disable_btn, TimerActionKind::Disable),
+        (&remove_btn, TimerActionKind::Remove),
     ] {
         wire_timer_action(
-            trigger,
-            interval,
-            &systemd_row,
-            &install_btn,
-            &disable_btn,
-            &remove_btn,
+            &TimerActionCtx {
+                trigger,
+                interval,
+                row: &systemd_row,
+                install_btn: &install_btn,
+                disable_btn: &disable_btn,
+                remove_btn: &remove_btn,
+                kind,
+            },
             sync_timer_ui.clone(),
-            is_install,
-            is_remove,
         );
     }
     systemd_row
@@ -2109,78 +2236,7 @@ struct AdvPageParts {
     import_btn: gtk::Button,
 }
 
-#[allow(clippy::too_many_lines)]
-fn build_advanced_page(cfg: &RpmxConfig, narrow: bool) -> AdvPageParts {
-    let page = new_named_preferences_page(
-        "pref-page-advanced",
-        "advanced",
-        "Advanced",
-        "preferences-system-symbolic",
-    );
-
-    let group = new_named_preferences_group(
-        "pref-grp-network",
-        Some("Network, Parallel Downloads, and Cache"),
-        None,
-    );
-    let offline = adw::SwitchRow::builder()
-        .title("Offline Mode")
-        .active(cfg.offline)
-        .build();
-    let parallel = new_named_spin_row(
-        "pref-parallel-downloads",
-        "Parallel Downloads",
-        None,
-        1.0,
-        20.0,
-        1.0,
-        f64::from(cfg.downloads.parallel),
-    );
-    set_row_a11y_description(&parallel, "Configure maximum concurrent package downloads");
-    let accel_model = gtk::StringList::new(&["Automatic", "curl", "aria2c"]);
-    let accel = new_named_combo_row(
-        "pref-download-accel",
-        "Download Accelerator",
-        None,
-        &accel_model,
-        match cfg.downloads.accelerator {
-            DownloadAccelerator::Auto => 0,
-            DownloadAccelerator::Curl => 1,
-            DownloadAccelerator::Aria2c => 2,
-        },
-    );
-    set_row_a11y_description(&accel, "Select archive download backend");
-    let icons = adw::SwitchRow::builder()
-        .title("Allow Remote HTTPS Icon Downloads")
-        .active(cfg.downloads.icons)
-        .build();
-    let ttl = new_named_spin_row(
-        "pref-cache-ttl",
-        "Metadata Cache Lifetime (minutes)",
-        None,
-        0.0,
-        10080.0,
-        15.0,
-        f64::from(cfg.cache_ttl_minutes),
-    );
-    set_row_a11y_description(&ttl, "Configure local metadata cache lifetime in minutes");
-
-    let timeout_secs = new_named_spin_row(
-        "pref-command-timeout",
-        "Command Timeout (seconds)",
-        None,
-        5.0,
-        3600.0,
-        5.0,
-        f64::from(cfg.network.timeout_secs),
-    );
-    set_row_a11y_description(
-        &timeout_secs,
-        "Configure subprocess execution timeout in seconds",
-    );
-
-    let sec = build_security_expander(cfg);
-
+fn build_cache_action_row(narrow: bool) -> (adw::ActionRow, gtk::Button) {
     let cache_row = adw::ActionRow::builder()
         .title("Local Metadata & Icon Cache")
         .subtitle(format_cache_subtitle())
@@ -2209,6 +2265,76 @@ fn build_advanced_page(cfg: &RpmxConfig, narrow: bool) -> AdvPageParts {
         &clear_btn,
         "Clear local metadata and icon cache",
     );
+    (cache_row, clear_btn)
+}
+
+fn build_network_cache_group(
+    cfg: &RpmxConfig,
+    narrow: bool,
+) -> (adw::PreferencesGroup, AdvWidgets) {
+    let group = new_named_preferences_group(
+        "pref-grp-network",
+        Some("Network, Parallel Downloads, and Cache"),
+        None,
+    );
+    let offline = adw::SwitchRow::builder()
+        .title("Offline Mode")
+        .active(cfg.offline)
+        .build();
+    let parallel = new_named_spin_row(&SpinRowSpec {
+        id: "pref-parallel-downloads",
+        title: "Parallel Downloads",
+        subtitle: None,
+        min: 1.0,
+        max: 20.0,
+        step: 1.0,
+        value: f64::from(cfg.downloads.parallel),
+    });
+    set_row_a11y_description(&parallel, "Configure maximum concurrent package downloads");
+    let accel_model = gtk::StringList::new(&["Automatic", "curl", "aria2c"]);
+    let accel = new_named_combo_row(
+        "pref-download-accel",
+        "Download Accelerator",
+        None,
+        &accel_model,
+        match cfg.downloads.accelerator {
+            DownloadAccelerator::Auto => 0,
+            DownloadAccelerator::Curl => 1,
+            DownloadAccelerator::Aria2c => 2,
+        },
+    );
+    set_row_a11y_description(&accel, "Select archive download backend");
+    let icons = adw::SwitchRow::builder()
+        .title("Allow Remote HTTPS Icon Downloads")
+        .active(cfg.downloads.icons)
+        .build();
+    let ttl = new_named_spin_row(&SpinRowSpec {
+        id: "pref-cache-ttl",
+        title: "Metadata Cache Lifetime (minutes)",
+        subtitle: None,
+        min: 0.0,
+        max: 10080.0,
+        step: 15.0,
+        value: f64::from(cfg.cache_ttl_minutes),
+    });
+    set_row_a11y_description(&ttl, "Configure local metadata cache lifetime in minutes");
+
+    let timeout_secs = new_named_spin_row(&SpinRowSpec {
+        id: "pref-command-timeout",
+        title: "Command Timeout (seconds)",
+        subtitle: None,
+        min: 5.0,
+        max: 3600.0,
+        step: 5.0,
+        value: f64::from(cfg.network.timeout_secs),
+    });
+    set_row_a11y_description(
+        &timeout_secs,
+        "Configure subprocess execution timeout in seconds",
+    );
+
+    let sec = build_security_expander(cfg);
+    let (cache_row, clear_cache_btn) = build_cache_action_row(narrow);
 
     group.add(&offline);
     group.add(&parallel);
@@ -2218,6 +2344,34 @@ fn build_advanced_page(cfg: &RpmxConfig, narrow: bool) -> AdvPageParts {
     group.add(&timeout_secs);
     group.add(&sec.expander);
     group.add(&cache_row);
+
+    let widgets = AdvWidgets {
+        offline,
+        parallel,
+        accel,
+        icons,
+        ttl,
+        timeout_secs,
+        cache_row,
+        clear_cache_btn,
+        req_sha: sec.req_sha,
+        trust_repos: sec.trust_repos,
+        backup: sec.backup,
+        max_bk: sec.max_bk,
+        log_ret: sec.log_ret,
+        log_verb: sec.log_verb,
+    };
+    (group, widgets)
+}
+
+fn build_advanced_page(cfg: &RpmxConfig, narrow: bool) -> AdvPageParts {
+    let page = new_named_preferences_page(
+        "pref-page-advanced",
+        "advanced",
+        "Advanced",
+        "preferences-system-symbolic",
+    );
+    let (group, widgets) = build_network_cache_group(cfg, narrow);
     page.add(&group);
 
     let (profile_group, export_btn, import_btn, reset_btn) = build_profile_group(narrow);
@@ -2225,22 +2379,7 @@ fn build_advanced_page(cfg: &RpmxConfig, narrow: bool) -> AdvPageParts {
 
     AdvPageParts {
         page,
-        widgets: AdvWidgets {
-            offline,
-            parallel,
-            accel,
-            icons,
-            ttl,
-            timeout_secs,
-            cache_row,
-            clear_cache_btn: clear_btn,
-            req_sha: sec.req_sha,
-            trust_repos: sec.trust_repos,
-            backup: sec.backup,
-            max_bk: sec.max_bk,
-            log_ret: sec.log_ret,
-            log_verb: sec.log_verb,
-        },
+        widgets,
         reset_btn,
         export_btn,
         import_btn,
@@ -2334,25 +2473,25 @@ fn build_security_expander(cfg: &RpmxConfig) -> SecurityExpanderWidgets {
         .subtitle("Keep user-installed AppImages, tarballs and GitHub releases for rollback. Deleted app data is excluded.")
         .active(cfg.rollback.backup_on_overwrite)
         .build();
-    let max_bk = new_named_spin_row(
-        "pref-max-backups",
-        "Max Rollback Backups",
-        None,
-        0.0,
-        100.0,
-        1.0,
-        f64::from(cfg.rollback.max_backups),
-    );
+    let max_bk = new_named_spin_row(&SpinRowSpec {
+        id: "pref-max-backups",
+        title: "Max Rollback Backups",
+        subtitle: None,
+        min: 0.0,
+        max: 100.0,
+        step: 1.0,
+        value: f64::from(cfg.rollback.max_backups),
+    });
     set_row_a11y_description(&max_bk, "Configure maximum retained rollback backups");
-    let log_ret = new_named_spin_row(
-        "pref-log-retention",
-        "Diagnostic Log Retention",
-        None,
-        0.0,
-        50.0,
-        1.0,
-        f64::from(cfg.logs.retention),
-    );
+    let log_ret = new_named_spin_row(&SpinRowSpec {
+        id: "pref-log-retention",
+        title: "Diagnostic Log Retention",
+        subtitle: None,
+        min: 0.0,
+        max: 50.0,
+        step: 1.0,
+        value: f64::from(cfg.logs.retention),
+    });
     set_row_a11y_description(
         &log_ret,
         "Configure maximum retained rotated diagnostic logs",
@@ -2379,28 +2518,36 @@ fn build_security_expander(cfg: &RpmxConfig) -> SecurityExpanderWidgets {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn wire_timer_action<F>(
-    trigger: &gtk::Button,
-    interval: &adw::SpinRow,
-    row: &adw::ActionRow,
-    install_btn: &gtk::Button,
-    disable_btn: &gtk::Button,
-    remove_btn: &gtk::Button,
-    sync_cb: F,
-    is_install: bool,
-    is_remove: bool,
-) where
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimerActionKind {
+    Install,
+    Disable,
+    Remove,
+}
+
+struct TimerActionCtx<'a> {
+    trigger: &'a gtk::Button,
+    interval: &'a adw::SpinRow,
+    row: &'a adw::ActionRow,
+    install_btn: &'a gtk::Button,
+    disable_btn: &'a gtk::Button,
+    remove_btn: &'a gtk::Button,
+    kind: TimerActionKind,
+}
+
+fn wire_timer_action<F>(ctx: &TimerActionCtx<'_>, sync_cb: F)
+where
     F: Fn(Result<TimerStatus, String>, Option<TimerStatus>) + Clone + 'static,
 {
-    let int_ref = interval.clone();
-    let row_ref = row.clone();
-    let ib = install_btn.clone();
-    let db = disable_btn.clone();
-    let rb = remove_btn.clone();
-    trigger.connect_clicked(move |_| {
+    let int_ref = ctx.interval.clone();
+    let row_ref = ctx.row.clone();
+    let ib = ctx.install_btn.clone();
+    let db = ctx.disable_btn.clone();
+    let rb = ctx.remove_btn.clone();
+    let kind = ctx.kind;
+    ctx.trigger.connect_clicked(move |_| {
         let raw_mins = int_ref.value();
-        if is_install && raw_mins < 1.0 {
+        if kind == TimerActionKind::Install && raw_mins < 1.0 {
             row_ref.set_subtitle(
                 "Check Interval is 0 (disabled). Set at least 15 minutes to enable the timer.",
             );
@@ -2412,14 +2559,12 @@ fn wire_timer_action<F>(
         row_ref.set_subtitle("Updating background timer…");
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let mins = raw_mins.max(15.0) as u32;
-        let op = if is_install {
-            TimerOperation::Install {
+        let op = match kind {
+            TimerActionKind::Install => TimerOperation::Install {
                 interval_minutes: mins,
-            }
-        } else if is_remove {
-            TimerOperation::Remove
-        } else {
-            TimerOperation::Disable
+            },
+            TimerActionKind::Remove => TimerOperation::Remove,
+            TimerActionKind::Disable => TimerOperation::Disable,
         };
         let sync = sync_cb.clone();
         glib::MainContext::default().spawn_local(async move {
@@ -2700,25 +2845,29 @@ fn wire_appimage_folder_buttons(
     });
 }
 
+struct IgnoredAddCtx<'a> {
+    entry: &'a adw::EntryRow,
+    add_btn: &'a gtk::Button,
+    err_lbl: &'a gtk::Label,
+    err_row: &'a adw::PreferencesRow,
+}
+
 fn wire_ignored_add(
-    entry: &adw::EntryRow,
-    add_btn: &gtk::Button,
-    err_lbl: &gtk::Label,
-    err_row: &adw::PreferencesRow,
+    ctx: &IgnoredAddCtx<'_>,
     controls: &PrefControls,
     state: &Rc<RefCell<PrefState>>,
 ) {
     {
-        let err_r = err_row.clone();
-        entry.connect_changed(move |e| {
+        let err_r = ctx.err_row.clone();
+        ctx.entry.connect_changed(move |e| {
             e.remove_css_class("error");
             err_r.set_visible(false);
         });
     }
     let submit = {
-        let e = entry.clone();
-        let err = err_lbl.clone();
-        let er = err_row.clone();
+        let e = ctx.entry.clone();
+        let err = ctx.err_lbl.clone();
+        let er = ctx.err_row.clone();
         let ctrl = controls.clone();
         let st = Rc::clone(state);
         move || {
@@ -2758,8 +2907,37 @@ fn wire_ignored_add(
         }
     };
     let s1 = submit.clone();
-    add_btn.connect_clicked(move |_| s1());
-    entry.connect_entry_activated(move |_| submit());
+    ctx.add_btn.connect_clicked(move |_| s1());
+    ctx.entry.connect_entry_activated(move |_| submit());
+}
+
+fn import_config_from_path(
+    path: &std::path::Path,
+    st: &Rc<RefCell<PrefState>>,
+    ctrl: &PrefControls,
+) {
+    let parsed = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading {}: {e}", path.display()))
+        .and_then(|raw| RpmxConfig::parse(&raw));
+    match parsed {
+        Ok(loaded) => {
+            let saved = st.borrow_mut().commit(|cfg| {
+                *cfg = loaded;
+                true
+            });
+            let snap = st.borrow().cfg.clone();
+            ctrl.sync_from_config(&snap, st);
+            if saved {
+                show_pref_toast(
+                    &st.borrow().dialog,
+                    &format!("Imported config from {}", path.display()),
+                );
+            }
+        }
+        Err(err) => {
+            show_pref_toast(&st.borrow().dialog, &format!("Import failed: {err}"));
+        }
+    }
 }
 
 fn wire_import_export(
@@ -2812,28 +2990,7 @@ fn wire_import_export(
             if let Ok(file) = res
                 && let Some(path) = file.path()
             {
-                let parsed = fs::read_to_string(&path)
-                    .map_err(|e| format!("failed reading {}: {e}", path.display()))
-                    .and_then(|raw| RpmxConfig::parse(&raw));
-                match parsed {
-                    Ok(loaded) => {
-                        let saved = st.borrow_mut().commit(|cfg| {
-                            *cfg = loaded;
-                            true
-                        });
-                        let snap = st.borrow().cfg.clone();
-                        ctrl.sync_from_config(&snap, &st);
-                        if saved {
-                            show_pref_toast(
-                                &st.borrow().dialog,
-                                &format!("Imported config from {}", path.display()),
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        show_pref_toast(&st.borrow().dialog, &format!("Import failed: {err}"));
-                    }
-                }
+                import_config_from_path(&path, &st, &ctrl);
             }
         });
     });
@@ -3263,22 +3420,24 @@ fn wire_save_bundle_button(
     });
 }
 
-fn wire_open_github_button<F>(
-    open_btn: &gtk::Button,
-    copy_url_btn: &gtk::Button,
-    dialog: &adw::Dialog,
-    state: &Rc<RefCell<FeedbackDialogState>>,
-    export_status: &gtk::Label,
-    launcher: F,
-) where
+struct OpenGithubCtx<'a> {
+    open_btn: &'a gtk::Button,
+    copy_url_btn: &'a gtk::Button,
+    dialog: &'a adw::Dialog,
+    state: &'a Rc<RefCell<FeedbackDialogState>>,
+    export_status: &'a gtk::Label,
+}
+
+fn wire_open_github_button<F>(ctx: &OpenGithubCtx<'_>, launcher: F)
+where
     F: Fn(&adw::Dialog, &str, UriLaunchCallback) + 'static,
 {
-    let st_open = Rc::clone(state);
-    let dlg_open = dialog.clone();
-    let status_open = export_status.clone();
-    let copy_url_for_open = copy_url_btn.clone();
+    let st_open = Rc::clone(ctx.state);
+    let dlg_open = ctx.dialog.clone();
+    let status_open = ctx.export_status.clone();
+    let copy_url_for_open = ctx.copy_url_btn.clone();
     let launch_fn = Rc::new(launcher);
-    open_btn.connect_clicked(move |_| {
+    ctx.open_btn.connect_clicked(move |_| {
         let url = {
             let mut guard = st_open.borrow_mut();
             let cfg_snap = guard.config.clone();
@@ -3380,11 +3539,13 @@ where
     });
 
     wire_open_github_button(
-        &open_btn,
-        &copy_url_btn,
-        dialog,
-        state,
-        export_status,
+        &OpenGithubCtx {
+            open_btn: &open_btn,
+            copy_url_btn: &copy_url_btn,
+            dialog,
+            state,
+            export_status,
+        },
         launcher,
     );
 
@@ -3424,6 +3585,11 @@ pub fn present_about_dialog(parent: &adw::ApplicationWindow) {
         .license("MIT OR Apache-2.0\nSee LICENSE-MIT and LICENSE-APACHE.")
         .comments("Yet Another Package management Application — Fedora and openSUSE software manager driving the headless rpmx CLI.")
         .build();
+    for cls in ["rpmx-distro-theme", "rpmx-custom-accent"] {
+        if parent.has_css_class(cls) {
+            about.add_css_class(cls);
+        }
+    }
     about.present(Some(parent));
 }
 
@@ -3596,6 +3762,29 @@ const fn index_to_surface(idx: u32) -> UiSurfaceStyle {
     }
 }
 
+/// Resolves the Preferences accent swatch RGBA, reading live host accent in `UiTheme::System`
+/// when no explicit override is configured and falling back to `preview_accent_rgb`.
+fn resolve_accent_swatch_rgba_with(
+    cfg: &RpmxConfig,
+    distro: Option<&DistroInfo>,
+    dark: bool,
+    read_system_accent: impl FnOnce() -> Option<gdk::RGBA>,
+) -> gdk::RGBA {
+    if matches!(cfg.ui.theme, UiTheme::System)
+        && cfg.ui.accent_color.is_none()
+        && let Some(live) = read_system_accent()
+    {
+        return live;
+    }
+    let (r, g, b) = preview_accent_rgb(cfg.ui.theme, distro, cfg.ui.accent_color.as_deref(), dark);
+    gdk::RGBA::new(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        1.0,
+    )
+}
+
 fn sync_accent_controls(
     row: &adw::ActionRow,
     btn: &gtk::ColorDialogButton,
@@ -3608,13 +3797,15 @@ fn sync_accent_controls(
         UiColorScheme::Dark => true,
         UiColorScheme::System => adw::StyleManager::default().is_dark(),
     };
-    let (r, g, b) = preview_accent_rgb(cfg.ui.theme, distro, cfg.ui.accent_color.as_deref(), dark);
-    btn.set_rgba(&gdk::RGBA::new(
-        f32::from(r) / 255.0,
-        f32::from(g) / 255.0,
-        f32::from(b) / 255.0,
-        1.0,
-    ));
+    let rgba = resolve_accent_swatch_rgba_with(cfg, distro, dark, || {
+        let mgr = adw::StyleManager::default();
+        let live = mgr.accent_color_rgba();
+        let supported_or_non_blue = mgr.is_system_supports_accent_colors()
+            || !matches!(mgr.accent_color(), adw::AccentColor::Blue);
+        (supported_or_non_blue && live.alpha() > 0.0)
+            .then(|| gdk::RGBA::new(live.red(), live.green(), live.blue(), 1.0))
+    });
+    btn.set_rgba(&rgba);
     reset_btn.set_sensitive(cfg.ui.accent_color.is_some());
     if let Some(ref hex) = cfg.ui.accent_color {
         row.set_subtitle(&format!("Custom override: {hex}"));
@@ -3637,12 +3828,13 @@ fn rgba_to_hex(rgba: &gdk::RGBA) -> String {
 #[cfg(test)]
 mod tests {
     use rpmx_core::APP_ID;
+    use rpmx_core::config::{RpmxConfig, UiTheme};
 
     use crate::model::PreferencesPageId;
 
     use super::{
-        confirmation_scope_labels, format_change_action_verb, priority_focus_target,
-        reset_toast_title, select_about_icon_name,
+        confirmation_scope_labels, format_change_action_verb, gdk, priority_focus_target,
+        reset_toast_title, resolve_accent_swatch_rgba_with, select_about_icon_name,
     };
 
     #[test]
@@ -3703,5 +3895,37 @@ mod tests {
         assert_eq!(priority_focus_target(2, -1, 3, true), (1, true));
         // Save failure (!committed) stays on original row
         assert_eq!(priority_focus_target(0, 1, 3, false), (0, false));
+    }
+
+    #[test]
+    fn sync_accent_controls_uses_live_system_accent_and_falls_back_cleanly() {
+        let mut sys = RpmxConfig::default();
+        sys.ui.theme = UiTheme::System;
+        sys.ui.accent_color = None;
+
+        // Live non-blue host accent (GNOME Green #3a944a) overrides default Cobalt fallback.
+        let green = gdk::RGBA::new(58.0 / 255.0, 148.0 / 255.0, 74.0 / 255.0, 1.0);
+        let live_rgba = resolve_accent_swatch_rgba_with(&sys, None, false, || Some(green));
+        assert!((live_rgba.green() - green.green()).abs() < 1e-5);
+        assert!(live_rgba.green() > live_rgba.blue());
+
+        // Unsupported host accent falls back to preview_accent_rgb cleanly.
+        let fallback_light = resolve_accent_swatch_rgba_with(&sys, None, false, || None);
+        assert!((fallback_light.red() - 28.0 / 255.0).abs() < 1e-5);
+        assert!((fallback_light.blue() - 216.0 / 255.0).abs() < 1e-5);
+
+        // Explicit custom hex and non-System presets bypass live system accent reader.
+        sys.ui.accent_color = Some("#f5c211".to_owned());
+        let custom_rgba = resolve_accent_swatch_rgba_with(&sys, None, false, || {
+            panic!("custom hex should not read system accent")
+        });
+        assert!((custom_rgba.red() - 245.0 / 255.0).abs() < 1e-5);
+
+        sys.ui.accent_color = None;
+        sys.ui.theme = UiTheme::Sage;
+        let sage_rgba = resolve_accent_swatch_rgba_with(&sys, None, true, || {
+            panic!("explicit preset should not read system accent")
+        });
+        assert!((sage_rgba.green() - 227.0 / 255.0).abs() < 1e-5);
     }
 }

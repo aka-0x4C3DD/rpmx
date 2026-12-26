@@ -102,6 +102,55 @@ fn is_unknown_v1_event(line: &[u8]) -> bool {
         })
 }
 
+struct V1StreamState {
+    started: bool,
+    confirmed: bool,
+    valid: bool,
+    terminal: Option<i32>,
+}
+
+impl V1StreamState {
+    const fn new() -> Self {
+        Self {
+            started: false,
+            confirmed: false,
+            valid: true,
+            terminal: None,
+        }
+    }
+
+    fn process_line(&mut self, line: &[u8], emit: &mut impl FnMut(EventEnvelope)) {
+        let Ok(env) = serde_json::from_slice::<EventEnvelope>(line) else {
+            self.valid &= is_unknown_v1_event(line);
+            return;
+        };
+        if env.event != SCHEMA_VERSION || self.terminal.is_some() {
+            self.valid = false;
+            return;
+        }
+        match &env.payload {
+            Event::Start { .. } if !self.started => self.started = true,
+            Event::Start { .. } | Event::Error { .. } => self.valid = false,
+            _ if !self.started => self.valid = false,
+            Event::ConfirmRequired { .. } => {
+                self.valid &= !self.confirmed;
+                self.confirmed = true;
+            }
+            Event::Done { ok, exit_code, .. } => {
+                let expected = if self.confirmed {
+                    ExitCode::ConfirmRequired
+                } else {
+                    ExitCode::Ok
+                };
+                self.valid &= *ok && *exit_code == expected.code();
+                self.terminal = Some(*exit_code);
+            }
+            _ => {}
+        }
+        emit(env);
+    }
+}
+
 /// Drain a CLI stream and return the successful terminal code, if any.
 /// Forward known events as they arrive, including errors. Callers must compare the
 /// result with the process status before treating a plan or command as successful.
@@ -110,48 +159,17 @@ pub fn read_v1_stdout(
     mut emit: impl FnMut(EventEnvelope),
 ) -> Option<i32> {
     let mut line = Vec::new();
-    let mut started = false;
-    let mut confirmed = false;
-    let mut valid = true;
-    let mut terminal = None;
+    let mut state = V1StreamState::new();
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line).ok()? == 0 {
             break;
         }
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            state.process_line(&line, &mut emit);
         }
-        let Ok(env) = serde_json::from_slice::<EventEnvelope>(&line) else {
-            valid &= is_unknown_v1_event(&line);
-            continue;
-        };
-        if env.event != SCHEMA_VERSION || terminal.is_some() {
-            valid = false;
-            continue;
-        }
-        match &env.payload {
-            Event::Start { .. } if !started => started = true,
-            Event::Start { .. } | Event::Error { .. } => valid = false,
-            _ if !started => valid = false,
-            Event::ConfirmRequired { .. } => {
-                valid &= !confirmed;
-                confirmed = true;
-            }
-            Event::Done { ok, exit_code, .. } => {
-                let expected = if confirmed {
-                    ExitCode::ConfirmRequired
-                } else {
-                    ExitCode::Ok
-                };
-                valid &= *ok && *exit_code == expected.code();
-                terminal = Some(*exit_code);
-            }
-            _ => {}
-        }
-        emit(env);
     }
-    terminal.filter(|_| valid)
+    state.terminal.filter(|_| state.valid)
 }
 
 /// Event variants carried inside [`EventEnvelope`].

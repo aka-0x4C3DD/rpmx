@@ -3,11 +3,11 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::adapter::{
-    ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
-    ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, looks_like_not_found,
-    op_action_and_changes, query_rpm_whatprovides, redacted_first_non_empty,
-    reject_delete_data_if_requested, run_checked, strip_rpm_arch, validate_non_flag, validate_op,
-    validate_query,
+    ActionOutcome, BackendError, CommandOutput, CommandRequest, CommandRunner, DistroAdapter,
+    HistoryRecord, ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, is_hms_time,
+    is_iso_date, looks_like_not_found, op_action_and_changes, query_rpm_whatprovides,
+    redacted_first_non_empty, reject_delete_data_if_requested, run_checked, strip_rpm_arch,
+    validate_non_flag, validate_op, validate_query,
 };
 use crate::distro::PackageManager;
 
@@ -241,14 +241,10 @@ fn ingest_repoquery_verified_lines(
 }
 
 fn validate_dnf_repo_id(name: &str) -> Result<(), BackendError> {
-    if name.is_empty()
-        || name.len() > 128
-        || name.starts_with('-')
-        || name.starts_with('.')
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
-    {
+    let valid_chars = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'));
+    if name.is_empty() || name.len() > 128 || name.starts_with(['-', '.']) || !valid_chars {
         return Err(BackendError::UnsupportedOp(format!(
             "invalid Fedora repository ID `{name}`"
         )));
@@ -331,7 +327,7 @@ impl DistroAdapter for DnfAdapter<'_> {
             return Ok(parse_dnf_provides(&out.stdout));
         }
 
-        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+        let (combined, detail) = redacted_combined_output(&out);
         if self.offline || looks_like_metadata_offline_error(&combined) {
             if !self.offline {
                 let cached = self.runner.run(&CommandRequest {
@@ -359,7 +355,7 @@ impl DistroAdapter for DnfAdapter<'_> {
         Err(BackendError::CommandFailed {
             program: self.program().to_owned(),
             exit_code: out.exit_code,
-            stderr: redacted_first_non_empty(&out.stderr, &out.stdout),
+            stderr: detail,
         })
     }
 
@@ -372,8 +368,7 @@ impl DistroAdapter for DnfAdapter<'_> {
             elevate: false,
         })?;
         if out.exit_code != 0 {
-            let detail = redacted_first_non_empty(&out.stderr, &out.stdout);
-            let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+            let (combined, detail) = redacted_combined_output(&out);
             // `dnf5 info -q` exits 1 with empty output when no package matches.
             if (out.exit_code == 1 && detail.is_empty()) || looks_like_not_found(&combined) {
                 return Err(BackendError::NotFound(pkg.to_owned()));
@@ -430,71 +425,87 @@ impl DistroAdapter for DnfAdapter<'_> {
     }
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
-        validate_op(op)?;
-        reject_delete_data_if_requested(op, self.backend().as_str())?;
-        let args = self.build_mutating_args(op, true)?;
+        let args = self.prepare_mutating_args(op, true)?;
         let out = self.runner.run(&CommandRequest {
             program: self.program().to_owned(),
             args,
             elevate: false,
         })?;
-        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
-        if matches!(op, MutatingOp::Remove { .. }) && combined.contains("no packages to remove") {
-            return Err(BackendError::NotFound(redacted_first_non_empty(
-                &out.stderr,
-                &out.stdout,
-            )));
-        }
+        let (combined, detail) = redacted_combined_output(&out);
+        ensure_remove_matched(op, &combined, &detail)?;
         if out.exit_code != 0 {
             if looks_like_not_found(&combined) {
-                return Err(BackendError::NotFound(redacted_first_non_empty(
-                    &out.stderr,
-                    &out.stdout,
-                )));
+                return Err(BackendError::NotFound(detail));
             }
             // `dnf --assumeno` normally exits 1 when aborting at the confirmation prompt.
-            let is_expected_abort = out.exit_code == 1
-                && (combined.contains("aborted")
-                    || combined.contains("installing:")
-                    || combined.contains("removing:")
-                    || combined.contains("upgrading:")
-                    || combined.contains("transaction summary"));
-            if !is_expected_abort {
+            if !(out.exit_code == 1 && is_expected_dnf_dry_run_abort(&combined)) {
                 return Err(BackendError::CommandFailed {
                     program: self.program().to_owned(),
                     exit_code: out.exit_code,
-                    stderr: redacted_first_non_empty(&out.stderr, &out.stdout),
+                    stderr: detail,
                 });
             }
         }
-        let (_action, summary, changes) = op_action_and_changes(op, "native");
-        Ok(ActionOutcome {
-            staged: false,
-            reboot_required: false,
-            summary,
-            changes,
-        })
+        Ok(dnf_outcome(op))
     }
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        let args = self.prepare_mutating_args(op, false)?;
+        let out = run_checked(self.runner, self.program(), &args, true)?;
+        let (combined, detail) = redacted_combined_output(&out);
+        ensure_remove_matched(op, &combined, &detail)?;
+        Ok(dnf_outcome(op))
+    }
+}
+
+impl DnfAdapter<'_> {
+    fn prepare_mutating_args(
+        &self,
+        op: &MutatingOp,
+        dry_run: bool,
+    ) -> Result<Vec<String>, BackendError> {
         validate_op(op)?;
         reject_delete_data_if_requested(op, self.backend().as_str())?;
-        let args = self.build_mutating_args(op, false)?;
-        let out = run_checked(self.runner, self.program(), &args, true)?;
-        let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
-        if matches!(op, MutatingOp::Remove { .. }) && combined.contains("no packages to remove") {
-            return Err(BackendError::NotFound(redacted_first_non_empty(
-                &out.stderr,
-                &out.stdout,
-            )));
-        }
-        let (_action, summary, changes) = op_action_and_changes(op, "native");
-        Ok(ActionOutcome {
-            staged: false,
-            reboot_required: false,
-            summary,
-            changes,
-        })
+        self.build_mutating_args(op, dry_run)
+    }
+}
+
+fn redacted_combined_output(out: &CommandOutput) -> (String, String) {
+    let combined = format!("{}\n{}", out.stderr, out.stdout).to_ascii_lowercase();
+    let detail = redacted_first_non_empty(&out.stderr, &out.stdout);
+    (combined, detail)
+}
+
+fn ensure_remove_matched(
+    op: &MutatingOp,
+    lower_combined: &str,
+    redacted_detail: &str,
+) -> Result<(), BackendError> {
+    if matches!(op, MutatingOp::Remove { .. }) && lower_combined.contains("no packages to remove") {
+        return Err(BackendError::NotFound(redacted_detail.to_owned()));
+    }
+    Ok(())
+}
+
+fn is_expected_dnf_dry_run_abort(lower_combined: &str) -> bool {
+    [
+        "aborted",
+        "installing:",
+        "removing:",
+        "upgrading:",
+        "transaction summary",
+    ]
+    .iter()
+    .any(|phrase| lower_combined.contains(phrase))
+}
+
+fn dnf_outcome(op: &MutatingOp) -> ActionOutcome {
+    let (_action, summary, changes) = op_action_and_changes(op, "native");
+    ActionOutcome {
+        staged: false,
+        reboot_required: false,
+        summary,
+        changes,
     }
 }
 
@@ -807,32 +818,16 @@ fn parse_dnf5_history_row(line: &str) -> Option<HistoryRecord> {
     })
 }
 
-fn is_iso_date(token: &str) -> bool {
-    let bytes = token.as_bytes();
-    bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes[..4].iter().all(u8::is_ascii_digit)
-        && bytes[5..7].iter().all(u8::is_ascii_digit)
-        && bytes[8..10].iter().all(u8::is_ascii_digit)
-}
-
-fn is_hms_time(token: &str) -> bool {
-    let bytes = token.as_bytes();
-    bytes.len() == 8
-        && bytes[2] == b':'
-        && bytes[5] == b':'
-        && bytes[..2].iter().all(u8::is_ascii_digit)
-        && bytes[3..5].iter().all(u8::is_ascii_digit)
-        && bytes[6..8].iter().all(u8::is_ascii_digit)
-}
-
 fn looks_like_metadata_offline_error(lower_combined: &str) -> bool {
-    lower_combined.contains("failed to download metadata")
-        || lower_combined.contains("cache-only enabled")
-        || lower_combined.contains("cannot prepare internal mirrorlist")
-        || lower_combined.contains("could not resolve host")
-        || lower_combined.contains("download failed: curl error")
+    [
+        "failed to download metadata",
+        "cache-only enabled",
+        "cannot prepare internal mirrorlist",
+        "could not resolve host",
+        "download failed: curl error",
+    ]
+    .iter()
+    .any(|phrase| lower_combined.contains(phrase))
 }
 
 #[cfg(test)]
@@ -1027,5 +1022,208 @@ mod tests {
             collect_unique_valid_package_names(&dup_results),
             vec!["okpkg".to_owned()]
         );
+    }
+
+    struct DnfSeqRunner(std::cell::RefCell<std::collections::VecDeque<CommandOutput>>);
+
+    impl DnfSeqRunner {
+        fn new(items: Vec<CommandOutput>) -> Self {
+            Self(std::cell::RefCell::new(items.into()))
+        }
+    }
+
+    impl CommandRunner for DnfSeqRunner {
+        fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            Ok(self.0.borrow_mut().pop_front().unwrap_or(CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }))
+        }
+    }
+
+    #[test]
+    fn dnf_source_args_and_parallel_bounds_cover_dnf4_and_dnf5() {
+        let runner = DnfSeqRunner::new(vec![]);
+        assert_eq!(
+            DnfAdapter::new(true, &runner)
+                .with_parallel_downloads(0)
+                .max_parallel_downloads,
+            Some(1)
+        );
+        assert_eq!(
+            DnfAdapter::new(true, &runner)
+                .with_parallel_downloads(99)
+                .max_parallel_downloads,
+            Some(20)
+        );
+        assert_eq!(
+            DnfAdapter::new(true, &runner)
+                .with_parallel_downloads(8)
+                .max_parallel_downloads,
+            Some(8)
+        );
+
+        let dnf5 = DnfAdapter::new(true, &runner);
+        assert!(dnf5.build_source_add_args("r", None, false).is_err());
+        assert_eq!(
+            dnf5.build_source_add_args("r", Some("https://e.org/r.repo"), true)
+                .unwrap(),
+            vec!["repolist", "--all", "-q"]
+        );
+        assert_eq!(
+            dnf5.build_source_add_args("r", Some("https://e.org/r.repo"), false)
+                .unwrap(),
+            vec![
+                "config-manager",
+                "addrepo",
+                "--from-repofile=https://e.org/r.repo"
+            ]
+        );
+        assert_eq!(
+            dnf5.build_source_add_args("r", Some("https://e.org/repo/"), false)
+                .unwrap(),
+            vec![
+                "config-manager",
+                "addrepo",
+                "--id=r",
+                "--set=baseurl=https://e.org/repo/"
+            ]
+        );
+        assert_eq!(
+            dnf5.build_source_disable_args("r", true).unwrap(),
+            vec!["repolist", "--all", "-q"]
+        );
+        assert_eq!(
+            dnf5.build_source_disable_args("r", false).unwrap(),
+            vec!["config-manager", "setopt", "r.enabled=0"]
+        );
+        let dnf4 = DnfAdapter::new(false, &runner);
+        assert_eq!(
+            dnf4.build_source_disable_args("r", false).unwrap(),
+            vec!["config-manager", "--set-disabled", "r"]
+        );
+        assert_eq!(
+            dnf5.build_mutating_args(
+                &MutatingOp::Rollback {
+                    tx_id: Some("12".into())
+                },
+                false
+            )
+            .unwrap(),
+            vec!["history", "rollback", "-y", "12"]
+        );
+    }
+
+    #[test]
+    fn dnf_provides_updates_repolist_and_history_cover_edge_branches() {
+        let provides_runner = DnfSeqRunner::new(vec![
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Cannot prepare internal mirrorlist".into(),
+            },
+            CommandOutput {
+                exit_code: 0,
+                stdout: "ripgrep-0:14.1.0-1.fc41.x86_64 : search".into(),
+                stderr: String::new(),
+            },
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Cache-only enabled but no cache".into(),
+            },
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            CommandOutput {
+                exit_code: 0,
+                stdout: "bash\n".into(),
+                stderr: String::new(),
+            },
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "No matches found".into(),
+            },
+            CommandOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "Database locked".into(),
+            },
+        ]);
+        let p_adapter = DnfAdapter::new(true, &provides_runner);
+        assert_eq!(p_adapter.search_provides("/usr/bin/rg").unwrap().len(), 1);
+        assert_eq!(
+            p_adapter.search_provides("/bin/sh").unwrap()[0].name,
+            "bash"
+        );
+        assert_eq!(p_adapter.search_provides("missing").unwrap(), Vec::new());
+        assert!(matches!(
+            p_adapter.search_provides("err"),
+            Err(BackendError::CommandFailed { exit_code: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn dnf_info_updates_repolist_and_history_cover_edges() {
+        let list_runner = DnfSeqRunner::new(vec![
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            CommandOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: "fatal".into(),
+            },
+            CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            CommandOutput {
+                exit_code: 100,
+                stdout: "bat.x86_64 0.25.0-1.fc41 updates\n".into(),
+                stderr: String::new(),
+            },
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "bad check-update".into(),
+            },
+        ]);
+        let l_adapter = DnfAdapter::new(true, &list_runner).with_offline(true);
+        assert!(matches!(
+            l_adapter.info("nope"),
+            Err(BackendError::NotFound(_))
+        ));
+        assert!(matches!(
+            l_adapter.info("err"),
+            Err(BackendError::CommandFailed { exit_code: 2, .. })
+        ));
+        assert_eq!(l_adapter.list(ListFilter::Updates).unwrap(), Vec::new());
+        assert_eq!(l_adapter.list(ListFilter::Updates).unwrap()[0].name, "bat");
+        assert!(matches!(
+            l_adapter.list(ListFilter::Updates),
+            Err(BackendError::CommandFailed { exit_code: 1, .. })
+        ));
+
+        let repos = parse_dnf_repolist(
+            "repo id repo name status\nupdates Fedora Updates enabled\ndisabled_r Disabled Repo disabled\nsingleton\n",
+        );
+        assert_eq!(repos.len(), 2);
+        assert!(repos[0].enabled);
+        assert!(!repos[1].enabled);
+
+        let hist = parse_dnf_history(
+            "ID | Command | Date | Action | Altered\n---\n42 | dnf install bat | 2026-11-29 12:00 | Install | 1\n43 install fd 2026-11-29 12:01:00\nbadrow\n",
+        );
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].id, "42");
+        assert_eq!(hist[1].id, "43");
     }
 }

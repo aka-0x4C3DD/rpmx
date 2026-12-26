@@ -4890,3 +4890,157 @@ fn tarball_install_forwards_invalid_sha256_flag_to_provider_validation() {
         "expected SHA256 validation error, got: {combined}"
     );
 }
+
+#[test]
+fn config_diagnostics_and_unknown_source_cli_error_paths_return_expected_codes() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let cfg_path = mock.dir.join("rpmx.toml");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let base_env = [("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", cfg_s.as_str())];
+
+    let ro_set = run_rpmx(
+        &mock.dir,
+        &base_env,
+        &[
+            "--output",
+            "json",
+            "config",
+            "set",
+            "system.zypp.max_concurrent_connections",
+            "4",
+        ],
+    );
+    assert_eq!(ro_set.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ro_set.stdout).contains("read_only_setting"));
+
+    let zypp_get = run_rpmx(
+        &mock.dir,
+        &base_env,
+        &[
+            "--output",
+            "json",
+            "config",
+            "get",
+            "system.zypp.max_concurrent_connections",
+        ],
+    );
+    assert!(matches!(zypp_get.status.code(), Some(0 | 15)));
+
+    for args in [
+        &["--output", "json", "config", "get", "bad.key"][..],
+        &["--output", "json", "config", "set", "ui.theme", "neon"][..],
+        &["--output", "json", "config", "reset", "bad.key"][..],
+        &["--output", "json", "diagnostics", "--export", "-"][..],
+        &["--output", "json", "diagnostics", "--template", "bad"][..],
+    ] {
+        let out = run_rpmx(&mock.dir, &base_env, args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected usage error for {args:?}"
+        );
+    }
+
+    let missing_imp = run_rpmx(
+        &mock.dir,
+        &base_env,
+        &[
+            "--output",
+            "json",
+            "config",
+            "import",
+            "/nonexistent/rpmx.toml",
+        ],
+    );
+    assert_eq!(missing_imp.status.code(), Some(1));
+
+    let bad_toml = mock.dir.join("bad.toml");
+    fs::write(&bad_toml, "not = [valid").unwrap();
+    let bad_s = bad_toml.to_string_lossy().into_owned();
+    let bad_imp = run_rpmx(
+        &mock.dir,
+        &base_env,
+        &["--output", "json", "config", "import", bad_s.as_str()],
+    );
+    assert_eq!(bad_imp.status.code(), Some(2));
+
+    let export_out = mock.dir.join("exported.toml");
+    let export_s = export_out.to_string_lossy().into_owned();
+    let exp_ok = run_rpmx(
+        &mock.dir,
+        &base_env,
+        &["--output", "json", "config", "export", export_s.as_str()],
+    );
+    assert_eq!(exp_ok.status.code(), Some(0));
+    let imp_ok = run_rpmx(
+        &mock.dir,
+        &base_env,
+        &["--output", "json", "config", "import", export_s.as_str()],
+    );
+    assert_eq!(imp_ok.status.code(), Some(0));
+    let exp_fail = run_rpmx(
+        &mock.dir,
+        &base_env,
+        &[
+            "--output",
+            "json",
+            "config",
+            "export",
+            "/nonexistent-dir/out.toml",
+        ],
+    );
+    assert_eq!(exp_fail.status.code(), Some(1));
+
+    let exp_stdout = run_rpmx(
+        &mock.dir,
+        &base_env,
+        &["--output", "json", "config", "export"],
+    );
+    assert_eq!(exp_stdout.status.code(), Some(0));
+}
+
+#[test]
+fn diagnostics_and_unknown_source_cli_error_paths_return_expected_codes() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0\n");
+    let cfg_path = mock.dir.join("rpmx.toml");
+    let cfg_s = cfg_path.to_string_lossy().into_owned();
+    let base_env = [("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", cfg_s.as_str())];
+
+    for args in [
+        &["--output", "json", "diagnostics", "--export", "-"][..],
+        &["--output", "json", "diagnostics", "--template", "bad"][..],
+    ] {
+        let out = run_rpmx(&mock.dir, &base_env, args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected usage error for {args:?}"
+        );
+    }
+
+    let diag_file = mock.dir.join("diag.md");
+    let diag_s = diag_file.to_string_lossy().into_owned();
+    let diag_txt = run_rpmx(
+        &mock.dir,
+        &base_env,
+        &[
+            "--output",
+            "text",
+            "diagnostics",
+            "--export",
+            diag_s.as_str(),
+        ],
+    );
+    assert_eq!(diag_txt.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&diag_txt.stdout).contains("Exported:"));
+
+    for subcmd in ["info", "search"] {
+        let unk = run_rpmx(
+            &mock.dir,
+            &[("RPMX_OSTREE_BOOTED", "0")],
+            &["--output", "json", subcmd, "--from", "missing-src", "demo"],
+        );
+        assert_eq!(unk.status.code(), Some(15));
+    }
+}

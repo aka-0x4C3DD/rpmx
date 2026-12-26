@@ -1,10 +1,12 @@
 //! Runtime staging for the bundled YAPA desktop entry and `hicolor` application icon.
 
-use std::path::{Path, PathBuf};
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::{env, fs};
 
 use relm4::gtk;
-use relm4::gtk::gdk;
+use relm4::gtk::prelude::*;
+use relm4::gtk::{gdk, glib};
 use rpmx_core::APP_ID;
 
 use crate::model::local_cache_root;
@@ -13,32 +15,157 @@ const BUNDLED_APP_ICON_SVG: &str = include_str!("../../../../../assets/app/icon.
 const BUNDLED_DESKTOP_ENTRY: &str =
     include_str!("../../../../../packaging/desktop/io.github.aka_0x4C3DD.rpmx.desktop");
 const RUNTIME_DESKTOP_MARKER: &str = "# Managed-By: rpmx-gui-runtime-fallback\n";
+const HICOLOR_APP_ICON_FILE: &str = "io.github.aka_0x4C3DD.rpmx.svg";
+const HICOLOR_APP_ICON_REL: &str = "hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg";
 
-/// Stages `assets/app/icon.svg` under `cache_root/icons/hicolor/scalable/apps/{APP_ID}.svg`.
-fn stage_bundled_app_icon_at(cache_root: &Path) -> std::io::Result<PathBuf> {
-    let icons_root = cache_root.join("icons");
-    let svg_dir = icons_root.join("hicolor/scalable/apps");
-    let svg_path = svg_dir.join(format!("{APP_ID}.svg"));
-    if !svg_path.is_file() {
-        fs::create_dir_all(&svg_dir)?;
-        fs::write(&svg_path, BUNDLED_APP_ICON_SVG)?;
+/// Rejects paths that already exist as symlinks or non-directory entries.
+fn reject_symlink_or_non_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing symlinked or non-directory icon path",
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
-    Ok(icons_root)
 }
 
-/// Ensures `APP_ID` is resolvable in `theme` by staging `assets/app/icon.svg` under `cache_root` when missing.
+/// Returns `true` when `svg_path` is unreadable or differs from `BUNDLED_APP_ICON_SVG`.
+fn should_write_hicolor_svg(svg_path: &Path) -> bool {
+    let Ok(existing) = fs::read_to_string(svg_path) else {
+        return true;
+    };
+    existing != BUNDLED_APP_ICON_SVG
+}
+
+/// Writes `BUNDLED_APP_ICON_SVG` under `icons_root/hicolor/scalable/apps/{APP_ID}.svg` when missing or stale.
+fn write_hicolor_app_svg_if_stale(icons_root: &Path) -> io::Result<bool> {
+    if icons_root.as_os_str().is_empty()
+        || icons_root
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid icons root path",
+        ));
+    }
+    let hicolor_dir = icons_root.join("hicolor");
+    let scalable_dir = hicolor_dir.join("scalable");
+    let svg_dir = scalable_dir.join("apps");
+    for dir in [icons_root, &hicolor_dir, &scalable_dir, &svg_dir] {
+        reject_symlink_or_non_dir(dir)?;
+    }
+
+    fs::create_dir_all(&svg_dir)?;
+    let canon_root = fs::canonicalize(icons_root)?;
+    let canon_svg_dir = fs::canonicalize(&svg_dir)?;
+    if !canon_svg_dir.starts_with(&canon_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "icon directory escapes icons root",
+        ));
+    }
+
+    let safe_svg_path = canon_svg_dir.join(HICOLOR_APP_ICON_FILE);
+    if safe_svg_path.parent() != Some(canon_svg_dir.as_path()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid icon target parent",
+        ));
+    }
+
+    match fs::symlink_metadata(&safe_svg_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing symlinked or non-regular icon file",
+        )),
+        Ok(_) => {
+            let canon_svg = fs::canonicalize(&safe_svg_path)?;
+            if !canon_svg.starts_with(&canon_svg_dir)
+                || canon_svg.parent() != Some(canon_svg_dir.as_path())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "icon path escapes target directory",
+                ));
+            }
+            if !should_write_hicolor_svg(&canon_svg) {
+                return Ok(false);
+            }
+            fs::write(&canon_svg, BUNDLED_APP_ICON_SVG)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&safe_svg_path)?;
+            out.write_all(BUNDLED_APP_ICON_SVG.as_bytes())?;
+            Ok(true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Stages or refreshes `assets/app/icon.svg` under `cache_root/icons/hicolor/scalable/apps/{APP_ID}.svg`.
+fn stage_bundled_app_icon_status_at(cache_root: &Path) -> io::Result<(PathBuf, bool)> {
+    let icons_root = cache_root.join("icons");
+    let updated = write_hicolor_app_svg_if_stale(&icons_root)?;
+    Ok((icons_root, updated))
+}
+
+/// Stages `assets/app/icon.svg` under `cache_root/icons/hicolor/scalable/apps/{APP_ID}.svg`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn stage_bundled_app_icon_at(cache_root: &Path) -> std::io::Result<PathBuf> {
+    stage_bundled_app_icon_status_at(cache_root).map(|(icons_root, _)| icons_root)
+}
+
+/// Decodes the bundled `YAPA` application `SVG` into a `gdk::Texture`.
+#[must_use]
+pub(crate) fn decode_bundled_app_icon_texture() -> Option<gdk::Texture> {
+    let bytes = BUNDLED_APP_ICON_SVG.as_bytes();
+    if let Ok(tex) = gdk::Texture::from_bytes(&glib::Bytes::from_static(bytes)) {
+        return Some(tex);
+    }
+    let loader = gtk::gdk_pixbuf::PixbufLoader::with_type("svg").ok()?;
+    loader.set_size(128, 128);
+    loader.write(bytes).ok()?;
+    loader.close().ok()?;
+    let pixbuf = loader.pixbuf()?;
+    Some(gdk::Texture::for_pixbuf(&pixbuf))
+}
+
+/// Builds a decorative `YAPA` brand `gtk::Image` decoding the bundled application icon.
+#[must_use]
+pub(crate) fn bundled_app_icon_image(pixel_size: i32) -> gtk::Image {
+    let img = decode_bundled_app_icon_texture().map_or_else(
+        || gtk::Image::from_icon_name(APP_ID),
+        |tex| gtk::Image::from_paintable(Some(&tex)),
+    );
+    img.set_pixel_size(pixel_size);
+    img.set_valign(gtk::Align::Center);
+    img.set_accessible_role(gtk::AccessibleRole::Presentation);
+    img
+}
+
+/// Ensures `APP_ID` is resolvable in `theme` by staging or refreshing `assets/app/icon.svg` under `cache_root`.
 pub(crate) fn ensure_bundled_app_icon_at(theme: &gtk::IconTheme, cache_root: &Path) {
     let icons_root = cache_root.join("icons");
+    let cached_svg = icons_root.join(HICOLOR_APP_ICON_REL);
     let already_registered = theme.search_path().iter().any(|p| p == &icons_root);
-    if theme.has_icon(APP_ID) && !already_registered {
+    let has_cached_svg = fs::symlink_metadata(&cached_svg)
+        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
+    if theme.has_icon(APP_ID) && !already_registered && !has_cached_svg {
         return;
     }
-    if stage_bundled_app_icon_at(cache_root).is_err() {
+    let Ok((_, updated)) = stage_bundled_app_icon_status_at(cache_root) else {
         return;
-    }
+    };
     if !already_registered {
         theme.add_search_path(&icons_root);
-    } else if !theme.has_icon(APP_ID) {
+    } else if updated || !theme.has_icon(APP_ID) {
         let paths = theme.search_path();
         let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
         theme.set_search_path(&refs);
@@ -118,12 +245,8 @@ pub(crate) fn stage_user_desktop_icon_fallback_at(
     {
         return Ok(false);
     }
-    let svg_dir = data_home.join("icons/hicolor/scalable/apps");
-    let svg_path = svg_dir.join(format!("{APP_ID}.svg"));
-    if !svg_path.is_file() {
-        fs::create_dir_all(&svg_dir)?;
-        fs::write(&svg_path, BUNDLED_APP_ICON_SVG)?;
-    }
+    let icons_root = data_home.join("icons");
+    write_hicolor_app_svg_if_stale(&icons_root)?;
     let apps_dir = data_home.join("applications");
     let desktop_path = apps_dir.join(&desktop_name);
     let desired_entry = render_runtime_desktop_entry(executable_path);
@@ -180,9 +303,10 @@ mod tests {
     use crate::model::clear_local_caches_at;
 
     use super::{
-        BUNDLED_APP_ICON_SVG, BUNDLED_DESKTOP_ENTRY, RUNTIME_DESKTOP_MARKER,
-        format_desktop_exec_command, stage_bundled_app_icon_at,
-        stage_user_desktop_icon_fallback_at,
+        BUNDLED_APP_ICON_SVG, BUNDLED_DESKTOP_ENTRY, HICOLOR_APP_ICON_FILE, HICOLOR_APP_ICON_REL,
+        RUNTIME_DESKTOP_MARKER, format_desktop_exec_command, stage_bundled_app_icon_at,
+        stage_bundled_app_icon_status_at, stage_user_desktop_icon_fallback_at,
+        write_hicolor_app_svg_if_stale,
     };
 
     fn scratch_dir(tag: &str) -> PathBuf {
@@ -190,7 +314,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/rpmx-test-tmp")
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("target/rpmx-test-tmp")
             .join(format!("rpmx-{tag}-{}-{nanos}", std::process::id()))
     }
 
@@ -291,5 +418,111 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&desktop_path).unwrap(), custom);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stage_bundled_app_icon_refreshes_stale_svg_and_is_idempotent() {
+        let dir = scratch_dir("stale-icon");
+        let svg_path = dir.join(format!("icons/hicolor/scalable/apps/{APP_ID}.svg"));
+        fs::create_dir_all(svg_path.parent().expect("parent")).expect("create icon dir");
+        fs::write(
+            &svg_path,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"/>",
+        )
+        .expect("write stale svg");
+
+        let (icons_root, updated) =
+            stage_bundled_app_icon_status_at(&dir).expect("refresh stale bundled icon");
+        assert!(updated);
+        assert_eq!(icons_root, dir.join("icons"));
+        assert_eq!(fs::read_to_string(&svg_path).unwrap(), BUNDLED_APP_ICON_SVG);
+
+        let (_, second_updated) =
+            stage_bundled_app_icon_status_at(&dir).expect("idempotent restage");
+        assert!(!second_updated);
+        assert_eq!(fs::read_to_string(&svg_path).unwrap(), BUNDLED_APP_ICON_SVG);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_desktop_icon_fallback_refreshes_stale_svg_and_preserves_matching() {
+        let base = scratch_dir("stale-fallback-svg");
+        let empty_sys = base.join("empty-sys");
+        let data_home = base.join("xdg-data-home");
+        fs::create_dir_all(&empty_sys).expect("create empty sys");
+
+        let svg_path = data_home.join(format!("icons/hicolor/scalable/apps/{APP_ID}.svg"));
+        fs::create_dir_all(svg_path.parent().expect("parent")).expect("create fallback svg dir");
+        fs::write(&svg_path, "<svg>stale</svg>").expect("write stale fallback svg");
+
+        assert!(
+            stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys], None)
+                .expect("refresh fallback svg")
+        );
+        assert_eq!(fs::read_to_string(&svg_path).unwrap(), BUNDLED_APP_ICON_SVG);
+
+        assert!(
+            stage_user_desktop_icon_fallback_at(&data_home, &[&empty_sys], None)
+                .expect("idempotent fallback svg")
+        );
+        assert_eq!(fs::read_to_string(&svg_path).unwrap(), BUNDLED_APP_ICON_SVG);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bundled_app_icon_svg_is_clean_static_minimalist_vector() {
+        let lower = BUNDLED_APP_ICON_SVG.to_ascii_lowercase();
+        assert!(BUNDLED_APP_ICON_SVG.contains("viewBox=\"0 0 128 128\""));
+        for forbidden in [
+            "<style",
+            "@keyframes",
+            "<animate",
+            "<filter",
+            "<lineargradient",
+            "<radialgradient",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "bundled icon.svg must omit {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_hicolor_app_svg_rejects_parent_dir_and_symlinks() {
+        assert_eq!(HICOLOR_APP_ICON_FILE, format!("{APP_ID}.svg"));
+        assert_eq!(
+            HICOLOR_APP_ICON_REL,
+            format!("hicolor/scalable/apps/{APP_ID}.svg")
+        );
+        assert!(write_hicolor_app_svg_if_stale(Path::new("")).is_err());
+        assert!(write_hicolor_app_svg_if_stale(Path::new("../escape/icons")).is_err());
+
+        #[cfg(unix)]
+        {
+            let base = scratch_dir("symlink-guard");
+            let icons_root = base.join("icons");
+            let apps_dir = icons_root.join("hicolor/scalable/apps");
+            fs::create_dir_all(&apps_dir).expect("create apps dir");
+
+            let outside = base.join("outside.svg");
+            fs::write(&outside, "sentinel").expect("write outside sentinel");
+            let link_svg = apps_dir.join(format!("{APP_ID}.svg"));
+            std::os::unix::fs::symlink(&outside, &link_svg).expect("create symlink svg");
+
+            assert!(write_hicolor_app_svg_if_stale(&icons_root).is_err());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "sentinel");
+
+            let dir_link_base = base.join("dir-link");
+            let dir_icons = dir_link_base.join("icons");
+            fs::create_dir_all(&dir_icons).expect("create dir_icons");
+            let real_dir = base.join("real-hicolor");
+            fs::create_dir_all(&real_dir).expect("create real_dir");
+            std::os::unix::fs::symlink(&real_dir, dir_icons.join("hicolor"))
+                .expect("create dir symlink");
+            assert!(write_hicolor_app_svg_if_stale(&dir_icons).is_err());
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

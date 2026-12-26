@@ -19,7 +19,7 @@ use rpmx_core::scheduler::{
 };
 use rpmx_gui::bridge::{BridgeProbe, CliBridge, resolve_bridge_with};
 use rpmx_gui::catalog::{
-    AppStreamCatalog, AppStreamComponent, IconResolution, load_catalog_from_dirs,
+    AppStreamCatalog, AppStreamComponent, IconResolution, IconResolveQuery, load_catalog_from_dirs,
     parse_appstream_xml, resolve_icon_policy,
 };
 use rpmx_gui::model::{
@@ -3335,10 +3335,15 @@ Icon:
     assert!(catalog.find_for_package("org.kde.krita").is_some());
 }
 
-#[test]
-#[allow(clippy::too_many_lines)]
-fn catalog_scans_desktop_files_and_resolves_with_fallthrough() {
-    let dir = temp_dir("desktop-icons");
+struct DesktopIconFixture {
+    catalog: AppStreamCatalog,
+    icons_48: PathBuf,
+    icons_128: PathBuf,
+    icon_128_path: PathBuf,
+    custom_png: PathBuf,
+}
+
+fn setup_desktop_icon_fixture(dir: &Path) -> DesktopIconFixture {
     let apps_dir = dir.join("applications");
     let icons_48 = dir.join("swcatalog/icons/48x48");
     let icons_128 = dir.join("swcatalog/icons/128x128");
@@ -3402,28 +3407,45 @@ fn catalog_scans_desktop_files_and_resolves_with_fallthrough() {
         },
     ]);
 
+    DesktopIconFixture {
+        catalog,
+        icons_48,
+        icons_128,
+        icon_128_path,
+        custom_png,
+    }
+}
+
+#[test]
+fn catalog_scans_desktop_files_and_resolves_cached_priority() {
+    let dir = temp_dir("desktop-icons-cache");
+    let fx = setup_desktop_icon_fixture(&dir);
     let cfg = RpmxConfig::default();
+    let dirs = vec![fx.icons_48, fx.icons_128];
+
     // 1. High-res 128x128 beats 48x48 even when 48x48 appears first in icon_dirs.
     let res_hi = rpmx_gui::catalog::resolve_package_icon_with(
-        &catalog,
-        "demo",
-        "native",
-        &[icons_48.clone(), icons_128.clone()],
-        &cfg,
-        false,
+        IconResolveQuery {
+            catalog: &fx.catalog,
+            pkg_name: "demo",
+            icon_dirs: &dirs,
+            config: &cfg,
+            force_offline: false,
+        },
         |_| true,
         |_| None,
     );
-    assert_eq!(res_hi, IconResolution::CachedFile(icon_128_path.clone()));
+    assert_eq!(res_hi, IconResolution::CachedFile(fx.icon_128_path));
 
     // 2. Corrupt cached files fall through cleanly to remote download when theme fails.
     let res_corrupt = rpmx_gui::catalog::resolve_package_icon_with(
-        &catalog,
-        "demo",
-        "native",
-        &[icons_48, icons_128],
-        &cfg,
-        false,
+        IconResolveQuery {
+            catalog: &fx.catalog,
+            pkg_name: "demo",
+            icon_dirs: &dirs,
+            config: &cfg,
+            force_offline: false,
+        },
         |_| false,
         |_| None,
     );
@@ -3431,27 +3453,37 @@ fn catalog_scans_desktop_files_and_resolves_with_fallthrough() {
         res_corrupt,
         IconResolution::RemoteDownload("https://example.invalid/demo.png".to_owned())
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn catalog_resolves_desktop_entries_and_rejects_symbolic_fallthrough() {
+    let dir = temp_dir("desktop-icons-theme");
+    let fx = setup_desktop_icon_fixture(&dir);
+    let cfg = RpmxConfig::default();
 
     // 3. .desktop Icon= path & theme resolution works without AppStream XML.
     let res_goose = rpmx_gui::catalog::resolve_package_icon_with(
-        &catalog,
-        "goose-desktop",
-        "native",
-        &[],
-        &cfg,
-        false,
-        |p| p == custom_png,
+        IconResolveQuery {
+            catalog: &fx.catalog,
+            pkg_name: "goose-desktop",
+            icon_dirs: &[],
+            config: &cfg,
+            force_offline: false,
+        },
+        |p| p == fx.custom_png,
         |_| None,
     );
-    assert_eq!(res_goose, IconResolution::CachedFile(custom_png));
+    assert_eq!(res_goose, IconResolution::CachedFile(fx.custom_png));
 
     let res_code = rpmx_gui::catalog::resolve_package_icon_with(
-        &catalog,
-        "code-oss",
-        "native",
-        &[],
-        &cfg,
-        false,
+        IconResolveQuery {
+            catalog: &fx.catalog,
+            pkg_name: "code-oss",
+            icon_dirs: &[],
+            config: &cfg,
+            force_offline: false,
+        },
         |_| false,
         |name| (name == "com.visualstudio.code.oss").then(|| name.to_owned()),
     );
@@ -3462,12 +3494,13 @@ fn catalog_scans_desktop_files_and_resolves_with_fallthrough() {
 
     // 4. Rejecting symbolic-only stock icon allows fallback to remote/generic.
     let res_sym_reject = rpmx_gui::catalog::resolve_package_icon_with(
-        &catalog,
-        "theme-only",
-        "native",
-        &[],
-        &cfg,
-        true,
+        IconResolveQuery {
+            catalog: &fx.catalog,
+            pkg_name: "theme-only",
+            icon_dirs: &[],
+            config: &cfg,
+            force_offline: true,
+        },
         |_| false,
         |_| None,
     );
@@ -3672,13 +3705,15 @@ fn resolve_package_icon_step2_skips_appstream_size_subdirs() {
     fs::write(&probed_in_scalable, b"DUMMY").expect("write dummy in scalable");
 
     let mut probed_paths = Vec::new();
+    let probe_dirs = [size_128.clone(), size_scalable.clone(), custom_dir];
     let res = rpmx_gui::catalog::resolve_package_icon_with(
-        &AppStreamCatalog::default(),
-        "org.example.UnfoundApp",
-        "flatpak",
-        &[size_128.clone(), size_scalable.clone(), custom_dir],
-        &RpmxConfig::default(),
-        true,
+        IconResolveQuery {
+            catalog: &AppStreamCatalog::default(),
+            pkg_name: "org.example.UnfoundApp",
+            icon_dirs: &probe_dirs,
+            config: &RpmxConfig::default(),
+            force_offline: true,
+        },
         |p| {
             probed_paths.push(p.to_path_buf());
             false
@@ -3745,24 +3780,26 @@ fn collect_icon_cache_dirs_discovers_depth_5_and_6_flatpak_appstream_offline() {
     let cfg = RpmxConfig::default();
 
     let res_depth5 = rpmx_gui::catalog::resolve_package_icon_with(
-        &catalog,
-        "org.example.LocalFlatpak",
-        "flatpak",
-        &icon_dirs,
-        &cfg,
-        true,
+        IconResolveQuery {
+            catalog: &catalog,
+            pkg_name: "org.example.LocalFlatpak",
+            icon_dirs: &icon_dirs,
+            config: &cfg,
+            force_offline: true,
+        },
         |_| true,
         |_| None,
     );
     assert_eq!(res_depth5, IconResolution::CachedFile(local_png_128));
 
     let res_depth6 = rpmx_gui::catalog::resolve_package_icon_with(
-        &catalog,
-        "org.example.NestedFlatpak",
-        "flatpak",
-        &icon_dirs,
-        &cfg,
-        true,
+        IconResolveQuery {
+            catalog: &catalog,
+            pkg_name: "org.example.NestedFlatpak",
+            icon_dirs: &icon_dirs,
+            config: &cfg,
+            force_offline: true,
+        },
         |_| true,
         |_| None,
     );
