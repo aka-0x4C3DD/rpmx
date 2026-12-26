@@ -2693,3 +2693,44 @@ fn tarball_reinstall_without_backups_rejects_mismatched_previous_prefix_before_c
     assert!(old_bin.exists());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn tarball_listing_validator_and_public_plan_cover_bsd_dates_and_remote_urls() {
+    use rpmx_core::source::validate_tar_listing_text;
+
+    assert!(
+        validate_tar_listing_text("-rwxr-xr-x 0 user group 1024 Jan 5 2025 bin/tool\n").is_ok()
+    );
+    assert!(
+        validate_tar_listing_text("-rwxr-xr-x 0/0 1024 2025-01-05 12:00:05 bin/tool2\n").is_ok()
+    );
+    assert!(validate_tar_listing_text("-rwxr-xr-x 0/0 1024 bad-date 12:00 bin/bad\n").is_err());
+    assert!(validate_tar_listing_text("-rwxr-xr-x 0/0 1024 2025-01-05 12:00 ../bad\n").is_err());
+
+    let base = temp_dir("rpmx-tar-pub-plan");
+    let runner = SystemRunner::default();
+    let provider = TarballProvider::with_paths(
+        StateScope::User,
+        TarballPaths {
+            prefix: base.join("prefix"),
+            state: StatePaths {
+                user_db: base.join("user.db"),
+                system_db: base.join("sys.db"),
+            },
+        },
+        None,
+        &runner,
+    );
+    assert!(matches!(
+        provider.plan(&MutatingOp::Upgrade),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    let plan = provider
+        .plan(&MutatingOp::Install {
+            target: "https://example.org/demo-1.0.tar.gz".to_owned(),
+        })
+        .expect("remote plan");
+    assert!(plan.summary.contains("demo"));
+    let _ = fs::remove_dir_all(&base);
+}

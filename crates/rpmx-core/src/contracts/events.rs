@@ -119,6 +119,39 @@ impl V1StreamState {
         }
     }
 
+    fn record_done_transition(&mut self, ok: bool, exit_code: i32) {
+        let expected = if self.confirmed {
+            ExitCode::ConfirmRequired
+        } else {
+            ExitCode::Ok
+        };
+        self.valid &= ok && exit_code == expected.code();
+        self.terminal = Some(exit_code);
+    }
+
+    fn record_payload_transition(&mut self, payload: &Event) {
+        if let Event::Start { .. } = payload {
+            if self.started {
+                self.valid = false;
+            } else {
+                self.started = true;
+            }
+            return;
+        }
+        if !self.started || matches!(payload, Event::Error { .. }) {
+            self.valid = false;
+            return;
+        }
+        match payload {
+            Event::ConfirmRequired { .. } => {
+                self.valid &= !self.confirmed;
+                self.confirmed = true;
+            }
+            Event::Done { ok, exit_code, .. } => self.record_done_transition(*ok, *exit_code),
+            _ => {}
+        }
+    }
+
     fn process_line(&mut self, line: &[u8], emit: &mut impl FnMut(EventEnvelope)) {
         let Ok(env) = serde_json::from_slice::<EventEnvelope>(line) else {
             self.valid &= is_unknown_v1_event(line);
@@ -128,25 +161,7 @@ impl V1StreamState {
             self.valid = false;
             return;
         }
-        match &env.payload {
-            Event::Start { .. } if !self.started => self.started = true,
-            Event::Start { .. } | Event::Error { .. } => self.valid = false,
-            _ if !self.started => self.valid = false,
-            Event::ConfirmRequired { .. } => {
-                self.valid &= !self.confirmed;
-                self.confirmed = true;
-            }
-            Event::Done { ok, exit_code, .. } => {
-                let expected = if self.confirmed {
-                    ExitCode::ConfirmRequired
-                } else {
-                    ExitCode::Ok
-                };
-                self.valid &= *ok && *exit_code == expected.code();
-                self.terminal = Some(*exit_code);
-            }
-            _ => {}
-        }
+        self.record_payload_transition(&env.payload);
         emit(env);
     }
 }

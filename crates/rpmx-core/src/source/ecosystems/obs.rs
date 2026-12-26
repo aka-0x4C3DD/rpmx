@@ -60,6 +60,42 @@ impl<'r> ObsProvider<'r> {
     fn run_zypper(&self, args: &[String], elevate: bool) -> Result<String, BackendError> {
         run_zypper_command(self.runner, self.offline, args, elevate)
     }
+
+    fn query_repo_solvables(
+        &self,
+        repo_id: &str,
+        query: &str,
+        results: &mut Vec<PackageSummary>,
+    ) -> Result<(), BackendError> {
+        let args = vec![
+            "--xmlout".to_owned(),
+            "se".to_owned(),
+            "-s".to_owned(),
+            "-r".to_owned(),
+            repo_id.to_owned(),
+            query.to_owned(),
+        ];
+        match self.run_zypper(&args, false) {
+            Ok(stdout) => {
+                for mut item in parse_zypper_solvables(&stdout) {
+                    "obs".clone_into(&mut item.source);
+                    item.verified = Some(false);
+                    results.push(item);
+                }
+                Ok(())
+            }
+            Err(BackendError::NotFound(_)) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn obs_search_url(offline: bool, raw_env: Option<&str>) -> Option<&str> {
+    (!offline)
+        .then_some(raw_env)
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 impl SourceProvider for ObsProvider<'_> {
@@ -78,41 +114,18 @@ impl SourceProvider for ObsProvider<'_> {
         validate_query(query)?;
         let mut results = Vec::new();
         for repo in self.sources_list()?.into_iter().filter(|r| r.enabled) {
-            let args = vec![
-                "--xmlout".to_owned(),
-                "se".to_owned(),
-                "-s".to_owned(),
-                "-r".to_owned(),
-                repo.id,
-                query.to_owned(),
-            ];
-            match self.run_zypper(&args, false) {
-                Ok(stdout) => {
-                    for mut item in parse_zypper_solvables(&stdout) {
-                        "obs".clone_into(&mut item.source);
-                        item.verified = Some(false);
-                        results.push(item);
-                    }
-                }
-                Err(BackendError::NotFound(_)) => {}
-                Err(err) => return Err(err),
-            }
+            self.query_repo_solvables(&repo.id, query, &mut results)?;
         }
-
-        if !self.offline
-            && let Some(api_url) = env::var("RPMX_OBS_SEARCH_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        {
+        let raw_obs_url = env::var("RPMX_OBS_SEARCH_URL").ok();
+        if let Some(api_url) = obs_search_url(self.offline, raw_obs_url.as_deref()) {
             let url = format!(
                 "{}?match=contains(@name,{})",
-                api_url.trim(),
+                api_url,
                 encode_query_component(&format!("'{}'", query.trim().replace('\'', "")))
             );
             let out = run_checked(self.runner, "curl", &["-fsSL".to_owned(), url], false)?;
             results.extend(parse_obs_collection_xml(&out.stdout));
         }
-
         Ok(results)
     }
 
@@ -366,21 +379,33 @@ mod tests {
     use super::*;
     use crate::source::ScriptedRunner;
 
+    fn sample_opensuse_distro(id: &str, version_id: &str) -> crate::distro::DistroInfo {
+        crate::distro::DistroInfo {
+            id: id.to_owned(),
+            family: crate::distro::DistroFamily::OpenSuse,
+            variant: None,
+            version_id: Some(version_id.to_owned()),
+            pretty_name: "openSUSE".to_owned(),
+            logo: None,
+            is_immutable: false,
+            package_manager: crate::distro::PackageManager::Zypper,
+            upgrade_mode: crate::distro::UpgradeMode::Up,
+            supports_rollback: true,
+        }
+    }
+
+    fn ok_cmd_out(stdout: &str) -> crate::adapter::CommandOutput {
+        crate::adapter::CommandOutput {
+            exit_code: 0,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        }
+    }
+
     #[test]
     fn obs_target_validation_and_provider_ops_cover_edge_branches() {
         assert_eq!(
-            obs_distro_target(&crate::distro::DistroInfo {
-                id: "opensuse-leap".to_owned(),
-                family: crate::distro::DistroFamily::OpenSuse,
-                variant: None,
-                version_id: Some("15.6".to_owned()),
-                pretty_name: "Leap".to_owned(),
-                logo: None,
-                is_immutable: false,
-                package_manager: crate::distro::PackageManager::Zypper,
-                upgrade_mode: crate::distro::UpgradeMode::Up,
-                supports_rollback: true,
-            }),
+            obs_distro_target(&sample_opensuse_distro("opensuse-leap", "15.6")),
             "15.6"
         );
         assert!(validate_obs_mutating_op(&MutatingOp::Upgrade, "openSUSE_Tumbleweed").is_err());
@@ -453,31 +478,17 @@ mod tests {
             &self,
             _req: &crate::adapter::CommandRequest,
         ) -> Result<crate::adapter::CommandOutput, BackendError> {
-            self.0.borrow_mut().pop_front().unwrap_or_else(|| {
-                Ok(crate::adapter::CommandOutput {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                })
-            })
+            self.0
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| Ok(ok_cmd_out("")))
         }
     }
 
     #[test]
     fn obs_target_normalization_and_distro_fallback_cover_urls() {
         assert_eq!(
-            obs_distro_target(&crate::distro::DistroInfo {
-                id: "opensuse".to_owned(),
-                family: crate::distro::DistroFamily::OpenSuse,
-                variant: None,
-                version_id: Some(String::new()),
-                pretty_name: "openSUSE".to_owned(),
-                logo: None,
-                is_immutable: false,
-                package_manager: crate::distro::PackageManager::Zypper,
-                upgrade_mode: crate::distro::UpgradeMode::Up,
-                supports_rollback: true,
-            }),
+            obs_distro_target(&sample_opensuse_distro("opensuse", "")),
             "15.6"
         );
         let (sw_alias, sw_uri) = normalize_obs_add_target(
@@ -502,59 +513,69 @@ mod tests {
     }
 
     #[test]
-    fn obs_apply_and_not_found_repo_search_cover_mutations() {
+    fn obs_search_ignores_not_found_in_repo() {
         let xml_repos = r#"<stream><repo-list><repo alias="obs:tools" name="obs:tools" enabled="1" url="https://download.opensuse.org/repositories/devel:/tools/15.6/"/></repo-list></stream>"#;
         let runner = ObsSeqRunner(std::cell::RefCell::new(
             vec![
-                Ok(crate::adapter::CommandOutput {
-                    exit_code: 0,
-                    stdout: xml_repos.to_owned(),
-                    stderr: String::new(),
-                }),
+                Ok(ok_cmd_out(xml_repos)),
                 Err(BackendError::NotFound("no match in repo".to_owned())),
-                Ok(crate::adapter::CommandOutput {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                }),
-                Ok(crate::adapter::CommandOutput {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                }),
-                Ok(crate::adapter::CommandOutput {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                }),
             ]
             .into(),
         ));
-
         let provider = ObsProvider::new("15.6", &runner).with_offline(true);
-        let err_or_ok = provider
-            .search("ripgrep")
-            .expect("offline search ignores NotFound");
-        assert_eq!(err_or_ok, Vec::new());
+        assert_eq!(
+            provider.search("ripgrep").expect("offline search"),
+            Vec::new()
+        );
+    }
 
-        let apply_add = provider
-            .apply(&MutatingOp::SourceAdd {
-                name: "devel:tools".into(),
-                uri: None,
-            })
-            .expect("apply add");
-        assert!(apply_add.summary.contains("Added OBS repository"));
-        let apply_dis = provider
-            .apply(&MutatingOp::SourceDisable {
-                name: "devel:tools".into(),
-            })
-            .expect("apply disable");
-        assert!(apply_dis.summary.contains("Disabled OBS repository"));
-        let apply_rm = provider
-            .apply(&MutatingOp::SourceRemove {
-                name: "devel:tools".into(),
-            })
-            .expect("apply remove");
-        assert!(apply_rm.summary.contains("Removed OBS repository"));
+    #[test]
+    fn obs_apply_covers_source_add_disable_and_remove() {
+        let runner = ScriptedRunner::from_ok(&["", "", ""]);
+        let provider = ObsProvider::new("15.6", &runner).with_offline(true);
+        let cases = [
+            (
+                MutatingOp::SourceAdd {
+                    name: "devel:tools".into(),
+                    uri: None,
+                },
+                "Added OBS repository",
+            ),
+            (
+                MutatingOp::SourceDisable {
+                    name: "devel:tools".into(),
+                },
+                "Disabled OBS repository",
+            ),
+            (
+                MutatingOp::SourceRemove {
+                    name: "devel:tools".into(),
+                },
+                "Removed OBS repository",
+            ),
+        ];
+        for (op, expected) in cases {
+            assert!(
+                provider
+                    .apply(&op)
+                    .expect("apply")
+                    .summary
+                    .contains(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn obs_search_url_respects_offline_flag() {
+        assert_eq!(
+            obs_search_url(false, Some(" https://obs.example/search ")),
+            Some("https://obs.example/search")
+        );
+        assert_eq!(
+            obs_search_url(true, Some("https://obs.example/search")),
+            None
+        );
+        assert_eq!(obs_search_url(false, Some("   ")), None);
+        assert_eq!(obs_search_url(false, None), None);
     }
 }

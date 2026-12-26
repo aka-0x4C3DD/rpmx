@@ -885,9 +885,8 @@ impl RpmxConfig {
             "updates" => self.apply_updates_key(key, val, toml_mode),
             "appimage" => self.apply_appimage_key(key, val, toml_mode),
             "downloads" => self.apply_downloads_key(key, val, toml_mode),
-            "security" | "rollback" | "network" | "cache" | "logs" => {
-                self.apply_policy_and_runtime_key(section, key, val)
-            }
+            "security" | "rollback" => self.apply_security_or_rollback_key(section, key, val),
+            "network" | "cache" | "logs" => self.apply_runtime_key(section, key, val),
             _ => self.apply_ui_section_key(section, key, val, toml_mode),
         }
     }
@@ -902,6 +901,20 @@ impl RpmxConfig {
         match (section, key) {
             ("" | "sources", "priority") => self.priority = parse_list_value(val, toml_mode)?,
             ("" | "sources", "enabled") => self.enabled = parse_list_value(val, toml_mode)?,
+            ("" | "behavior", "offline") => self.offline = parse_bool_value(val, "offline")?,
+            _ => return self.apply_scope_key(section, key, val, toml_mode),
+        }
+        Ok(true)
+    }
+
+    fn apply_scope_key(
+        &mut self,
+        section: &str,
+        key: &str,
+        val: &str,
+        toml_mode: bool,
+    ) -> Result<bool, String> {
+        match (section, key) {
             ("" | "flatpak" | "sources.flatpak", "scope") | ("", "flatpak_scope") => {
                 let raw = parse_str_value(val, toml_mode)?;
                 let setting = ScopeSetting::parse(&raw, "flatpak.scope")?;
@@ -912,29 +925,39 @@ impl RpmxConfig {
                 let raw = parse_str_value(val, toml_mode)?;
                 self.tarball_scope_setting = ScopeSetting::parse(&raw, "tarball.scope")?;
             }
-            ("" | "behavior", "offline") => self.offline = parse_bool_value(val, "offline")?,
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn updates_bool_slot(&mut self, key: &str) -> Option<(&'static str, &mut bool)> {
+        match key {
+            "notifications" => Some(("updates.notifications", &mut self.updates.notifications)),
+            "ask_for_reboot" => Some(("updates.ask_for_reboot", &mut self.updates.ask_for_reboot)),
+            "check_on_startup" => Some((
+                "updates.check_on_startup",
+                &mut self.updates.check_on_startup,
+            )),
+            _ => None,
+        }
     }
 
     fn apply_updates_key(&mut self, key: &str, val: &str, toml_mode: bool) -> Result<bool, String> {
         match key {
             "check_interval" => {
                 self.updates.check_interval = parse_u32_value(val, "updates.check_interval")?;
+                return Ok(true);
             }
-            "notifications" => {
-                self.updates.notifications = parse_bool_value(val, "updates.notifications")?;
+            "ignored" => {
+                self.updates.ignored = parse_list_value(val, toml_mode)?;
+                return Ok(true);
             }
-            "ask_for_reboot" => {
-                self.updates.ask_for_reboot = parse_bool_value(val, "updates.ask_for_reboot")?;
-            }
-            "check_on_startup" => {
-                self.updates.check_on_startup = parse_bool_value(val, "updates.check_on_startup")?;
-            }
-            "ignored" => self.updates.ignored = parse_list_value(val, toml_mode)?,
-            _ => return Ok(false),
+            _ => {}
         }
+        let Some((label, slot)) = self.updates_bool_slot(key) else {
+            return Ok(false);
+        };
+        *slot = parse_bool_value(val, label)?;
         Ok(true)
     }
 
@@ -981,34 +1004,54 @@ impl RpmxConfig {
         Ok(true)
     }
 
-    fn apply_policy_and_runtime_key(
+    fn security_rollback_bool_slot(
+        &mut self,
+        section: &str,
+        key: &str,
+    ) -> Option<(&'static str, &mut bool)> {
+        match (section, key) {
+            ("security", "require_sha256") => {
+                Some(("security.require_sha256", &mut self.security.require_sha256))
+            }
+            ("security", "confirm_third_party_repos") => Some((
+                "security.confirm_third_party_repos",
+                &mut self.security.confirm_third_party_repos,
+            )),
+            ("rollback", "backup_on_overwrite") => Some((
+                "rollback.backup_on_overwrite",
+                &mut self.rollback.backup_on_overwrite,
+            )),
+            ("rollback", "auto_snapshot") => {
+                Some(("rollback.auto_snapshot", &mut self.rollback.auto_snapshot))
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_security_or_rollback_key(
+        &mut self,
+        section: &str,
+        key: &str,
+        val: &str,
+    ) -> Result<bool, String> {
+        if (section, key) == ("rollback", "max_backups") {
+            self.rollback.max_backups = parse_u32_value(val, "rollback.max_backups")?;
+            return Ok(true);
+        }
+        let Some((label, slot)) = self.security_rollback_bool_slot(section, key) else {
+            return Ok(false);
+        };
+        *slot = parse_bool_value(val, label)?;
+        Ok(true)
+    }
+
+    fn apply_cache_or_log_key(
         &mut self,
         section: &str,
         key: &str,
         val: &str,
     ) -> Result<bool, String> {
         match (section, key) {
-            ("security", "require_sha256") => {
-                self.security.require_sha256 = parse_bool_value(val, "security.require_sha256")?;
-            }
-            ("security", "confirm_third_party_repos") => {
-                self.security.confirm_third_party_repos =
-                    parse_bool_value(val, "security.confirm_third_party_repos")?;
-            }
-            ("rollback", "backup_on_overwrite") => {
-                self.rollback.backup_on_overwrite =
-                    parse_bool_value(val, "rollback.backup_on_overwrite")?;
-            }
-            ("rollback", "max_backups") => {
-                self.rollback.max_backups = parse_u32_value(val, "rollback.max_backups")?;
-            }
-            ("rollback", "auto_snapshot") => {
-                self.rollback.auto_snapshot = parse_bool_value(val, "rollback.auto_snapshot")?;
-            }
-            ("network", "timeout_secs") => {
-                self.network.timeout_secs =
-                    parse_bounded_u32(val, "network.timeout_secs", 5, 3600)?;
-            }
             ("cache", "ttl_minutes") => {
                 self.cache_ttl_minutes = parse_u32_value(val, "cache.ttl_minutes")?;
             }
@@ -1017,6 +1060,14 @@ impl RpmxConfig {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn apply_runtime_key(&mut self, section: &str, key: &str, val: &str) -> Result<bool, String> {
+        if (section, key) == ("network", "timeout_secs") {
+            self.network.timeout_secs = parse_bounded_u32(val, "network.timeout_secs", 5, 3600)?;
+            return Ok(true);
+        }
+        self.apply_cache_or_log_key(section, key, val)
     }
 
     fn apply_ui_section_key(
@@ -1037,14 +1088,25 @@ impl RpmxConfig {
             return Ok(false);
         }
         let raw = parse_str_value(val, toml_mode)?;
+        self.apply_ui_enum_key(key, &raw)
+    }
+
+    fn apply_ui_visual_key(&mut self, key: &str, raw: &str) -> Result<bool, String> {
         match key {
-            "startup_tab" => self.ui.startup_tab = StartupTab::parse(&raw)?,
-            "density" => self.ui.density = UiDensity::parse(&raw)?,
-            "color_scheme" => self.ui.color_scheme = UiColorScheme::parse(&raw)?,
-            "theme" => self.ui.theme = UiTheme::parse(&raw)?,
-            "surface" => self.ui.surface = UiSurfaceStyle::parse(&raw)?,
-            "accent_color" => self.ui.accent_color = parse_accent_color(&raw)?,
+            "theme" => self.ui.theme = UiTheme::parse(raw)?,
+            "surface" => self.ui.surface = UiSurfaceStyle::parse(raw)?,
+            "accent_color" => self.ui.accent_color = parse_accent_color(raw)?,
             _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn apply_ui_enum_key(&mut self, key: &str, raw: &str) -> Result<bool, String> {
+        match key {
+            "startup_tab" => self.ui.startup_tab = StartupTab::parse(raw)?,
+            "density" => self.ui.density = UiDensity::parse(raw)?,
+            "color_scheme" => self.ui.color_scheme = UiColorScheme::parse(raw)?,
+            _ => return self.apply_ui_visual_key(key, raw),
         }
         Ok(true)
     }

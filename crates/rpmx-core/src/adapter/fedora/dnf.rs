@@ -64,6 +64,49 @@ impl<'r> DnfAdapter<'r> {
         if self.use_dnf5 { "dnf5" } else { "dnf" }
     }
 
+    fn try_offline_provides(
+        &self,
+        target: &str,
+    ) -> Result<Option<Vec<PackageSummary>>, BackendError> {
+        if !self.offline {
+            let cached = self.runner.run(&CommandRequest {
+                program: self.program().to_owned(),
+                args: vec![
+                    "-C".to_owned(),
+                    "provides".to_owned(),
+                    "-q".to_owned(),
+                    target.to_owned(),
+                ],
+                elevate: false,
+            })?;
+            if cached.exit_code == 0 {
+                return Ok(Some(parse_dnf_provides(&cached.stdout)));
+            }
+        }
+        Ok(query_rpm_whatprovides(self.runner, target))
+    }
+
+    fn handles_provides_error(
+        &self,
+        out: &CommandOutput,
+        target: &str,
+    ) -> Result<Vec<PackageSummary>, BackendError> {
+        let (combined, detail) = redacted_combined_output(out);
+        if (self.offline || looks_like_metadata_offline_error(&combined))
+            && let Some(items) = self.try_offline_provides(target)?
+        {
+            return Ok(items);
+        }
+        if looks_like_not_found(&combined) {
+            return Ok(Vec::new());
+        }
+        Err(BackendError::CommandFailed {
+            program: self.program().to_owned(),
+            exit_code: out.exit_code,
+            stderr: detail,
+        })
+    }
+
     fn build_source_add_args(
         &self,
         name: &str,
@@ -326,37 +369,7 @@ impl DistroAdapter for DnfAdapter<'_> {
         if out.exit_code == 0 {
             return Ok(parse_dnf_provides(&out.stdout));
         }
-
-        let (combined, detail) = redacted_combined_output(&out);
-        if self.offline || looks_like_metadata_offline_error(&combined) {
-            if !self.offline {
-                let cached = self.runner.run(&CommandRequest {
-                    program: self.program().to_owned(),
-                    args: vec![
-                        "-C".to_owned(),
-                        "provides".to_owned(),
-                        "-q".to_owned(),
-                        target.to_owned(),
-                    ],
-                    elevate: false,
-                })?;
-                if cached.exit_code == 0 {
-                    return Ok(parse_dnf_provides(&cached.stdout));
-                }
-            }
-            if let Some(items) = query_rpm_whatprovides(self.runner, target) {
-                return Ok(items);
-            }
-        }
-
-        if looks_like_not_found(&combined) {
-            return Ok(Vec::new());
-        }
-        Err(BackendError::CommandFailed {
-            program: self.program().to_owned(),
-            exit_code: out.exit_code,
-            stderr: detail,
-        })
+        self.handles_provides_error(&out, target)
     }
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
@@ -1042,28 +1055,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dnf_source_args_and_parallel_bounds_cover_dnf4_and_dnf5() {
-        let runner = DnfSeqRunner::new(vec![]);
-        assert_eq!(
-            DnfAdapter::new(true, &runner)
-                .with_parallel_downloads(0)
-                .max_parallel_downloads,
-            Some(1)
-        );
-        assert_eq!(
-            DnfAdapter::new(true, &runner)
-                .with_parallel_downloads(99)
-                .max_parallel_downloads,
-            Some(20)
-        );
-        assert_eq!(
-            DnfAdapter::new(true, &runner)
-                .with_parallel_downloads(8)
-                .max_parallel_downloads,
-            Some(8)
-        );
+    fn dnf_cmd_out(exit_code: i32, stdout: &str, stderr: &str) -> CommandOutput {
+        CommandOutput {
+            exit_code,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        }
+    }
 
+    #[test]
+    fn dnf_parallel_bounds_and_rollback_args_cover_dnf4_and_dnf5() {
+        let runner = DnfSeqRunner::new(vec![]);
+        for (input, expected) in [(0, 1), (99, 20), (8, 8)] {
+            assert_eq!(
+                DnfAdapter::new(true, &runner)
+                    .with_parallel_downloads(input)
+                    .max_parallel_downloads,
+                Some(expected)
+            );
+        }
+        let dnf5 = DnfAdapter::new(true, &runner);
+        assert_eq!(
+            dnf5.build_mutating_args(
+                &MutatingOp::Rollback {
+                    tx_id: Some("12".into())
+                },
+                false
+            )
+            .unwrap(),
+            vec!["history", "rollback", "-y", "12"]
+        );
+    }
+
+    #[test]
+    fn dnf_source_args_cover_dnf4_and_dnf5() {
+        let runner = DnfSeqRunner::new(vec![]);
         let dnf5 = DnfAdapter::new(true, &runner);
         assert!(dnf5.build_source_add_args("r", None, false).is_err());
         assert_eq!(
@@ -1103,56 +1129,18 @@ mod tests {
             dnf4.build_source_disable_args("r", false).unwrap(),
             vec!["config-manager", "--set-disabled", "r"]
         );
-        assert_eq!(
-            dnf5.build_mutating_args(
-                &MutatingOp::Rollback {
-                    tx_id: Some("12".into())
-                },
-                false
-            )
-            .unwrap(),
-            vec!["history", "rollback", "-y", "12"]
-        );
     }
 
     #[test]
-    fn dnf_provides_updates_repolist_and_history_cover_edge_branches() {
+    fn dnf_provides_covers_offline_cache_rpm_fallback_and_errors() {
         let provides_runner = DnfSeqRunner::new(vec![
-            CommandOutput {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: "Cannot prepare internal mirrorlist".into(),
-            },
-            CommandOutput {
-                exit_code: 0,
-                stdout: "ripgrep-0:14.1.0-1.fc41.x86_64 : search".into(),
-                stderr: String::new(),
-            },
-            CommandOutput {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: "Cache-only enabled but no cache".into(),
-            },
-            CommandOutput {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
-            CommandOutput {
-                exit_code: 0,
-                stdout: "bash\n".into(),
-                stderr: String::new(),
-            },
-            CommandOutput {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: "No matches found".into(),
-            },
-            CommandOutput {
-                exit_code: 2,
-                stdout: String::new(),
-                stderr: "Database locked".into(),
-            },
+            dnf_cmd_out(1, "", "Cannot prepare internal mirrorlist"),
+            dnf_cmd_out(0, "ripgrep-0:14.1.0-1.fc41.x86_64 : search", ""),
+            dnf_cmd_out(1, "", "Cache-only enabled but no cache"),
+            dnf_cmd_out(1, "", ""),
+            dnf_cmd_out(0, "bash\n", ""),
+            dnf_cmd_out(1, "", "No matches found"),
+            dnf_cmd_out(2, "", "Database locked"),
         ]);
         let p_adapter = DnfAdapter::new(true, &provides_runner);
         assert_eq!(p_adapter.search_provides("/usr/bin/rg").unwrap().len(), 1);
@@ -1168,33 +1156,13 @@ mod tests {
     }
 
     #[test]
-    fn dnf_info_updates_repolist_and_history_cover_edges() {
+    fn dnf_info_and_updates_cover_edge_branches() {
         let list_runner = DnfSeqRunner::new(vec![
-            CommandOutput {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
-            CommandOutput {
-                exit_code: 2,
-                stdout: String::new(),
-                stderr: "fatal".into(),
-            },
-            CommandOutput {
-                exit_code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            },
-            CommandOutput {
-                exit_code: 100,
-                stdout: "bat.x86_64 0.25.0-1.fc41 updates\n".into(),
-                stderr: String::new(),
-            },
-            CommandOutput {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: "bad check-update".into(),
-            },
+            dnf_cmd_out(1, "", ""),
+            dnf_cmd_out(2, "", "fatal"),
+            dnf_cmd_out(0, "", ""),
+            dnf_cmd_out(100, "bat.x86_64 0.25.0-1.fc41 updates\n", ""),
+            dnf_cmd_out(1, "", "bad check-update"),
         ]);
         let l_adapter = DnfAdapter::new(true, &list_runner).with_offline(true);
         assert!(matches!(
@@ -1211,7 +1179,10 @@ mod tests {
             l_adapter.list(ListFilter::Updates),
             Err(BackendError::CommandFailed { exit_code: 1, .. })
         ));
+    }
 
+    #[test]
+    fn dnf_repolist_and_history_parsers_cover_edges() {
         let repos = parse_dnf_repolist(
             "repo id repo name status\nupdates Fedora Updates enabled\ndisabled_r Disabled Repo disabled\nsingleton\n",
         );

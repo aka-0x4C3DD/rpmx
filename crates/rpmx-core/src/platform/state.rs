@@ -166,15 +166,16 @@ fn parse_passwd_entry(line: &str, uid: u32) -> Option<(String, PathBuf)> {
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
-    let mut fields = trimmed.split(':');
-    let user = fields.next()?.trim();
-    let _pw = fields.next()?;
-    let parsed_uid = fields.next()?.trim().parse::<u32>().ok()?;
-    let _gid = fields.next()?;
-    let _gecos = fields.next()?;
-    let home = fields.next()?.trim();
-    (parsed_uid == uid && !user.is_empty() && home.starts_with('/'))
-        .then(|| (user.to_owned(), PathBuf::from(home)))
+    let parts: Vec<&str> = trimmed.splitn(7, ':').collect();
+    let [user, _, uid_raw, _, _, home, ..] = parts.as_slice() else {
+        return None;
+    };
+    let user = user.trim();
+    let home = home.trim();
+    let ok = uid_raw.trim().parse::<u32>().ok() == Some(uid)
+        && !user.is_empty()
+        && home.starts_with('/');
+    ok.then(|| (user.to_owned(), PathBuf::from(home)))
 }
 
 /// Parses an `/etc/passwd`-formatted string to find a non-root user's absolute home directory.
@@ -464,27 +465,44 @@ impl StateStore {
         Ok(out)
     }
 
+    /// Executes a read-only `SQLite` query for `scope`, returning `Ok(Vec::new())` when absent.
+    fn query_readonly_rows<T, P, F>(
+        &self,
+        scope: StateScope,
+        sql: &str,
+        query_params: P,
+        map_row: F,
+    ) -> Result<Vec<T>, BackendError>
+    where
+        P: rusqlite::Params,
+        F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    {
+        let Some((conn, db_path)) = self.open_readonly(scope)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = match conn.prepare(sql) {
+            Ok(stmt) => stmt,
+            Err(err) if is_missing_table(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(map_sqlite_err(db_path, &err)),
+        };
+        stmt.query_map(query_params, map_row)
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<T>>>)
+            .map_err(|e| map_sqlite_err(db_path, &e))
+    }
+
     /// Queries all recorded package manifest rows for `source` within a single `scope`.
     fn list_manifests_in_scope(
         &self,
         scope: StateScope,
         source: &str,
     ) -> Result<Vec<InstalledTarball>, BackendError> {
-        let Some((conn, db_path)) = self.open_readonly(scope)? else {
-            return Ok(Vec::new());
-        };
-        let mut stmt = match conn.prepare(
+        self.query_readonly_rows(
+            scope,
             "SELECT source, name, version, prefix, sha256, uri, installed_at \
              FROM packages WHERE scope = ?1 AND source = ?2 \
              ORDER BY installed_at DESC, name ASC",
-        ) {
-            Ok(stmt) => stmt,
-            Err(err) if is_missing_table(&err) => return Ok(Vec::new()),
-            Err(err) => return Err(map_sqlite_err(db_path, &err)),
-        };
-
-        let rows = stmt
-            .query_map(params![scope.as_str(), source], |row| {
+            params![scope.as_str(), source],
+            |row| {
                 Ok(InstalledTarball {
                     scope,
                     source: row.get(0)?,
@@ -495,14 +513,8 @@ impl StateStore {
                     uri: row.get(5)?,
                     installed_at: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
                 })
-            })
-            .map_err(|e| map_sqlite_err(db_path, &e))?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| map_sqlite_err(db_path, &e))?);
-        }
-        Ok(out)
+            },
+        )
     }
 
     /// Finds a recorded tarball and its installed file manifest in `scope`.
@@ -538,33 +550,19 @@ impl StateStore {
         else {
             return Ok(None);
         };
-
-        let Some((conn, db_path)) = self.open_readonly(scope)? else {
-            return Ok(None);
-        };
-        let mut stmt = match conn.prepare(
+        let files = self.query_readonly_rows(
+            scope,
             "SELECT path, sha256 FROM package_files \
              WHERE scope = ?1 AND source = ?2 AND package_name = ?3 \
              ORDER BY path ASC",
-        ) {
-            Ok(stmt) => stmt,
-            Err(err) if is_missing_table(&err) => return Ok(Some((pkg, Vec::new()))),
-            Err(err) => return Err(map_sqlite_err(db_path, &err)),
-        };
-
-        let rows = stmt
-            .query_map(params![scope.as_str(), source, pkg.name], |row| {
+            params![scope.as_str(), source, pkg.name],
+            |row| {
                 Ok(InstalledFileEntry {
                     path: row.get(0)?,
                     sha256: row.get(1)?,
                 })
-            })
-            .map_err(|e| map_sqlite_err(db_path, &e))?;
-
-        let mut files = Vec::new();
-        for row in rows {
-            files.push(row.map_err(|e| map_sqlite_err(db_path, &e))?);
-        }
+            },
+        )?;
         Ok(Some((pkg, files)))
     }
 
@@ -617,19 +615,11 @@ impl StateStore {
 
     /// Reads raw history rows from the `SQLite` database for a single `scope`.
     fn read_history_in_scope(&self, scope: StateScope) -> Result<Vec<RawHistoryRow>, BackendError> {
-        let Some((conn, db_path)) = self.open_readonly(scope)? else {
-            return Ok(Vec::new());
-        };
-        let mut stmt = match conn.prepare(
+        self.query_readonly_rows(
+            scope,
             "SELECT id, ts, source, command, summary FROM history ORDER BY ts DESC, id DESC",
-        ) {
-            Ok(stmt) => stmt,
-            Err(err) if is_missing_table(&err) => return Ok(Vec::new()),
-            Err(err) => return Err(map_sqlite_err(db_path, &err)),
-        };
-
-        let rows = stmt
-            .query_map([], |row| {
+            [],
+            |row| {
                 Ok(RawHistoryRow {
                     id: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
                     ts: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
@@ -637,14 +627,8 @@ impl StateStore {
                     command: row.get(3)?,
                     summary: row.get(4)?,
                 })
-            })
-            .map_err(|e| map_sqlite_err(db_path, &e))?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| map_sqlite_err(db_path, &e))?);
-        }
-        Ok(out)
+            },
+        )
     }
 
     /// Opens the scoped `SQLite` database read-only, returning `Ok(None)` when absent.
@@ -956,30 +940,14 @@ impl StateStore {
         scope: StateScope,
         source: Option<&str>,
     ) -> Result<Vec<JournalEntry>, BackendError> {
-        let Some((conn, db_path)) = self.open_readonly(scope)? else {
-            return Ok(Vec::new());
-        };
-        let mut stmt = match conn.prepare(
+        self.query_readonly_rows(
+            scope,
             "SELECT id, source, op, target, previous_ref, backup_dir, metadata_json, ts, rolled_back \
              FROM tx_journal WHERE scope = ?1 AND (?2 IS NULL OR lower(source) = lower(?2)) \
              ORDER BY ts DESC, id DESC",
-        ) {
-            Ok(stmt) => stmt,
-            Err(err) if is_missing_table(&err) => return Ok(Vec::new()),
-            Err(err) => return Err(map_sqlite_err(db_path, &err)),
-        };
-
-        let rows = stmt
-            .query_map(params![scope.as_str(), source], |row| {
-                row_to_journal_entry(scope, row)
-            })
-            .map_err(|e| map_sqlite_err(db_path, &e))?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| map_sqlite_err(db_path, &e))?);
-        }
-        Ok(out)
+            params![scope.as_str(), source],
+            |row| row_to_journal_entry(scope, row),
+        )
     }
 
     /// Finds an active (not rolled back) journal entry for `source` by `id` or latest when `id` is `None`.
@@ -1043,7 +1011,17 @@ impl StateStore {
         if self.open_readonly(scope)?.is_none() {
             return Ok(0);
         }
-        let to_prune = self.with_write_tx(scope, |tx, db_path| {
+        let to_prune = self.collect_prunable_backups(scope, source, max_backups)?;
+        remove_pruned_backup_dirs(&to_prune)
+    }
+
+    fn collect_prunable_backups(
+        &self,
+        scope: StateScope,
+        source: &str,
+        max_backups: usize,
+    ) -> Result<Vec<(i64, PathBuf)>, BackendError> {
+        self.with_write_tx(scope, |tx, db_path| {
             let mut stmt = tx
                 .prepare(
                     "SELECT id, backup_dir, rolled_back FROM tx_journal \
@@ -1059,44 +1037,32 @@ impl StateStore {
                         row.get::<_, i64>(2)? != 0,
                     ))
                 })
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
                 .map_err(|e| map_sqlite_err(db_path, &e))?;
-
-            let mut kept_active = 0usize;
-            let mut prune = Vec::new();
-            for row in rows {
-                let (id, dir, rolled_back) = row.map_err(|e| map_sqlite_err(db_path, &e))?;
-                if !rolled_back && kept_active < max_backups {
-                    kept_active += 1;
-                } else {
-                    let checked =
-                        self.checked_backup_dir(scope, source, id, Some(Path::new(&dir)))?;
-                    prune.push((id, checked));
-                }
-            }
-            for (id, _) in &prune {
-                tx.execute(
-                    "UPDATE tx_journal SET backup_dir = NULL WHERE scope = ?1 AND id = ?2",
-                    params![scope.as_str(), id],
-                )
-                .map_err(|e| map_sqlite_err(db_path, &e))?;
-            }
+            let prune = self.select_backup_dirs_to_prune(scope, source, max_backups, &rows)?;
+            clear_pruned_backup_columns(tx, scope, &prune, db_path)?;
             Ok(prune)
-        })?;
+        })
+    }
 
-        let mut pruned = 0usize;
-        for (_, dir_path) in to_prune {
-            match fs::remove_dir_all(&dir_path) {
-                Ok(()) => pruned += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(BackendError::Io(format!(
-                        "failed to prune backup dir {}: {e}",
-                        dir_path.display()
-                    )));
-                }
+    fn select_backup_dirs_to_prune(
+        &self,
+        scope: StateScope,
+        source: &str,
+        max_backups: usize,
+        rows: &[(i64, String, bool)],
+    ) -> Result<Vec<(i64, PathBuf)>, BackendError> {
+        let mut kept_active = 0usize;
+        let mut prune = Vec::new();
+        for &(id, ref dir, rolled_back) in rows {
+            if !rolled_back && kept_active < max_backups {
+                kept_active += 1;
+            } else {
+                let checked = self.checked_backup_dir(scope, source, id, Some(Path::new(dir)))?;
+                prune.push((id, checked));
             }
         }
-        Ok(pruned)
+        Ok(prune)
     }
 
     /// Projects `tx_journal` entries into additive [`HistoryRecord`] items carrying `source` and `rollback_id`.
@@ -1128,6 +1094,39 @@ impl StateStore {
             })
             .collect())
     }
+}
+
+fn clear_pruned_backup_columns(
+    tx: &rusqlite::Transaction<'_>,
+    scope: StateScope,
+    prune: &[(i64, PathBuf)],
+    db_path: &Path,
+) -> Result<(), BackendError> {
+    for (id, _) in prune {
+        tx.execute(
+            "UPDATE tx_journal SET backup_dir = NULL WHERE scope = ?1 AND id = ?2",
+            params![scope.as_str(), id],
+        )
+        .map_err(|e| map_sqlite_err(db_path, &e))?;
+    }
+    Ok(())
+}
+
+fn remove_pruned_backup_dirs(to_prune: &[(i64, PathBuf)]) -> Result<usize, BackendError> {
+    let mut pruned = 0usize;
+    for (_, dir_path) in to_prune {
+        match fs::remove_dir_all(dir_path) {
+            Ok(()) => pruned += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(BackendError::Io(format!(
+                    "failed to prune backup dir {}: {e}",
+                    dir_path.display()
+                )));
+            }
+        }
+    }
+    Ok(pruned)
 }
 
 /// Maps a `rusqlite` `tx_journal` query row into a [`JournalEntry`].
@@ -1314,17 +1313,15 @@ mod tests {
     }
 
     #[test]
-    fn state_store_rejects_corrupt_dir_and_nul_fields_and_prunes_safely() {
+    fn state_store_handles_missing_and_corrupt_db_paths() {
         let base = scratch_dir("errors");
         let user_db = base.join("user.db");
-        let sys_db = base.join("sys.db");
-        let store = StateStore::with_paths(user_db.clone(), sys_db);
+        let store = StateStore::with_paths(user_db.clone(), base.join("sys.db"));
 
-        // Missing DB paths succeed cleanly as no-ops / empty queries.
         assert_eq!(
             store
                 .prune_backup_dirs(StateScope::User, "tarball", 1)
-                .expect("missing prune"),
+                .unwrap(),
             0
         );
         assert!(
@@ -1333,17 +1330,14 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(
-            store.list_tarballs(Some(StateScope::User)).expect("empty"),
+            store.list_tarballs(Some(StateScope::User)).unwrap(),
             Vec::new()
         );
-
-        // NUL validation prevents writing invalid metadata.
         assert!(matches!(
             store.record_history(StateScope::User, "tar\0", 1, "cmd", None),
             Err(BackendError::UnsupportedOp(_))
         ));
 
-        // Directory at DB path is rejected by open_readonly.
         fs::create_dir_all(&user_db).expect("create dir db");
         assert!(matches!(
             store.list_tarballs(Some(StateScope::User)),
@@ -1351,41 +1345,21 @@ mod tests {
         ));
         fs::remove_dir_all(&user_db).expect("remove dir db");
 
-        // Corrupt bytes in DB path surface contextual corrupt-DB error.
         fs::write(&user_db, b"not-a-sqlite-database").expect("write corrupt db");
         assert!(matches!(
             store.list_tarballs(Some(StateScope::User)),
             Err(BackendError::Io(msg)) if msg.contains("corrupt")
         ));
-        let _ = fs::remove_file(&user_db);
+        let _ = fs::remove_dir_all(&base);
+    }
 
-        // Journal backup pruning deletes old backup dirs while ignoring missing dirs.
-        let id1 = store
-            .record_journal(
-                StateScope::User,
-                &NewJournalEntry {
-                    source: "tarball",
-                    op: "install",
-                    target: "demo",
-                    previous_ref: None,
-                    backup_dir: None,
-                    metadata_json: Some("{\"v\":1}"),
-                    ts: 10,
-                },
-            )
-            .expect("journal 1");
-        let b1 = store.backup_dir_for(StateScope::User, "tarball", id1);
-        fs::create_dir_all(&b1).expect("mkdir backup 1");
-        store
-            .update_journal_backup(
-                StateScope::User,
-                id1,
-                Some(&b1.to_string_lossy()),
-                Some("{\"v\":1}"),
-            )
-            .expect("set b1");
-
-        let id2 = store
+    fn seed_backup_journal_dir(
+        store: &StateStore,
+        op_ts: u64,
+        meta: Option<&str>,
+        create_dir: bool,
+    ) -> PathBuf {
+        let id = store
             .record_journal(
                 StateScope::User,
                 &NewJournalEntry {
@@ -1394,30 +1368,85 @@ mod tests {
                     target: "demo",
                     previous_ref: Some("v1"),
                     backup_dir: None,
-                    metadata_json: None,
-                    ts: 20,
+                    metadata_json: meta,
+                    ts: op_ts,
                 },
             )
-            .expect("journal 2");
-        let b2_missing = store.backup_dir_for(StateScope::User, "tarball", id2);
+            .expect("seed journal");
+        let dir = store.backup_dir_for(StateScope::User, "tarball", id);
+        if create_dir {
+            fs::create_dir_all(&dir).expect("mkdir backup");
+        }
         store
-            .update_journal_backup(
-                StateScope::User,
-                id2,
-                Some(&b2_missing.to_string_lossy()),
-                None,
-            )
-            .expect("set b2");
-        store
-            .mark_journal_rolled_back(StateScope::User, id2)
-            .expect("mark rolled back");
+            .update_journal_backup(StateScope::User, id, Some(&dir.to_string_lossy()), meta)
+            .expect("set backup");
+        if meta.is_none() {
+            store
+                .mark_journal_rolled_back(StateScope::User, id)
+                .expect("mark rolled back");
+        }
+        dir
+    }
 
-        let pruned = store
-            .prune_backup_dirs(StateScope::User, "tarball", 0)
-            .expect("prune all");
-        assert_eq!(pruned, 1);
+    #[test]
+    fn state_store_prune_backup_dirs_deletes_active_and_skips_missing() {
+        let base = scratch_dir("prune");
+        let store = StateStore::with_paths(base.join("user.db"), base.join("sys.db"));
+        let b1 = seed_backup_journal_dir(&store, 10, Some("{\"v\":1}"), true);
+        let _b2 = seed_backup_journal_dir(&store, 20, None, false);
+        assert_eq!(
+            store
+                .prune_backup_dirs(StateScope::User, "tarball", 0)
+                .unwrap(),
+            1
+        );
         assert!(!b1.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
 
+    #[test]
+    fn state_store_prune_backup_dirs_clears_columns_and_rejects_non_dir() {
+        let base = scratch_dir("prune-col");
+        let store = StateStore::with_paths(base.join("user.db"), base.join("sys.db"));
+        let b1 = seed_backup_journal_dir(&store, 10, Some("{\"v\":1}"), true);
+        let b2 = seed_backup_journal_dir(&store, 20, Some("{\"v\":1}"), true);
+        assert_eq!(
+            store
+                .prune_backup_dirs(StateScope::User, "tarball", 1)
+                .unwrap(),
+            1
+        );
+        assert!(!b1.exists() && b2.exists());
+        let rows = store
+            .list_journal(Some(StateScope::User), Some("tarball"))
+            .unwrap();
+        assert!(
+            rows.iter()
+                .find(|r| r.ts == 10)
+                .unwrap()
+                .backup_dir
+                .is_none()
+        );
+        assert!(
+            rows.iter()
+                .find(|r| r.ts == 20)
+                .unwrap()
+                .backup_dir
+                .is_some()
+        );
+
+        let bad_path = seed_backup_journal_dir(&store, 5, Some("{\"v\":1}"), true);
+        fs::write(bad_path.join("locked"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(matches!(
+                store.prune_backup_dirs(StateScope::User, "tarball", 0),
+                Err(BackendError::Io(_))
+            ));
+            fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

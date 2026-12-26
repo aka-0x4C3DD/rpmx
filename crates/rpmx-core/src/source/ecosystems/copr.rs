@@ -78,55 +78,31 @@ impl SourceProvider for CoprProvider<'_> {
 
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
         let spec = normalize_copr_spec(pkg)?;
-
         if let Some(local) = self
             .sources_list()?
             .into_iter()
             .find(|r| r.id.eq_ignore_ascii_case(&spec) || r.name.eq_ignore_ascii_case(&spec))
         {
-            let pkg_note = self.project_packages_note(&spec);
-            let hub = local.name.split('/').next().map(str::to_owned);
-            let base_desc = format!("Fedora COPR repository ({})", local.name);
-            let description = Some(match pkg_note {
-                Some(pkgs) => format!("{base_desc} — {pkgs}"),
-                None => base_desc,
-            });
-            return Ok(PackageDetails {
-                name: local.id,
-                version: if local.enabled {
-                    "enabled".to_owned()
-                } else {
-                    "disabled".to_owned()
-                },
-                source: "copr".to_owned(),
-                installed: local.enabled,
-                summary: local.uri,
-                description,
-                arch: None,
-                repo: hub,
-                license: None,
-            });
+            return Ok(self.local_repo_details(&spec, local));
         }
-
         let hits = self.search(&spec)?;
-        if let Some(hit) = hits
+        let Some(hit) = hits
             .into_iter()
             .find(|h| h.name.eq_ignore_ascii_case(&spec))
-        {
-            let pkg_note = self.project_packages_note(&spec);
-            return Ok(PackageDetails {
-                name: hit.name,
-                version: hit.version.unwrap_or_else(|| "available".to_owned()),
-                source: "copr".to_owned(),
-                installed: hit.installed,
-                summary: hit.summary,
-                description: pkg_note,
-                arch: None,
-                repo: Some("copr.fedorainfracloud.org".to_owned()),
-                license: None,
-            });
-        }
-        Err(BackendError::NotFound(spec))
+        else {
+            return Err(BackendError::NotFound(spec));
+        };
+        Ok(PackageDetails {
+            name: hit.name,
+            version: hit.version.unwrap_or_else(|| "available".to_owned()),
+            source: "copr".to_owned(),
+            installed: hit.installed,
+            summary: hit.summary,
+            description: self.project_packages_note(&spec),
+            arch: None,
+            repo: Some("copr.fedorainfracloud.org".to_owned()),
+            license: None,
+        })
     }
 
     fn list(&self, _filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
@@ -177,11 +153,13 @@ impl SourceProvider for CoprProvider<'_> {
     }
 }
 
+fn resolve_copr_api_base(raw: Option<&str>) -> String {
+    raw.filter(|s| !s.trim().is_empty())
+        .map_or_else(|| DEFAULT_COPR_API.to_owned(), str::to_owned)
+}
+
 fn copr_api_base() -> String {
-    env::var("RPMX_COPR_API")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_COPR_API.to_owned())
+    resolve_copr_api_base(env::var("RPMX_COPR_API").ok().as_deref())
 }
 
 fn copr_outcome(op: &MutatingOp, name: &str, applied: bool) -> ActionOutcome {
@@ -206,6 +184,31 @@ fn copr_outcome(op: &MutatingOp, name: &str, applied: bool) -> ActionOutcome {
 }
 
 impl CoprProvider<'_> {
+    fn local_repo_details(&self, spec: &str, local: RepoSource) -> PackageDetails {
+        let pkg_note = self.project_packages_note(spec);
+        let hub = local.name.split('/').next().map(str::to_owned);
+        let base_desc = format!("Fedora COPR repository ({})", local.name);
+        let description = Some(match pkg_note {
+            Some(pkgs) => format!("{base_desc} — {pkgs}"),
+            None => base_desc,
+        });
+        PackageDetails {
+            name: local.id,
+            version: if local.enabled {
+                "enabled".to_owned()
+            } else {
+                "disabled".to_owned()
+            },
+            source: "copr".to_owned(),
+            installed: local.enabled,
+            summary: local.uri,
+            description,
+            arch: None,
+            repo: hub,
+            license: None,
+        }
+    }
+
     fn project_packages_note(&self, spec: &str) -> Option<String> {
         let api_packages = self.fetch_project_packages(spec);
         (!api_packages.is_empty()).then(|| format!("Packages: {}", api_packages.join(", ")))
@@ -308,20 +311,25 @@ pub fn normalize_copr_spec(spec: &str) -> Result<String, BackendError> {
     Ok(trimmed.to_owned())
 }
 
+fn has_invalid_copr_chars(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    trimmed.is_empty()
+        || trimmed != spec
+        || trimmed.starts_with('-')
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.contains('\0')
+}
+
 fn validate_copr_spec(spec: &str) -> Result<(), BackendError> {
     let err = || {
         BackendError::UnsupportedOp(format!(
             "invalid COPR project spec `{spec}` (expected `owner/project` or `hub/owner/project`)"
         ))
     };
-    let trimmed = spec.trim();
-    if trimmed.is_empty() || trimmed != spec || trimmed.starts_with('-') {
+    if has_invalid_copr_chars(spec) {
         return Err(err());
     }
-    if trimmed.contains(char::is_whitespace) || trimmed.contains('\0') {
-        return Err(err());
-    }
-    let parts: Vec<&str> = trimmed.split('/').collect();
+    let parts: Vec<&str> = spec.split('/').collect();
     if !matches!(parts.len(), 2 | 3)
         || parts
             .iter()
@@ -508,88 +516,58 @@ mod tests {
     }
 
     #[test]
-    fn copr_api_base_and_outcome_cover_env_and_all_ops() {
-        if let Ok(mode) = env::var("RPMX_COPR_API_CHILD") {
-            match mode.as_str() {
-                "default" | "blank" => assert_eq!(copr_api_base(), DEFAULT_COPR_API),
-                "custom" => {
-                    assert_eq!(copr_api_base(), "https://custom.copr.example/api_3");
-                }
-                other => panic!("unexpected child mode: {other}"),
-            }
-            return;
-        }
-
-        let exe = env::current_exe().expect("current test binary");
-        let test_name = "source::copr::tests::copr_api_base_and_outcome_cover_env_and_all_ops";
-        for (mode, val) in [
-            ("default", None),
-            ("custom", Some("https://custom.copr.example/api_3")),
-            ("blank", Some("   ")),
-        ] {
-            let mut cmd = std::process::Command::new(&exe);
-            cmd.args(["--exact", test_name, "--nocapture"])
-                .env("RPMX_COPR_API_CHILD", mode);
-            match val {
-                Some(v) => {
-                    cmd.env("RPMX_COPR_API", v);
-                }
-                None => {
-                    cmd.env_remove("RPMX_COPR_API");
-                }
-            }
-            let out = cmd.output().expect("spawn copr_api_base child");
-            assert!(
-                out.status.success(),
-                "child {mode} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        let add = copr_outcome(
-            &MutatingOp::SourceAdd {
-                name: "alice/tool".into(),
-                uri: None,
-            },
-            "alice/tool",
-            false,
-        );
-        assert_eq!(add.summary, "Enable COPR repository alice/tool");
+    fn copr_api_base_resolution_and_outcomes_cover_env_and_ops() {
+        assert_eq!(resolve_copr_api_base(None), DEFAULT_COPR_API);
+        assert_eq!(resolve_copr_api_base(Some("   ")), DEFAULT_COPR_API);
         assert_eq!(
-            copr_outcome(
-                &MutatingOp::SourceAdd {
+            resolve_copr_api_base(Some("https://custom.copr.example/api_3")),
+            "https://custom.copr.example/api_3"
+        );
+        let base_url = copr_api_base();
+        assert!(
+            base_url.starts_with("http://") || base_url.starts_with("https://"),
+            "unexpected COPR API base URL: {base_url}"
+        );
+
+        let cases = [
+            (
+                MutatingOp::SourceAdd {
                     name: "alice/tool".into(),
                     uri: None,
                 },
-                "alice/tool",
+                false,
+                "Enable COPR repository alice/tool",
+            ),
+            (
+                MutatingOp::SourceAdd {
+                    name: "alice/tool".into(),
+                    uri: None,
+                },
                 true,
-            )
-            .summary,
-            "Enabled COPR repository alice/tool"
-        );
-        assert_eq!(
-            copr_outcome(
-                &MutatingOp::SourceDisable {
+                "Enabled COPR repository alice/tool",
+            ),
+            (
+                MutatingOp::SourceDisable {
                     name: "alice/tool".into(),
                 },
-                "alice/tool",
                 true,
-            )
-            .summary,
-            "Disabled COPR repository alice/tool"
-        );
-        assert_eq!(
-            copr_outcome(
-                &MutatingOp::SourceRemove {
+                "Disabled COPR repository alice/tool",
+            ),
+            (
+                MutatingOp::SourceRemove {
                     name: "alice/tool".into(),
                 },
-                "alice/tool",
                 true,
-            )
-            .summary,
-            "Removed COPR repository alice/tool"
-        );
+                "Removed COPR repository alice/tool",
+            ),
+        ];
+        for (op, applied, expected) in cases {
+            assert_eq!(copr_outcome(&op, "alice/tool", applied).summary, expected);
+        }
+    }
 
+    #[test]
+    fn validate_copr_spec_rejects_malformed_inputs() {
         assert!(validate_copr_spec("owner/project").is_ok());
         assert!(validate_copr_spec("hub/owner/project").is_ok());
         for bad in [

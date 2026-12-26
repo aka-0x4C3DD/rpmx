@@ -5033,7 +5033,43 @@ fn diagnostics_and_unknown_source_cli_error_paths_return_expected_codes() {
         ],
     );
     assert_eq!(diag_txt.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&diag_txt.stdout).contains("Exported:"));
+    let diag_stdout = String::from_utf8_lossy(&diag_txt.stdout);
+    assert!(diag_stdout.contains("Distro:"));
+    assert!(diag_stdout.contains("Log dir:"));
+    assert!(diag_stdout.contains("Issue URL:"));
+    assert!(diag_stdout.contains("Exported:"));
+
+    #[cfg(feature = "provider-tarball")]
+    {
+        let tb_cfg = mock.dir.join("tb.toml");
+        fs::write(&tb_cfg, "[sources]\nenabled = [\"native\", \"tarball\"]\n").unwrap();
+        let tb_cfg_s = tb_cfg.to_string_lossy().into_owned();
+        let del_data_err = run_rpmx(
+            &mock.dir,
+            &[
+                ("RPMX_OSTREE_BOOTED", "0"),
+                ("RPMX_CONFIG", tb_cfg_s.as_str()),
+            ],
+            &[
+                "--output",
+                "json",
+                "--system",
+                "--yes",
+                "remove",
+                "--from",
+                "tarball",
+                "--delete-data",
+                "demo",
+            ],
+        );
+        assert_ne!(del_data_err.status.code(), Some(0));
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&del_data_err.stdout),
+            String::from_utf8_lossy(&del_data_err.stderr)
+        );
+        assert!(combined.contains("--delete-data"), "{combined}");
+    }
 
     for subcmd in ["info", "search"] {
         let unk = run_rpmx(

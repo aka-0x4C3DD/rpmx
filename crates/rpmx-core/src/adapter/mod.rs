@@ -870,7 +870,9 @@ impl std::error::Error for BackendError {}
 
 /// Uniform contract for Fedora and openSUSE distro package managers.
 pub trait DistroAdapter {
+    /// Returns the underlying package-manager backend kind.
     fn backend(&self) -> PackageManager;
+    /// Returns `true` for image-based/transactional immutable backends.
     fn is_immutable(&self) -> bool;
 
     /// Searches native packages matching `query`.
@@ -1150,42 +1152,49 @@ pub(crate) fn reject_delete_data_if_requested(
     Ok(())
 }
 
-pub(crate) fn validate_op(op: &MutatingOp) -> Result<(), BackendError> {
-    match op {
-        MutatingOp::Install { target } => {
-            validate_non_flag(target, "install target")?;
-            let looks_like_path = Path::new(target)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rpm"))
-                || target.starts_with('/')
-                || target.starts_with("./")
-                || target.starts_with("../");
-            if looks_like_path && !Path::new(target).is_file() {
-                return Err(BackendError::NotFound(format!(
-                    "local package file not found: {target}"
-                )));
-            }
-        }
-        MutatingOp::Remove { pkg, .. } | MutatingOp::Update { pkg: Some(pkg) } => {
-            validate_non_flag(pkg, "package name")?;
-        }
-        MutatingOp::Update { pkg: None }
-        | MutatingOp::Upgrade
-        | MutatingOp::Rollback { tx_id: None } => {}
-        MutatingOp::SourceAdd { name, uri } => {
-            validate_non_flag(name, "source name")?;
-            if let Some(u) = uri.as_deref() {
-                validate_non_flag(u, "source URI")?;
-            }
-        }
-        MutatingOp::SourceDisable { name } | MutatingOp::SourceRemove { name } => {
-            validate_non_flag(name, "source name")?;
-        }
-        MutatingOp::Rollback { tx_id: Some(id) } => {
-            validate_non_flag(id, "transaction ID")?;
-        }
+fn validate_install_target(target: &str) -> Result<(), BackendError> {
+    validate_non_flag(target, "install target")?;
+    let looks_like_path = Path::new(target)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rpm"))
+        || target.starts_with('/')
+        || target.starts_with("./")
+        || target.starts_with("../");
+    if looks_like_path && !Path::new(target).is_file() {
+        return Err(BackendError::NotFound(format!(
+            "local package file not found: {target}"
+        )));
     }
     Ok(())
+}
+
+fn validate_source_add(name: &str, uri: Option<&str>) -> Result<(), BackendError> {
+    validate_non_flag(name, "source name")?;
+    if let Some(u) = uri {
+        validate_non_flag(u, "source URI")?;
+    }
+    Ok(())
+}
+
+fn validate_source_or_rollback_op(op: &MutatingOp) -> Result<(), BackendError> {
+    match op {
+        MutatingOp::SourceAdd { name, uri } => validate_source_add(name, uri.as_deref()),
+        MutatingOp::SourceDisable { name } | MutatingOp::SourceRemove { name } => {
+            validate_non_flag(name, "source name")
+        }
+        MutatingOp::Rollback { tx_id: Some(id) } => validate_non_flag(id, "transaction ID"),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn validate_op(op: &MutatingOp) -> Result<(), BackendError> {
+    match op {
+        MutatingOp::Install { target } => validate_install_target(target),
+        MutatingOp::Remove { pkg, .. } | MutatingOp::Update { pkg: Some(pkg) } => {
+            validate_non_flag(pkg, "package name")
+        }
+        _ => validate_source_or_rollback_op(op),
+    }
 }
 
 /// Executes `program` with `opts` via `runner`, returning `stdout`/`stderr` or mapping non-zero exit codes.
@@ -1359,37 +1368,8 @@ pub(crate) fn is_hm_time(token: &str) -> bool {
     is_separated_digits(token, ':', &[2, 2])
 }
 
-pub(crate) fn op_action_and_changes(
-    op: &MutatingOp,
-    source: &str,
-) -> (String, String, Vec<PlannedChange>) {
-    let (action, change_action, summary, name) = match op {
-        MutatingOp::Install { target } => (
-            "install",
-            "install",
-            format!("Install {target}"),
-            target.clone(),
-        ),
-        MutatingOp::Remove { pkg, delete_data } => (
-            "remove",
-            "remove",
-            if *delete_data {
-                format!("Remove {pkg} and user data/cache")
-            } else {
-                format!("Remove {pkg}")
-            },
-            pkg.clone(),
-        ),
-        MutatingOp::Update { pkg } => {
-            let target = pkg.clone().unwrap_or_else(|| "all packages".to_owned());
-            ("update", "update", format!("Update {target}"), target)
-        }
-        MutatingOp::Upgrade => (
-            "upgrade",
-            "upgrade",
-            "Upgrade all system packages".to_owned(),
-            "system".to_owned(),
-        ),
+fn describe_source_or_rollback_op(op: &MutatingOp) -> (&'static str, &'static str, String, String) {
+    match op {
         MutatingOp::SourceAdd { name, .. } => (
             "sources-add",
             "source-add",
@@ -1417,6 +1397,40 @@ pub(crate) fn op_action_and_changes(
                 target,
             )
         }
+        _ => unreachable!("non-source/rollback op"),
+    }
+}
+
+pub(crate) fn op_action_and_changes(
+    op: &MutatingOp,
+    source: &str,
+) -> (String, String, Vec<PlannedChange>) {
+    let (action, change_action, summary, name) = match op {
+        MutatingOp::Install { target } => (
+            "install",
+            "install",
+            format!("Install {target}"),
+            target.clone(),
+        ),
+        MutatingOp::Remove { pkg, delete_data } => {
+            let summary = if *delete_data {
+                format!("Remove {pkg} and user data/cache")
+            } else {
+                format!("Remove {pkg}")
+            };
+            ("remove", "remove", summary, pkg.clone())
+        }
+        MutatingOp::Update { pkg } => {
+            let target = pkg.clone().unwrap_or_else(|| "all packages".to_owned());
+            ("update", "update", format!("Update {target}"), target)
+        }
+        MutatingOp::Upgrade => (
+            "upgrade",
+            "upgrade",
+            "Upgrade all system packages".to_owned(),
+            "system".to_owned(),
+        ),
+        _ => describe_source_or_rollback_op(op),
     };
     (
         action.to_owned(),
@@ -1825,60 +1839,57 @@ mod tests {
         );
     }
 
+    fn run_sh_cmd(
+        runner: &SystemRunner,
+        script: &str,
+        opts: &CommandOptions,
+    ) -> Result<CommandOutput, BackendError> {
+        runner.run_with_options(
+            &CommandRequest {
+                program: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), script.to_owned()],
+                elevate: false,
+            },
+            opts,
+        )
+    }
+
     #[test]
     fn system_runner_accepts_exact_limit_stdout_and_preserves_truncated_stderr_prefix() {
-        let exact = SystemRunner::default()
-            .run(&CommandRequest {
-                program: "/bin/sh".to_owned(),
-                args: vec![
-                    "-c".to_owned(),
-                    "head -c 1048576 /dev/zero | tr '\\0' a".to_owned(),
-                ],
-                elevate: false,
-            })
-            .expect("exact 1 MiB line at EOF must succeed");
+        let runner = SystemRunner::default();
+        let default_opts = CommandOptions::default();
+        let exact = run_sh_cmd(
+            &runner,
+            "head -c 1048576 /dev/zero | tr '\\0' a",
+            &default_opts,
+        )
+        .expect("exact 1 MiB line at EOF must succeed");
         assert_eq!(exact.stdout.len(), 1_048_576);
 
-        let stderr_out = SystemRunner::default()
-            .run(&CommandRequest {
-                program: "/bin/sh".to_owned(),
-                args: vec![
-                    "-c".to_owned(),
-                    "{ printf 'Failed to download metadata '; head -c 1048600 /dev/zero | tr '\\0' x; printf '\\nnext\\n'; } >&2"
-                        .to_owned(),
-                ],
-                elevate: false,
-            })
-            .expect("overlong stderr line must preserve prefix and continue");
+        let stderr_out = run_sh_cmd(
+            &runner,
+            "{ printf 'Failed to download metadata '; head -c 1048600 /dev/zero | tr '\\0' x; printf '\\nnext\\n'; } >&2",
+            &default_opts,
+        )
+        .expect("overlong stderr line must preserve prefix and continue");
         assert!(stderr_out.stderr.contains("Failed to download metadata"));
         assert!(stderr_out.stderr.contains("\nnext\n"));
     }
 
     #[test]
     fn system_runner_fails_closed_on_stdout_overflow() {
-        let long_line = SystemRunner::default().run(&CommandRequest {
-            program: "/bin/sh".to_owned(),
-            args: vec!["-c".to_owned(), "head -c 1048580 /dev/zero".to_owned()],
-            elevate: false,
-        });
-        assert!(
-            matches!(long_line, Err(BackendError::Io(ref msg)) if msg.contains("stdout exceeded bounded capture limit")),
-            "expected overlong line overflow error, got {long_line:?}"
-        );
-
-        let large_total = SystemRunner::default().run(&CommandRequest {
-            program: "/bin/sh".to_owned(),
-            args: vec![
-                "-c".to_owned(),
-                "awk 'BEGIN { s = sprintf(\"%1000000s\", \"\"); for (i = 0; i < 35; i++) print s }'"
-                    .to_owned(),
-            ],
-            elevate: false,
-        });
-        assert!(
-            matches!(large_total, Err(BackendError::Io(ref msg)) if msg.contains("stdout exceeded bounded capture limit")),
-            "expected total capture overflow error, got {large_total:?}"
-        );
+        let runner = SystemRunner::default();
+        let default_opts = CommandOptions::default();
+        for script in [
+            "head -c 1048580 /dev/zero",
+            "awk 'BEGIN { s = sprintf(\"%1000000s\", \"\"); for (i = 0; i < 35; i++) print s }'",
+        ] {
+            let res = run_sh_cmd(&runner, script, &default_opts);
+            assert!(
+                matches!(res, Err(BackendError::Io(ref msg)) if msg.contains("stdout exceeded bounded capture limit")),
+                "expected overflow error for {script}, got {res:?}"
+            );
+        }
     }
 
     /// Returns a clean per-test scratch directory under workspace `target/rpmx-test-tmp`.
@@ -1924,17 +1935,28 @@ mod tests {
             assert_eq!(has_analytics(&cmd), want);
         }
 
-        let req = CommandRequest {
-            program: "/bin/sh".to_owned(),
-            args: vec![
-                "-c".to_owned(),
-                "printf '%s' \"${HOMEBREW_NO_ANALYTICS:-unset}\"".to_owned(),
-            ],
-            elevate: false,
-        };
-        let out_for = |opts| runner.run_with_options(&req, opts).unwrap().stdout;
-        assert_eq!(out_for(&brew_opts).trim(), "1");
-        assert_eq!(out_for(&CommandOptions::default()).trim(), "unset");
+        assert_eq!(
+            run_sh_cmd(
+                &runner,
+                "printf '%s' \"${HOMEBREW_NO_ANALYTICS:-unset}\"",
+                &brew_opts
+            )
+            .unwrap()
+            .stdout
+            .trim(),
+            "1"
+        );
+        assert_eq!(
+            run_sh_cmd(
+                &runner,
+                "printf '%s' \"${HOMEBREW_NO_ANALYTICS:-unset}\"",
+                &CommandOptions::default()
+            )
+            .unwrap()
+            .stdout
+            .trim(),
+            "unset"
+        );
     }
 
     /// Verifies [`CommandRunner::run_with_options`] default implementation delegates to `run`.
@@ -1991,19 +2013,12 @@ mod tests {
             extra_env: Vec::new(),
             allow_long_stdout_lines: true,
         };
-        let out = SystemRunner::default()
-            .run_with_options(
-                &CommandRequest {
-                    program: "/bin/sh".to_owned(),
-                    args: vec![
-                        "-c".to_owned(),
-                        "head -c 1100000 /dev/zero | tr '\\0' a".to_owned(),
-                    ],
-                    elevate: false,
-                },
-                &opts,
-            )
-            .expect("long single-line stdout must succeed with allow_long_stdout_lines");
+        let out = run_sh_cmd(
+            &SystemRunner::default(),
+            "head -c 1100000 /dev/zero | tr '\\0' a",
+            &opts,
+        )
+        .expect("long single-line stdout must succeed with allow_long_stdout_lines");
         assert_eq!(out.stdout.len(), 1_100_000);
     }
 
@@ -2427,5 +2442,104 @@ mod tests {
         assert!(is_hms_time("12:34:56"));
         assert!(!is_hms_time("ab:cd:ef"));
         assert!(!is_hms_time("1:23:45"));
+    }
+
+    #[test]
+    fn validate_op_checks_local_paths_source_names_uris_and_rollback_ids() {
+        for bad_target in [
+            "/no/such/pkg",
+            "./no_such_pkg",
+            "../no_such_pkg",
+            "missing.rpm",
+        ] {
+            assert!(matches!(
+                validate_op(&MutatingOp::Install {
+                    target: bad_target.into()
+                }),
+                Err(BackendError::NotFound(_))
+            ));
+        }
+        for bad_op in [
+            MutatingOp::SourceAdd {
+                name: "-bad".into(),
+                uri: None,
+            },
+            MutatingOp::SourceAdd {
+                name: "ok".into(),
+                uri: Some("-bad".into()),
+            },
+            MutatingOp::SourceDisable {
+                name: "-bad".into(),
+            },
+            MutatingOp::SourceRemove {
+                name: "-bad".into(),
+            },
+            MutatingOp::Rollback {
+                tx_id: Some("-bad".into()),
+            },
+        ] {
+            assert!(matches!(
+                validate_op(&bad_op),
+                Err(BackendError::UnsupportedOp(_))
+            ));
+        }
+        assert!(validate_op(&MutatingOp::Upgrade).is_ok());
+        assert!(
+            validate_op(&MutatingOp::SourceAdd {
+                name: "ok".into(),
+                uri: Some("https://e.org".into())
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn op_action_and_changes_describes_source_ops() {
+        let check = |op: MutatingOp, act: &str, c_act: &str, sum: &str| {
+            let (got_act, got_sum, changes) = op_action_and_changes(&op, "native");
+            assert_eq!((got_act.as_str(), got_sum.as_str()), (act, sum));
+            assert_eq!(
+                (changes[0].action.as_str(), changes[0].name.as_str()),
+                (c_act, "copr")
+            );
+        };
+        let n = || "copr".to_owned();
+        check(
+            MutatingOp::SourceAdd {
+                name: n(),
+                uri: None,
+            },
+            "sources-add",
+            "source-add",
+            "Add source copr",
+        );
+        check(
+            MutatingOp::SourceDisable { name: n() },
+            "sources-disable",
+            "source-disable",
+            "Disable source copr",
+        );
+        check(
+            MutatingOp::SourceRemove { name: n() },
+            "sources-remove",
+            "source-remove",
+            "Remove source copr",
+        );
+    }
+
+    #[test]
+    fn op_action_and_changes_describes_rollback_ops() {
+        for (tx, sum, target) in [
+            (Some("42".to_owned()), "Roll back transaction 42", "42"),
+            (None, "Roll back transaction previous", "previous"),
+        ] {
+            let (got_act, got_sum, changes) =
+                op_action_and_changes(&MutatingOp::Rollback { tx_id: tx }, "native");
+            assert_eq!((got_act.as_str(), got_sum.as_str()), ("rollback", sum));
+            assert_eq!(
+                (changes[0].action.as_str(), changes[0].name.as_str()),
+                ("rollback", target)
+            );
+        }
     }
 }

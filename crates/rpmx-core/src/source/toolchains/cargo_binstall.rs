@@ -83,6 +83,7 @@ pub struct CargoBinstallProvider<'r> {
 }
 
 impl<'r> CargoBinstallProvider<'r> {
+    /// Creates a provider configured from the active `CARGO_HOME` and state paths.
     #[must_use]
     pub fn from_env(runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -92,6 +93,7 @@ impl<'r> CargoBinstallProvider<'r> {
         }
     }
 
+    /// Creates a provider with explicit storage paths and command runner (used in tests).
     #[must_use]
     pub const fn with_paths(paths: CargoBinstallPaths, runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -557,8 +559,8 @@ mod tests {
     }
 
     #[test]
-    fn online_search_info_plan_and_apply_cover_all_supported_mutations() {
-        let (base, paths) = test_paths("ops");
+    fn online_search_and_info_parse_crates_io_metadata() {
+        let (base, paths) = test_paths("ops-query");
         fs::write(
             paths.cargo_home.join(".crates2.json"),
             r#"{"installs":{"fd-find 10.0.0":{}}}"#,
@@ -567,7 +569,7 @@ mod tests {
 
         let search_json = r#"{"crates":[{"id":"fd-find","max_version":"10.2.0","description":" fast finder "},{"no_id":1}]}"#;
         let info_json = r#"{"crate":{"id":"ripgrep","max_version":"14.1.0","homepage":"https://example.invalid/rg","description":" grep "},"versions":[{"license":"MIT"}]}"#;
-        let runner = ScriptedRunner::from_ok(&[search_json, info_json, "", "", "", "", ""]);
+        let runner = ScriptedRunner::from_ok(&[search_json, info_json]);
         let provider = CargoBinstallProvider::with_paths(paths, &runner);
 
         let found = provider.search("fd").expect("online search");
@@ -576,6 +578,19 @@ mod tests {
         let details = provider.info("ripgrep").expect("online info");
         assert_eq!(details.version, "14.1.0");
         assert_eq!(details.license.as_deref(), Some("MIT"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn online_apply_and_plan_cover_supported_mutations_and_reject_unsupported() {
+        let (base, paths) = test_paths("ops-mutate");
+        fs::write(
+            paths.cargo_home.join(".crates2.json"),
+            r#"{"installs":{"fd-find 10.0.0":{}}}"#,
+        )
+        .expect("write .crates2.json");
+        let runner = ScriptedRunner::from_ok(&["", "", "", "", ""]);
+        let provider = CargoBinstallProvider::with_paths(paths, &runner);
 
         let plan = provider
             .plan(&MutatingOp::Install {
@@ -583,26 +598,21 @@ mod tests {
             })
             .expect("plan install");
         assert!(plan.summary.contains("cargo-binstall"));
-        provider
-            .apply(&MutatingOp::Install {
+        for op in [
+            MutatingOp::Install {
                 target: "ripgrep".into(),
-            })
-            .expect("apply install");
-        provider
-            .apply(&MutatingOp::Update { pkg: None })
-            .expect("apply update all");
-        provider
-            .apply(&MutatingOp::Update {
+            },
+            MutatingOp::Update { pkg: None },
+            MutatingOp::Update {
                 pkg: Some("fd-find".into()),
-            })
-            .expect("apply update one");
-        provider
-            .apply(&MutatingOp::Remove {
+            },
+            MutatingOp::Remove {
                 pkg: "fd-find".into(),
                 delete_data: false,
-            })
-            .expect("apply remove");
-
+            },
+        ] {
+            provider.apply(&op).expect("apply supported op");
+        }
         assert!(matches!(
             provider.apply(&MutatingOp::Remove {
                 pkg: "fd-find".into(),
@@ -615,7 +625,6 @@ mod tests {
             Err(BackendError::UnsupportedOp(_))
         ));
         assert_ne!(provider.history().expect("history"), Vec::new());
-
         let _ = fs::remove_dir_all(&base);
     }
 

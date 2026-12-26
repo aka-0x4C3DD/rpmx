@@ -25,6 +25,9 @@ mod obs;
 #[path = "artifacts/staging.rs"]
 mod staging;
 #[cfg(feature = "provider-tarball")]
+#[path = "artifacts/tar_listing.rs"]
+mod tar_listing;
+#[cfg(feature = "provider-tarball")]
 #[path = "artifacts/tarball.rs"]
 mod tarball;
 
@@ -45,7 +48,9 @@ pub use homebrew::{
 #[cfg(feature = "provider-obs")]
 pub use obs::{ObsProvider, obs_distro_target};
 #[cfg(feature = "provider-tarball")]
-pub use tarball::{TarballPaths, TarballProvider, validate_tar_listing_text};
+pub use tar_listing::validate_tar_listing_text;
+#[cfg(feature = "provider-tarball")]
+pub use tarball::{TarballPaths, TarballProvider};
 
 use crate::adapter::{
     ActionOutcome, BackendError, DistroAdapter, HistoryRecord, ListFilter, MutatingOp,
@@ -497,93 +502,96 @@ pub(crate) fn resolve_user_xdg_dirs() -> UserXdgDirs {
     }
 }
 
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+const PROTECTED_XDG_DIRS: &[&str] = &[
+    "rpmx",
+    "applications",
+    "icons",
+    "flatpak",
+    "mime",
+    "pixmaps",
+    "desktop-directories",
+    "trash",
+    "gvfs-metadata",
+    "keyrings",
+    "dbus-1",
+    "fonts",
+    "themes",
+    "sounds",
+    "wayland",
+    "xorg",
+    "fontconfig",
+    "mesa_shader_cache",
+    "shader_cache",
+    "thumbnails",
+    "cargo",
+    "rustup",
+    "git",
+    "pip",
+    "systemd",
+    "pulse",
+    "pipewire",
+    "gnupg",
+    "ssh",
+    "pki",
+    "ca-certificates",
+    "mozilla",
+    "chromium",
+    "google-chrome",
+];
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+const GENERIC_XDG_APP_NAMES: &[&str] = &[
+    "app",
+    "bin",
+    "cli",
+    "client",
+    "config",
+    "data",
+    "cache",
+    "desktop",
+    "doc",
+    "docs",
+    "documents",
+    "download",
+    "downloads",
+    "files",
+    "gui",
+    "home",
+    "lib",
+    "lib64",
+    "linux",
+    "local",
+    "music",
+    "opt",
+    "pictures",
+    "pkg",
+    "projects",
+    "public",
+    "release",
+    "releases",
+    "root",
+    "server",
+    "share",
+    "src",
+    "state",
+    "sys",
+    "system",
+    "temp",
+    "templates",
+    "tmp",
+    "tool",
+    "tools",
+    "user",
+    "usr",
+    "var",
+    "videos",
+    "web",
+];
+
 /// Returns `true` when `name` is a safe, non-generic `XDG` application directory name.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 fn is_safe_xdg_app_dir_name(name: &str) -> bool {
-    const PROTECTED_XDG_DIRS: &[&str] = &[
-        "rpmx",
-        "applications",
-        "icons",
-        "flatpak",
-        "mime",
-        "pixmaps",
-        "desktop-directories",
-        "trash",
-        "gvfs-metadata",
-        "keyrings",
-        "dbus-1",
-        "fonts",
-        "themes",
-        "sounds",
-        "wayland",
-        "xorg",
-        "fontconfig",
-        "mesa_shader_cache",
-        "shader_cache",
-        "thumbnails",
-        "cargo",
-        "rustup",
-        "git",
-        "pip",
-        "systemd",
-        "pulse",
-        "pipewire",
-        "gnupg",
-        "ssh",
-        "pki",
-        "ca-certificates",
-        "mozilla",
-        "chromium",
-        "google-chrome",
-    ];
-    const GENERIC_NAMES: &[&str] = &[
-        "app",
-        "bin",
-        "cli",
-        "client",
-        "config",
-        "data",
-        "cache",
-        "desktop",
-        "doc",
-        "docs",
-        "documents",
-        "download",
-        "downloads",
-        "files",
-        "gui",
-        "home",
-        "lib",
-        "lib64",
-        "linux",
-        "local",
-        "music",
-        "opt",
-        "pictures",
-        "pkg",
-        "projects",
-        "public",
-        "release",
-        "releases",
-        "root",
-        "server",
-        "share",
-        "src",
-        "state",
-        "sys",
-        "system",
-        "temp",
-        "templates",
-        "tmp",
-        "tool",
-        "tools",
-        "user",
-        "usr",
-        "var",
-        "videos",
-        "web",
-    ];
-
     if name.len() < 2
         || name.starts_with(['-', '.'])
         || name.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -594,7 +602,8 @@ fn is_safe_xdg_app_dir_name(name: &str) -> bool {
         return false;
     }
     let lower = name.to_ascii_lowercase();
-    !PROTECTED_XDG_DIRS.contains(&lower.as_str()) && !GENERIC_NAMES.contains(&lower.as_str())
+    !PROTECTED_XDG_DIRS.contains(&lower.as_str())
+        && !GENERIC_XDG_APP_NAMES.contains(&lower.as_str())
 }
 
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
@@ -1008,6 +1017,17 @@ mod tests {
     }
 
     #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+    fn with_srcmod_dir(tag: &str, f: impl FnOnce(&std::path::Path, &std::path::Path)) {
+        let dir = srcmod_scratch_dir(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).expect("mkdir sub");
+        let src = dir.join("src.bin");
+        std::fs::write(&src, b"data").expect("write");
+        f(&dir, &src);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
     #[test]
     fn metadata_uri_file_checks_and_sha256_helpers_cover_error_paths() {
         use std::ffi::OsStr;
@@ -1032,88 +1052,73 @@ mod tests {
         assert!(compute_sha256(&empty_runner, &non_utf8).is_err());
         assert!(compute_sha256(&empty_runner, std::path::Path::new("/tmp/ok")).is_err());
 
-        let dir = srcmod_scratch_dir("srcmod-ut");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        assert!(!regular_file_exists(&dir.join("missing")).expect("missing ok"));
-        assert!(regular_file_exists(&dir).is_err());
-
-        let src = dir.join("src.bin");
-        let dest = dir.join("sub").join("dest.bin");
-        std::fs::write(&src, b"data").expect("write");
-        let orig_mode = copy_regular_file_no_symlinks(&src, &dest, Some(0o600)).expect("copy");
-        assert!(orig_mode > 0);
-        assert_eq!(std::fs::read(&dest).expect("read dest"), b"data");
-        assert!(copy_regular_file_no_symlinks(&dir, &dir.join("x"), None).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        with_srcmod_dir("srcmod-ut", |dir, src| {
+            assert!(!regular_file_exists(&dir.join("missing")).expect("missing ok"));
+            assert!(regular_file_exists(dir).is_err());
+            let dest = dir.join("sub").join("dest.bin");
+            let orig_mode = copy_regular_file_no_symlinks(src, &dest, Some(0o600)).expect("copy");
+            assert!(orig_mode > 0);
+            assert_eq!(std::fs::read(&dest).expect("read dest"), b"data");
+            assert!(copy_regular_file_no_symlinks(dir, &dir.join("x"), None).is_err());
+        });
     }
 
     #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
     #[test]
     fn xdg_preflight_cleanup_and_notdir_checks_cover_error_paths() {
-        let dir = srcmod_scratch_dir("srcmod-xdg");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).expect("mkdir sub");
-        let src = dir.join("src.bin");
-        std::fs::write(&src, b"data").expect("write");
-
-        let xdg = UserXdgDirs {
-            data_home: Some(dir.clone()),
-            cache_home: None,
-        };
-        std::fs::create_dir_all(dir.join("keep")).expect("mkdir keep");
-        assert!(preflight_user_xdg_dirs(&xdg, &[]).is_ok());
-        assert!(preflight_user_xdg_dirs(&xdg, &["keep".to_owned()]).is_ok());
-        assert_eq!(
-            cleanup_user_xdg_dirs(&xdg, &["keep".to_owned()]).expect("cleanup"),
-            1
-        );
-        assert!(!dir.join("keep").exists());
-        assert!(matches!(
-            preflight_user_xdg_dirs(
-                &UserXdgDirs {
-                    data_home: Some(src.clone()),
-                    cache_home: None,
-                },
-                &["keep".to_owned()],
-            ),
-            Err(BackendError::UnsupportedOp(_))
-        ));
-        #[cfg(unix)]
-        {
-            let sym_target = dir.join("sym-keep");
-            std::os::unix::fs::symlink(dir.join("sub"), &sym_target).expect("symlink");
+        with_srcmod_dir("srcmod-xdg", |dir, src| {
+            let xdg = UserXdgDirs {
+                data_home: Some(dir.to_path_buf()),
+                cache_home: None,
+            };
+            std::fs::create_dir_all(dir.join("keep")).expect("mkdir keep");
+            assert!(preflight_user_xdg_dirs(&xdg, &[]).is_ok());
+            assert!(preflight_user_xdg_dirs(&xdg, &["keep".to_owned()]).is_ok());
+            assert_eq!(
+                cleanup_user_xdg_dirs(&xdg, &["keep".to_owned()]).expect("cleanup"),
+                1
+            );
+            assert!(!dir.join("keep").exists());
             assert!(matches!(
-                preflight_user_xdg_dirs(&xdg, &["sym-keep".to_owned()]),
+                preflight_user_xdg_dirs(
+                    &UserXdgDirs {
+                        data_home: Some(src.to_path_buf()),
+                        cache_home: None,
+                    },
+                    &["keep".to_owned()],
+                ),
                 Err(BackendError::UnsupportedOp(_))
             ));
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
+            #[cfg(unix)]
+            {
+                let sym_target = dir.join("sym-keep");
+                std::os::unix::fs::symlink(dir.join("sub"), &sym_target).expect("symlink");
+                assert!(matches!(
+                    preflight_user_xdg_dirs(&xdg, &["sym-keep".to_owned()]),
+                    Err(BackendError::UnsupportedOp(_))
+                ));
+            }
+        });
     }
 
     #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
     #[test]
     fn xdg_targets_under_regular_file_returns_io_error() {
-        let dir = srcmod_scratch_dir("srcmod-notdir");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let src = dir.join("src.bin");
-        std::fs::write(&src, b"data").expect("write");
-        let mut out_targets = Vec::new();
-        assert!(matches!(
-            collect_verified_targets_under_base(
-                &src.join("child"),
-                &["app".to_owned()],
-                &mut out_targets
-            ),
-            Err(BackendError::Io(_))
-        ));
-        assert!(matches!(
-            collect_verified_targets_under_base(&dir, &["a".repeat(300)], &mut out_targets),
-            Err(BackendError::Io(_))
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        with_srcmod_dir("srcmod-notdir", |dir, src| {
+            let mut out_targets = Vec::new();
+            assert!(matches!(
+                collect_verified_targets_under_base(
+                    &src.join("child"),
+                    &["app".to_owned()],
+                    &mut out_targets
+                ),
+                Err(BackendError::Io(_))
+            ));
+            assert!(matches!(
+                collect_verified_targets_under_base(dir, &["a".repeat(300)], &mut out_targets),
+                Err(BackendError::Io(_))
+            ));
+        });
     }
 
     #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]

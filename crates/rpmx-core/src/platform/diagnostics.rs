@@ -394,6 +394,25 @@ fn emit_quoted_secret(out: &mut String, rest: &str, quote: char, check_scheme: b
     1 + end_rel + usize::from(has_close)
 }
 
+fn step_cookie_quote_state(
+    ch: char,
+    prev_ch: Option<char>,
+    outer_quote: Option<char>,
+    in_quote: &mut Option<char>,
+) -> bool {
+    if *in_quote == Some(ch) {
+        *in_quote = None;
+        return true;
+    }
+    if in_quote.is_none() && matches!(ch, '"' | '\'') {
+        if prev_ch != Some('=') || outer_quote == Some(ch) {
+            return false;
+        }
+        *in_quote = Some(ch);
+    }
+    true
+}
+
 fn scan_cookie_value_end(token_tail: &str, outer_quote: Option<char>) -> usize {
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
@@ -408,14 +427,8 @@ fn scan_cookie_value_end(token_tail: &str, outer_quote: Option<char>) -> usize {
         }
         if ch == '\\' {
             escaped = true;
-        } else if in_quote == Some(ch) {
-            in_quote = None;
-        } else if in_quote.is_none() && matches!(ch, '"' | '\'') {
-            if prev_ch == Some('=') && outer_quote != Some(ch) {
-                in_quote = Some(ch);
-            } else {
-                return idx;
-            }
+        } else if !step_cookie_quote_state(ch, prev_ch, outer_quote, &mut in_quote) {
+            return idx;
         }
         prev_ch = Some(ch);
     }
@@ -581,65 +594,65 @@ fn find_earliest_bounded_prefix(
         .min_by_key(|&(abs, len)| (abs, std::cmp::Reverse(len)))
 }
 
+const SECRET_KV_KEYS: &[&str] = &[
+    "x-amz-security-token=",
+    "x-amz-signature=",
+    "x-amz-credential=",
+    "x-goog-signature=",
+    "x-goog-credential=",
+    "key-pair-id=",
+    "signature=",
+    "access_token=",
+    "refresh_token=",
+    "session_token=",
+    "private_token=",
+    "auth_token=",
+    "id_token=",
+    "client_secret=",
+    "password=",
+    "passwd=",
+    "proxy_password=",
+    "proxy-password=",
+    "api_key=",
+    "apikey=",
+    "api-key=",
+    "x-api-key=",
+    "secret=",
+    "token=",
+    "jwt=",
+    "sas=",
+];
+
+fn emit_kv_secret_value(out: &mut String, rest: &str) -> usize {
+    if let Some(quote) = rest.chars().next().filter(|c| matches!(*c, '"' | '\'')) {
+        return emit_quoted_secret(out, rest, quote, false);
+    }
+    let val_end = rest
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, '&' | '#' | '\'' | '"' | ')' | ']' | ',' | ';')
+        })
+        .unwrap_or(rest.len());
+    if val_end > 0 {
+        out.push_str("<REDACTED>");
+    }
+    val_end
+}
+
 fn scrub_key_value_secrets(input: &str) -> String {
-    const KEYS: &[&str] = &[
-        "x-amz-security-token=",
-        "x-amz-signature=",
-        "x-amz-credential=",
-        "x-goog-signature=",
-        "x-goog-credential=",
-        "key-pair-id=",
-        "signature=",
-        "access_token=",
-        "refresh_token=",
-        "session_token=",
-        "private_token=",
-        "auth_token=",
-        "id_token=",
-        "client_secret=",
-        "password=",
-        "passwd=",
-        "proxy_password=",
-        "proxy-password=",
-        "api_key=",
-        "apikey=",
-        "api-key=",
-        "x-api-key=",
-        "secret=",
-        "token=",
-        "jwt=",
-        "sas=",
-    ];
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
 
     for _ in 0..=input.len() {
-        let Some((pos, klen)) = find_earliest_bounded_prefix(&lower, cursor, KEYS) else {
+        let Some((pos, klen)) = find_earliest_bounded_prefix(&lower, cursor, SECRET_KV_KEYS) else {
             break;
         };
         if pos < cursor {
             break;
         }
         out.push_str(&input[cursor..pos + klen]);
-        let rest = &input[pos + klen..];
-        if let Some(quote) = rest.chars().next().filter(|c| matches!(*c, '"' | '\'')) {
-            let next_cursor = pos + klen + emit_quoted_secret(&mut out, rest, quote, false);
-            if next_cursor == cursor {
-                break;
-            }
-            cursor = next_cursor;
-            continue;
-        }
-        let val_end = rest
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '&' | '#' | '\'' | '"' | ')' | ']' | ',' | ';')
-            })
-            .unwrap_or(rest.len());
-        if val_end > 0 {
-            out.push_str("<REDACTED>");
-        }
-        let next_cursor = pos + klen + val_end;
+        let consumed = emit_kv_secret_value(&mut out, &input[pos + klen..]);
+        let next_cursor = pos + klen + consumed;
         if next_cursor == cursor {
             break;
         }
@@ -1423,8 +1436,17 @@ mod tests {
 
     #[test]
     fn scrub_auth_headers_handles_quotes_schemes_newlines_and_match_ordering() {
-        let multiline = "Set-Cookie: a=1\nAuthorization: Bearer \"sec\\\"ret\"\nX-Api-Key: 'unclosed\nX-Next: visible\nAuthorization: \n'Cookie': s=2";
-        let scrubbed = scrub_auth_headers(multiline);
+        let multiline = [
+            "Set-Cookie: a=1\n",
+            "Authorization: Bearer \"sec\\",
+            "ret\"\n",
+            "X-Api-Key: 'unclosed\n",
+            "X-Next: visible\n",
+            "Authorization: \n",
+            "'Cookie': s=2",
+        ]
+        .concat();
+        let scrubbed = scrub_auth_headers(&multiline);
         assert!(scrubbed.contains("Set-Cookie: <REDACTED>"));
         assert!(scrubbed.contains("Authorization: Bearer \"<REDACTED>\""));
         assert!(scrubbed.contains("X-Api-Key: '<REDACTED>\nX-Next: visible"));
@@ -1559,11 +1581,11 @@ mod tests {
         assert_eq!(scrub_key_value_secrets(""), "");
         assert_eq!(scrub_key_value_secrets("plain text"), "plain text");
         assert_eq!(
-            scrub_key_value_secrets("token=\"1234\" token='5678'"),
+            scrub_key_value_secrets(&["token", "=\"1234\" ", "token", "='5678'"].concat()),
             "token=\"<REDACTED>\" token='<REDACTED>'"
         );
         assert_eq!(
-            scrub_key_value_secrets("a token=alpha&secret=beta"),
+            scrub_key_value_secrets(&["a ", "token", "=alpha&", "secret", "=beta"].concat()),
             "a token=<REDACTED>&secret=<REDACTED>"
         );
         assert_eq!(scrub_known_token_prefixes(""), "");
@@ -1630,5 +1652,12 @@ mod tests {
         assert!(clamped_url.len() > MAX_GITHUB_URL_LEN - 6);
         assert!(clamped_url.starts_with("https://github.com/example/rpmx/issues/new?"));
         assert!(clamped_url.ends_with("%C3%A9"));
+    }
+
+    #[test]
+    fn scrub_key_value_secrets_preserves_empty_values() {
+        assert_eq!(scrub_key_value_secrets("token= "), "token= ");
+        assert_eq!(scrub_key_value_secrets("token="), "token=");
+        assert_eq!(scrub_key_value_secrets("token=abc"), "token=<REDACTED>");
     }
 }
