@@ -68,7 +68,43 @@ Emitted zero or more times by query and listing commands (`detect`, `search`, `l
 }
 ```
 
-Standard `kind` values: `"distro"`, `"package"` (carries optional additive `"verified"` boolean when upstream/repository provenance is known: `true` for verified publishers/official distro repositories, `false` for unverified/third-party sources, omitted when unavailable or offline; and optional additive `"scope"` string `"user"` / `"system"` when install-scoped), `"package-info"`, `"source"` (each `source` entry carries optional `"source"` owning provider ID), `"history-entry"` (carries optional additive `"source"` and `"rollback_id"` for explicit transaction rollback), `"config-entry"`, and `"diagnostics"`.
+Standard `kind` values:
+
+- `"distro"`, `"package-info"`, `"source"` (carries optional `"source"` owning provider ID), `"history-entry"` (carries optional additive `"source"` and `"rollback_id"` for explicit transaction rollback), `"config-entry"`, and `"diagnostics"`.
+- `"package"`: carries optional additive `"verified"` boolean (`true` for verified publishers/official distro repositories, `false` for unverified/third-party sources or external `.AppImage`s, omitted when unavailable or offline) and optional additive `"scope"` string (`"user"`, `"system"`, `"external"` for unadopted external `.AppImage` discovery, or `"base"` for immutable `rpm-ostree` base-image RPMs).
+- `"installed-meta"`: additive item emitted once **after** `"package"` items only when `rpmx list --installed --include-meta` is invoked (`--include-meta` requires `--installed` and conflicts with `--updates`). Existing `rpmx list --installed` streams without `--include-meta` remain strictly unchanged, and `rpmx_core::events::Event` (`start`, `item`, `progress`, `confirm-required`, `warning`, `error`, `done`) remains backwards-compatible with no enum variant changes:
+
+```json
+{
+  "event": "v1",
+  "ts": "2026-12-27T12:00:00Z",
+  "type": "item",
+  "kind": "installed-meta",
+  "data": {
+    "user_installed_known": true,
+    "user_installed_native": ["ripgrep"],
+    "protected_native": ["glibc", "systemd"],
+    "external_appimages": [
+      {
+        "id": "DemoTool",
+        "binary_path": "/home/user/Applications/DemoTool.AppImage",
+        "desktop_paths": ["/home/user/.local/share/applications/demotool.desktop"]
+      }
+    ],
+    "ostree_overrides": {
+      "layered_packages": ["htop"],
+      "base_removals": ["firefox"],
+      "base_local_replacements": [],
+      "base_remote_replacements": [],
+      "staged_pending": false,
+      "staged_summary": null,
+      "rollback_available": true
+    }
+  }
+}
+```
+
+On non-`rpm-ostree` hosts (or when native queries are disabled), `"ostree_overrides"` is `null`.
 
 ### `progress`
 Emitted during multi-step or long-running backend execution.
@@ -149,7 +185,19 @@ Always the final event emitted before process exit (except on unrecoverable pani
 }
 ```
 
-For immutable/atomic backends (`rpm-ostree`, `transactional-update`), successful mutating operations set `"staged": true` and `"reboot_required": true`.
+For immutable/atomic backends (`rpm-ostree`, `transactional-update`), successful mutating operations (including `ostree-override-{remove,replace,reset}`) set `"staged": true` and `"reboot_required": true`.
+
+### `confirm-required` Action Values
+
+| `action` | Triggering CLI Command | `source` | Elevation / Reboot Notes | `changes` Payload Notes |
+|---|---|---|---|---|
+| `"install"`, `"update"`, `"upgrade"`, `"rollback"`, `"sources-add"`, `"sources-disable"`, `"sources-remove"` | Standard lifecycle & source mutations | Resolved provider ID | `requires_elevation` per scope/backend | `PlannedChange` target(s) |
+| `"remove"` | `rpmx remove <pkgs...>` (single or batch) | Provider ID or `"mixed"` | `requires_elevation` if any group requires elevation | Target packages plus solver reverse-dependency / unused cascades (`dnf`/`zypper`) or exact binary + `.desktop` paths (`appimage`) |
+| `"adopt"` | `rpmx adopt <path> [--name <id>] [--github <owner/repo>]` | `"appimage"`, `"tarball"`, or `"github-releases"` | `requires_elevation: false`, `reboot_required: false` | `action: "adopt"`, `version: "adopted"`, `name` set to each verified binary/launcher path (`appimage`) or manifest name (`tarball`/`github-releases`) |
+| `"cleanup"` | `rpmx cleanup [--from <native\|flatpak>]` | `"native"`, `"flatpak"`, or `"mixed"` | `requires_elevation: true` if native changes or `flatpak --system` changes are non-empty | Unused native orphans and/or Flatpak runtime refs (`action: "remove"`); on `rpm-ostree` without `--from`, `native` is skipped gracefully |
+| `"ostree-override-remove"` | `rpmx ostree-override remove <pkgs...>` | `"native"` | `requires_elevation: true` (unless root), `reboot_required: true` | `action: "override-remove"`, `source: "native"`, one entry per base package |
+| `"ostree-override-replace"` | `rpmx ostree-override replace <rpm_path>` | `"native"` | `requires_elevation: true` (unless root), `reboot_required: true` | `action: "override-replace"`, `source: "native"`, `name: "<rpm_path>"` |
+| `"ostree-override-reset"` | `rpmx ostree-override reset <pkgs...>` | `"native"` | `requires_elevation: true` (unless root), `reboot_required: true` | `action: "override-reset"`, `source: "native"`, one entry per override target |
 
 ---
 

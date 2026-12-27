@@ -39,8 +39,8 @@
 
 - **Built specifically for Fedora & openSUSE** — Automatically detects `dnf5`, `dnf`, `rpm-ostree` (Silverblue, Kinoite, Sericea, CoreOS), `zypper` (Tumbleweed, Leap, Slowroll), and `transactional-update` (Aeon, Kalpa, MicroOS) while leaving system mirrors 100% distro-governed.
 - **Linux Homebrew out of the box** — First-class unprivileged support for **Homebrew on Linux** (`/home/linuxbrew/.linuxbrew` and `/var/home/linuxbrew/.linuxbrew` on Fedora Atomic) so CLI/developer tools install cleanly in user space without layering RPMs or touching Polkit.
-- **Strict Two-Phase Safety (`exit 10` -> `--yes`)** — Every mutation first plans unprivileged without changing state, checks for plan drift (`exit 15`), isolates privileged commits inside a single `pkexec` prompt or user-space executor, and journals state into split user/system SQLite databases.
-- **Adaptive Libadwaita Visual Craft** — Defaults to `System` theme mode respecting host GTK4/icon themes, paired with geometric monochrome `-symbolic` source icons that adapt automatically between Light and Dark surfaces, host OS badges on the Dashboard hero, full-color AppStream/`.desktop` app icons in Search/Installed/Updates, and inline publisher verification symbols.
+- **Strict Two-Phase Safety (`exit 10` -> `--yes`)** — Every mutation first plans unprivileged without changing state (including DNF/Zypper reverse-dependency & freed-space previews, critical system RPM guards, batch `remove <pkgs...>`, `cleanup`, and Fedora Atomic `ostree-override`), checks for plan drift (`exit 15`), isolates privileged commits inside a single `pkexec` prompt or user-space executor, and journals state into split user/system SQLite databases.
+- **Adaptive Libadwaita Visual Craft** — Defaults to `System` theme mode respecting host GTK4/icon themes, paired with geometric monochrome `-symbolic` source icons, aligned 3-column desktop package rows (`<760sp` medium / `<600sp` compact collapse), `Installed` `User-Installed` / `Apps` / `All Packages` filter chips, opt-in `Select` batch removal, host OS badges on the Dashboard hero, full-color AppStream/`.desktop` app icons, and inline publisher verification symbols.
 - **Memory & Privilege Hardening** — `#![forbid(unsafe_code)]`, zero root writes inside `$HOME`, `-`-prefixed flag injection rejection, tarball symlink/hardlink/size caps, SHA-256 verification & restore backups, and redacted **Diagnostics & Feedback** bundles.
 
 ---
@@ -71,7 +71,7 @@
 | `5` | `obs` | Opt-in | openSUSE System (`pkexec`) | Open Build Service (`zypper ar`) across Tumbleweed, Leap, Aeon, Kalpa, and MicroOS |
 | `6` | `cargo-binstall` | Opt-in | User (`$CARGO_HOME`, no `pkexec`) | Crates.io API search + `--dry-run` plan + `.crates2.json` installed inventory |
 | `7` | `github-releases` | Opt-in | User (`~/.local`, no `pkexec`) | Strict `github.com` / `objects.githubusercontent.com` HTTPS allowlist + optional `--sha256` + rollback |
-| `8` | `appimage` | Enabled | User (`$XDG_DATA_HOME/rpmx`, no `pkexec`) | Managed `.AppImage` + `.desktop` integration + overwrite SHA-256 backup restore |
+| `8` | `appimage` | Enabled | User (`$XDG_DATA_HOME/rpmx`, no `pkexec`) | Managed `.AppImage` + `.desktop` integration, read-only external AppImage discovery + explicit `rpmx adopt` (**Manage with YAPA**), XDG Trash default on removal (preserving user data unless `--delete-data`), and SHA-256 backup restore |
 | `9` | `tarball` | Enabled | User (`~/.local`) or System (`pkexec --elevated-worker` `/usr/local`) | Strict FHS archive check, optional `--sha256`, per-file SQLite manifest + backup rollback |
 
 ---
@@ -259,8 +259,15 @@ rpmx sources list
 rpmx sources add --from copr atim/lazygit
 rpmx sources add --from homebrew oven-sh/bun
 rpmx list --installed
+rpmx list --installed --include-meta
 rpmx list --updates
 rpmx history
+
+# Batch removal, orphan/runtime cleanup, external AppImage adoption & Fedora Atomic base overrides
+rpmx remove ripgrep bat
+rpmx --yes cleanup
+rpmx adopt ~/Applications/DemoTool.AppImage
+rpmx ostree-override remove firefox
 
 # Update, full system upgrade, and transaction rollback
 rpmx --yes update --from homebrew
@@ -277,7 +284,7 @@ rpmx diagnostics --export -
 | Crate | Path | Description |
 | --- | --- | --- |
 | `rpmx-core` | [`crates/rpmx-core`](crates/rpmx-core) | Distro detection, adapters, 8 optional `SourceProvider` implementations, SQLite store, scheduler, diagnostics, and `v1` NDJSON schema |
-| `rpmx` | [`crates/rpmx`](crates/rpmx) | Headless CLI (`detect`, `list`, `info`, `search`, `install`, `remove`, `update`, `upgrade`, `sources`, `config`, `diagnostics`, `history`, `rollback`) and Polkit `--elevated-worker` |
+| `rpmx` | [`crates/rpmx`](crates/rpmx) | Headless CLI (`detect`, `list`, `info`, `search`, `install`, `remove`, `update`, `upgrade`, `sources`, `config`, `diagnostics`, `history`, `rollback`, `adopt`, `cleanup`, `ostree-override`) and Polkit `--elevated-worker` |
 | `rpmx-gui` | [`crates/rpmx-gui`](crates/rpmx-gui) | Relm4 + GTK4 / Libadwaita desktop app (`YAPA`), AppStream/desktop icon cache, and **Diagnostics & Feedback** modal |
 
 ### Desktop GUI Flags (`rpmx-gui`)
@@ -350,7 +357,8 @@ cargo clippy -p rpmx --no-default-features --message-format=short -- -D warnings
 cargo test --workspace --all-features
 cargo test -p rpmx-core --no-default-features
 
-# Rebuild full feature binaries before running GTK widget & 4-tier E2E suites
+# Rebuild full feature binaries before running headless-isolated GTK widget & 4-tier E2E suites
+cargo test -p rpmx-gui --features gtk --test gtk_widgets   # runs headless-isolated by default (RPMX_ALLOW_HOST_DISPLAY=1 for host display)
 cargo build -p rpmx --all-features && cargo build -p rpmx-gui --features gtk
 ./scripts/e2e/run-e2e-suite.sh
 ```
