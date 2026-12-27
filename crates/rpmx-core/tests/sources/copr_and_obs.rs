@@ -5,13 +5,15 @@ mod common;
 #[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
 use common::{MockResponse, StubRunner, ok};
 #[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
-use rpmx_core::adapter::{BackendError, CommandOutput, MutatingOp};
-#[cfg(feature = "provider-copr")]
-use rpmx_core::source::CoprProvider;
+use rpmx_core::adapter::{
+    BackendError, CommandOutput, CommandRequest, CommandRunner, ListFilter, MutatingOp,
+};
 #[cfg(feature = "provider-obs")]
 use rpmx_core::source::ObsProvider;
 #[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
 use rpmx_core::source::SourceProvider;
+#[cfg(feature = "provider-copr")]
+use rpmx_core::source::{CoprProvider, normalize_copr_spec};
 
 #[cfg(feature = "provider-copr")]
 const COPR_LIST_OUT: &str = "\
@@ -678,4 +680,182 @@ fn obs_distro_target_maps_kalpa_even_with_non_dup_upgrade_mode() {
         supports_rollback: true,
     };
     assert_eq!(obs_distro_target(&kalpa), "openSUSE_Tumbleweed");
+}
+
+#[cfg(feature = "provider-copr")]
+#[test]
+fn normalize_copr_spec_and_provider_handle_disabled_info_and_plan() {
+    assert_eq!(
+        normalize_copr_spec("https://copr.fedorainfracloud.org/coprs/g/sig/proj/").unwrap(),
+        "@sig/proj"
+    );
+    assert_eq!(
+        normalize_copr_spec("https://my.copr.example/coprs/owner/pkg/?foo=1").unwrap(),
+        "my.copr.example/owner/pkg"
+    );
+    for bad in [
+        "http://copr.fedorainfracloud.org/coprs/a/b",
+        "https://copr.fedorainfracloud.org",
+        "https://copr.fedorainfracloud.org/about",
+        "https://copr.fedorainfracloud.org/coprs/onlyone",
+        "owner/..",
+    ] {
+        assert!(normalize_copr_spec(bad).is_err(), "expected err: {bad}");
+    }
+
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf",
+            expect_args_contain: &["copr", "list"],
+            expect_elevate: Some(false),
+            output: ok("copr.fedorainfracloud.org/alice/tool (disabled)\n"),
+        },
+        MockResponse {
+            expect_program: "curl",
+            expect_args_contain: &["-fsSL"],
+            expect_elevate: Some(false),
+            output: ok(r#"{"items":[{"name":"tool-bin"}]}"#),
+        },
+    ]);
+    let provider = CoprProvider::new(false, &runner);
+    assert!(provider.requires_elevation_for(&MutatingOp::SourceDisable {
+        name: "alice/tool".into(),
+    }));
+    assert!(matches!(
+        provider.list(ListFilter::Installed),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        provider.history(),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    let info = provider.info("alice/tool").expect("disabled repo info");
+    assert_eq!(info.version, "disabled");
+    assert!(!info.installed);
+    assert!(info.description.unwrap_or_default().contains("tool-bin"));
+
+    let offline = CoprProvider::new(true, &runner).with_offline(true);
+    assert_eq!(
+        offline.search("alice").expect("offline search empty"),
+        Vec::new()
+    );
+
+    let runner_plan = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["copr", "list"],
+            expect_elevate: Some(false),
+            output: ok(""),
+        },
+        MockResponse {
+            expect_program: "dnf5",
+            expect_args_contain: &["copr", "list"],
+            expect_elevate: Some(false),
+            output: ok(""),
+        },
+    ]);
+    let p2 = CoprProvider::new(true, &runner_plan);
+    let dis = p2
+        .plan(&MutatingOp::SourceDisable {
+            name: "alice/tool".into(),
+        })
+        .expect("plan disable");
+    assert!(dis.summary.contains("Disable"));
+    let rem = p2
+        .plan(&MutatingOp::SourceRemove {
+            name: "alice/tool".into(),
+        })
+        .expect("plan remove");
+    assert!(rem.summary.contains("Remove"));
+}
+
+#[cfg(feature = "provider-obs")]
+struct ObsSeqRunner(
+    std::cell::RefCell<std::collections::VecDeque<Result<CommandOutput, BackendError>>>,
+);
+
+#[cfg(feature = "provider-obs")]
+impl CommandRunner for ObsSeqRunner {
+    fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+        self.0
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| Ok(ok("")))
+    }
+}
+
+#[cfg(feature = "provider-obs")]
+#[test]
+fn obs_provider_ops_cover_elevation_disabled_info_not_found_and_apply() {
+    let xml = r#"<stream><repo-list><repo alias="obs:x" name="obs:x" enabled="0" url="https://download.opensuse.org/repositories/home:/x/15.6/"/></repo-list></stream>"#;
+    let runner = ObsSeqRunner(std::cell::RefCell::new(
+        vec![Ok(ok(xml)), Ok(ok(xml)), Ok(ok(xml)), Ok(ok(""))].into(),
+    ));
+    let p = ObsProvider::new("15.6", &runner);
+    assert!(p.requires_elevation_for(&MutatingOp::SourceAdd {
+        name: "home:x".into(),
+        uri: None,
+    }));
+    assert!(matches!(
+        p.list(ListFilter::Installed),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(p.history(), Err(BackendError::UnsupportedOp(_))));
+    assert_eq!(p.info("obs:x").expect("disabled obs").version, "disabled");
+    assert!(matches!(
+        p.info("missing:obs"),
+        Err(BackendError::NotFound(_))
+    ));
+    let plan_rm = p
+        .plan(&MutatingOp::SourceRemove {
+            name: "obs:x".into(),
+        })
+        .expect("plan rm");
+    assert!(plan_rm.summary.contains("Remove"));
+
+    let xml_repos = r#"<stream><repo-list><repo alias="obs:tools" name="obs:tools" enabled="1" url="https://download.opensuse.org/repositories/devel:/tools/15.6/"/></repo-list></stream>"#;
+    let nf_runner = ObsSeqRunner(std::cell::RefCell::new(
+        vec![
+            Ok(ok(xml_repos)),
+            Err(BackendError::NotFound("no match in repo".to_owned())),
+        ]
+        .into(),
+    ));
+    let nf_provider = ObsProvider::new("15.6", &nf_runner).with_offline(true);
+    assert_eq!(
+        nf_provider.search("ripgrep").expect("offline search"),
+        Vec::new()
+    );
+
+    let apply_runner = ObsSeqRunner(std::cell::RefCell::new(Vec::new().into()));
+    let apply_provider = ObsProvider::new("15.6", &apply_runner).with_offline(true);
+    for (op, expected) in [
+        (
+            MutatingOp::SourceAdd {
+                name: "devel:tools".into(),
+                uri: None,
+            },
+            "Added OBS repository",
+        ),
+        (
+            MutatingOp::SourceDisable {
+                name: "devel:tools".into(),
+            },
+            "Disabled OBS repository",
+        ),
+        (
+            MutatingOp::SourceRemove {
+                name: "devel:tools".into(),
+            },
+            "Removed OBS repository",
+        ),
+    ] {
+        assert!(
+            apply_provider
+                .apply(&op)
+                .expect("apply")
+                .summary
+                .contains(expected)
+        );
+    }
 }

@@ -4,7 +4,7 @@
 #[path = "resources/desktop_icon.rs"]
 pub mod desktop_icon;
 /// Libadwaita dialogs (Task Centre, confirmation sheet, preferences, feedback, about, shortcuts).
-#[path = "views/dialogs.rs"]
+#[path = "views/dialogs/mod.rs"]
 pub mod dialogs;
 /// Content page builders for Dashboard, Browse, Installed, Updates, Sources, and Activity.
 #[path = "views/pages.rs"]

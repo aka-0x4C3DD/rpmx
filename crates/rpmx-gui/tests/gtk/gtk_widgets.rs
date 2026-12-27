@@ -2776,10 +2776,12 @@ fn verify_timer_row_error_propagation() {
     };
 
     dialogs::apply_timer_ui_status(
-        &row,
-        &install_btn,
-        &disable_btn,
-        &remove_btn,
+        &dialogs::TimerUiWidgets {
+            row: &row,
+            install_btn: &install_btn,
+            disable_btn: &disable_btn,
+            remove_btn: &remove_btn,
+        },
         &Err(err),
         Some(&rpmx_gui::systemd::TimerStatus::NotInstalled),
     );
@@ -2794,10 +2796,12 @@ fn verify_timer_row_error_propagation() {
     );
 
     dialogs::apply_timer_ui_status(
-        &row,
-        &install_btn,
-        &disable_btn,
-        &remove_btn,
+        &dialogs::TimerUiWidgets {
+            row: &row,
+            install_btn: &install_btn,
+            disable_btn: &disable_btn,
+            remove_btn: &remove_btn,
+        },
         &Ok(rpmx_gui::systemd::TimerStatus::Unsupported(
             "Unsupported environment".to_owned(),
         )),
@@ -5739,6 +5743,43 @@ fn assert_dialog_fits_360(
     }
 }
 
+fn assert_updates_timer_enabled_fits_360(
+    win: &adw::ApplicationWindow,
+    prefs: &adw::PreferencesDialog,
+    scale_tag: &str,
+) {
+    prefs.set_visible_page_name("updates");
+    flush_events(6);
+    if let Some(timer_row) =
+        find_action_row_by_title(prefs.upcast_ref(), "Background Update Check Timer")
+        && let (Some(ib), Some(db), Some(rb)) = (
+            find_button_by_label(timer_row.upcast_ref(), "Enable Timer")
+                .or_else(|| find_button_by_label(timer_row.upcast_ref(), "Update Interval")),
+            find_button_by_label(timer_row.upcast_ref(), "Disable"),
+            find_button_by_label(timer_row.upcast_ref(), "Remove"),
+        )
+    {
+        let widgets = dialogs::TimerUiWidgets {
+            row: &timer_row,
+            install_btn: &ib,
+            disable_btn: &db,
+            remove_btn: &rb,
+        };
+        dialogs::apply_timer_ui_status(
+            &widgets,
+            &Ok(rpmx_gui::systemd::TimerStatus::Enabled),
+            None,
+        );
+        flush_events(6);
+        assert_dialog_fits_360(
+            win,
+            prefs.upcast_ref(),
+            "Preferences (updates, timer enabled)",
+            scale_tag,
+        );
+    }
+}
+
 fn verify_dialogs_fit_360_for_scale(
     win: &adw::ApplicationWindow,
     cfg: &RpmxConfig,
@@ -5766,33 +5807,7 @@ fn verify_dialogs_fit_360_for_scale(
             scale_tag,
         );
     }
-    prefs.set_visible_page_name("updates");
-    flush_events(6);
-    if let Some(timer_row) =
-        find_action_row_by_title(prefs.upcast_ref(), "Background Update Check Timer")
-        && let (Some(ib), Some(db), Some(rb)) = (
-            find_button_by_label(timer_row.upcast_ref(), "Enable Timer")
-                .or_else(|| find_button_by_label(timer_row.upcast_ref(), "Update Interval")),
-            find_button_by_label(timer_row.upcast_ref(), "Disable"),
-            find_button_by_label(timer_row.upcast_ref(), "Remove"),
-        )
-    {
-        dialogs::apply_timer_ui_status(
-            &timer_row,
-            &ib,
-            &db,
-            &rb,
-            &Ok(rpmx_gui::systemd::TimerStatus::Enabled),
-            None,
-        );
-        flush_events(6);
-        assert_dialog_fits_360(
-            win,
-            prefs.upcast_ref(),
-            "Preferences (updates, timer enabled)",
-            scale_tag,
-        );
-    }
+    assert_updates_timer_enabled_fits_360(win, &prefs, scale_tag);
     close_visible_dialog(win);
 
     dialogs::present_task_centre_dialog(win, scheduler);
@@ -7657,17 +7672,16 @@ fn verify_r2_feedback_dialog_interactions(
     let launched_urls: Rc<std::cell::RefCell<Vec<String>>> =
         Rc::new(std::cell::RefCell::new(Vec::new()));
     let launched_urls_cb = Rc::clone(&launched_urls);
-    dialogs::present_feedback_dialog_with_launcher(
-        win,
-        cfg,
-        &CliBridge::MissingHostCli,
+    let fb_ctx = dialogs::FeedbackDialogContext {
+        config: cfg,
+        bridge: &CliBridge::MissingHostCli,
         distro,
         activity_logs,
-        move |_dlg, url, done| {
-            launched_urls_cb.borrow_mut().push(url.to_owned());
-            done(Err("No browser handler configured".to_owned()));
-        },
-    );
+    };
+    dialogs::present_feedback_dialog_with_launcher(win, &fb_ctx, move |_dlg, url, done| {
+        launched_urls_cb.borrow_mut().push(url.to_owned());
+        done(Err("No browser handler configured".to_owned()));
+    });
     flush_events(8);
 
     let fb_dlg = win.visible_dialog().expect("Feedback dialog visible");

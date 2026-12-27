@@ -377,7 +377,6 @@ fn parse_obs_collection_xml(xml: &str) -> Vec<PackageSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::ScriptedRunner;
 
     fn sample_opensuse_distro(id: &str, version_id: &str) -> crate::distro::DistroInfo {
         crate::distro::DistroInfo {
@@ -391,14 +390,6 @@ mod tests {
             package_manager: crate::distro::PackageManager::Zypper,
             upgrade_mode: crate::distro::UpgradeMode::Up,
             supports_rollback: true,
-        }
-    }
-
-    fn ok_cmd_out(stdout: &str) -> crate::adapter::CommandOutput {
-        crate::adapter::CommandOutput {
-            exit_code: 0,
-            stdout: stdout.to_owned(),
-            stderr: String::new(),
         }
     }
 
@@ -441,51 +432,6 @@ mod tests {
     }
 
     #[test]
-    fn obs_provider_ops_cover_elevation_and_disabled_info() {
-        let xml = r#"<stream><repo-list><repo alias="obs:x" name="obs:x" enabled="0" url="https://download.opensuse.org/repositories/home:/x/15.6/"/></repo-list></stream>"#;
-        let runner = ScriptedRunner::from_ok(&[xml, xml, xml, ""]);
-        let p = ObsProvider::new("15.6", &runner);
-        assert!(p.requires_elevation_for(&MutatingOp::SourceAdd {
-            name: "home:x".into(),
-            uri: None,
-        }));
-        assert!(matches!(
-            p.list(ListFilter::Installed),
-            Err(BackendError::UnsupportedOp(_))
-        ));
-        assert!(matches!(p.history(), Err(BackendError::UnsupportedOp(_))));
-        assert_eq!(p.info("obs:x").expect("disabled obs").version, "disabled");
-        assert!(matches!(
-            p.info("missing:obs"),
-            Err(BackendError::NotFound(_))
-        ));
-        let plan_rm = p
-            .plan(&MutatingOp::SourceRemove {
-                name: "obs:x".into(),
-            })
-            .expect("plan rm");
-        assert!(plan_rm.summary.contains("Remove"));
-    }
-
-    struct ObsSeqRunner(
-        std::cell::RefCell<
-            std::collections::VecDeque<Result<crate::adapter::CommandOutput, BackendError>>,
-        >,
-    );
-
-    impl CommandRunner for ObsSeqRunner {
-        fn run(
-            &self,
-            _req: &crate::adapter::CommandRequest,
-        ) -> Result<crate::adapter::CommandOutput, BackendError> {
-            self.0
-                .borrow_mut()
-                .pop_front()
-                .unwrap_or_else(|| Ok(ok_cmd_out("")))
-        }
-    }
-
-    #[test]
     fn obs_target_normalization_and_distro_fallback_cover_urls() {
         assert_eq!(
             obs_distro_target(&sample_opensuse_distro("opensuse", "")),
@@ -510,59 +456,6 @@ mod tests {
             parsed[0].summary.as_deref(),
             Some("OBS project devel:tools")
         );
-    }
-
-    #[test]
-    fn obs_search_ignores_not_found_in_repo() {
-        let xml_repos = r#"<stream><repo-list><repo alias="obs:tools" name="obs:tools" enabled="1" url="https://download.opensuse.org/repositories/devel:/tools/15.6/"/></repo-list></stream>"#;
-        let runner = ObsSeqRunner(std::cell::RefCell::new(
-            vec![
-                Ok(ok_cmd_out(xml_repos)),
-                Err(BackendError::NotFound("no match in repo".to_owned())),
-            ]
-            .into(),
-        ));
-        let provider = ObsProvider::new("15.6", &runner).with_offline(true);
-        assert_eq!(
-            provider.search("ripgrep").expect("offline search"),
-            Vec::new()
-        );
-    }
-
-    #[test]
-    fn obs_apply_covers_source_add_disable_and_remove() {
-        let runner = ScriptedRunner::from_ok(&["", "", ""]);
-        let provider = ObsProvider::new("15.6", &runner).with_offline(true);
-        let cases = [
-            (
-                MutatingOp::SourceAdd {
-                    name: "devel:tools".into(),
-                    uri: None,
-                },
-                "Added OBS repository",
-            ),
-            (
-                MutatingOp::SourceDisable {
-                    name: "devel:tools".into(),
-                },
-                "Disabled OBS repository",
-            ),
-            (
-                MutatingOp::SourceRemove {
-                    name: "devel:tools".into(),
-                },
-                "Removed OBS repository",
-            ),
-        ];
-        for (op, expected) in cases {
-            assert!(
-                provider
-                    .apply(&op)
-                    .expect("apply")
-                    .summary
-                    .contains(expected)
-            );
-        }
     }
 
     #[test]

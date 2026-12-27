@@ -426,24 +426,10 @@ fn parse_copr_search_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::ScriptedRunner;
 
     #[test]
-    fn normalize_copr_spec_and_parsers_cover_hub_group_and_error_cases() {
-        assert_eq!(
-            normalize_copr_spec("https://copr.fedorainfracloud.org/coprs/g/sig/proj/").unwrap(),
-            "@sig/proj"
-        );
-        assert_eq!(
-            normalize_copr_spec("https://my.copr.example/coprs/owner/pkg/?foo=1").unwrap(),
-            "my.copr.example/owner/pkg"
-        );
-        assert!(normalize_copr_spec("http://copr.fedorainfracloud.org/coprs/a/b").is_err());
-        assert!(normalize_copr_spec("https://copr.fedorainfracloud.org").is_err());
-        assert!(normalize_copr_spec("https://copr.fedorainfracloud.org/about").is_err());
-        assert!(normalize_copr_spec("https://copr.fedorainfracloud.org/coprs/onlyone").is_err());
-        assert!(normalize_copr_spec("owner/..").is_err());
-
+    fn copr_parsers_cover_hub_group_and_error_cases() {
+        let empty = HashSet::new();
         let repos = parse_copr_list("\nmy.hub.org/alice/tool (disabled)\nshort-slug\n");
         assert_eq!(repos.len(), 2);
         assert!(!repos[0].enabled);
@@ -454,109 +440,39 @@ mod tests {
         assert_eq!(repos[1].id, "short-slug");
         assert!(repos[1].uri.is_none());
 
-        assert!(parse_copr_search_json("not-json", &HashSet::new()).is_err());
-        assert_eq!(
-            parse_copr_search_json("{}", &HashSet::new()).unwrap(),
-            Vec::new()
-        );
-        let parsed = parse_copr_search_json(
-            r#"{"items":[{"ownername":"bob","name":"app","description":""},{}]}"#,
-            &HashSet::new(),
-        )
-        .unwrap();
+        assert!(parse_copr_search_json("not-json", &empty).is_err());
+        assert_eq!(parse_copr_search_json("{}", &empty).unwrap(), Vec::new());
+        let json = r#"{"items":[{"ownername":"bob","name":"app","description":""},{}]}"#;
+        let parsed = parse_copr_search_json(json, &empty).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "bob/app");
         assert_eq!(parsed[0].summary, None);
     }
 
     #[test]
-    fn copr_provider_handles_disabled_info_fallback_search_list_history_and_plan() {
-        let runner = ScriptedRunner::from_ok(&[
-            "copr.fedorainfracloud.org/alice/tool (disabled)\n",
-            r#"{"items":[{"name":"tool-bin"}]}"#,
-        ]);
-        let provider = CoprProvider::new(false, &runner);
-        assert!(provider.requires_elevation_for(&MutatingOp::SourceDisable {
-            name: "alice/tool".into(),
-        }));
-        assert!(matches!(
-            provider.list(ListFilter::Installed),
-            Err(BackendError::UnsupportedOp(_))
-        ));
-        assert!(matches!(
-            provider.history(),
-            Err(BackendError::UnsupportedOp(_))
-        ));
-
-        let info = provider.info("alice/tool").expect("disabled repo info");
-        assert_eq!(info.version, "disabled");
-        assert!(!info.installed);
-        assert!(info.description.unwrap_or_default().contains("tool-bin"));
-
-        let offline = CoprProvider::new(true, &runner).with_offline(true);
-        assert_eq!(
-            offline.search("alice").expect("offline search empty"),
-            Vec::new()
-        );
-
-        let runner_plan = ScriptedRunner::from_ok(&["", ""]);
-        let p2 = CoprProvider::new(true, &runner_plan);
-        let dis = p2
-            .plan(&MutatingOp::SourceDisable {
-                name: "alice/tool".into(),
-            })
-            .expect("plan disable");
-        assert!(dis.summary.contains("Disable"));
-        let rem = p2
-            .plan(&MutatingOp::SourceRemove {
-                name: "alice/tool".into(),
-            })
-            .expect("plan remove");
-        assert!(rem.summary.contains("Remove"));
-    }
-
-    #[test]
     fn copr_api_base_resolution_and_outcomes_cover_env_and_ops() {
         assert_eq!(resolve_copr_api_base(None), DEFAULT_COPR_API);
         assert_eq!(resolve_copr_api_base(Some("   ")), DEFAULT_COPR_API);
-        assert_eq!(
-            resolve_copr_api_base(Some("https://custom.copr.example/api_3")),
-            "https://custom.copr.example/api_3"
-        );
+        let custom = "https://custom.copr.example/api_3";
+        assert_eq!(resolve_copr_api_base(Some(custom)), custom);
         let base_url = copr_api_base();
-        assert!(
-            base_url.starts_with("http://") || base_url.starts_with("https://"),
-            "unexpected COPR API base URL: {base_url}"
-        );
+        assert!(base_url.starts_with("http://") || base_url.starts_with("https://"));
 
+        let s = || "alice/tool".to_owned();
+        let add = || MutatingOp::SourceAdd {
+            name: s(),
+            uri: None,
+        };
         let cases = [
+            (add(), false, "Enable COPR repository alice/tool"),
+            (add(), true, "Enabled COPR repository alice/tool"),
             (
-                MutatingOp::SourceAdd {
-                    name: "alice/tool".into(),
-                    uri: None,
-                },
-                false,
-                "Enable COPR repository alice/tool",
-            ),
-            (
-                MutatingOp::SourceAdd {
-                    name: "alice/tool".into(),
-                    uri: None,
-                },
-                true,
-                "Enabled COPR repository alice/tool",
-            ),
-            (
-                MutatingOp::SourceDisable {
-                    name: "alice/tool".into(),
-                },
+                MutatingOp::SourceDisable { name: s() },
                 true,
                 "Disabled COPR repository alice/tool",
             ),
             (
-                MutatingOp::SourceRemove {
-                    name: "alice/tool".into(),
-                },
+                MutatingOp::SourceRemove { name: s() },
                 true,
                 "Removed COPR repository alice/tool",
             ),
@@ -570,10 +486,14 @@ mod tests {
     fn validate_copr_spec_rejects_malformed_inputs() {
         assert!(validate_copr_spec("owner/project").is_ok());
         assert!(validate_copr_spec("hub/owner/project").is_ok());
-        for bad in [
+        let bad = [
             "", " a/b", "a/b ", "-a/b", "a b/c", "a\0/b", "a/b/c/d", "a//b", "a/.", "a/..",
-        ] {
-            assert!(validate_copr_spec(bad).is_err(), "expected err for {bad:?}");
+        ];
+        for spec in bad {
+            assert!(
+                validate_copr_spec(spec).is_err(),
+                "expected err for {spec:?}"
+            );
         }
     }
 }
