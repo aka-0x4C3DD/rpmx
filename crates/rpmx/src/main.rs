@@ -2,6 +2,11 @@
 
 #![forbid(unsafe_code)]
 
+mod batch_remove;
+mod cleanup_cmd;
+mod lifecycle_cmds;
+mod list_meta;
+
 #[cfg(feature = "provider-tarball")]
 use std::env;
 use std::fs;
@@ -13,9 +18,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use lifecycle_cmds::{OstreeOverrideAction, dispatch_lifecycle_command};
+use list_meta::{dispatch_list_command, format_installed_meta_text};
 use rpmx_core::adapter::{
-    BackendError, HistoryRecord, ListFilter, LogSink, MutatingOp, PackageDetails, PackageSummary,
-    ProgressSink, SystemRunner, adapter_for_settings, is_effective_root, validate_non_flag,
+    BackendError, DistroAdapter, HistoryRecord, ListFilter, LogSink, MutatingOp, PackageDetails,
+    PackageSummary, ProgressSink, SystemRunner, adapter_for_settings, is_effective_root,
+    validate_non_flag,
 };
 #[cfg(feature = "provider-tarball")]
 use rpmx_core::adapter::{CommandRequest, CommandRunner};
@@ -64,42 +72,42 @@ use serde::Serialize;
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
 #[command(name = "rpmx", version, about)]
-struct Cli {
+pub(crate) struct Cli {
     /// Output format.
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Text)]
-    output: OutputFormat,
+    pub(crate) output: OutputFormat,
 
     /// Confirm mutating actions without prompting (triggers elevation if needed).
     #[arg(short = 'y', long, global = true)]
-    yes: bool,
+    pub(crate) yes: bool,
 
     /// Plan the operation without applying changes.
     #[arg(long, global = true)]
-    dry_run: bool,
+    pub(crate) dry_run: bool,
 
     /// Enable verbose diagnostic logging on stderr.
     #[arg(short = 'v', long, global = true)]
-    verbose: bool,
+    pub(crate) verbose: bool,
 
     /// Use user-scoped installations when supported (default for Flatpak/tarballs).
     #[arg(long, global = true, conflicts_with = "system")]
-    user: bool,
+    pub(crate) user: bool,
 
     /// Use system-scoped installations when supported (triggers privilege elevation).
     #[arg(long, global = true)]
-    system: bool,
+    pub(crate) system: bool,
 
     /// Internal flag used when re-invoked via `pkexec` so the `start` event is not duplicated.
     #[arg(long, hide = true)]
-    elevated_worker: bool,
+    pub(crate) elevated_worker: bool,
 
     #[command(subcommand)]
-    command: Command,
+    pub(crate) command: Command,
 }
 
 impl Cli {
     #[cfg(feature = "provider-flatpak")]
-    const fn scope_override(&self) -> Option<FlatpakScope> {
+    pub(crate) const fn scope_override(&self) -> Option<FlatpakScope> {
         if self.system {
             Some(FlatpakScope::System)
         } else if self.user {
@@ -124,13 +132,13 @@ impl Cli {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum OutputFormat {
+pub(crate) enum OutputFormat {
     Text,
     Json,
 }
 
 #[derive(Debug, Subcommand)]
-enum Command {
+pub(crate) enum Command {
     /// Detect host distribution and package management capabilities.
     Detect,
     /// List installed packages or available updates.
@@ -141,6 +149,9 @@ enum Command {
         /// Show available updates.
         #[arg(long)]
         updates: bool,
+        /// Include additive `installed-meta` JSON metadata item (`--installed` only).
+        #[arg(long, requires = "installed", conflicts_with = "updates")]
+        include_meta: bool,
     },
     /// Show metadata for a package.
     Info {
@@ -172,10 +183,11 @@ enum Command {
         #[arg(long)]
         sha256: Option<String>,
     },
-    /// Remove an installed package.
+    /// Remove one or more installed packages.
     Remove {
-        /// Package name.
-        pkg: String,
+        /// Package name(s).
+        #[arg(required = true, num_args = 1..)]
+        pkgs: Vec<String>,
         /// Limit removal to a specific source.
         #[arg(long)]
         from: Option<String>,
@@ -225,6 +237,28 @@ enum Command {
         /// Restrict rollback to a specific provider (`native`, `flatpak`, `github-releases`, `appimage`, `tarball`).
         #[arg(long)]
         from: Option<String>,
+    },
+    /// Adopt an existing local binary or external `.AppImage` into user-scoped management.
+    Adopt {
+        /// Path to the existing binary or `.AppImage` inside `$HOME`.
+        path: PathBuf,
+        /// Optional managed package ID override.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional GitHub `owner/repo` source tag (binaries only).
+        #[arg(long)]
+        github: Option<String>,
+    },
+    /// Remove unused orphan native packages and/or unused Flatpak runtimes.
+    Cleanup {
+        /// Restrict cleanup to `native` or `flatpak`.
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Manage Fedora Atomic (`rpm-ostree`) base package overrides.
+    OstreeOverride {
+        #[command(subcommand)]
+        action: OstreeOverrideAction,
     },
 }
 
@@ -277,6 +311,15 @@ enum ConfigAction {
 }
 
 impl Command {
+    const fn lifecycle_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Adopt { .. } => Some("adopt"),
+            Self::Cleanup { .. } => Some("cleanup"),
+            Self::OstreeOverride { .. } => Some("ostree-override"),
+            _ => None,
+        }
+    }
+
     const fn name(&self) -> &'static str {
         match self {
             Self::Detect => "detect",
@@ -292,13 +335,17 @@ impl Command {
             Self::Diagnostics { .. } => "diagnostics",
             Self::History => "history",
             Self::Rollback { .. } => "rollback",
+            _ => match self.lifecycle_name() {
+                Some(name) => name,
+                None => "unknown",
+            },
         }
     }
 }
 
-struct ProviderEntry<'a> {
-    provider: Box<dyn SourceProvider + 'a>,
-    auto_usable: bool,
+pub(crate) struct ProviderEntry<'a> {
+    pub(crate) provider: Box<dyn SourceProvider + 'a>,
+    pub(crate) auto_usable: bool,
 }
 
 fn write_stdout_line(line: &str) -> bool {
@@ -313,7 +360,7 @@ fn write_stdout_line(line: &str) -> bool {
     }
 }
 
-fn emit_event(format: OutputFormat, event: Event) -> bool {
+pub(crate) fn emit_event(format: OutputFormat, event: Event) -> bool {
     match format {
         OutputFormat::Json => {
             if let Ok(line) = EventEnvelope::now(event).to_json_line() {
@@ -426,6 +473,7 @@ fn format_text_item(kind: &str, data: &serde_json::Value) -> Option<String> {
             json_str(data, "key"),
             json_str(data, "value")
         )),
+        "installed-meta" => format_installed_meta_text(data),
         _ => None,
     }
 }
@@ -463,7 +511,11 @@ impl ConfigEntry {
     }
 }
 
-fn emit_items<T: Serialize>(output: OutputFormat, kind: &str, items: &[T]) -> Result<(), ExitCode> {
+pub(crate) fn emit_items<T: Serialize>(
+    output: OutputFormat,
+    kind: &str,
+    items: &[T],
+) -> Result<(), ExitCode> {
     for item in items {
         let Ok(data) = serde_json::to_value(item) else {
             return Err(emit_failure(
@@ -487,7 +539,7 @@ fn emit_items<T: Serialize>(output: OutputFormat, kind: &str, items: &[T]) -> Re
     Ok(())
 }
 
-fn emit_done(
+pub(crate) fn emit_done(
     output: OutputFormat,
     exit_code: ExitCode,
     staged: bool,
@@ -507,7 +559,7 @@ fn emit_done(
     exit_code
 }
 
-fn emit_failure(
+pub(crate) fn emit_failure(
     output: OutputFormat,
     exit_code: ExitCode,
     code: &str,
@@ -535,7 +587,7 @@ fn emit_failure(
     exit_code
 }
 
-fn fail_backend(output: OutputFormat, err: &BackendError) -> ExitCode {
+pub(crate) fn fail_backend(output: OutputFormat, err: &BackendError) -> ExitCode {
     let (exit_code, code) = err.exit_info();
     emit_failure(output, exit_code, code, &err.to_string(), None)
 }
@@ -777,7 +829,7 @@ fn ordered_available_providers<'a>(
     out
 }
 
-fn select_providers<'a>(
+pub(crate) fn select_providers<'a>(
     output: OutputFormat,
     from: Option<&str>,
     ordered: &[&'a dyn SourceProvider],
@@ -880,8 +932,12 @@ fn append_elevated_worker_op_args(
 }
 
 #[cfg(feature = "provider-tarball")]
-fn build_elevated_worker_args(cli: &Cli, op: &MutatingOp) -> Result<Vec<String>, ExitCode> {
-    let format_str = match cli.output {
+pub(crate) fn build_elevated_worker_args_for(
+    format: OutputFormat,
+    cli: &Cli,
+    op: &MutatingOp,
+) -> Result<Vec<String>, ExitCode> {
+    let format_str = match format {
         OutputFormat::Json => "json",
         OutputFormat::Text => "text",
     };
@@ -897,6 +953,11 @@ fn build_elevated_worker_args(cli: &Cli, op: &MutatingOp) -> Result<Vec<String>,
     }
     append_elevated_worker_op_args(cli, op, &mut args)?;
     Ok(args)
+}
+
+#[cfg(feature = "provider-tarball")]
+fn build_elevated_worker_args(cli: &Cli, op: &MutatingOp) -> Result<Vec<String>, ExitCode> {
+    build_elevated_worker_args_for(cli.output, cli, op)
 }
 
 #[cfg(feature = "provider-tarball")]
@@ -921,7 +982,7 @@ fn is_pkexec_mock_or_override(
 }
 
 #[cfg(feature = "provider-tarball")]
-fn resolve_pkexec_worker_exe() -> Result<PathBuf, BackendError> {
+pub(crate) fn resolve_pkexec_worker_exe() -> Result<PathBuf, BackendError> {
     let mock_or_override = is_pkexec_mock_or_override(
         env::var_os("MOCK_BACKEND").as_deref(),
         env::var_os("RPMX_PKEXEC").as_deref(),
@@ -1028,14 +1089,21 @@ const fn exit_code_from_i32(code: i32) -> ExitCode {
     }
 }
 
-struct DispatchCtx<'a> {
-    cli: &'a Cli,
-    info: &'a DistroInfo,
-    config: &'a RpmxConfig,
-    ordered: &'a [&'a dyn SourceProvider],
-    registry: &'a [ProviderEntry<'a>],
-    runner: &'a SystemRunner,
-    stream_progress: &'a AtomicBool,
+pub(crate) struct DispatchCtx<'a> {
+    pub(crate) cli: &'a Cli,
+    pub(crate) info: &'a DistroInfo,
+    pub(crate) config: &'a RpmxConfig,
+    pub(crate) native_adapter: &'a dyn DistroAdapter,
+    pub(crate) ordered: &'a [&'a dyn SourceProvider],
+    pub(crate) registry: &'a [ProviderEntry<'a>],
+    pub(crate) runner: &'a SystemRunner,
+    pub(crate) stream_progress: &'a AtomicBool,
+}
+
+impl DispatchCtx<'_> {
+    pub(crate) fn collect_updates(&self) -> Result<Vec<PackageSummary>, BackendError> {
+        collect_from_providers(self.ordered, |p| p.list(ListFilter::Updates))
+    }
 }
 
 fn make_log_sink(logger: Arc<DiagnosticLogger>) -> LogSink {
@@ -1063,7 +1131,7 @@ fn make_progress_sink(output: OutputFormat, gate: Arc<AtomicBool>) -> ProgressSi
 }
 
 /// Builds the [`BackendError::UnsupportedOp`] returned when `--system` targets `homebrew`.
-fn homebrew_system_scope_error() -> BackendError {
+pub(crate) fn homebrew_system_scope_error() -> BackendError {
     BackendError::UnsupportedOp(
         "`homebrew` manages a user-scoped prefix only and does not support `--system`; omit `--system` or pass `--user`."
             .to_owned(),
@@ -1121,7 +1189,11 @@ fn run_mutating_confirm(
 }
 
 /// Rejects `--yes` without explicit `--user` or `--system` when the provider scope is `"ask"`.
-fn check_ambiguous_scope(cli: &Cli, config: &RpmxConfig, provider_id: &str) -> Option<ExitCode> {
+pub(crate) fn check_ambiguous_scope(
+    cli: &Cli,
+    config: &RpmxConfig,
+    provider_id: &str,
+) -> Option<ExitCode> {
     if cli.user || cli.system {
         return None;
     }
@@ -1285,7 +1357,9 @@ fn merge_scoped_list_results<T, const N: usize>(
     }
 }
 
-fn list_installed_packages(ctx: &DispatchCtx<'_>) -> Result<Vec<PackageSummary>, BackendError> {
+pub(crate) fn list_installed_packages(
+    ctx: &DispatchCtx<'_>,
+) -> Result<Vec<PackageSummary>, BackendError> {
     if ctx.cli.user || ctx.cli.system {
         return collect_from_providers(ctx.ordered, |p| p.list(ListFilter::Installed));
     }
@@ -1486,7 +1560,7 @@ fn provider_has_installed_target(provider: &dyn SourceProvider, pkg: &str, trimm
     }
 }
 
-fn probe_provider_by_state<'a>(
+pub(crate) fn probe_provider_by_state<'a>(
     providers: &[&'a dyn SourceProvider],
     op: &MutatingOp,
 ) -> Option<&'a dyn SourceProvider> {
@@ -1523,7 +1597,7 @@ fn resolve_mutating_provider<'a>(
     providers[0]
 }
 
-fn emit_query_result<T: Serialize>(
+pub(crate) fn emit_query_result<T: Serialize>(
     output: OutputFormat,
     kind: &str,
     result: Result<Vec<T>, BackendError>,
@@ -1547,7 +1621,7 @@ fn emit_query_result<T: Serialize>(
 }
 
 /// Excludes user-scoped `homebrew` from auto-routing when `--system` is active without `--from`.
-fn exclude_homebrew_system_auto(
+pub(crate) fn exclude_homebrew_system_auto(
     cli: &Cli,
     from: Option<&str>,
     targets: &mut Vec<&dyn SourceProvider>,
@@ -1562,7 +1636,7 @@ fn exclude_homebrew_system_auto(
 }
 
 /// Filters removal candidate providers to match explicit `--user` or `--system` scope flags.
-fn filter_remove_scope_targets(
+pub(crate) fn filter_remove_scope_targets(
     cli: &Cli,
     op: &MutatingOp,
     targets: &mut Vec<&dyn SourceProvider>,
@@ -1601,7 +1675,7 @@ fn validate_sha256_flag(cli: &Cli, provider_id: &str) -> Result<(), ExitCode> {
 }
 
 /// Rejects `--delete-data` when unsupported by the selected provider or combined with `--system`.
-fn validate_delete_data_flag(
+pub(crate) fn validate_delete_data_flag(
     cli: &Cli,
     provider: &dyn SourceProvider,
     op: &MutatingOp,
@@ -1793,14 +1867,14 @@ fn command_to_routed_mutation(cmd: &Command) -> Option<(&'static str, Option<&st
             },
         )),
         Command::Remove {
-            pkg,
+            pkgs,
             from,
             delete_data,
-        } => Some((
+        } if pkgs.len() == 1 => Some((
             "remove",
             from.as_deref(),
             MutatingOp::Remove {
-                pkg: pkg.clone(),
+                pkg: pkgs[0].clone(),
                 delete_data: *delete_data,
             },
         )),
@@ -1823,14 +1897,11 @@ fn command_to_routed_mutation(cmd: &Command) -> Option<(&'static str, Option<&st
 fn dispatch_query_command(ctx: &DispatchCtx<'_>) -> Option<ExitCode> {
     let cli = ctx.cli;
     match &cli.command {
-        Command::List { updates, .. } => {
-            let res = if *updates {
-                collect_from_providers(ctx.ordered, |p| p.list(ListFilter::Updates))
-            } else {
-                list_installed_packages(ctx)
-            };
-            Some(emit_query_result(cli.output, "package", res, "package(s)"))
-        }
+        Command::List {
+            installed: _,
+            updates,
+            include_meta,
+        } => Some(dispatch_list_command(ctx, *updates, *include_meta)),
         Command::Info { pkg, from } => Some(dispatch_info_command(ctx, pkg, from.as_deref())),
         Command::Search {
             query,
@@ -1863,6 +1934,10 @@ fn dispatch_provider_command(ctx: &DispatchCtx<'_>) -> ExitCode {
     match &ctx.cli.command {
         Command::Upgrade => run_mutating(ctx, native, &MutatingOp::Upgrade, "upgrade"),
         Command::Sources { action } => dispatch_sources(ctx, action),
+        Command::Remove { .. }
+        | Command::Adopt { .. }
+        | Command::Cleanup { .. }
+        | Command::OstreeOverride { .. } => dispatch_lifecycle_command(ctx),
         _ => unreachable!("command handled prior to provider dispatch"),
     }
 }
@@ -1954,10 +2029,17 @@ fn dispatch_worker_subcommand(
             sha256,
         } => parse_worker_install_op(target, from.as_deref(), sha256.as_deref()),
         Command::Remove {
-            pkg,
+            pkgs,
             from,
             delete_data,
-        } => parse_worker_remove_op(pkg, from.as_deref(), *delete_data),
+        } => {
+            if pkgs.len() > 1 {
+                return Err(
+                    "`--elevated-worker` does not support batch multi-package removal.".to_owned(),
+                );
+            }
+            parse_worker_remove_op(&pkgs[0], from.as_deref(), *delete_data)
+        }
         Command::Rollback { tx_id, from } => {
             parse_worker_rollback_op(tx_id.as_deref(), from.as_deref())
         }
@@ -2388,6 +2470,7 @@ fn dispatch_with_config_and_info(
         cli,
         info,
         config,
+        native_adapter: adapter.as_ref(),
         ordered: &ordered,
         registry: &registry,
         runner: &runner,
@@ -2507,10 +2590,10 @@ mod tests {
         assert!(matches!(
             default_rm.command,
             Command::Remove {
-                pkg,
+                pkgs,
                 from: None,
                 delete_data: false
-            } if pkg == "DemoApp"
+            } if pkgs == ["DemoApp"]
         ));
 
         let optin_rm = Cli::try_parse_from(["rpmx", "remove", "--delete-data", "DemoApp"])
@@ -2518,10 +2601,10 @@ mod tests {
         assert!(matches!(
             optin_rm.command,
             Command::Remove {
-                pkg,
+                pkgs,
                 from: None,
                 delete_data: true
-            } if pkg == "DemoApp"
+            } if pkgs == ["DemoApp"]
         ));
 
         assert!(
@@ -3494,5 +3577,134 @@ mod tests {
                 "Exported: /tmp/diag.md"
             ]
         );
+    }
+
+    #[test]
+    fn parses_wave2_lifecycle_flags_and_rejects_invalid_combos() {
+        let meta = Cli::try_parse_from(["rpmx", "list", "--installed", "--include-meta"])
+            .expect("parse --installed --include-meta");
+        assert!(matches!(
+            meta.command,
+            Command::List {
+                installed: true,
+                updates: false,
+                include_meta: true
+            }
+        ));
+        assert!(Cli::try_parse_from(["rpmx", "list", "--include-meta"]).is_err());
+        assert!(
+            Cli::try_parse_from(["rpmx", "--output", "json", "list", "--include-meta"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["rpmx", "list", "--updates", "--include-meta"]).is_err());
+
+        let batch = Cli::try_parse_from(["rpmx", "remove", "ripgrep", "bat", "--from", "native"])
+            .expect("parse multi remove");
+        assert!(matches!(
+            batch.command,
+            Command::Remove { pkgs, from: Some(src), delete_data: false }
+            if pkgs == ["ripgrep", "bat"] && src == "native"
+        ));
+        assert!(Cli::try_parse_from(["rpmx", "remove"]).is_err());
+
+        assert!(
+            Cli::try_parse_from(["rpmx", "adopt", "/tmp/App.AppImage", "--name", "app"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["rpmx", "cleanup", "--from", "flatpak"]).is_ok());
+        assert!(Cli::try_parse_from(["rpmx", "ostree-override", "remove", "nano", "vim"]).is_ok());
+        assert!(Cli::try_parse_from(["rpmx", "ostree-override", "replace", "/tmp/a.rpm"]).is_ok());
+        assert!(Cli::try_parse_from(["rpmx", "ostree-override", "reset", "nano"]).is_ok());
+    }
+
+    #[test]
+    fn elevated_worker_rejects_wave2_commands_and_multi_remove() {
+        for argv in [
+            &[
+                "rpmx",
+                "--elevated-worker",
+                "--system",
+                "--yes",
+                "remove",
+                "--from",
+                "tarball",
+                "a",
+                "b",
+            ][..],
+            &[
+                "rpmx",
+                "--elevated-worker",
+                "--system",
+                "--yes",
+                "adopt",
+                "/tmp/a.AppImage",
+            ][..],
+            &["rpmx", "--elevated-worker", "--system", "--yes", "cleanup"][..],
+            &[
+                "rpmx",
+                "--elevated-worker",
+                "--system",
+                "--yes",
+                "ostree-override",
+                "remove",
+                "nano",
+            ][..],
+        ] {
+            let cli = Cli::try_parse_from(argv).expect("parse worker cmd");
+            assert_eq!(validate_elevated_worker(&cli), Err(ExitCode::CliUsage));
+        }
+    }
+
+    #[test]
+    fn installed_meta_text_renders_only_when_overrides_or_external_present() {
+        let empty = serde_json::json!({
+            "user_installed_known": true,
+            "user_installed_native": ["ripgrep"],
+            "protected_native": ["systemd"],
+            "external_appimages": [],
+            "ostree_overrides": null
+        });
+        assert_eq!(format_text_item("installed-meta", &empty), None);
+
+        let populated = serde_json::json!({
+            "user_installed_known": false,
+            "user_installed_native": [],
+            "protected_native": ["systemd"],
+            "external_appimages": [{"id": "Demo", "binary_path": "/home/u/Applications/Demo.AppImage", "desktop_paths": []}],
+            "ostree_overrides": {
+                "layered_packages": ["vim"],
+                "base_removals": ["nano"],
+                "base_local_replacements": [],
+                "base_remote_replacements": [],
+                "staged_pending": true,
+                "staged_summary": "Pending staged deployment 41.2 (reboot required)",
+                "rollback_available": true
+            }
+        });
+        let rendered = format_text_item("installed-meta", &populated).expect("meta text");
+        assert!(rendered.contains("External AppImages (1):"));
+        assert!(rendered.contains("Demo"));
+        assert!(rendered.contains("Ostree overrides:"));
+        assert!(rendered.contains("Layered: vim"));
+        assert!(rendered.contains("Base removals: nano"));
+        assert!(rendered.contains("Staged: Pending staged deployment 41.2"));
+    }
+
+    #[test]
+    fn lifecycle_command_names_and_single_vs_batch_remove_routing() {
+        for (argv, expected) in [
+            (vec!["rpmx", "adopt", "/tmp/App.AppImage"], "adopt"),
+            (vec!["rpmx", "cleanup"], "cleanup"),
+            (
+                vec!["rpmx", "ostree-override", "remove", "firefox"],
+                "ostree-override",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(argv).expect("parse lifecycle command");
+            assert_eq!(cli.command.name(), expected);
+        }
+
+        let single = Cli::try_parse_from(["rpmx", "remove", "ripgrep"]).expect("parse single");
+        assert!(command_to_routed_mutation(&single.command).is_some());
+        let batch = Cli::try_parse_from(["rpmx", "remove", "ripgrep", "bat"]).expect("parse batch");
+        assert!(command_to_routed_mutation(&batch.command).is_none());
     }
 }

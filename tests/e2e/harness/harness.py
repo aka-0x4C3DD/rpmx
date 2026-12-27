@@ -46,6 +46,7 @@ VALID_V1_KINDS = frozenset(
         "distro",
         "package",
         "package-info",
+        "installed-meta",
         "source",
         "history-entry",
         "config-entry",
@@ -79,6 +80,7 @@ SENSITIVE_HOST_ENV_KEYS = (
     "RPMX_USER_PREFIX",
     "RPMX_SYSTEM_PREFIX",
     "RPMX_APPIMAGE_DIR",
+    "RPMX_EXTERNAL_APPIMAGE_DIRS",
     "RPMX_APPLICATIONS_DIR",
     "RPMX_LOG_DIR",
     "XDG_CONFIG_HOME",
@@ -449,9 +451,18 @@ def handle_flatpak(argv, sc):
             vals = [str(rmap.get(c.split(":", 1)[0].strip().lower(), "")) for c in cols]
             sys.stdout.write("\t".join(vals) + "\n")
         return 0
-    if "uninstall" in argv and fp.get("uninstall_exit"):
-        sys.stderr.write(fp.get("uninstall_stderr", ""))
-        return int(fp["uninstall_exit"])
+    if "uninstall" in argv:
+        if "--unused" in argv:
+            if "--noninteractive" in argv or "-y" in argv:
+                sys.stdout.write(fp.get("unused_apply_stdout", fp.get("unused_stdout", "")))
+                sys.stderr.write(fp.get("unused_stderr", ""))
+                return int(fp.get("unused_apply_exit", 0))
+            sys.stdout.write(fp.get("unused_stdout", ""))
+            sys.stderr.write(fp.get("unused_stderr", ""))
+            return int(fp.get("unused_exit", 0))
+        if fp.get("uninstall_exit"):
+            sys.stderr.write(fp.get("uninstall_stderr", ""))
+            return int(fp["uninstall_exit"])
     return int(fp.get("default_exit", 0))
 
 
@@ -467,6 +478,10 @@ def handle_rpm_ostree(argv, sc):
         status = ro.get("status_json", {"deployments": []})
         sys.stdout.write(json.dumps(status))
         return int(ro.get("status_exit", 0))
+    if argv and argv[0] == "override":
+        sys.stdout.write(ro.get("override_stdout", ""))
+        sys.stderr.write(ro.get("override_stderr", ""))
+        return int(ro.get("override_exit", 0))
     if "upgrade" in argv and "--check" in argv:
         if "check_exit" in ro:
             sys.stdout.write(ro.get("check_stdout", ""))
@@ -519,10 +534,18 @@ def handle_dnf(prog, argv, sc):
         if "-C" in argv and dnf.get("offline_repoquery_exit") is not None:
             sys.stderr.write(dnf.get("offline_repoquery_stderr", "Cache-only enabled but no cache\n"))
             return int(dnf["offline_repoquery_exit"])
+        if "--userinstalled" in argv and "userinstalled_exit" in dnf and int(dnf["userinstalled_exit"]) != 0:
+            sys.stderr.write(dnf.get("userinstalled_stderr", "userinstalled failed\n"))
+            return int(dnf["userinstalled_exit"])
         if dnf.get("repoquery_exit") is not None and int(dnf["repoquery_exit"]) != 0:
             sys.stderr.write(dnf.get("repoquery_stderr", "repoquery failed\n"))
             return int(dnf["repoquery_exit"])
-        for row in dnf.get("repoquery_rows", dnf.get("search_rows", [])):
+        rq_rows = (
+            dnf["userinstalled_rows"]
+            if "--userinstalled" in argv and "userinstalled_rows" in dnf
+            else dnf.get("repoquery_rows", dnf.get("search_rows", []))
+        )
+        for row in rq_rows:
             name = row["name"]
             repoid = row.get("repoid", row.get("repo", "fedora"))
             ver = row.get("version", "1.0-1.fc41")
@@ -582,6 +605,14 @@ def handle_dnf(prog, argv, sc):
         for line in dnf.get("history_lines", []):
             sys.stdout.write(line + "\n")
         return 0
+    if sub == "autoremove":
+        if "--assumeno" in argv:
+            sys.stdout.write(dnf.get("autoremove_plan_stdout", "Nothing to do.\n"))
+            sys.stderr.write(dnf.get("autoremove_plan_stderr", ""))
+            return int(dnf.get("autoremove_plan_exit", 0))
+        sys.stdout.write(dnf.get("autoremove_stdout", ""))
+        sys.stderr.write(dnf.get("autoremove_stderr", ""))
+        return int(dnf.get("autoremove_exit", 0))
     if sub in ("install", "remove", "upgrade"):
         if "--assumeno" in argv:
             sys.stdout.write(dnf.get("plan_stdout", "Operation aborted.\n"))
@@ -645,6 +676,27 @@ def handle_zypper(argv, sc):
             )
         sys.stdout.write("</update-list></update-status></stream>\n")
         return int(zy.get("lu_exit", 0))
+    if "packages" in argv:
+        if "--unneeded" in argv and "--xmlout" in argv:
+            sys.stdout.write(zy.get("unneeded_xml", "<stream><package-list/></stream>\n"))
+            sys.stderr.write(zy.get("unneeded_stderr", ""))
+            return int(zy.get("unneeded_exit", 0))
+        if "--installed-only" in argv:
+            sys.stdout.write(zy.get("packages_installed_stdout", ""))
+            sys.stderr.write(zy.get("packages_installed_stderr", ""))
+            return int(zy.get("packages_installed_exit", 0))
+    if "--xmlout" in argv and "rm" in argv and "--dry-run" in argv:
+        if zy.get("rm_dry_run_exit") is not None:
+            sys.stdout.write(zy.get("rm_dry_run_stdout", ""))
+            sys.stderr.write(zy.get("rm_dry_run_stderr", ""))
+            return int(zy["rm_dry_run_exit"])
+        if "rm_dry_run_xml" in zy:
+            sys.stdout.write(zy["rm_dry_run_xml"])
+            return 0
+    if "rm" in argv and "-y" in argv and any(k in zy for k in ("rm_exit", "rm_stdout", "rm_stderr")):
+        sys.stdout.write(zy.get("rm_stdout", ""))
+        sys.stderr.write(zy.get("rm_stderr", ""))
+        return int(zy.get("rm_exit", 0))
     if "--dry-run" in argv and zy.get("dry_run_exit") is not None:
         sys.stderr.write(zy.get("dry_run_stderr", ""))
         return int(zy["dry_run_exit"])
@@ -717,6 +769,26 @@ def handle_rpm(argv, sc):
         for line in rp.get("whatprovides_lines", []):
             sys.stdout.write(line + "\n")
         return int(rp.get("whatprovides_exit", 0 if rp.get("whatprovides_lines") else 1))
+    if "-qa" in argv:
+        sys.stdout.write(rp.get("qa_stdout", ""))
+        return int(rp.get("qa_exit", 0))
+    if "--whatrequires" in argv:
+        sys.stdout.write(rp.get("whatrequires_stdout", ""))
+        sys.stderr.write(rp.get("whatrequires_stderr", ""))
+        return int(rp.get("whatrequires_exit", 0))
+    if "-qp" in argv:
+        sys.stdout.write(rp.get("qp_stdout", ""))
+        return int(rp.get("qp_exit", 0))
+    if "-q" in argv and "--" in argv:
+        target = argv[argv.index("--") + 1] if argv.index("--") + 1 < len(argv) else ""
+        q_map = rp.get("q_map", {})
+        if target in q_map:
+            sys.stdout.write(q_map[target])
+            return 0
+        if "q_stdout" in rp:
+            sys.stdout.write(rp["q_stdout"])
+            return int(rp.get("q_exit", 0))
+        return int(rp.get("q_exit", 1))
     return int(rp.get("default_exit", 0))
 
 
