@@ -49,7 +49,7 @@ fn strip_case_insensitive_rpm_arch(token: &str) -> &str {
     token
 }
 
-/// Normalizes an RPM package identifier, `.arch` token, or NEVRA into its lowercase base name.
+/// Normalizes an RPM package identifier, `.arch` token, or `NEVRA` into its lowercase base name.
 #[must_use]
 pub fn normalize_rpm_package_name(raw: &str) -> String {
     let trimmed = strip_leading_epoch(raw.trim());

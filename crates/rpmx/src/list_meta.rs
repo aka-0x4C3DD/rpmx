@@ -33,7 +33,7 @@ pub struct InstalledMeta {
     pub user_installed_native: Vec<String>,
     /// Sorted list of installed native package names protected against removal.
     pub protected_native: Vec<String>,
-    /// Discovered unadopted external user `AppImage` binaries.
+    /// Discovered unmanaged external user `AppImage` binaries.
     pub external_appimages: Vec<ExternalAppImageMeta>,
     /// Active Fedora Atomic (`rpm-ostree`) layered/override state, or `null`.
     pub ostree_overrides: Option<OstreeOverridesSummary>,
