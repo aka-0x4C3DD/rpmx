@@ -157,7 +157,7 @@ jobs:
           export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
           systemctl --user is-system-running --wait || systemctl --user status --no-pager -n 0
           RPMX_REAL_SYSTEMD_TEST=1 cargo test -p rpmx-gui --features gtk --test gui_model real_systemd_user_timer_and_dbus_integration -- --nocapture
-          RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1440x900x24" cargo test -p rpmx-gui --features gtk --test gtk_widgets
+          RPMX_ISOLATED_DISPLAY=1 RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1440x900x24" cargo test -p rpmx-gui --features gtk --test gtk_widgets
 
   pkexec-polkit-container:
     name: Polkit pkexec & Interactive PAM Verification (Podman)

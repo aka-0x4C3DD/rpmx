@@ -8673,6 +8673,432 @@ fn find_row_img_checked(img: &gtk::Image) -> &gtk::Image {
     img
 }
 
+const HOST_DISPLAY_ENV_KEYS: [&str; 6] = [
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "WAYLAND_SOCKET",
+    "AT_SPI_BUS_ADDRESS",
+    "GDK_BACKEND",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplayIsolationBackend {
+    WaylandMutter,
+    Xvfb { with_dbus: bool },
+    HeadlessNoDisplay,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn create_private(prefix: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create isolated gtk_widgets temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+        }
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn should_isolate_display(
+    isolated_display: Option<&str>,
+    allow_host_display: Option<&str>,
+) -> bool {
+    isolated_display != Some("1") && allow_host_display != Some("1")
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+fn binary_in_path(name: &str, path_env: Option<&std::ffi::OsStr>) -> bool {
+    path_env
+        .is_some_and(|paths| env::split_paths(paths).any(|dir| is_executable_file(&dir.join(name))))
+}
+
+fn resolve_display_isolation_backend(
+    test_wayland_script: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> DisplayIsolationBackend {
+    let has_dbus = binary_in_path("dbus-run-session", path_env);
+    if test_wayland_script.is_some_and(Path::is_file)
+        && binary_in_path("mutter", path_env)
+        && has_dbus
+    {
+        DisplayIsolationBackend::WaylandMutter
+    } else if binary_in_path("xvfb-run", path_env) {
+        DisplayIsolationBackend::Xvfb {
+            with_dbus: has_dbus,
+        }
+    } else {
+        DisplayIsolationBackend::HeadlessNoDisplay
+    }
+}
+
+fn strip_host_display_env(cmd: &mut std::process::Command) {
+    for key in HOST_DISPLAY_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+}
+
+fn build_isolated_display_command(
+    backend: DisplayIsolationBackend,
+    test_wayland_script: &Path,
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    runtime_dir: Option<&Path>,
+) -> std::process::Command {
+    let mut cmd = match backend {
+        DisplayIsolationBackend::WaylandMutter => {
+            let mut c = std::process::Command::new("sh");
+            c.arg(test_wayland_script).arg(exe).args(args);
+            c
+        }
+        DisplayIsolationBackend::Xvfb { with_dbus } => {
+            let mut c = if with_dbus {
+                let mut inner = std::process::Command::new("dbus-run-session");
+                inner.arg("--").arg("xvfb-run");
+                inner
+            } else {
+                std::process::Command::new("xvfb-run")
+            };
+            c.args(["-a", "-s", "-screen 0 1440x900x24"])
+                .arg(exe)
+                .args(args);
+            c.env("RPMX_ISOLATED_DISPLAY", "1")
+                .env("GSK_RENDERER", "cairo");
+            if let Some(dir) = runtime_dir {
+                c.env("XDG_RUNTIME_DIR", dir);
+            }
+            c
+        }
+        DisplayIsolationBackend::HeadlessNoDisplay => {
+            let mut c = std::process::Command::new(exe);
+            c.args(args);
+            c.env("RPMX_ISOLATED_DISPLAY", "1");
+            if let Some(dir) = runtime_dir {
+                c.env("XDG_RUNTIME_DIR", dir);
+            }
+            c
+        }
+    };
+    strip_host_display_env(&mut cmd);
+    cmd
+}
+
+fn run_in_isolated_display() {
+    let exe = env::current_exe().expect("current_exe for gtk_widgets display isolation");
+    let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let test_wayland =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/e2e/test-wayland.sh");
+    let path_env = env::var_os("PATH");
+    let backend = resolve_display_isolation_backend(Some(&test_wayland), path_env.as_deref());
+    let runtime_guard = if matches!(backend, DisplayIsolationBackend::WaylandMutter) {
+        None
+    } else {
+        Some(TempDirGuard::create_private("rpmx-gtk-runtime"))
+    };
+    let mut cmd = build_isolated_display_command(
+        backend,
+        &test_wayland,
+        &exe,
+        &args,
+        runtime_guard.as_ref().map(TempDirGuard::path),
+    );
+    let status = cmd
+        .status()
+        .expect("spawn gtk_widgets inside isolated display");
+    drop(runtime_guard);
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+fn run_xdg_isolated_reexec() {
+    let _display_lock = acquire_display_test_lock();
+    let iso_guard = TempDirGuard::create_private("rpmx-gtk-iso");
+    let iso_dir = iso_guard.path();
+    let cache_dir = iso_dir.join("cache");
+    let config_dir = iso_dir.join("config");
+    let gtk4_dir = config_dir.join("gtk-4.0");
+    let data_dir = iso_dir.join("data");
+    let state_dir = iso_dir.join("state");
+    for d in [&cache_dir, &gtk4_dir, &data_dir, &state_dir] {
+        let _ = fs::create_dir_all(d);
+    }
+    let _ = fs::write(
+        gtk4_dir.join("settings.ini"),
+        "[Settings]\ngtk-enable-animations=0\n",
+    );
+    let exe = env::current_exe().expect("current_exe for gtk_widgets isolation");
+    let status = std::process::Command::new(exe)
+        .args(env::args_os().skip(1))
+        .env("RPMX_GTK_TEST_ISOLATED", "1")
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .env("XDG_CONFIG_HOME", &config_dir)
+        .env("XDG_DATA_HOME", &data_dir)
+        .env("XDG_STATE_HOME", &state_dir)
+        .status()
+        .expect("spawn isolated gtk_widgets");
+    drop(iso_guard);
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+fn assert_isolated_child_env_and_no_display() {
+    for key in HOST_DISPLAY_ENV_KEYS {
+        assert!(
+            env::var_os(key).is_none(),
+            "host display env var {key} leaked into isolated gtk_widgets child"
+        );
+    }
+    assert_eq!(env::var("RPMX_ISOLATED_DISPLAY").as_deref(), Ok("1"));
+    assert_eq!(env::var("RPMX_GTK_TEST_ISOLATED").as_deref(), Ok("1"));
+    let runtime_dir = env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+    assert_ne!(
+        runtime_dir, "/tmp/host-runtime-leak",
+        "host XDG_RUNTIME_DIR leaked into isolated gtk_widgets child"
+    );
+    assert!(
+        gtk::init().is_err() || gtk::gdk::Display::default().is_none(),
+        "host display must not be reachable in isolated headless fallback"
+    );
+}
+
+fn write_dummy_exec(dir: &Path, name: &str) {
+    let path = dir.join(name);
+    fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write dummy executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("chmod dummy executable");
+    }
+}
+
+fn assert_cmd_strips_host_env(cmd: &std::process::Command) {
+    let envs: Vec<_> = cmd.get_envs().collect();
+    for key in HOST_DISPLAY_ENV_KEYS {
+        let key_os = std::ffi::OsStr::new(key);
+        assert!(
+            envs.iter().any(|(k, v)| *k == key_os && v.is_none()),
+            "isolated command must explicitly env_remove {key}"
+        );
+    }
+}
+
+fn assert_cmd_env_equals(cmd: &std::process::Command, key: &str, expected: &std::ffi::OsStr) {
+    let key_os = std::ffi::OsStr::new(key);
+    assert!(
+        cmd.get_envs()
+            .any(|(k, v)| k == key_os && v == Some(expected)),
+        "isolated command must set {key}={}",
+        expected.to_string_lossy()
+    );
+}
+
+fn verify_backend_resolution(script: &Path, probe_root: &Path) {
+    assert!(should_isolate_display(None, None));
+    assert!(should_isolate_display(Some("0"), None));
+    assert!(!should_isolate_display(Some("1"), None));
+    assert!(!should_isolate_display(None, Some("1")));
+
+    let mutter_bin = probe_root.join("mutter-bin");
+    let xvfb_dbus_bin = probe_root.join("xvfb-dbus-bin");
+    let xvfb_only_bin = probe_root.join("xvfb-only-bin");
+    let empty_bin = probe_root.join("empty-bin");
+    for d in [&mutter_bin, &xvfb_dbus_bin, &xvfb_only_bin, &empty_bin] {
+        fs::create_dir_all(d).expect("mkdir probe bin");
+    }
+    write_dummy_exec(&mutter_bin, "mutter");
+    write_dummy_exec(&mutter_bin, "dbus-run-session");
+    write_dummy_exec(&xvfb_dbus_bin, "xvfb-run");
+    write_dummy_exec(&xvfb_dbus_bin, "dbus-run-session");
+    write_dummy_exec(&xvfb_only_bin, "xvfb-run");
+
+    assert_eq!(
+        resolve_display_isolation_backend(Some(script), Some(mutter_bin.as_os_str())),
+        DisplayIsolationBackend::WaylandMutter
+    );
+    assert_eq!(
+        resolve_display_isolation_backend(None, Some(mutter_bin.as_os_str())),
+        DisplayIsolationBackend::HeadlessNoDisplay
+    );
+    assert_eq!(
+        resolve_display_isolation_backend(Some(script), Some(xvfb_dbus_bin.as_os_str())),
+        DisplayIsolationBackend::Xvfb { with_dbus: true }
+    );
+    assert_eq!(
+        resolve_display_isolation_backend(Some(script), Some(xvfb_only_bin.as_os_str())),
+        DisplayIsolationBackend::Xvfb { with_dbus: false }
+    );
+    assert_eq!(
+        resolve_display_isolation_backend(Some(script), Some(empty_bin.as_os_str())),
+        DisplayIsolationBackend::HeadlessNoDisplay
+    );
+}
+
+fn verify_wayland_and_headless_commands(
+    script: &Path,
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    runtime: &Path,
+) {
+    let wayland_cmd = build_isolated_display_command(
+        DisplayIsolationBackend::WaylandMutter,
+        script,
+        exe,
+        args,
+        None,
+    );
+    assert_eq!(wayland_cmd.get_program(), std::ffi::OsStr::new("sh"));
+    assert_eq!(
+        wayland_cmd.get_args().collect::<Vec<_>>(),
+        vec![
+            script.as_os_str(),
+            exe.as_os_str(),
+            std::ffi::OsStr::new("--nocapture")
+        ]
+    );
+    assert_cmd_strips_host_env(&wayland_cmd);
+
+    let headless_cmd = build_isolated_display_command(
+        DisplayIsolationBackend::HeadlessNoDisplay,
+        script,
+        exe,
+        args,
+        Some(runtime),
+    );
+    assert_eq!(headless_cmd.get_program(), exe.as_os_str());
+    assert_cmd_strips_host_env(&headless_cmd);
+    assert_cmd_env_equals(
+        &headless_cmd,
+        "RPMX_ISOLATED_DISPLAY",
+        std::ffi::OsStr::new("1"),
+    );
+    assert_cmd_env_equals(&headless_cmd, "XDG_RUNTIME_DIR", runtime.as_os_str());
+}
+
+fn verify_xvfb_commands(script: &Path, exe: &Path, args: &[std::ffi::OsString], runtime: &Path) {
+    let xvfb_dbus_cmd = build_isolated_display_command(
+        DisplayIsolationBackend::Xvfb { with_dbus: true },
+        script,
+        exe,
+        args,
+        Some(runtime),
+    );
+    assert_eq!(
+        xvfb_dbus_cmd.get_program(),
+        std::ffi::OsStr::new("dbus-run-session")
+    );
+    assert_eq!(
+        xvfb_dbus_cmd.get_args().collect::<Vec<_>>(),
+        vec![
+            std::ffi::OsStr::new("--"),
+            std::ffi::OsStr::new("xvfb-run"),
+            std::ffi::OsStr::new("-a"),
+            std::ffi::OsStr::new("-s"),
+            std::ffi::OsStr::new("-screen 0 1440x900x24"),
+            exe.as_os_str(),
+            std::ffi::OsStr::new("--nocapture"),
+        ]
+    );
+    assert_cmd_strips_host_env(&xvfb_dbus_cmd);
+    assert_cmd_env_equals(
+        &xvfb_dbus_cmd,
+        "RPMX_ISOLATED_DISPLAY",
+        std::ffi::OsStr::new("1"),
+    );
+    assert_cmd_env_equals(
+        &xvfb_dbus_cmd,
+        "GSK_RENDERER",
+        std::ffi::OsStr::new("cairo"),
+    );
+    assert_cmd_env_equals(&xvfb_dbus_cmd, "XDG_RUNTIME_DIR", runtime.as_os_str());
+
+    let xvfb_only_cmd = build_isolated_display_command(
+        DisplayIsolationBackend::Xvfb { with_dbus: false },
+        script,
+        exe,
+        args,
+        Some(runtime),
+    );
+    assert_eq!(
+        xvfb_only_cmd.get_program(),
+        std::ffi::OsStr::new("xvfb-run")
+    );
+    assert_cmd_strips_host_env(&xvfb_only_cmd);
+}
+
+fn verify_isolation_command_builder() {
+    let tmp = TempDirGuard::create_private("rpmx-gtk-iso-unit");
+    let script = tmp.path().join("test-wayland.sh");
+    fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write dummy script");
+    let runtime = tmp.path().join("runtime");
+    let exe = Path::new("/tmp/fake-gtk-widgets");
+    let args = [std::ffi::OsString::from("--nocapture")];
+    verify_backend_resolution(&script, tmp.path());
+    verify_wayland_and_headless_commands(&script, exe, &args, &runtime);
+    verify_xvfb_commands(&script, exe, &args, &runtime);
+}
+
+fn verify_headless_reexec_blocks_host_display() {
+    let exe = env::current_exe().expect("current_exe for isolation verification");
+    let out = std::process::Command::new(exe)
+        .arg("--verify-isolated-child")
+        .env("PATH", "")
+        .env_remove("RPMX_ISOLATED_DISPLAY")
+        .env_remove("RPMX_ALLOW_HOST_DISPLAY")
+        .env_remove("RPMX_REQUIRE_DISPLAY")
+        .env_remove("RPMX_GTK_TEST_ISOLATED")
+        .env("WAYLAND_DISPLAY", "host-wayland-leak")
+        .env("DISPLAY", ":99")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/host-dbus-leak")
+        .env("WAYLAND_SOCKET", "host-socket-leak")
+        .env("AT_SPI_BUS_ADDRESS", "unix:path=/tmp/host-atspi-leak")
+        .env("GDK_BACKEND", "wayland")
+        .env("XDG_RUNTIME_DIR", "/tmp/host-runtime-leak")
+        .output()
+        .expect("run headless isolation verification child");
+    assert!(
+        out.status.success(),
+        "isolated headless re-exec verification failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn verify_display_isolation_guards() {
+    verify_isolation_command_builder();
+    verify_headless_reexec_blocks_host_display();
+}
+
 fn acquire_display_test_lock() -> Option<fs::File> {
     let lock_dir = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -8691,6 +9117,21 @@ fn acquire_display_test_lock() -> Option<fs::File> {
     Some(file)
 }
 
+fn init_live_display_or_skip() -> bool {
+    if gtk::init().is_err() || gtk::gdk::Display::default().is_none() || adw::init().is_err() {
+        assert!(
+            env::var_os("RPMX_REQUIRE_DISPLAY").is_none(),
+            "RPMX_REQUIRE_DISPLAY is set, but libadwaita failed to initialize a display"
+        );
+        eprintln!("skipping gtk_widgets live display checks (no Wayland/X11 socket reachable)");
+        return false;
+    }
+    if let Some(s) = gtk::Settings::default() {
+        s.set_gtk_enable_animations(false);
+    }
+    true
+}
+
 fn main() {
     if env::args().any(|a| a == "--list") {
         if !env::args().any(|a| a == "--ignored") {
@@ -8698,49 +9139,26 @@ fn main() {
         }
         return;
     }
-    if env::var_os("RPMX_GTK_TEST_ISOLATED").is_none() {
-        let _display_lock = acquire_display_test_lock();
-        let iso_dir = env::temp_dir().join(format!("rpmx-gtk-iso-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&iso_dir);
-        let cache_dir = iso_dir.join("cache");
-        let config_dir = iso_dir.join("config");
-        let gtk4_dir = config_dir.join("gtk-4.0");
-        let data_dir = iso_dir.join("data");
-        let state_dir = iso_dir.join("state");
-        for d in [&cache_dir, &gtk4_dir, &data_dir, &state_dir] {
-            let _ = fs::create_dir_all(d);
-        }
-        let _ = fs::write(
-            gtk4_dir.join("settings.ini"),
-            "[Settings]\ngtk-enable-animations=0\n",
-        );
-        let exe = env::current_exe().expect("current_exe for gtk_widgets isolation");
-        let status = std::process::Command::new(exe)
-            .args(env::args_os().skip(1))
-            .env("RPMX_GTK_TEST_ISOLATED", "1")
-            .env("XDG_CACHE_HOME", &cache_dir)
-            .env("XDG_CONFIG_HOME", &config_dir)
-            .env("XDG_DATA_HOME", &data_dir)
-            .env("XDG_STATE_HOME", &state_dir)
-            .status()
-            .expect("spawn isolated gtk_widgets");
-        let _ = fs::remove_dir_all(&iso_dir);
-        if !status.success() {
-            std::process::exit(status.code().unwrap_or(1));
-        }
+
+    let isolated_display = env::var("RPMX_ISOLATED_DISPLAY").ok();
+    let allow_host_display = env::var("RPMX_ALLOW_HOST_DISPLAY").ok();
+    if should_isolate_display(isolated_display.as_deref(), allow_host_display.as_deref()) {
+        run_in_isolated_display();
         return;
     }
 
-    if adw::init().is_err() {
-        assert!(
-            env::var_os("RPMX_REQUIRE_DISPLAY").is_none(),
-            "RPMX_REQUIRE_DISPLAY is set, but libadwaita failed to initialize a display"
-        );
-        eprintln!("skipping gtk_widgets live display checks (no Wayland/X11 socket reachable)");
+    if env::var_os("RPMX_GTK_TEST_ISOLATED").is_none() {
+        run_xdg_isolated_reexec();
         return;
     }
-    if let Some(s) = gtk::Settings::default() {
-        s.set_gtk_enable_animations(false);
+
+    if env::args().any(|a| a == "--verify-isolated-child") {
+        assert_isolated_child_env_and_no_display();
+        return;
     }
-    run_widget_checks();
+
+    verify_display_isolation_guards();
+    if init_live_display_or_skip() {
+        run_widget_checks();
+    }
 }
