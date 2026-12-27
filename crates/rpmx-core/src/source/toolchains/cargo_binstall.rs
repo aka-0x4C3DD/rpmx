@@ -60,14 +60,13 @@ pub fn resolve_cargo_binstall_paths() -> CargoBinstallPaths {
 /// Returns [`BackendError::UnsupportedOp`] for empty, flag-like, path-like, or invalid crate names.
 pub fn validate_crate_name(raw: &str) -> Result<String, BackendError> {
     let trimmed = raw.trim();
+    let valid_chars = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
     if trimmed.is_empty()
         || trimmed.starts_with('-')
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || trimmed.contains(['/', '\\'])
+        || !valid_chars
     {
         return Err(BackendError::UnsupportedOp(format!(
             "invalid crate identifier `{raw}`"
@@ -84,6 +83,7 @@ pub struct CargoBinstallProvider<'r> {
 }
 
 impl<'r> CargoBinstallProvider<'r> {
+    /// Creates a provider configured from the active `CARGO_HOME` and state paths.
     #[must_use]
     pub fn from_env(runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -93,6 +93,7 @@ impl<'r> CargoBinstallProvider<'r> {
         }
     }
 
+    /// Creates a provider with explicit storage paths and command runner (used in tests).
     #[must_use]
     pub const fn with_paths(paths: CargoBinstallPaths, runner: &'r dyn CommandRunner) -> Self {
         Self {
@@ -479,4 +480,29 @@ fn parse_crates_info_json(
         repo,
         license,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_json_parsers_and_crate_name_helpers_cover_edges() {
+        let empty = HashSet::new();
+        assert_eq!(parse_crates_search_json("{}", &empty).unwrap(), Vec::new());
+        assert!(parse_crates_search_json("{bad", &empty).is_err());
+        assert!(parse_crates_info_json("{}", "bat", false).is_err());
+        assert_eq!(
+            parse_crates2_json(Path::new("/nonexistent/rpmx-bad-crates2.json")),
+            Vec::new()
+        );
+        for bad in ["-bad", "bad/name", "bad.name", "bad name", ""] {
+            assert!(validate_crate_name(bad).is_err(), "expected err: {bad}");
+        }
+        assert_eq!(
+            validate_crate_name(" ripgrep_1 ").ok().as_deref(),
+            Some("ripgrep_1")
+        );
+        assert_ne!(crates_api_base(), "");
+    }
 }

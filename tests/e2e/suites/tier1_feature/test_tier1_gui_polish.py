@@ -798,8 +798,8 @@ class TestTier1Feature6ReadmeAndDynamicSvgs(unittest.TestCase):
         validate_readme_and_svgs(PROJECT_ROOT, check_live_binaries=False)
 
     def test_f6_banner_and_architecture_svgs_have_animations_and_reduced_motion(self) -> None:
-        """Verify branding SVGs include animations and prefers-reduced-motion handling."""
-        for name in ("docs/banner.svg", "docs/architecture.svg", "app/icon.svg", "docs/source-pipeline.svg"):
+        """Verify documentation SVGs include animations and prefers-reduced-motion handling."""
+        for name in ("docs/banner.svg", "docs/architecture.svg", "docs/source-pipeline.svg"):
             svg_path = PROJECT_ROOT / "assets" / name
             self.assertTrue(svg_path.is_file(), f"Missing {svg_path}")
             txt = svg_path.read_text(encoding="utf-8")
@@ -808,6 +808,24 @@ class TestTier1Feature6ReadmeAndDynamicSvgs(unittest.TestCase):
             self.assertIn("prefers-reduced-motion", txt, f"{name} should respect reduced motion")
             has_anim = "@keyframes" in txt or "<animate" in txt
             self.assertTrue(has_anim, f"{name} must include CSS @keyframes or SMIL animation")
+
+    def test_f6_app_icon_svg_is_static_minimalist_vector(self) -> None:
+        """Verify assets/app/icon.svg is a clean 128x128 static minimalist SVG without filters or gradients."""
+        svg_path = PROJECT_ROOT / "assets" / "app" / "icon.svg"
+        self.assertTrue(svg_path.is_file(), f"Missing {svg_path}")
+        txt = svg_path.read_text(encoding="utf-8")
+        root = ET.fromstring(txt)  # nosec B314
+        self.assertEqual(root.attrib.get("viewBox"), "0 0 128 128")
+        lower = txt.lower()
+        for forbidden in (
+            "<style",
+            "@keyframes",
+            "<animate",
+            "<filter",
+            "<lineargradient",
+            "<radialgradient",
+        ):
+            self.assertNotIn(forbidden, lower, f"assets/app/icon.svg must not contain {forbidden}")
 
     def test_f6_readme_links_anchors_and_branding_valid(self) -> None:
         """Verify README links, anchors, and branding strings pass validation."""

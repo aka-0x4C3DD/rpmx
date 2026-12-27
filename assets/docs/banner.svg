@@ -16,12 +16,6 @@
         0% { transform: scale(1); opacity: 0.75; }
         70%, 100% { transform: scale(2.4); opacity: 0; }
       }
-      @keyframes emblem-sheen {
-        0%, 62% { transform: translate(-240px, 0); opacity: 0; }
-        70% { opacity: 0.9; }
-        88% { transform: translate(260px, 0); opacity: 0.9; }
-        95%, 100% { transform: translate(260px, 0); opacity: 0; }
-      }
       .aura-cobalt { animation: aura-breath 8s ease-in-out infinite; }
       .aura-emerald { animation: aura-breath-alt 8s ease-in-out infinite; }
       .trace-flow { stroke-dasharray: 6 10; animation: trace-dash 3.2s linear infinite; }
@@ -31,14 +25,11 @@
         transform-origin: center;
         animation: beacon-ring 2.6s ease-out infinite;
       }
-      .emblem-sheen {
-        animation: emblem-sheen 7.5s ease-in-out infinite;
-      }
       @media (prefers-reduced-motion: reduce) {
-        .aura-cobalt, .aura-emerald, .trace-flow, .trace-flow-slow, .pulse-ring, .emblem-sheen {
+        .aura-cobalt, .aura-emerald, .trace-flow, .trace-flow-slow, .pulse-ring {
           animation: none !important;
         }
-        .motion-packet, .pulse-ring, .emblem-sheen {
+        .motion-packet, .pulse-ring {
           display: none;
         }
       }
@@ -85,37 +76,9 @@
       <stop class="bezel-stop-1" offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
       <stop class="bezel-stop-2" offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
     </linearGradient>
-    <linearGradient id="cube-top" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#62a0ea"/>
-      <stop offset="100%" stop-color="#2ec27e"/>
-    </linearGradient>
-    <linearGradient id="cube-left" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#3584e4"/>
-      <stop offset="100%" stop-color="#1a5fb4"/>
-    </linearGradient>
-    <linearGradient id="cube-right" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#2ec27e"/>
-      <stop offset="100%" stop-color="#1c7a4f"/>
-    </linearGradient>
-    <linearGradient id="icon-plate" x1="0" y1="0" x2="0.4" y2="1">
-      <stop offset="0%" stop-color="#223047"/>
-      <stop offset="100%" stop-color="#0d1526"/>
-    </linearGradient>
-    <linearGradient id="banner-sheen-grad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
-      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.16"/>
-      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
-    </linearGradient>
-    <clipPath id="banner-icon-clip">
-      <rect x="70" y="92" width="172" height="172" rx="38"/>
-    </clipPath>
     <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
       <path class="grid-line" d="M 40 0 L 0 0 0 40" fill="none" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1"/>
     </pattern>
-    <filter id="soft-shadow" x="-20%" y="-20%" width="140%" height="150%">
-      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#020617" flood-opacity="0.55"/>
-    </filter>
   </defs>
 
   <!-- Outer Double-Bezel Tray -->
@@ -159,32 +122,13 @@
   </g>
 
   <!-- Left Hero Emblem Squircle (Centered at 156, 178) -->
-  <g filter="url(#soft-shadow)">
-    <rect x="70" y="99" width="172" height="172" rx="38" fill="#060a12"/>
-    <rect x="70" y="92" width="172" height="172" rx="38" fill="url(#icon-plate)"/>
-    <rect x="71" y="93" width="170" height="170" rx="37" fill="none" stroke="url(#bezel-stroke)" stroke-width="2"/>
-
-    <!-- Isometric Cube -->
-    <polygon points="156,115 214,148.5 214,215.5 156,249 98,215.5 98,148.5" fill="#09111f"/>
-    <polygon points="156,117.5 211.5,149.5 156,181.5 100.5,149.5" fill="url(#cube-top)"/>
-    <polygon points="100.5,149.5 156,181.5 156,246 100.5,214" fill="url(#cube-left)"/>
-    <polygon points="211.5,149.5 156,181.5 156,246 211.5,214" fill="url(#cube-right)"/>
-
-    <polygon points="156,117.5 211.5,149.5 156,181.5 100.5,149.5" fill="none" stroke="#ffffff" stroke-opacity="0.32" stroke-width="1.6" stroke-linejoin="round"/>
-    <polygon points="156,117.5 211.5,149.5 211.5,214 156,246 100.5,214 100.5,149.5" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1.8" stroke-linejoin="round"/>
-
-    <!-- Signature Y-Seam + Top Chevron -->
-    <path d="M 117,159 L 156,181.5 L 195,159 M 156,181.5 L 156,231"
-          fill="none" stroke="#0f172a" stroke-opacity="0.38" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M 117,159 L 156,181.5 L 195,159 M 156,181.5 L 156,231"
-          fill="none" stroke="#ffffff" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M 142,150.5 L 156,138 L 170,150.5"
-          fill="none" stroke="#ffffff" stroke-opacity="0.92" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
-  </g>
-
-  <!-- Clipped Hero Emblem Specular Sheen -->
-  <g clip-path="url(#banner-icon-clip)">
-    <polygon class="emblem-sheen" transform="translate(-240 0)" points="70,92 126,92 216,264 160,264" fill="url(#banner-sheen-grad)"/>
+  <g>
+    <rect x="71" y="93" width="170" height="170" rx="37" fill="#111a2b" stroke="#273852" stroke-width="2"/>
+    <polygon points="106.86,148.82 156.75,177.4 156.75,235.75 156,236.36 106.86,207.18" fill="#2973d6"/>
+    <polygon points="205.14,148.82 205.14,207.18 156,236.36 156,177.4" fill="#1f9460"/>
+    <polygon points="156,119.64 205.14,148.82 156,178 106.86,148.82" fill="#3a98b2"/>
+    <path d="M 123.75,158.8 L 156,178 L 188.25,158.8 M 156,178 L 156,214.86"
+          fill="none" stroke="#ffffff" stroke-width="14.74" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
 
   <!-- Right Editorial Typography -->

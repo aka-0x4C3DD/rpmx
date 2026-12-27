@@ -4,7 +4,7 @@
 
 #[path = "infra/bridge.rs"]
 pub mod bridge;
-#[path = "infra/catalog.rs"]
+#[path = "infra/catalog/mod.rs"]
 pub mod catalog;
 #[path = "state/model.rs"]
 pub mod model;

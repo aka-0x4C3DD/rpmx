@@ -879,13 +879,42 @@ impl RpmxConfig {
         val: &str,
         toml_mode: bool,
     ) -> Result<bool, String> {
+        match section {
+            "" | "sources" | "flatpak" | "sources.flatpak" | "tarball" | "sources.tarball"
+            | "behavior" => self.apply_sources_and_scope_key(section, key, val, toml_mode),
+            "updates" => self.apply_updates_key(key, val, toml_mode),
+            "appimage" => self.apply_appimage_key(key, val, toml_mode),
+            "downloads" => self.apply_downloads_key(key, val, toml_mode),
+            "security" | "rollback" => self.apply_security_or_rollback_key(section, key, val),
+            "network" | "cache" | "logs" => self.apply_runtime_key(section, key, val),
+            _ => self.apply_ui_section_key(section, key, val, toml_mode),
+        }
+    }
+
+    fn apply_sources_and_scope_key(
+        &mut self,
+        section: &str,
+        key: &str,
+        val: &str,
+        toml_mode: bool,
+    ) -> Result<bool, String> {
         match (section, key) {
-            ("" | "sources", "priority") => {
-                self.priority = parse_list_value(val, toml_mode)?;
-            }
-            ("" | "sources", "enabled") => {
-                self.enabled = parse_list_value(val, toml_mode)?;
-            }
+            ("" | "sources", "priority") => self.priority = parse_list_value(val, toml_mode)?,
+            ("" | "sources", "enabled") => self.enabled = parse_list_value(val, toml_mode)?,
+            ("" | "behavior", "offline") => self.offline = parse_bool_value(val, "offline")?,
+            _ => return self.apply_scope_key(section, key, val, toml_mode),
+        }
+        Ok(true)
+    }
+
+    fn apply_scope_key(
+        &mut self,
+        section: &str,
+        key: &str,
+        val: &str,
+        toml_mode: bool,
+    ) -> Result<bool, String> {
+        match (section, key) {
             ("" | "flatpak" | "sources.flatpak", "scope") | ("", "flatpak_scope") => {
                 let raw = parse_str_value(val, toml_mode)?;
                 let setting = ScopeSetting::parse(&raw, "flatpak.scope")?;
@@ -896,88 +925,149 @@ impl RpmxConfig {
                 let raw = parse_str_value(val, toml_mode)?;
                 self.tarball_scope_setting = ScopeSetting::parse(&raw, "tarball.scope")?;
             }
-            ("updates", "check_interval") => {
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn updates_bool_slot(&mut self, key: &str) -> Option<(&'static str, &mut bool)> {
+        match key {
+            "notifications" => Some(("updates.notifications", &mut self.updates.notifications)),
+            "ask_for_reboot" => Some(("updates.ask_for_reboot", &mut self.updates.ask_for_reboot)),
+            "check_on_startup" => Some((
+                "updates.check_on_startup",
+                &mut self.updates.check_on_startup,
+            )),
+            _ => None,
+        }
+    }
+
+    fn apply_updates_key(&mut self, key: &str, val: &str, toml_mode: bool) -> Result<bool, String> {
+        match key {
+            "check_interval" => {
                 self.updates.check_interval = parse_u32_value(val, "updates.check_interval")?;
+                return Ok(true);
             }
-            ("updates", "notifications") => {
-                self.updates.notifications = parse_bool_value(val, "updates.notifications")?;
-            }
-            ("updates", "ask_for_reboot") => {
-                self.updates.ask_for_reboot = parse_bool_value(val, "updates.ask_for_reboot")?;
-            }
-            ("updates", "check_on_startup") => {
-                self.updates.check_on_startup = parse_bool_value(val, "updates.check_on_startup")?;
-            }
-            ("updates", "ignored") => {
+            "ignored" => {
                 self.updates.ignored = parse_list_value(val, toml_mode)?;
+                return Ok(true);
             }
-            ("" | "behavior", "offline") => {
-                self.offline = parse_bool_value(val, "offline")?;
-            }
-            ("appimage", "dir") => {
+            _ => {}
+        }
+        let Some((label, slot)) = self.updates_bool_slot(key) else {
+            return Ok(false);
+        };
+        *slot = parse_bool_value(val, label)?;
+        Ok(true)
+    }
+
+    fn apply_appimage_key(
+        &mut self,
+        key: &str,
+        val: &str,
+        toml_mode: bool,
+    ) -> Result<bool, String> {
+        match key {
+            "dir" => {
                 let raw = parse_str_value(val, toml_mode)?;
                 self.appimage.dir = (!raw.trim().is_empty()).then_some(raw);
             }
-            ("appimage", "desktop_entry") => {
+            "desktop_entry" => {
                 self.appimage.desktop_entry = parse_bool_value(val, "appimage.desktop_entry")?;
             }
-            ("appimage", "auto_update") => {
+            "auto_update" => {
                 self.appimage.auto_update = parse_bool_value(val, "appimage.auto_update")?;
             }
-            ("downloads", "parallel") => {
-                let parsed = parse_u32_value(val, "downloads.parallel")?;
-                if !(1..=20).contains(&parsed) {
-                    return Err(format!(
-                        "invalid downloads.parallel `{parsed}` (expected integer 1..=20)"
-                    ));
-                }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn apply_downloads_key(
+        &mut self,
+        key: &str,
+        val: &str,
+        toml_mode: bool,
+    ) -> Result<bool, String> {
+        match key {
+            "parallel" => {
+                let parsed = parse_bounded_u32(val, "downloads.parallel", 1, 20)?;
                 self.downloads.parallel = u8::try_from(parsed).unwrap_or(20);
             }
-            ("downloads", "accelerator") => {
+            "accelerator" => {
                 let raw = parse_str_value(val, toml_mode)?;
                 self.downloads.accelerator = DownloadAccelerator::parse(&raw)?;
             }
-            ("downloads", "icons") => {
-                self.downloads.icons = parse_bool_value(val, "downloads.icons")?;
-            }
+            "icons" => self.downloads.icons = parse_bool_value(val, "downloads.icons")?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn security_rollback_bool_slot(
+        &mut self,
+        section: &str,
+        key: &str,
+    ) -> Option<(&'static str, &mut bool)> {
+        match (section, key) {
             ("security", "require_sha256") => {
-                self.security.require_sha256 = parse_bool_value(val, "security.require_sha256")?;
+                Some(("security.require_sha256", &mut self.security.require_sha256))
             }
-            ("security", "confirm_third_party_repos") => {
-                self.security.confirm_third_party_repos =
-                    parse_bool_value(val, "security.confirm_third_party_repos")?;
-            }
-            ("rollback", "backup_on_overwrite") => {
-                self.rollback.backup_on_overwrite =
-                    parse_bool_value(val, "rollback.backup_on_overwrite")?;
-            }
-            ("rollback", "max_backups") => {
-                self.rollback.max_backups = parse_u32_value(val, "rollback.max_backups")?;
-            }
+            ("security", "confirm_third_party_repos") => Some((
+                "security.confirm_third_party_repos",
+                &mut self.security.confirm_third_party_repos,
+            )),
+            ("rollback", "backup_on_overwrite") => Some((
+                "rollback.backup_on_overwrite",
+                &mut self.rollback.backup_on_overwrite,
+            )),
             ("rollback", "auto_snapshot") => {
-                self.rollback.auto_snapshot = parse_bool_value(val, "rollback.auto_snapshot")?;
+                Some(("rollback.auto_snapshot", &mut self.rollback.auto_snapshot))
             }
-            ("network", "timeout_secs") => {
-                let parsed = parse_u32_value(val, "network.timeout_secs")?;
-                if !(5..=3600).contains(&parsed) {
-                    return Err(format!(
-                        "invalid network.timeout_secs `{parsed}` (expected integer 5..=3600)"
-                    ));
-                }
-                self.network.timeout_secs = parsed;
-            }
+            _ => None,
+        }
+    }
+
+    fn apply_security_or_rollback_key(
+        &mut self,
+        section: &str,
+        key: &str,
+        val: &str,
+    ) -> Result<bool, String> {
+        if (section, key) == ("rollback", "max_backups") {
+            self.rollback.max_backups = parse_u32_value(val, "rollback.max_backups")?;
+            return Ok(true);
+        }
+        let Some((label, slot)) = self.security_rollback_bool_slot(section, key) else {
+            return Ok(false);
+        };
+        *slot = parse_bool_value(val, label)?;
+        Ok(true)
+    }
+
+    fn apply_cache_or_log_key(
+        &mut self,
+        section: &str,
+        key: &str,
+        val: &str,
+    ) -> Result<bool, String> {
+        match (section, key) {
             ("cache", "ttl_minutes") => {
                 self.cache_ttl_minutes = parse_u32_value(val, "cache.ttl_minutes")?;
             }
-            ("logs", "retention") => {
-                self.logs.retention = parse_u32_value(val, "logs.retention")?;
-            }
-            ("logs", "verbose") => {
-                self.logs.verbose = parse_bool_value(val, "logs.verbose")?;
-            }
-            _ => return self.apply_ui_section_key(section, key, val, toml_mode),
+            ("logs", "retention") => self.logs.retention = parse_u32_value(val, "logs.retention")?,
+            ("logs", "verbose") => self.logs.verbose = parse_bool_value(val, "logs.verbose")?,
+            _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn apply_runtime_key(&mut self, section: &str, key: &str, val: &str) -> Result<bool, String> {
+        if (section, key) == ("network", "timeout_secs") {
+            self.network.timeout_secs = parse_bounded_u32(val, "network.timeout_secs", 5, 3600)?;
+            return Ok(true);
+        }
+        self.apply_cache_or_log_key(section, key, val)
     }
 
     fn apply_ui_section_key(
@@ -987,35 +1077,36 @@ impl RpmxConfig {
         val: &str,
         toml_mode: bool,
     ) -> Result<bool, String> {
-        match (section, key) {
-            ("ui", "startup_tab") => {
-                let raw = parse_str_value(val, toml_mode)?;
-                self.ui.startup_tab = StartupTab::parse(&raw)?;
-            }
-            ("ui", "density") => {
-                let raw = parse_str_value(val, toml_mode)?;
-                self.ui.density = UiDensity::parse(&raw)?;
-            }
-            ("ui", "color_scheme") => {
-                let raw = parse_str_value(val, toml_mode)?;
-                self.ui.color_scheme = UiColorScheme::parse(&raw)?;
-            }
-            ("ui", "theme") => {
-                let raw = parse_str_value(val, toml_mode)?;
-                self.ui.theme = UiTheme::parse(&raw)?;
-            }
-            ("ui", "surface") => {
-                let raw = parse_str_value(val, toml_mode)?;
-                self.ui.surface = UiSurfaceStyle::parse(&raw)?;
-            }
-            ("ui", "accent_color") => {
-                let raw = parse_str_value(val, toml_mode)?;
-                self.ui.accent_color = parse_accent_color(&raw)?;
-            }
-            ("ui", "browse_suggestions") | ("browse", "suggestions") => {
-                self.ui.browse_suggestions = parse_bool_value(val, "ui.browse_suggestions")?;
-            }
+        if matches!(
+            (section, key),
+            ("ui", "browse_suggestions") | ("browse", "suggestions")
+        ) {
+            self.ui.browse_suggestions = parse_bool_value(val, "ui.browse_suggestions")?;
+            return Ok(true);
+        }
+        if section != "ui" {
+            return Ok(false);
+        }
+        let raw = parse_str_value(val, toml_mode)?;
+        self.apply_ui_enum_key(key, &raw)
+    }
+
+    fn apply_ui_visual_key(&mut self, key: &str, raw: &str) -> Result<bool, String> {
+        match key {
+            "theme" => self.ui.theme = UiTheme::parse(raw)?,
+            "surface" => self.ui.surface = UiSurfaceStyle::parse(raw)?,
+            "accent_color" => self.ui.accent_color = parse_accent_color(raw)?,
             _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn apply_ui_enum_key(&mut self, key: &str, raw: &str) -> Result<bool, String> {
+        match key {
+            "startup_tab" => self.ui.startup_tab = StartupTab::parse(raw)?,
+            "density" => self.ui.density = UiDensity::parse(raw)?,
+            "color_scheme" => self.ui.color_scheme = UiColorScheme::parse(raw)?,
+            _ => return self.apply_ui_visual_key(key, raw),
         }
         Ok(true)
     }
@@ -1231,6 +1322,16 @@ fn parse_u32_value(raw: &str, field: &str) -> Result<u32, String> {
         .map_err(|e| format!("invalid integer for {field}: `{raw}` ({e})"))
 }
 
+fn parse_bounded_u32(raw: &str, field: &str, min: u32, max: u32) -> Result<u32, String> {
+    let parsed = parse_u32_value(raw, field)?;
+    if !(min..=max).contains(&parsed) {
+        return Err(format!(
+            "invalid {field} `{parsed}` (expected integer {min}..={max})"
+        ));
+    }
+    Ok(parsed)
+}
+
 fn parse_list_value(raw: &str, toml_mode: bool) -> Result<Vec<String>, String> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') || toml_mode {
@@ -1292,4 +1393,32 @@ fn format_toml_array(items: &[String]) -> String {
         .map(|s| format!("\"{}\"", escape_toml_string(s)))
         .collect();
     format!("[{}]", quoted.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appimage_auto_update_parses_updates_and_rejects_invalid_bools() {
+        let defaults = RpmxConfig::default();
+        assert!(defaults.appimage.dir.is_none());
+        assert!(defaults.appimage.desktop_entry);
+        assert!(defaults.appimage.auto_update);
+
+        let mut cfg = RpmxConfig::parse("[appimage]\nauto_update = true\n")
+            .expect("parse appimage.auto_update");
+        assert!(cfg.appimage.auto_update);
+
+        let disabled = RpmxConfig::parse("[appimage]\nauto_update = false\n")
+            .expect("parse appimage.auto_update false");
+        assert!(!disabled.appimage.auto_update);
+
+        cfg.set("appimage.auto_update", "false")
+            .expect("set appimage.auto_update false");
+        assert!(!cfg.appimage.auto_update);
+
+        assert!(cfg.set("appimage.auto_update", "invalid").is_err());
+        assert!(!cfg.appimage.auto_update);
+    }
 }

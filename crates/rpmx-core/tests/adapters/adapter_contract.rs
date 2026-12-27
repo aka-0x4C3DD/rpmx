@@ -4,7 +4,7 @@ mod common;
 use common::{MockResponse, StubRunner, ok};
 use rpmx_core::adapter::{
     BackendError, CommandOutput, CommandRequest, CommandRunner, DistroAdapter, DnfAdapter,
-    ListFilter, MutatingOp, RpmOstreeAdapter, adapter_for,
+    ListFilter, MutatingOp, RpmOstreeAdapter, ZypperAdapter, adapter_for,
 };
 use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
 
@@ -2836,4 +2836,243 @@ fn dnf_rejects_repo_id_and_uri_injection_and_redacts_errors() {
         !err_info.to_string().contains("s3cr3t"),
         "dnf error must redact credentials: {err_info}"
     );
+}
+
+#[test]
+fn zypper_search_annotation_info_and_list_edge_cases() {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    struct SeqRunner(RefCell<VecDeque<Result<CommandOutput, BackendError>>>);
+    impl CommandRunner for SeqRunner {
+        fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            self.0
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| Ok(ok("")))
+        }
+    }
+
+    let search_xml = r#"<stream><solvable-list><solvable type="package" name="vim" edition="9.1" status="not-installed" repository="Official"/><solvable type="package" name="extra" edition="1.0" status="not-installed" repository="Unknown"/></solvable-list></stream>"#;
+    let repos_xml = r#"<stream><repo-list><repo alias="official" name="Main" enabled="1"><url>https://download.opensuse.org/tumbleweed/repo/oss/</url></repo></repo-list></stream>"#;
+    let info_txt = "Name           : ripgrep\nVersion        : 14.1.0\nInstalled      : Yes\nDescription    : Fast line search\n                 written in Rust\nSummary        : line grep\n";
+    let updates_fallback_xml = r#"<stream><solvable-list><solvable type="package" name="curl" edition="8.10" status="not-installed"/></solvable-list></stream>"#;
+    let runner = SeqRunner(RefCell::new(VecDeque::from(vec![
+        Ok(ok(search_xml)),
+        Ok(ok(repos_xml)),
+        Ok(ok(search_xml)),
+        Err(BackendError::Cancelled("user cancelled".to_owned())),
+        Ok(ok(info_txt)),
+        Ok(ok("no name here")),
+        Ok(ok(search_xml)),
+        Ok(CommandOutput {
+            exit_code: 100,
+            stdout: updates_fallback_xml.to_owned(),
+            stderr: String::new(),
+        }),
+    ])));
+    let adapter = ZypperAdapter::new(UpgradeMode::Up, &runner).with_offline(true);
+
+    let pkgs = adapter
+        .search("vim")
+        .expect("search with case-insensitive repo match");
+    assert_eq!(pkgs[0].verified, Some(true));
+    assert_eq!(pkgs[1].verified, None);
+    assert!(matches!(
+        adapter.search("vim"),
+        Err(BackendError::Cancelled(_))
+    ));
+
+    let info = adapter.info("ripgrep").expect("multiline description info");
+    assert_eq!(
+        info.description.as_deref(),
+        Some("Fast line search written in Rust")
+    );
+    assert!(info.installed);
+    assert!(matches!(
+        adapter.info("missing"),
+        Err(BackendError::NotFound(_))
+    ));
+    assert_eq!(
+        adapter
+            .list(ListFilter::Installed)
+            .expect("installed")
+            .len(),
+        2
+    );
+    assert_eq!(
+        adapter.list(ListFilter::Updates).expect("updates fallback")[0].name,
+        "curl"
+    );
+}
+
+struct CapturingSeqRunner {
+    queue: std::cell::RefCell<std::collections::VecDeque<Result<CommandOutput, BackendError>>>,
+    calls: std::cell::RefCell<Vec<(Vec<String>, bool)>>,
+}
+
+impl CapturingSeqRunner {
+    fn new(items: Vec<Result<CommandOutput, BackendError>>) -> Self {
+        Self {
+            queue: std::cell::RefCell::new(items.into()),
+            calls: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl CommandRunner for CapturingSeqRunner {
+    fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+        self.calls
+            .borrow_mut()
+            .push((req.args.clone(), req.elevate));
+        self.queue
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| Ok(ok("")))
+    }
+}
+
+#[test]
+fn zypper_plan_and_apply_build_expected_args() {
+    let runner = CapturingSeqRunner::new(Vec::new());
+    let up = ZypperAdapter::new(UpgradeMode::Up, &runner);
+    let dup = ZypperAdapter::new(UpgradeMode::Dup, &runner);
+    let uri = Some("https://e.org/r".to_owned());
+    let cases: &[(&ZypperAdapter<'_>, bool, MutatingOp, &[&str], bool)] = &[
+        (
+            &up,
+            true,
+            MutatingOp::Update {
+                pkg: Some("bat".into()),
+            },
+            &["--non-interactive", "up", "-y", "bat"],
+            true,
+        ),
+        (
+            &up,
+            false,
+            MutatingOp::Update { pkg: None },
+            &["--non-interactive", "up", "--dry-run"],
+            false,
+        ),
+        (
+            &dup,
+            true,
+            MutatingOp::Upgrade,
+            &["--non-interactive", "dup", "-y"],
+            true,
+        ),
+        (
+            &up,
+            false,
+            MutatingOp::SourceAdd {
+                name: "r".into(),
+                uri: uri.clone(),
+            },
+            &["--non-interactive", "lr"],
+            false,
+        ),
+        (
+            &up,
+            true,
+            MutatingOp::SourceAdd {
+                name: "r".into(),
+                uri,
+            },
+            &["--non-interactive", "ar", "https://e.org/r", "r"],
+            true,
+        ),
+        (
+            &up,
+            false,
+            MutatingOp::SourceDisable { name: "r".into() },
+            &["--non-interactive", "lr"],
+            false,
+        ),
+        (
+            &up,
+            true,
+            MutatingOp::SourceDisable { name: "r".into() },
+            &["--non-interactive", "mr", "-d", "r"],
+            true,
+        ),
+        (
+            &up,
+            false,
+            MutatingOp::SourceRemove { name: "r".into() },
+            &["--non-interactive", "lr"],
+            false,
+        ),
+        (
+            &up,
+            true,
+            MutatingOp::SourceRemove { name: "r".into() },
+            &["--non-interactive", "rr", "r"],
+            true,
+        ),
+    ];
+    for (adapter, apply_op, op, _, _) in cases {
+        if *apply_op {
+            adapter.apply(op).unwrap();
+        } else {
+            adapter.plan(op).unwrap();
+        }
+    }
+    let calls = runner.calls.borrow();
+    assert_eq!(calls.len(), cases.len());
+    for ((got_args, got_elev), (_, _, _, exp_args, exp_elev)) in calls.iter().zip(cases) {
+        assert_eq!(got_args, exp_args);
+        assert_eq!(*got_elev, *exp_elev);
+    }
+    assert!(
+        up.plan(&MutatingOp::SourceAdd {
+            name: "r".into(),
+            uri: None
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn zypper_plan_and_apply_enforce_mutation_guards() {
+    let err_runner = CapturingSeqRunner::new(vec![
+        Ok(CommandOutput {
+            exit_code: 5,
+            stdout: String::new(),
+            stderr: "Root privileges are required for this operation.".to_owned(),
+        }),
+        Ok(CommandOutput {
+            exit_code: 5,
+            stdout: String::new(),
+            stderr: "Root privileges are required for this operation.".to_owned(),
+        }),
+        Ok(CommandOutput {
+            exit_code: 5,
+            stdout: String::new(),
+            stderr: "Lock held by another process".to_owned(),
+        }),
+        Ok(CommandOutput {
+            exit_code: 104,
+            stdout: String::new(),
+            stderr: "unknown repository".to_owned(),
+        }),
+    ]);
+    let guard_adapter = ZypperAdapter::new(UpgradeMode::Up, &err_runner);
+    assert!(
+        guard_adapter
+            .plan(&MutatingOp::Install { target: "a".into() })
+            .is_ok()
+    );
+    assert!(matches!(
+        guard_adapter.apply(&MutatingOp::Install { target: "a".into() }),
+        Err(BackendError::CommandFailed { exit_code: 5, .. })
+    ));
+    assert!(matches!(
+        guard_adapter.plan(&MutatingOp::Install { target: "a".into() }),
+        Err(BackendError::CommandFailed { exit_code: 5, .. })
+    ));
+    assert!(matches!(
+        guard_adapter.apply(&MutatingOp::Install { target: "a".into() }),
+        Err(BackendError::NotFound(_))
+    ));
 }

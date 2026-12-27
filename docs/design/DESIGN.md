@@ -1,6 +1,6 @@
 # YAPA UI Design System (`DESIGN.md`)
 
-**YAPA — Yet Another Package management Application** (`io.github.aka_0x4C3DD.rpmx`) is a native **Relm4 `0.11` + GTK4 / Libadwaita (`gnome_48`)** desktop application acting solely as a visual control and monitoring shell over the headless `rpmx` CLI, paired with a custom vector application icon ([`assets/app/icon.svg`](../../assets/app/icon.svg)).
+**YAPA — Yet Another Package management Application** (`io.github.aka_0x4C3DD.rpmx`) is a native **Relm4 `0.11` + GTK4 / Libadwaita (`gnome_48`)** desktop application acting solely as a visual control and monitoring shell over the headless `rpmx` CLI, paired with a static minimalist vector application icon ([`assets/app/icon.svg`](../../assets/app/icon.svg)).
 
 ---
 
@@ -32,6 +32,7 @@ YAPA uses GNOME Libadwaita (`gnome_48`) semantic platform colors plus a two-laye
   - `ui.surface`: `subtle` (default soft tonal wash) or `vivid` (richer tinted hero gradient, sidebar wash, and hairline card borders via `.rpmx-vivid`).
   - `ui.accent_color`: optional `#RRGGBB` override with luminance-checked contrast foreground (`@rpmx_accent_fg`).
 - **Surfaces & Borders:**
+  - Sidebar Header Brand Mark (`.rpmx-brand-badge`): `24px` full-color vector rendering of the static minimalist [`assets/app/icon.svg`](../../assets/app/icon.svg) (`#111a2b` squircle container, `#2973d6` Cobalt / `#1f9460` Emerald / `#3a98b2` teal isometric facets, bold white `Y` monogram) in a transparent, paddingless container beside `YAPA` (`AccessibleRole::Presentation`), alongside `APP_ID` (`io.github.aka_0x4C3DD.rpmx`) `hicolor` icon staging for window/dock and `AdwAboutDialog` icons.
   - Dashboard Hero Card (`.rpmx-hero-card`): `12px` container with soft gradient wash, host OS logo emblem (`.rpmx-hero-emblem`, preferring host icon theme -> bundled Fedora/openSUSE SVG -> generic fallback), status badges, and single-line desktop CTA bar.
   - Connected 4-Metric Stat Strip (`.rpmx-stat-strip`): single bordered panel of clickable `Installed` / `Updates` / `Sources` / `Rollbacks` cells with tabular `.numeric` counts.
   - Terminal Log Inset (`.rpmx-terminal-card`): border-framed `@rpmx_terminal_bg` container for redacted activity logs.

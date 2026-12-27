@@ -19,8 +19,8 @@ use crate::source::{
         derive_app_id, has_appimage_ext, render_desktop_entry_for_source, strip_appimage_ext,
         validate_appimage_payload,
     },
-    copy_regular_file_no_symlinks, encode_query_component, metadata_uri, regular_file_exists,
-    resolve_user_xdg_dirs, safe_single_component,
+    copy_regular_file_no_symlinks, encode_query_component, is_http_url, metadata_uri,
+    regular_file_exists, resolve_user_xdg_dirs, safe_single_component,
     staging::ArchiveStage,
     tarball::{ensure_safe_destination_ancestors, resolve_tarball_paths},
     validate_sha256_hex,
@@ -53,15 +53,22 @@ pub fn resolve_github_release_paths() -> GithubReleasePaths {
     }
 }
 
+fn is_valid_github_segment(seg: &str) -> bool {
+    let valid_chars = seg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    !seg.is_empty() && !seg.starts_with('-') && !matches!(seg, "." | "..") && valid_chars
+}
+
 /// Normalizes `<owner>/<repo>` or `https://github.com/<owner>/<repo>` strictly without path traversal.
 ///
 /// # Errors
 /// Returns [`BackendError::UnsupportedOp`] if the repository specifier is invalid or untrusted.
 pub fn normalize_github_repo(raw: &str) -> Result<String, BackendError> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let slug = if trimmed.starts_with("https://github.com/") {
-        trimmed.trim_start_matches("https://github.com/")
-    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let slug = if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
+        rest
+    } else if is_http_url(trimmed) {
         return Err(BackendError::UnsupportedOp(format!(
             "unsupported GitHub repository URL `{raw}` (expected https://github.com/owner/repo)"
         )));
@@ -75,19 +82,10 @@ pub fn normalize_github_repo(raw: &str) -> Result<String, BackendError> {
             "invalid GitHub repository `{raw}` (expected owner/repo)"
         )));
     }
-    for seg in parts {
-        if seg.is_empty()
-            || seg.starts_with('-')
-            || seg == "."
-            || seg == ".."
-            || !seg
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
-            return Err(BackendError::UnsupportedOp(format!(
-                "invalid GitHub repository identifier `{raw}`"
-            )));
-        }
+    if !parts.into_iter().all(is_valid_github_segment) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "invalid GitHub repository identifier `{raw}`"
+        )));
     }
     Ok(clean.to_owned())
 }
@@ -446,72 +444,13 @@ impl SourceProvider for GithubReleasesProvider<'_> {
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         match op {
-            MutatingOp::Install { target } => {
+            MutatingOp::Install { target } | MutatingOp::Update { pkg: Some(target) } => {
                 let repo = normalize_github_repo(target)?;
                 let release = self.fetch_latest_release(&repo)?;
                 self.install_release(&repo, &release, op)
             }
-            MutatingOp::Update { pkg: Some(pkg) } => {
-                let repo = normalize_github_repo(pkg)?;
-                let release = self.fetch_latest_release(&repo)?;
-                self.install_release(&repo, &release, op)
-            }
-            MutatingOp::Remove { pkg, delete_data } => {
-                let repo = normalize_github_repo(pkg)?;
-                let desktop_ids = self.appimage_desktop_ids_for_repo(&repo);
-                let outcome = self.tarball_delegate().apply(&MutatingOp::Remove {
-                    pkg: repo,
-                    delete_data: *delete_data,
-                })?;
-                for id in desktop_ids {
-                    self.remove_appimage_desktop(&id);
-                }
-                Ok(outcome)
-            }
-            MutatingOp::Rollback { tx_id } => {
-                let target_repo = self
-                    .tarball_delegate()
-                    .resolve_rollback_target(tx_id.as_deref())?;
-                let prev_desktop_ids = self.appimage_desktop_ids_for_repo(&target_repo);
-                let outcome = self.tarball_delegate().apply(op)?;
-                let restored_appimages = self
-                    .state_store()
-                    .find_manifest_for_source(StateScope::User, "github-releases", &target_repo)?
-                    .map(|(row, files)| {
-                        let origin = row.uri.unwrap_or_else(|| target_repo.clone());
-                        let items: Vec<(String, PathBuf)> = files
-                            .into_iter()
-                            .filter(|f| has_appimage_ext(&f.path))
-                            .filter_map(|f| {
-                                let p = PathBuf::from(&f.path);
-                                let stem = p
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .map(|name| strip_appimage_ext(name).to_owned())?;
-                                Some((stem, p))
-                            })
-                            .collect();
-                        (origin, items)
-                    });
-                let restored_ids: std::collections::HashSet<&str> = restored_appimages
-                    .as_ref()
-                    .map_or_else(std::collections::HashSet::new, |(_, items)| {
-                        items.iter().map(|(id, _)| id.as_str()).collect()
-                    });
-                for old_id in prev_desktop_ids {
-                    if !restored_ids.contains(old_id.as_str()) {
-                        self.remove_appimage_desktop(&old_id);
-                    }
-                }
-                if self.desktop_entry
-                    && let Some((origin, items)) = restored_appimages
-                {
-                    for (id, bin_path) in items {
-                        let _ = self.write_appimage_desktop(&id, &bin_path, &origin);
-                    }
-                }
-                Ok(outcome)
-            }
+            MutatingOp::Remove { pkg, delete_data } => self.apply_remove(pkg, *delete_data),
+            MutatingOp::Rollback { tx_id } => self.apply_rollback(op, tx_id.as_deref()),
             _ => Err(BackendError::UnsupportedOp(format!(
                 "operation not supported on `github-releases`: {op:?}"
             ))),
@@ -519,7 +458,96 @@ impl SourceProvider for GithubReleasesProvider<'_> {
     }
 }
 
+struct RestoredAppImages {
+    origin: String,
+    items: Vec<(String, PathBuf)>,
+}
+
+struct PreparedAppImageTarget {
+    id: String,
+    dest_bin: PathBuf,
+    actual_sha: String,
+    previous: Option<(InstalledTarball, Vec<InstalledFileEntry>)>,
+}
+
 impl GithubReleasesProvider<'_> {
+    fn apply_remove(&self, pkg: &str, delete_data: bool) -> Result<ActionOutcome, BackendError> {
+        let repo = normalize_github_repo(pkg)?;
+        let desktop_ids = self.appimage_desktop_ids_for_repo(&repo);
+        let outcome = self.tarball_delegate().apply(&MutatingOp::Remove {
+            pkg: repo,
+            delete_data,
+        })?;
+        for id in desktop_ids {
+            self.remove_appimage_desktop(&id);
+        }
+        Ok(outcome)
+    }
+
+    fn apply_rollback(
+        &self,
+        op: &MutatingOp,
+        tx_id: Option<&str>,
+    ) -> Result<ActionOutcome, BackendError> {
+        let tarball = self.tarball_delegate();
+        let target_repo = tarball.resolve_rollback_target(tx_id)?;
+        let prev_desktop_ids = self.appimage_desktop_ids_for_repo(&target_repo);
+        let outcome = tarball.apply(op)?;
+        let restored_appimages = self.restored_appimage_entries(&target_repo)?;
+        self.sync_desktop_entries_after_rollback(&prev_desktop_ids, restored_appimages);
+        Ok(outcome)
+    }
+
+    fn sync_desktop_entries_after_rollback(
+        &self,
+        prev_desktop_ids: &[String],
+        restored_appimages: Option<RestoredAppImages>,
+    ) {
+        let restored_ids: std::collections::HashSet<&str> = restored_appimages
+            .as_ref()
+            .map_or_else(std::collections::HashSet::new, |restored| {
+                restored.items.iter().map(|(id, _)| id.as_str()).collect()
+            });
+        for old_id in prev_desktop_ids {
+            if !restored_ids.contains(old_id.as_str()) {
+                self.remove_appimage_desktop(old_id);
+            }
+        }
+        if self.desktop_entry
+            && let Some(restored) = restored_appimages
+        {
+            for (id, bin_path) in restored.items {
+                let _ = self.write_appimage_desktop(&id, &bin_path, &restored.origin);
+            }
+        }
+    }
+
+    fn restored_appimage_entries(
+        &self,
+        target_repo: &str,
+    ) -> Result<Option<RestoredAppImages>, BackendError> {
+        let manifest = self.state_store().find_manifest_for_source(
+            StateScope::User,
+            "github-releases",
+            target_repo,
+        )?;
+        Ok(manifest.map(|(row, files)| {
+            let origin = row.uri.unwrap_or_else(|| target_repo.to_owned());
+            let items = files
+                .into_iter()
+                .filter(|f| has_appimage_ext(&f.path))
+                .filter_map(|f| {
+                    let p = PathBuf::from(&f.path);
+                    let stem = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|name| strip_appimage_ext(name).to_owned())?;
+                    Some((stem, p))
+                })
+                .collect();
+            RestoredAppImages { origin, items }
+        }))
+    }
     fn plan_release_mutation(
         &self,
         op: &MutatingOp,
@@ -584,11 +612,13 @@ impl GithubReleasesProvider<'_> {
 
         let prev_desktop_ids = self.appimage_desktop_ids_for_repo(repo);
         let outcome = self.tarball_delegate().apply_staged_archive_install(
-            &stage,
-            repo,
-            Some(&release.tag_name),
-            &release.asset_url,
-            op,
+            &super::tarball::StagedArchiveInstall {
+                stage: &stage,
+                logical_name: repo,
+                version_override: Some(&release.tag_name),
+                source_uri: &release.asset_url,
+                op,
+            },
         )?;
         for id in prev_desktop_ids {
             self.remove_appimage_desktop(&id);
@@ -619,28 +649,14 @@ impl GithubReleasesProvider<'_> {
         Ok(path)
     }
 
-    fn install_appimage_release(
+    fn verify_appimage_release_destination(
         &self,
+        store: &StateStore,
         repo: &str,
-        release: &ReleaseMeta,
-        stage: &ArchiveStage,
-        op: &MutatingOp,
-    ) -> Result<ActionOutcome, BackendError> {
-        let tarball = self.tarball_delegate();
-        let _ =
-            tarball.ensure_matching_scope_prefix(&self.paths.appimages_dir.to_string_lossy())?;
-        if let Some(ref expected) = self.expected_sha256 {
-            validate_sha256_hex(expected)?;
-        }
-        let actual_sha = tarball.verified_sha256(stage)?;
-        let dest = stage.payload();
-        validate_appimage_payload(&dest)?;
-        let origin = metadata_uri(&release.asset_url);
-
-        let id = derive_app_id(&release.asset_name)?;
-        let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
+        id: &str,
+        dest_bin: &Path,
+    ) -> Result<Option<(InstalledTarball, Vec<InstalledFileEntry>)>, BackendError> {
         let dest_bin_str = dest_bin.to_string_lossy().into_owned();
-        let store = self.state_store();
         let previous = store.find_manifest_for_source(StateScope::User, "github-releases", repo)?;
         let owned_by_repo = previous
             .as_ref()
@@ -653,12 +669,41 @@ impl GithubReleasesProvider<'_> {
                     .join(format!("rpmx-appimage-{id}.desktop")),
             )?;
         }
-        if regular_file_exists(&dest_bin)? && !owned_by_repo {
+        if regular_file_exists(dest_bin)? && !owned_by_repo {
             return Err(BackendError::Io(format!(
                 "refusing to overwrite existing unowned file `{dest_bin_str}`"
             )));
         }
+        Ok(previous)
+    }
 
+    fn verify_appimage_release_payload(
+        &self,
+        tarball: &TarballProvider<'_>,
+        stage: &ArchiveStage,
+    ) -> Result<String, BackendError> {
+        let _ =
+            tarball.ensure_matching_scope_prefix(&self.paths.appimages_dir.to_string_lossy())?;
+        if let Some(ref expected) = self.expected_sha256 {
+            validate_sha256_hex(expected)?;
+        }
+        let actual_sha = tarball.verified_sha256(stage)?;
+        validate_appimage_payload(&stage.payload())?;
+        Ok(actual_sha)
+    }
+
+    fn prepare_appimage_release_target(
+        &self,
+        store: &StateStore,
+        repo: &str,
+        release: &ReleaseMeta,
+        stage: &ArchiveStage,
+    ) -> Result<PreparedAppImageTarget, BackendError> {
+        let tarball = self.tarball_delegate();
+        let actual_sha = self.verify_appimage_release_payload(&tarball, stage)?;
+        let id = derive_app_id(&release.asset_name)?;
+        let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
+        let previous = self.verify_appimage_release_destination(store, repo, &id, &dest_bin)?;
         fs::create_dir_all(&self.paths.appimages_dir).map_err(|e| {
             BackendError::Io(format!(
                 "failed creating {}: {e}",
@@ -667,22 +712,42 @@ impl GithubReleasesProvider<'_> {
         })?;
         ensure_safe_destination_ancestors(&self.paths.appimages_dir, &dest_bin)?;
         if let Some((ref prev_row, ref prev_files)) = previous {
-            tarball.save_tarball_backup(&store, prev_row, prev_files, "install")?;
+            tarball.save_tarball_backup(store, prev_row, prev_files, "install")?;
         }
-        let _ = copy_regular_file_no_symlinks(&dest, &dest_bin, Some(0o755))?;
+        Ok(PreparedAppImageTarget {
+            id,
+            dest_bin,
+            actual_sha,
+            previous,
+        })
+    }
 
-        let desktop_path = if self.desktop_entry {
-            match self.write_appimage_desktop(&id, &dest_bin, &origin) {
-                Ok(path) => Some(path),
-                Err(err) => {
-                    let _ = fs::remove_file(&dest_bin);
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
+    fn write_optional_appimage_desktop(
+        &self,
+        prep: &PreparedAppImageTarget,
+        origin: &str,
+    ) -> Result<Option<PathBuf>, BackendError> {
+        if !self.desktop_entry {
+            return Ok(None);
+        }
+        let path = self
+            .write_appimage_desktop(&prep.id, &prep.dest_bin, origin)
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&prep.dest_bin);
+            })?;
+        Ok(Some(path))
+    }
 
+    fn commit_appimage_release_manifest(
+        &self,
+        store: &StateStore,
+        repo: &str,
+        release: &ReleaseMeta,
+        prep: &PreparedAppImageTarget,
+    ) -> Result<(), BackendError> {
+        let origin = metadata_uri(&release.asset_url);
+        let desktop = self.write_optional_appimage_desktop(prep, &origin)?;
+        let dest_bin_str = prep.dest_bin.to_string_lossy().into_owned();
         let installed_at = unix_now_secs();
         let pkg_row = InstalledTarball {
             scope: StateScope::User,
@@ -690,32 +755,45 @@ impl GithubReleasesProvider<'_> {
             name: repo.to_owned(),
             version: release.tag_name.clone(),
             prefix: self.paths.appimages_dir.to_string_lossy().into_owned(),
-            sha256: Some(actual_sha.clone()),
+            sha256: Some(prep.actual_sha.clone()),
             uri: Some(origin),
             installed_at,
         };
-        let manifest_entries = vec![InstalledFileEntry {
+        let entries = vec![InstalledFileEntry {
             path: dest_bin_str.clone(),
-            sha256: actual_sha,
+            sha256: prep.actual_sha.clone(),
         }];
-        if let Err(err) = store.record_tarball(&pkg_row, &manifest_entries) {
-            let _ = fs::remove_file(&dest_bin);
-            if let Some(dp) = desktop_path {
+        if let Err(err) = store.record_tarball(&pkg_row, &entries) {
+            let _ = fs::remove_file(&prep.dest_bin);
+            if let Some(ref dp) = desktop {
                 let _ = fs::remove_file(dp);
             }
             return Err(err);
         }
-        if let Some((ref prev_row, ref prev_files)) = previous {
-            self.prune_previous_appimage_artifacts(prev_row, prev_files, &dest_bin_str, &id);
+        if let Some((ref prev_row, ref prev_files)) = prep.previous {
+            self.prune_previous_appimage_artifacts(prev_row, prev_files, &dest_bin_str, &prep.id);
         }
         let _ = store.record_history(
             StateScope::User,
             "github-releases",
             installed_at,
             &format!("install {repo}"),
-            Some(&format!("AppImage -> {}", dest_bin.display())),
+            Some(&format!("AppImage -> {}", prep.dest_bin.display())),
         );
+        Ok(())
+    }
 
+    fn install_appimage_release(
+        &self,
+        repo: &str,
+        release: &ReleaseMeta,
+        stage: &ArchiveStage,
+        op: &MutatingOp,
+    ) -> Result<ActionOutcome, BackendError> {
+        let store = self.state_store();
+        let prep = self.prepare_appimage_release_target(&store, repo, release, stage)?;
+        let _ = copy_regular_file_no_symlinks(&stage.payload(), &prep.dest_bin, Some(0o755))?;
+        self.commit_appimage_release_manifest(&store, repo, release, &prep)?;
         let (_action, _, mut changes) = op_action_and_changes(op, "github-releases");
         if let Some(first) = changes.first_mut() {
             repo.clone_into(&mut first.name);
@@ -724,7 +802,10 @@ impl GithubReleasesProvider<'_> {
         Ok(ActionOutcome {
             staged: false,
             reboot_required: false,
-            summary: format!("Installed github-releases {repo} ({})", dest_bin.display()),
+            summary: format!(
+                "Installed github-releases {repo} ({})",
+                prep.dest_bin.display()
+            ),
             changes,
         })
     }

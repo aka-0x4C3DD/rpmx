@@ -19,10 +19,10 @@ use crate::events::{PlannedChange, unix_now_secs};
 use crate::source::staging::{ArchiveStage, regular_archive_metadata};
 use crate::source::{
     SourceProvider, UserXdgDirs, cleanup_user_xdg_dirs, copy_regular_file_no_symlinks,
-    ensure_unprivileged_for_data_cleanup, metadata_uri, parse_rollback_id, preflight_user_xdg_dirs,
-    reserve_backup_dir, resolve_user_xdg_dirs, safe_single_component,
-    strip_version_and_arch_suffix, validate_sha256_hex, verified_backup_dir,
-    xdg_candidates_for_name,
+    ensure_unprivileged_for_data_cleanup, is_http_url, metadata_uri, parse_rollback_id,
+    preflight_user_xdg_dirs, reserve_backup_dir, resolve_user_xdg_dirs, safe_single_component,
+    strip_version_and_arch_suffix, validate_sha256_hex, validate_tar_listing_text,
+    verified_backup_dir, xdg_candidates_for_name,
 };
 use crate::state::{
     InstalledFileEntry, InstalledTarball, NewJournalEntry, StatePaths, StateScope, StateStore,
@@ -478,22 +478,128 @@ impl<'r> TarballProvider<'r> {
     fn tarball_xdg_candidates(&self, row_name: &str, files: &[InstalledFileEntry]) -> Vec<String> {
         let is_gh = self.source_id == "github-releases";
         let mut out = xdg_candidates_for_name(row_name, is_gh);
-        if !is_gh {
-            for file in files {
-                if let Some(parent) = Path::new(&file.path).parent()
-                    && parent.file_name().and_then(|s| s.to_str()) == Some("bin")
-                    && let Some(bin_name) =
-                        Path::new(&file.path).file_name().and_then(|s| s.to_str())
-                {
-                    for cand in xdg_candidates_for_name(bin_name, false) {
-                        if !out.iter().any(|e| e == &cand) {
-                            out.push(cand);
-                        }
-                    }
+        if is_gh {
+            return out;
+        }
+        let bin_names = files.iter().filter_map(|file| {
+            let path = Path::new(&file.path);
+            let is_bin = path.parent()?.file_name()?.to_str() == Some("bin");
+            is_bin.then(|| path.file_name()?.to_str()).flatten()
+        });
+        for bin_name in bin_names {
+            for cand in xdg_candidates_for_name(bin_name, false) {
+                if !out.iter().any(|e| e == &cand) {
+                    out.push(cand);
                 }
             }
         }
         out
+    }
+
+    fn validate_delete_data_scope(&self, delete_data: bool) -> Result<(), BackendError> {
+        if !delete_data {
+            return Ok(());
+        }
+        if self.scope != StateScope::User {
+            return Err(BackendError::UnsupportedOp(format!(
+                "`{}` `--delete-data` is only supported for user-scope installations",
+                self.source_id
+            )));
+        }
+        ensure_unprivileged_for_data_cleanup()
+    }
+
+    fn preflight_local_tarball(&self, target: &str, pkg_name: &str) -> Result<(), BackendError> {
+        let stage = self.fetch_target_archive(target)?;
+        if self.expected_sha256.is_some() {
+            self.verified_sha256(&stage)?;
+        }
+        let mappings = self.inspect_archive(&stage)?;
+        check_destination_conflicts(&ConflictCheck {
+            store: &self.state_store(),
+            scope: self.scope,
+            source: self.source_id,
+            pkg_name,
+            prefix: &self.paths.prefix,
+            mappings: &mappings,
+        })
+    }
+
+    fn plan_install(&self, target: &str, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        if let Some(ref hex) = self.expected_sha256 {
+            validate_sha256_hex(hex)?;
+        }
+        let (name, _ver) = derive_tarball_name_version(target)?;
+        if is_http_url(target) {
+            self.validate_remote_tarball_authenticity(target)?;
+        } else {
+            self.preflight_local_tarball(target, &name)?;
+        }
+        let (_action, _, mut changes) = op_action_and_changes(op, self.source_id);
+        if let Some(first) = changes.first_mut() {
+            first.name.clone_from(&name);
+        }
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!(
+                "Install tarball {name} to {} ({})",
+                self.paths.prefix.display(),
+                self.scope.as_str()
+            ),
+            changes,
+        })
+    }
+
+    fn plan_remove(
+        &self,
+        pkg: &str,
+        delete_data: bool,
+        op: &MutatingOp,
+    ) -> Result<ActionOutcome, BackendError> {
+        self.validate_delete_data_scope(delete_data)?;
+        let store = self.state_store();
+        let (row, files) = self.resolve_removal(&store, pkg)?;
+        if delete_data {
+            let candidates = self.tarball_xdg_candidates(&row.name, &files);
+            preflight_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
+        }
+        let (_action, _, changes) = op_action_and_changes(op, self.source_id);
+        let summary = if delete_data {
+            format!(
+                "Remove {} {} from {} and user data/cache",
+                self.source_id, row.name, row.prefix
+            )
+        } else {
+            format!("Remove {} {} from {}", self.source_id, row.name, row.prefix)
+        };
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary,
+            changes,
+        })
+    }
+
+    fn plan_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
+        let (_store, entry, meta, _dir) = self.resolve_rollback(tx_id)?;
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!(
+                "Rollback {} {} to version {} ({})",
+                self.source_id,
+                meta.name,
+                meta.version,
+                self.scope.as_str()
+            ),
+            changes: vec![PlannedChange {
+                action: "rollback".to_owned(),
+                name: meta.name,
+                version: entry.previous_ref,
+                source: self.source_id.to_owned(),
+            }],
+        })
     }
 }
 
@@ -604,95 +710,9 @@ impl SourceProvider for TarballProvider<'_> {
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         match op {
-            MutatingOp::Install { target } => {
-                if let Some(ref hex) = self.expected_sha256 {
-                    validate_sha256_hex(hex)?;
-                }
-                let (name, _ver) = derive_tarball_name_version(target)?;
-                if is_http_url(target) {
-                    self.validate_remote_tarball_authenticity(target)?;
-                } else {
-                    let stage = self.fetch_target_archive(target)?;
-                    if self.expected_sha256.is_some() {
-                        self.verified_sha256(&stage)?;
-                    }
-                    let mappings = self.inspect_archive(&stage)?;
-                    check_destination_conflicts(&ConflictCheck {
-                        store: &self.state_store(),
-                        scope: self.scope,
-                        source: self.source_id,
-                        pkg_name: &name,
-                        prefix: &self.paths.prefix,
-                        mappings: &mappings,
-                    })?;
-                }
-                let (_action, _, mut changes) = op_action_and_changes(op, self.source_id);
-                if let Some(first) = changes.first_mut() {
-                    first.name.clone_from(&name);
-                }
-                Ok(ActionOutcome {
-                    staged: false,
-                    reboot_required: false,
-                    summary: format!(
-                        "Install tarball {name} to {} ({})",
-                        self.paths.prefix.display(),
-                        self.scope.as_str()
-                    ),
-                    changes,
-                })
-            }
-            MutatingOp::Remove { pkg, delete_data } => {
-                if *delete_data {
-                    if self.scope != StateScope::User {
-                        return Err(BackendError::UnsupportedOp(format!(
-                            "`{}` `--delete-data` is only supported for user-scope installations",
-                            self.source_id
-                        )));
-                    }
-                    ensure_unprivileged_for_data_cleanup()?;
-                }
-                let store = self.state_store();
-                let (row, files) = self.resolve_removal(&store, pkg)?;
-                if *delete_data {
-                    let candidates = self.tarball_xdg_candidates(&row.name, &files);
-                    preflight_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
-                }
-                let (_action, _, changes) = op_action_and_changes(op, self.source_id);
-                let summary = if *delete_data {
-                    format!(
-                        "Remove {} {} from {} and user data/cache",
-                        self.source_id, row.name, row.prefix
-                    )
-                } else {
-                    format!("Remove {} {} from {}", self.source_id, row.name, row.prefix)
-                };
-                Ok(ActionOutcome {
-                    staged: false,
-                    reboot_required: false,
-                    summary,
-                    changes,
-                })
-            }
-            MutatingOp::Rollback { tx_id } => {
-                let (_store, entry, meta, _dir) = self.resolve_rollback(tx_id.as_deref())?;
-                Ok(ActionOutcome {
-                    staged: false,
-                    reboot_required: false,
-                    summary: format!(
-                        "Rollback {} {} to version {} ({})",
-                        self.source_id,
-                        meta.name,
-                        meta.version,
-                        self.scope.as_str()
-                    ),
-                    changes: vec![PlannedChange {
-                        action: "rollback".to_owned(),
-                        name: meta.name,
-                        version: entry.previous_ref,
-                        source: self.source_id.to_owned(),
-                    }],
-                })
-            }
+            MutatingOp::Install { target } => self.plan_install(target, op),
+            MutatingOp::Remove { pkg, delete_data } => self.plan_remove(pkg, *delete_data, op),
+            MutatingOp::Rollback { tx_id } => self.plan_rollback(tx_id.as_deref()),
             _ => Err(BackendError::UnsupportedOp(
                 "tarball provider supports install, remove, and rollback of prebuilt binary/FHS archives"
                     .to_owned(),
@@ -837,107 +857,182 @@ impl TarballProvider<'_> {
         }
         let (name, version) = derive_tarball_name_version(target)?;
         let stage = self.fetch_target_archive(target)?;
-        self.apply_staged_archive_install(&stage, &name, Some(&version), target, op)
+        self.apply_staged_archive_install(&StagedArchiveInstall {
+            stage: &stage,
+            logical_name: &name,
+            version_override: Some(&version),
+            source_uri: target,
+            op,
+        })
+    }
+
+    fn prepare_staged_install(
+        &self,
+        store: &StateStore,
+        logical_name: &str,
+        mappings: &[FileMapping],
+    ) -> Result<Option<(PathBuf, Vec<InstalledFileEntry>)>, BackendError> {
+        let previous = store.find_manifest_for_source(self.scope, self.source_id, logical_name)?;
+        let prev_cleanup = match &previous {
+            Some((prev_row, prev_files)) => Some((
+                self.ensure_matching_scope_prefix(&prev_row.prefix)?,
+                prev_files.clone(),
+            )),
+            None => None,
+        };
+        check_destination_conflicts(&ConflictCheck {
+            store,
+            scope: self.scope,
+            source: self.source_id,
+            pkg_name: logical_name,
+            prefix: &self.paths.prefix,
+            mappings,
+        })?;
+        if let Some((ref prev_row, ref prev_files)) = previous {
+            self.save_tarball_backup(store, prev_row, prev_files, "install")?;
+        }
+        Ok(prev_cleanup)
     }
 
     /// Installs a pre-staged archive, records its `SQLite` manifest, and cleans stale files on upgrade.
     pub(super) fn apply_staged_archive_install(
         &self,
-        stage: &ArchiveStage,
-        logical_name: &str,
-        version_override: Option<&str>,
-        source_uri: &str,
-        op: &MutatingOp,
+        req: &StagedArchiveInstall<'_>,
     ) -> Result<ActionOutcome, BackendError> {
         if let Some(ref hex) = self.expected_sha256 {
             validate_sha256_hex(hex)?;
         }
-        let version = version_override.unwrap_or("prebuilt").to_owned();
-        let archive_sha = self.verified_sha256(stage)?;
-        let mappings = self.inspect_archive(stage)?;
-
+        let version = req.version_override.unwrap_or("prebuilt").to_owned();
+        let archive_sha = self.verified_sha256(req.stage)?;
+        let mappings = self.inspect_archive(req.stage)?;
         let store = self.state_store();
-        let previous = store.find_manifest_for_source(self.scope, self.source_id, logical_name)?;
-        let prev_cleanup = match previous {
-            Some((ref prev_row, ref prev_files)) => {
-                let prev_prefix = self.ensure_matching_scope_prefix(&prev_row.prefix)?;
-                Some((prev_prefix, prev_files))
-            }
-            None => None,
-        };
-        check_destination_conflicts(&ConflictCheck {
+        let prev_cleanup = self.prepare_staged_install(&store, req.logical_name, &mappings)?;
+
+        let file_count = self.commit_staged_tarball_install(StagedTarballCommit {
             store: &store,
-            scope: self.scope,
-            source: self.source_id,
-            pkg_name: logical_name,
-            prefix: &self.paths.prefix,
             mappings: &mappings,
+            logical_name: req.logical_name,
+            version: &version,
+            archive_sha,
+            source_uri: req.source_uri,
+            prev_cleanup: prev_cleanup
+                .as_ref()
+                .map(|(p, f)| (p.clone(), f.as_slice())),
         })?;
-        if let Some((ref prev_row, ref prev_files)) = previous {
-            self.save_tarball_backup(&store, prev_row, prev_files, "install")?;
-        }
-
-        self.runner.emit_progress(
-            "tarball-commit",
-            &format!("Installing {logical_name} files and SQLite manifest"),
-            Some(90.0),
-            Some(false),
-        );
-        let (copied_paths, manifest_entries) = self.install_mapped_files(&mappings)?;
-        let pkg_row = InstalledTarball {
-            scope: self.scope,
-            source: self.source_id.to_owned(),
-            name: logical_name.to_owned(),
-            version: version.clone(),
-            prefix: self.paths.prefix.to_string_lossy().into_owned(),
-            sha256: Some(archive_sha),
-            uri: Some(metadata_uri(source_uri)),
-            installed_at: unix_now_secs(),
-        };
-        if let Err(err) = store.record_tarball(&pkg_row, &manifest_entries) {
-            cleanup_copied(&copied_paths, &self.paths.prefix);
-            return Err(err);
-        }
-        if let Some((prev_prefix, prev_files)) = prev_cleanup {
-            let new_paths: HashSet<&str> = manifest_entries
-                .iter()
-                .map(|entry| entry.path.as_str())
-                .collect();
-            let stale_files: Vec<InstalledFileEntry> = prev_files
-                .iter()
-                .filter(|entry| !new_paths.contains(entry.path.as_str()))
-                .cloned()
-                .collect();
-            let _ = remove_managed_files(&prev_prefix, &stale_files);
-        }
-        let _ = store.record_history(
-            self.scope,
-            self.source_id,
-            pkg_row.installed_at,
-            &format!("install {logical_name}"),
-            Some(&format!(
-                "{} file(s) -> {}",
-                manifest_entries.len(),
-                self.paths.prefix.display()
-            )),
-        );
-
-        let (_action, _, mut changes) = op_action_and_changes(op, self.source_id);
+        let (_action, _, mut changes) = op_action_and_changes(req.op, self.source_id);
         if let Some(first) = changes.first_mut() {
-            logical_name.clone_into(&mut first.name);
+            req.logical_name.clone_into(&mut first.name);
             first.version = Some(version);
         }
         Ok(ActionOutcome {
             staged: false,
             reboot_required: false,
             summary: format!(
-                "Installed {} {logical_name} ({} file(s)) to {}",
+                "Installed {} {} ({file_count} file(s)) to {}",
                 self.source_id,
-                manifest_entries.len(),
+                req.logical_name,
                 self.paths.prefix.display()
             ),
             changes,
         })
+    }
+
+    fn commit_staged_tarball_install(
+        &self,
+        commit: StagedTarballCommit<'_>,
+    ) -> Result<usize, BackendError> {
+        self.runner.emit_progress(
+            "tarball-commit",
+            &format!(
+                "Installing {} files and SQLite manifest",
+                commit.logical_name
+            ),
+            Some(90.0),
+            Some(false),
+        );
+        let (copied_paths, manifest_entries) = self.install_mapped_files(commit.mappings)?;
+        let pkg_row = InstalledTarball {
+            scope: self.scope,
+            source: self.source_id.to_owned(),
+            name: commit.logical_name.to_owned(),
+            version: commit.version.to_owned(),
+            prefix: self.paths.prefix.to_string_lossy().into_owned(),
+            sha256: Some(commit.archive_sha),
+            uri: Some(metadata_uri(commit.source_uri)),
+            installed_at: unix_now_secs(),
+        };
+        if let Err(err) = commit.store.record_tarball(&pkg_row, &manifest_entries) {
+            cleanup_copied(&copied_paths, &self.paths.prefix);
+            return Err(err);
+        }
+        if let Some((prev_prefix, prev_files)) = commit.prev_cleanup {
+            remove_stale_tarball_files(&prev_prefix, prev_files, &manifest_entries);
+        }
+        let _ = commit.store.record_history(
+            self.scope,
+            self.source_id,
+            pkg_row.installed_at,
+            &format!("install {}", commit.logical_name),
+            Some(&format!(
+                "{} file(s) -> {}",
+                manifest_entries.len(),
+                self.paths.prefix.display()
+            )),
+        );
+        Ok(manifest_entries.len())
+    }
+
+    fn preflight_tarball_delete_data(
+        &self,
+        delete_data: bool,
+        name: &str,
+        files: &[InstalledFileEntry],
+    ) -> Result<Vec<String>, BackendError> {
+        if !delete_data {
+            return Ok(Vec::new());
+        }
+        let candidates = self.tarball_xdg_candidates(name, files);
+        preflight_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
+        Ok(candidates)
+    }
+
+    fn format_remove_summary(
+        &self,
+        name: &str,
+        file_count: usize,
+        delete_data: bool,
+        cleaned_dirs: usize,
+    ) -> String {
+        if delete_data {
+            format!(
+                "Removed {} {name} ({file_count} file(s), {cleaned_dirs} user data/cache dir(s))",
+                self.source_id
+            )
+        } else {
+            format!("Removed {} {name} ({file_count} file(s))", self.source_id)
+        }
+    }
+
+    fn finalize_remove_cleanup(
+        &self,
+        store: &StateStore,
+        name: &str,
+        file_count: usize,
+        candidates: Option<&[String]>,
+    ) -> Result<usize, BackendError> {
+        store.remove_manifest_for_source(self.scope, self.source_id, name)?;
+        let cleaned_dirs = match candidates {
+            Some(cands) => cleanup_user_xdg_dirs(&self.xdg_dirs, cands)?,
+            None => 0,
+        };
+        let _ = store.record_history(
+            self.scope,
+            self.source_id,
+            unix_now_secs(),
+            &format!("remove {name}"),
+            Some(&format!("Removed {file_count} file(s)")),
+        );
+        Ok(cleaned_dirs)
     }
 
     /// Backs up and removes a managed tarball manifest, its files, and optional user data directories.
@@ -947,121 +1042,72 @@ impl TarballProvider<'_> {
         delete_data: bool,
         op: &MutatingOp,
     ) -> Result<ActionOutcome, BackendError> {
-        if delete_data {
-            if self.scope != StateScope::User {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "`{}` `--delete-data` is only supported for user-scope installations",
-                    self.source_id
-                )));
-            }
-            ensure_unprivileged_for_data_cleanup()?;
-        }
+        self.validate_delete_data_scope(delete_data)?;
         let store = self.state_store();
         let (row, files) = self.resolve_removal(&store, pkg)?;
-        let candidates = if delete_data {
-            let cands = self.tarball_xdg_candidates(&row.name, &files);
-            preflight_user_xdg_dirs(&self.xdg_dirs, &cands)?;
-            cands
-        } else {
-            Vec::new()
-        };
+        let candidates = self.preflight_tarball_delete_data(delete_data, &row.name, &files)?;
         self.save_tarball_backup(&store, &row, &files, "remove")?;
-
-        let prefix = Path::new(&row.prefix);
-        remove_managed_files(prefix, &files)?;
-
-        store.remove_manifest_for_source(self.scope, self.source_id, &row.name)?;
-        let cleaned_dirs = if delete_data {
-            cleanup_user_xdg_dirs(&self.xdg_dirs, &candidates)?
-        } else {
-            0
-        };
-        let _ = store.record_history(
-            self.scope,
-            self.source_id,
-            unix_now_secs(),
-            &format!("remove {}", row.name),
-            Some(&format!("Removed {} file(s)", files.len())),
-        );
-
+        remove_managed_files(Path::new(&row.prefix), &files)?;
+        let cleaned_dirs = self.finalize_remove_cleanup(
+            &store,
+            &row.name,
+            files.len(),
+            delete_data.then_some(candidates.as_slice()),
+        )?;
         let (_action, _, changes) = op_action_and_changes(op, self.source_id);
-        let summary = if delete_data {
-            format!(
-                "Removed {} {} ({} file(s), {cleaned_dirs} user data/cache dir(s))",
-                self.source_id,
-                row.name,
-                files.len()
-            )
-        } else {
-            format!(
-                "Removed {} {} ({} file(s))",
-                self.source_id,
-                row.name,
-                files.len()
-            )
-        };
         Ok(ActionOutcome {
             staged: false,
             reboot_required: false,
-            summary,
+            summary: self.format_remove_summary(&row.name, files.len(), delete_data, cleaned_dirs),
             changes,
         })
     }
 
-    /// Snapshots existing managed files and metadata into a verified backup directory before mutation.
-    pub(crate) fn save_tarball_backup(
+    fn snapshot_tarball_backup_files(
+        &self,
+        dir: &Path,
+        prefix: &Path,
+        files: &[InstalledFileEntry],
+    ) -> Result<Vec<TarballBackupFile>, BackendError> {
+        let mut backup_files = Vec::new();
+        for (idx, file) in files.iter().enumerate() {
+            let p = Path::new(&file.path);
+            let rel = p.strip_prefix(prefix).map_err(|_| {
+                BackendError::UnsupportedOp(format!(
+                    "installed path `{}` escapes prefix `{}`",
+                    p.display(),
+                    prefix.display()
+                ))
+            })?;
+            validate_relative_normal_path(rel)?;
+            ensure_safe_destination_ancestors(prefix, p)?;
+            if fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                continue;
+            }
+            let blob = format!("{idx}.blob");
+            let mode = copy_regular_file_no_symlinks(p, &dir.join(&blob), None)?;
+            backup_files.push(TarballBackupFile {
+                rel_path: rel.to_string_lossy().into_owned(),
+                blob,
+                sha256: file.sha256.clone(),
+                mode,
+            });
+        }
+        self.verify_backup_blobs(dir, &backup_files)?;
+        Ok(backup_files)
+    }
+
+    fn write_tarball_backup_snapshot(
         &self,
         store: &StateStore,
         row: &InstalledTarball,
         files: &[InstalledFileEntry],
-        op: &str,
+        jid: i64,
     ) -> Result<(), BackendError> {
-        if files.is_empty() || !self.backup_on_overwrite || self.max_backups == 0 {
-            return Ok(());
-        }
-        let ts = unix_now_secs();
-        let jid = store.record_journal(
-            self.scope,
-            &NewJournalEntry {
-                source: self.source_id,
-                op,
-                target: &row.name,
-                previous_ref: Some(&row.version),
-                backup_dir: None,
-                metadata_json: None,
-                ts,
-            },
-        )?;
         let dir = reserve_backup_dir(store, self.scope, self.source_id, jid)?;
         let prefix = self.ensure_matching_scope_prefix(&row.prefix)?;
-        let meta_res = (|| -> Result<TarballBackupMeta, BackendError> {
-            let mut backup_files = Vec::new();
-            for (idx, file) in files.iter().enumerate() {
-                let p = Path::new(&file.path);
-                let rel = p.strip_prefix(&prefix).map_err(|_| {
-                    BackendError::UnsupportedOp(format!(
-                        "installed path `{}` escapes prefix `{}`",
-                        p.display(),
-                        prefix.display()
-                    ))
-                })?;
-                validate_relative_normal_path(rel)?;
-                ensure_safe_destination_ancestors(&prefix, p)?;
-                if fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                {
-                    continue;
-                }
-                let blob = format!("{idx}.blob");
-                let mode = copy_regular_file_no_symlinks(p, &dir.join(&blob), None)?;
-                backup_files.push(TarballBackupFile {
-                    rel_path: rel.to_string_lossy().into_owned(),
-                    blob,
-                    sha256: file.sha256.clone(),
-                    mode,
-                });
-            }
-            self.verify_backup_blobs(&dir, &backup_files)?;
-            Ok(TarballBackupMeta {
+        let meta = match self.snapshot_tarball_backup_files(&dir, &prefix, files) {
+            Ok(backup_files) => TarballBackupMeta {
                 name: row.name.clone(),
                 version: row.version.clone(),
                 prefix: row.prefix.clone(),
@@ -1069,10 +1115,7 @@ impl TarballProvider<'_> {
                 uri: row.uri.as_deref().map(metadata_uri),
                 installed_at: row.installed_at,
                 files: backup_files,
-            })
-        })();
-        let meta = match meta_res {
-            Ok(m) => m,
+            },
             Err(err) => {
                 let _ = fs::remove_dir_all(&dir);
                 let _ = store.mark_journal_rolled_back(self.scope, jid);
@@ -1086,7 +1129,33 @@ impl TarballProvider<'_> {
             jid,
             Some(&dir.to_string_lossy()),
             Some(&meta_json),
+        )
+    }
+
+    /// Snapshots existing managed files and metadata into a verified backup directory before mutation.
+    pub(crate) fn save_tarball_backup(
+        &self,
+        store: &StateStore,
+        row: &InstalledTarball,
+        files: &[InstalledFileEntry],
+        op: &str,
+    ) -> Result<(), BackendError> {
+        if files.is_empty() || !self.backup_on_overwrite || self.max_backups == 0 {
+            return Ok(());
+        }
+        let jid = store.record_journal(
+            self.scope,
+            &NewJournalEntry {
+                source: self.source_id,
+                op,
+                target: &row.name,
+                previous_ref: Some(&row.version),
+                backup_dir: None,
+                metadata_json: None,
+                ts: unix_now_secs(),
+            },
         )?;
+        self.write_tarball_backup_snapshot(store, row, files, jid)?;
         let _ = store.prune_backup_dirs(self.scope, self.source_id, self.max_backups)?;
         Ok(())
     }
@@ -1179,54 +1248,26 @@ impl TarballProvider<'_> {
         Ok(blob_paths)
     }
 
-    /// Restores files and manifest metadata from a verified tarball backup transaction.
-    fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
-        let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
-        let restore_prefix = self.ensure_matching_scope_prefix(&meta.prefix)?;
-        let blob_paths = self.verify_backup_blobs(&dir, &meta.files)?;
-
-        let cur_manifest =
-            store.find_manifest_for_source(self.scope, self.source_id, &meta.name)?;
-        let cur_owned: HashSet<String> = cur_manifest
-            .as_ref()
-            .map_or_else(HashSet::new, |(_, files)| {
-                files.iter().map(|f| f.path.clone()).collect()
-            });
-        for file_meta in &meta.files {
+    fn restore_rollback_files(
+        &self,
+        restore_prefix: &Path,
+        files: &[TarballBackupFile],
+        blob_paths: &[PathBuf],
+    ) -> Result<(Vec<PathBuf>, Vec<InstalledFileEntry>), BackendError> {
+        let mut restored_entries = Vec::with_capacity(files.len());
+        let mut copied_dests = Vec::with_capacity(files.len());
+        for (file_meta, blob) in files.iter().zip(blob_paths) {
             let dest = restore_prefix.join(&file_meta.rel_path);
-            ensure_safe_destination_ancestors(&restore_prefix, &dest)?;
-            let dest_str = dest.to_string_lossy();
-            if (dest.exists() || fs::symlink_metadata(&dest).is_ok())
-                && !cur_owned.contains(dest_str.as_ref())
-            {
-                return Err(BackendError::Io(format!(
-                    "refusing to overwrite existing unowned file `{dest_str}`"
-                )));
-            }
-        }
-
-        if let Some((cur_row, cur_files)) = cur_manifest {
-            let cur_prefix = self.ensure_matching_scope_prefix(&cur_row.prefix)?;
-            remove_managed_files(&cur_prefix, &cur_files)?;
-        }
-        ensure_prefix_dir_ready(&restore_prefix, self.scope)?;
-
-        let mut restored_entries = Vec::with_capacity(meta.files.len());
-        let mut copied_dests = Vec::with_capacity(meta.files.len());
-        for (file_meta, blob) in meta.files.iter().zip(blob_paths) {
-            let dest = restore_prefix.join(&file_meta.rel_path);
-            if let Err(err) = ensure_safe_destination_ancestors(&restore_prefix, &dest) {
-                cleanup_copied(&copied_dests, &restore_prefix);
-                return Err(err);
-            }
-            if let Some(parent) = dest.parent()
-                && let Err(err) = create_dir_all_for_scope(parent, self.scope)
-            {
-                cleanup_copied(&copied_dests, &restore_prefix);
-                return Err(err);
-            }
-            if let Err(err) = copy_regular_file_no_symlinks(&blob, &dest, Some(file_meta.mode)) {
-                cleanup_copied(&copied_dests, &restore_prefix);
+            let step_res = (|| -> Result<(), BackendError> {
+                ensure_safe_destination_ancestors(restore_prefix, &dest)?;
+                if let Some(parent) = dest.parent() {
+                    create_dir_all_for_scope(parent, self.scope)?;
+                }
+                copy_regular_file_no_symlinks(blob, &dest, Some(file_meta.mode))?;
+                Ok(())
+            })();
+            if let Err(err) = step_res {
+                cleanup_copied(&copied_dests, restore_prefix);
                 return Err(err);
             }
             copied_dests.push(dest.clone());
@@ -1235,7 +1276,19 @@ impl TarballProvider<'_> {
                 sha256: file_meta.sha256.clone(),
             });
         }
+        Ok((copied_dests, restored_entries))
+    }
 
+    fn commit_tarball_rollback(
+        &self,
+        store: &StateStore,
+        restore_prefix: &Path,
+        meta: &TarballBackupMeta,
+        blob_paths: &[PathBuf],
+    ) -> Result<(), BackendError> {
+        ensure_prefix_dir_ready(restore_prefix, self.scope)?;
+        let (copied_dests, restored_entries) =
+            self.restore_rollback_files(restore_prefix, &meta.files, blob_paths)?;
         let pkg_row = InstalledTarball {
             scope: self.scope,
             source: self.source_id.to_owned(),
@@ -1247,9 +1300,35 @@ impl TarballProvider<'_> {
             installed_at: meta.installed_at,
         };
         if let Err(err) = store.record_tarball(&pkg_row, &restored_entries) {
-            cleanup_copied(&copied_dests, &restore_prefix);
+            cleanup_copied(&copied_dests, restore_prefix);
             return Err(err);
         }
+        Ok(())
+    }
+
+    fn clear_existing_before_rollback(
+        &self,
+        store: &StateStore,
+        restore_prefix: &Path,
+        meta: &TarballBackupMeta,
+    ) -> Result<(), BackendError> {
+        let cur_manifest =
+            store.find_manifest_for_source(self.scope, self.source_id, &meta.name)?;
+        preflight_rollback_destinations(restore_prefix, &meta.files, cur_manifest.as_ref())?;
+        if let Some((cur_row, cur_files)) = cur_manifest {
+            let cur_prefix = self.ensure_matching_scope_prefix(&cur_row.prefix)?;
+            remove_managed_files(&cur_prefix, &cur_files)?;
+        }
+        Ok(())
+    }
+
+    /// Restores files and manifest metadata from a verified tarball backup transaction.
+    fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
+        let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
+        let restore_prefix = self.ensure_matching_scope_prefix(&meta.prefix)?;
+        let blob_paths = self.verify_backup_blobs(&dir, &meta.files)?;
+        self.clear_existing_before_rollback(&store, &restore_prefix, &meta)?;
+        self.commit_tarball_rollback(&store, &restore_prefix, &meta, &blob_paths)?;
         store.mark_journal_rolled_back(self.scope, entry.id)?;
 
         Ok(ActionOutcome {
@@ -1270,6 +1349,61 @@ impl TarballProvider<'_> {
             }],
         })
     }
+}
+
+pub(super) struct StagedArchiveInstall<'a> {
+    pub(super) stage: &'a ArchiveStage,
+    pub(super) logical_name: &'a str,
+    pub(super) version_override: Option<&'a str>,
+    pub(super) source_uri: &'a str,
+    pub(super) op: &'a MutatingOp,
+}
+
+struct StagedTarballCommit<'a> {
+    store: &'a StateStore,
+    mappings: &'a [FileMapping],
+    logical_name: &'a str,
+    version: &'a str,
+    archive_sha: String,
+    source_uri: &'a str,
+    prev_cleanup: Option<(PathBuf, &'a [InstalledFileEntry])>,
+}
+
+fn remove_stale_tarball_files(
+    prev_prefix: &Path,
+    prev_files: &[InstalledFileEntry],
+    manifest_entries: &[InstalledFileEntry],
+) {
+    let new_paths: HashSet<&str> = manifest_entries.iter().map(|e| e.path.as_str()).collect();
+    let stale_files: Vec<InstalledFileEntry> = prev_files
+        .iter()
+        .filter(|entry| !new_paths.contains(entry.path.as_str()))
+        .cloned()
+        .collect();
+    let _ = remove_managed_files(prev_prefix, &stale_files);
+}
+
+fn preflight_rollback_destinations(
+    restore_prefix: &Path,
+    files: &[TarballBackupFile],
+    cur_manifest: Option<&(InstalledTarball, Vec<InstalledFileEntry>)>,
+) -> Result<(), BackendError> {
+    let cur_owned: HashSet<&str> = cur_manifest.map_or_else(HashSet::new, |(_, cur_files)| {
+        cur_files.iter().map(|f| f.path.as_str()).collect()
+    });
+    for file_meta in files {
+        let dest = restore_prefix.join(&file_meta.rel_path);
+        ensure_safe_destination_ancestors(restore_prefix, &dest)?;
+        let dest_str = dest.to_string_lossy();
+        if (dest.exists() || fs::symlink_metadata(&dest).is_ok())
+            && !cur_owned.contains(dest_str.as_ref())
+        {
+            return Err(BackendError::Io(format!(
+                "refusing to overwrite existing unowned file `{dest_str}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1334,11 +1468,6 @@ struct FileMapping {
     src: PathBuf,
     rel_dest: PathBuf,
     executable: bool,
-}
-
-/// Returns `true` when `target` begins with `https://` or `http://`.
-fn is_http_url(target: &str) -> bool {
-    target.starts_with("https://") || target.starts_with("http://")
 }
 
 /// Splits an HTTP authority into `(host, optional_port_tail)` while preserving `:port`.
@@ -1425,300 +1554,6 @@ fn extract_version_hint(stem: &str) -> Option<String> {
     None
 }
 
-fn reject_disallowed_tar_kind(kind: char, line: &str) -> Result<(), BackendError> {
-    let reason = match kind {
-        'h' => "disallowed hardlink entry",
-        'l' => "disallowed symlink entry",
-        'b' | 'c' | 'p' | 's' | 'D' | 'S' => "unsupported special file entry",
-        _ => return Ok(()),
-    };
-    Err(BackendError::UnsupportedOp(format!(
-        "tarball contains {reason} `{line}`"
-    )))
-}
-
-fn record_tar_entry_bytes(
-    size: u64,
-    line: &str,
-    total_uncompressed_bytes: &mut u64,
-) -> Result<(), BackendError> {
-    if size > MAX_TARBALL_SINGLE_FILE_BYTES {
-        return Err(BackendError::UnsupportedOp(format!(
-            "tarball entry exceeds maximum size limit ({size} > {MAX_TARBALL_SINGLE_FILE_BYTES} bytes): `{line}`"
-        )));
-    }
-    *total_uncompressed_bytes = total_uncompressed_bytes
-        .checked_add(size)
-        .filter(|&total| total <= MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES)
-        .ok_or_else(|| {
-            BackendError::UnsupportedOp(format!(
-                "tarball exceeds maximum cumulative uncompressed size limit ({MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES} bytes)"
-            ))
-        })?;
-    Ok(())
-}
-
-/// Validates a `tar -tf` or `tar -tvf` archive listing before extracting anything.
-///
-/// # Errors
-fn validate_tar_verbose_item(
-    kind: char,
-    parsed_size: Option<u64>,
-    payload: &str,
-    line: &str,
-    total_uncompressed_bytes: &mut u64,
-) -> Result<(), BackendError> {
-    reject_disallowed_tar_kind(kind, line)?;
-    let size_opt = if kind == '-' {
-        Some(parsed_size.ok_or_else(|| {
-            BackendError::UnsupportedOp(format!(
-                "tarball regular file entry has unparseable size `{line}`"
-            ))
-        })?)
-    } else {
-        parsed_size
-    };
-    if let Some(size) = size_opt {
-        record_tar_entry_bytes(size, line, total_uncompressed_bytes)?;
-    }
-    validate_archive_entry_path(payload, line)
-}
-
-/// Validates every line emitted by `tar -tvf` against path, link, count, and size safety rules.
-///
-/// # Errors
-/// Returns [`BackendError::UnsupportedOp`] if any archive entry is a traversal path,
-/// hardlink, special file, symlink, unparseable regular-file size, or exceeds archive
-/// entry-count or uncompressed-size limits.
-pub fn validate_tar_listing_text(stdout: &str) -> Result<(), BackendError> {
-    let mut entry_count: usize = 0;
-    let mut total_uncompressed_bytes: u64 = 0;
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        entry_count += 1;
-        if entry_count > MAX_TARBALL_ENTRIES {
-            return Err(BackendError::UnsupportedOp(format!(
-                "tarball exceeds maximum entry count limit ({MAX_TARBALL_ENTRIES})"
-            )));
-        }
-        if let Some((kind, parsed_size, payload)) = parse_tar_verbose_entry(line) {
-            validate_tar_verbose_item(
-                kind,
-                parsed_size,
-                payload,
-                line,
-                &mut total_uncompressed_bytes,
-            )?;
-        } else {
-            validate_archive_entry_path(line, line)?;
-        }
-    }
-    if entry_count == 0 {
-        return Err(BackendError::UnsupportedOp(
-            "tarball archive is empty".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-/// Parses a non-empty `ASCII` digit token as `u64`.
-fn parse_ascii_u64(tok: &str) -> Option<u64> {
-    (!tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| tok.parse::<u64>().ok())
-        .flatten()
-}
-
-/// Returns `true` when `tok` matches `YYYY-MM-DD`.
-fn is_iso_date(tok: &str) -> bool {
-    let b = tok.as_bytes();
-    b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[8..10].iter().all(u8::is_ascii_digit)
-}
-
-/// Returns `true` when `tok` matches `HH:MM` or `HH:MM:SS`.
-fn is_tar_time(tok: &str) -> bool {
-    let b = tok.as_bytes();
-    (b.len() == 5
-        && b[2] == b':'
-        && b[0..2].iter().all(u8::is_ascii_digit)
-        && b[3..5].iter().all(u8::is_ascii_digit))
-        || (b.len() == 8
-            && b[2] == b':'
-            && b[5] == b':'
-            && b[0..2].iter().all(u8::is_ascii_digit)
-            && b[3..5].iter().all(u8::is_ascii_digit)
-            && b[6..8].iter().all(u8::is_ascii_digit))
-}
-
-/// Returns `true` when `tok` is a three-letter `ASCII` month abbreviation.
-fn is_bsd_month(tok: &str) -> bool {
-    tok.len() == 3 && tok.bytes().all(|b| b.is_ascii_alphabetic())
-}
-
-/// Returns `true` when `tok` is a one- or two-digit `ASCII` day number.
-fn is_bsd_day(tok: &str) -> bool {
-    (1..=2).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Returns `true` when `tok` is a four-digit `ASCII` year.
-fn is_ascii_year(tok: &str) -> bool {
-    tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_tar_mode_prefix(mode: &str) -> Option<char> {
-    let bytes = mode.as_bytes();
-    let mode_ok =
-        bytes.len() == 10 || (bytes.len() == 11 && matches!(bytes[10], b'.' | b'+' | b'@'));
-    if !mode_ok {
-        return None;
-    }
-    let kind = char::from(bytes[0]);
-    let valid_kind = matches!(
-        kind,
-        '-' | 'd' | 'l' | 'h' | 'b' | 'c' | 'p' | 's' | 'D' | 'S'
-    );
-    let valid_perms = bytes[1..10]
-        .iter()
-        .all(|b| matches!(*b, b'r' | b'w' | b'x' | b's' | b't' | b'S' | b'T' | b'-'));
-    (valid_kind && valid_perms).then_some(kind)
-}
-
-fn tokenize_tar_prefix(line: &str) -> Vec<(usize, usize, &str)> {
-    let mut tokens: Vec<(usize, usize, &str)> = Vec::with_capacity(16);
-    let mut idx = 0usize;
-    let raw = line.as_bytes();
-    while idx < raw.len() && tokens.len() < 16 {
-        while idx < raw.len() && raw[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        let start = idx;
-        while idx < raw.len() && !raw[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if start == idx {
-            break;
-        }
-        tokens.push((start, idx, &line[start..idx]));
-    }
-    tokens
-}
-
-fn is_iso_tar_stamp(date_tok: &str, time_tok: &str) -> bool {
-    is_iso_date(date_tok) && is_tar_time(time_tok)
-}
-
-fn is_bsd_tar_stamp(mon: &str, day: &str, time_or_year: &str) -> bool {
-    is_bsd_month(mon)
-        && is_bsd_day(day)
-        && (is_tar_time(time_or_year) || is_ascii_year(time_or_year))
-}
-
-fn tar_fallback_timestamp_tail<'a>(
-    line: &'a str,
-    tokens: &[(usize, usize, &'a str)],
-    size_idx: usize,
-) -> Option<&'a str> {
-    if size_idx + 3 < tokens.len()
-        && is_iso_tar_stamp(tokens[size_idx + 1].2, tokens[size_idx + 2].2)
-    {
-        return Some(line[tokens[size_idx + 2].1..].trim_start());
-    }
-    let has_bsd = size_idx >= 4
-        && size_idx + 4 < tokens.len()
-        && is_bsd_tar_stamp(
-            tokens[size_idx + 1].2,
-            tokens[size_idx + 2].2,
-            tokens[size_idx + 3].2,
-        );
-    has_bsd.then(|| line[tokens[size_idx + 3].1..].trim_start())
-}
-
-fn match_tar_fallback_size_and_path<'a>(
-    line: &'a str,
-    tokens: &[(usize, usize, &'a str)],
-) -> (Option<u64>, &'a str) {
-    let mut matched: Option<(Option<u64>, &str)> = None;
-    for size_idx in 2..tokens.len() {
-        let Some(size) = parse_ascii_u64(tokens[size_idx].2) else {
-            continue;
-        };
-        if let Some(rest) = tar_fallback_timestamp_tail(line, tokens, size_idx) {
-            if matched.is_some() {
-                return (None, "");
-            }
-            matched = Some((Some(size), rest));
-        }
-    }
-    matched.unwrap_or((None, ""))
-}
-
-/// Parses a `tar -tvf` verbose listing line into `(entry_kind, byte_size, entry_path)`.
-fn parse_tar_verbose_entry(line: &str) -> Option<(char, Option<u64>, &str)> {
-    let first_space = line.find(char::is_whitespace)?;
-    let kind = is_tar_mode_prefix(&line[..first_space])?;
-    let tokens = tokenize_tar_prefix(line);
-    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if tokens.len() >= 6
-        && tokens[1]
-            .2
-            .split_once('/')
-            .is_some_and(|(u, g)| is_digits(u) && is_digits(g))
-    {
-        return if is_iso_date(tokens[3].2) && is_tar_time(tokens[4].2) {
-            Some((
-                kind,
-                parse_ascii_u64(tokens[2].2),
-                line[tokens[4].1..].trim_start(),
-            ))
-        } else {
-            Some((kind, None, ""))
-        };
-    }
-    if tokens.len() >= 9
-        && is_digits(tokens[1].2)
-        && is_digits(tokens[2].2)
-        && is_digits(tokens[3].2)
-        && is_bsd_month(tokens[5].2)
-        && is_bsd_day(tokens[6].2)
-        && (is_tar_time(tokens[7].2) || is_ascii_year(tokens[7].2))
-    {
-        return Some((
-            kind,
-            parse_ascii_u64(tokens[4].2),
-            line[tokens[7].1..].trim_start(),
-        ));
-    }
-    let (size, rest) = match_tar_fallback_size_and_path(line, &tokens);
-    Some((kind, size, rest))
-}
-
-/// Rejects empty, absolute, backslash, `NUL`, or parent-traversal archive entry paths.
-fn validate_archive_entry_path(entry: &str, raw_line: &str) -> Result<(), BackendError> {
-    if entry.is_empty() || entry.starts_with('/') || entry.contains('\\') || entry.contains('\0') {
-        return Err(BackendError::UnsupportedOp(format!(
-            "tarball contains unsafe path entry `{raw_line}`"
-        )));
-    }
-    for comp in Path::new(entry).components() {
-        if matches!(
-            comp,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return Err(BackendError::UnsupportedOp(format!(
-                "tarball contains path-traversal entry `{raw_line}`"
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Verifies an extracted staging tree and collects FHS or single-binary install mappings.
 fn inspect_extracted_stage(stage: &Path) -> Result<Vec<FileMapping>, BackendError> {
     verify_extracted_tree(stage)?;
@@ -1754,54 +1589,74 @@ fn verify_extracted_tree(dir: &Path) -> Result<(), BackendError> {
     verify_extracted_tree_inner(dir, &mut entries, &mut total_bytes)
 }
 
+fn verify_extracted_file_entry(
+    path: &Path,
+    meta: &fs::Metadata,
+    total_bytes: &mut u64,
+) -> Result<(), BackendError> {
+    if !meta.is_file() {
+        return Err(BackendError::UnsupportedOp(format!(
+            "tarball contains a symlink or special file `{}`",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if meta.nlink() > 1 {
+        return Err(BackendError::UnsupportedOp(format!(
+            "tarball contains disallowed hardlink file `{}`",
+            path.display()
+        )));
+    }
+    let len = meta.len();
+    if len > MAX_TARBALL_SINGLE_FILE_BYTES {
+        return Err(BackendError::UnsupportedOp(format!(
+            "extracted tarball file exceeds maximum size limit ({len} > {MAX_TARBALL_SINGLE_FILE_BYTES} bytes): `{}`",
+            path.display()
+        )));
+    }
+    *total_bytes = total_bytes
+        .checked_add(len)
+        .filter(|&total| total <= MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES)
+        .ok_or_else(|| {
+            BackendError::UnsupportedOp(format!(
+                "extracted tarball exceeds maximum cumulative uncompressed size limit ({MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+            ))
+        })?;
+    Ok(())
+}
+
+fn read_tree_io_err(dir: &Path, err: &std::io::Error) -> BackendError {
+    BackendError::Io(format!("failed reading {}: {err}", dir.display()))
+}
+
+fn verify_extracted_entry(
+    path: &Path,
+    entries: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), BackendError> {
+    *entries += 1;
+    if *entries > MAX_TARBALL_ENTRIES {
+        return Err(BackendError::UnsupportedOp(format!(
+            "extracted tarball exceeds maximum entry count limit ({MAX_TARBALL_ENTRIES})"
+        )));
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| read_tree_io_err(path, &e))?;
+    if meta.is_dir() {
+        verify_extracted_tree_inner(path, entries, total_bytes)
+    } else {
+        verify_extracted_file_entry(path, &meta, total_bytes)
+    }
+}
+
 /// Recursive helper validating extracted entries against safety and size quotas.
 fn verify_extracted_tree_inner(
     dir: &Path,
     entries: &mut usize,
     total_bytes: &mut u64,
 ) -> Result<(), BackendError> {
-    let read_error = |e| BackendError::Io(format!("failed reading {}: {e}", dir.display()));
-    for entry in fs::read_dir(dir).map_err(read_error)? {
-        let path = entry.map_err(read_error)?.path();
-        *entries += 1;
-        if *entries > MAX_TARBALL_ENTRIES {
-            return Err(BackendError::UnsupportedOp(format!(
-                "extracted tarball exceeds maximum entry count limit ({MAX_TARBALL_ENTRIES})"
-            )));
-        }
-        let meta = fs::symlink_metadata(&path).map_err(read_error)?;
-        if meta.is_dir() {
-            verify_extracted_tree_inner(&path, entries, total_bytes)?;
-        } else {
-            if !meta.is_file() {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "tarball contains a symlink or special file `{}`",
-                    path.display()
-                )));
-            }
-            #[cfg(unix)]
-            if meta.nlink() > 1 {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "tarball contains disallowed hardlink file `{}`",
-                    path.display()
-                )));
-            }
-            let len = meta.len();
-            if len > MAX_TARBALL_SINGLE_FILE_BYTES {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "extracted tarball file exceeds maximum size limit ({len} > {MAX_TARBALL_SINGLE_FILE_BYTES} bytes): `{}`",
-                    path.display()
-                )));
-            }
-            *total_bytes = total_bytes
-                .checked_add(len)
-                .filter(|&total| total <= MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES)
-                .ok_or_else(|| {
-                    BackendError::UnsupportedOp(format!(
-                        "extracted tarball exceeds maximum cumulative uncompressed size limit ({MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES} bytes)"
-                    ))
-                })?;
-        }
+    for entry in fs::read_dir(dir).map_err(|e| read_tree_io_err(dir, &e))? {
+        let path = entry.map_err(|e| read_tree_io_err(dir, &e))?.path();
+        verify_extracted_entry(&path, entries, total_bytes)?;
     }
     Ok(())
 }
@@ -2024,6 +1879,34 @@ pub(crate) fn ensure_prefix_dir_ready(
     )))
 }
 
+fn verify_destination_component(
+    cur: &Path,
+    canon_prefix: Option<&Path>,
+) -> Result<(), BackendError> {
+    let Ok(meta) = fs::symlink_metadata(cur) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing destination path with symlink component `{}`",
+            cur.display()
+        )));
+    }
+    let Some(base) = canon_prefix else {
+        return Ok(());
+    };
+    let canon_cur = fs::canonicalize(cur)
+        .map_err(|e| BackendError::Io(format!("failed canonicalizing {}: {e}", cur.display())))?;
+    if !canon_cur.starts_with(base) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "destination path `{}` escapes prefix `{}`",
+            canon_cur.display(),
+            base.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Verifies that every existing path component between `prefix` and `dest` is non-symlink and stays inside `prefix`.
 pub(crate) fn ensure_safe_destination_ancestors(
     prefix: &Path,
@@ -2036,40 +1919,22 @@ pub(crate) fn ensure_safe_destination_ancestors(
             prefix.display()
         ))
     })?;
-    let canon_prefix = if prefix.exists() {
-        Some(fs::canonicalize(prefix).map_err(|e| {
-            BackendError::Io(format!(
-                "failed canonicalizing prefix {}: {e}",
-                prefix.display()
-            ))
-        })?)
-    } else {
-        None
-    };
+    let canon_prefix = prefix
+        .exists()
+        .then(|| {
+            fs::canonicalize(prefix).map_err(|e| {
+                BackendError::Io(format!(
+                    "failed canonicalizing prefix {}: {e}",
+                    prefix.display()
+                ))
+            })
+        })
+        .transpose()?;
 
     let mut cur = prefix.to_path_buf();
     for comp in rel.components() {
         cur.push(comp);
-        if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "refusing destination path with symlink component `{}`",
-                    cur.display()
-                )));
-            }
-            if let Some(ref base) = canon_prefix {
-                let canon_cur = fs::canonicalize(&cur).map_err(|e| {
-                    BackendError::Io(format!("failed canonicalizing {}: {e}", cur.display()))
-                })?;
-                if !canon_cur.starts_with(base) {
-                    return Err(BackendError::UnsupportedOp(format!(
-                        "destination path `{}` escapes prefix `{}`",
-                        canon_cur.display(),
-                        base.display()
-                    )));
-                }
-            }
-        }
+        verify_destination_component(&cur, canon_prefix.as_deref())?;
     }
     Ok(())
 }
@@ -2139,6 +2004,16 @@ mod tests {
         }
     }
 
+    fn tb_paths(prefix: &Path, state_root: &Path) -> TarballPaths {
+        TarballPaths {
+            prefix: prefix.to_path_buf(),
+            state: StatePaths {
+                user_db: state_root.join("user.db"),
+                system_db: state_root.join("system.db"),
+            },
+        }
+    }
+
     /// Verifies prefix override validation rejects empty, relative, and traversal paths.
     #[test]
     fn validate_prefix_override_enforces_absolute_without_parent_dir() {
@@ -2155,22 +2030,17 @@ mod tests {
     #[test]
     fn resolve_system_prefix_gates_root_overrides_behind_mock_backend() {
         let custom = Some(OsStr::new("/tmp/p"));
-        assert_eq!(
-            resolve_system_prefix(true, None, custom),
-            PathBuf::from("/usr/local")
-        );
-        assert_eq!(
-            resolve_system_prefix(true, Some(OsStr::new("")), custom),
-            PathBuf::from("/usr/local")
-        );
-        assert_eq!(
-            resolve_system_prefix(true, Some(OsStr::new("1")), custom),
-            PathBuf::from("/tmp/p")
-        );
-        assert_eq!(
-            resolve_system_prefix(false, None, custom),
-            PathBuf::from("/tmp/p")
-        );
+        for (is_root, mock, expected) in [
+            (true, None, "/usr/local"),
+            (true, Some(OsStr::new("")), "/usr/local"),
+            (true, Some(OsStr::new("1")), "/tmp/p"),
+            (false, None, "/tmp/p"),
+        ] {
+            assert_eq!(
+                resolve_system_prefix(is_root, mock, custom),
+                PathBuf::from(expected)
+            );
+        }
         assert_eq!(
             resolve_system_prefix(false, None, None),
             PathBuf::from("/usr/local")
@@ -2181,23 +2051,13 @@ mod tests {
     #[test]
     fn ensure_matching_scope_prefix_rejects_relative_parent_and_mismatched_prefixes() {
         let runner = NoopRunner;
-        let paths = TarballPaths {
-            prefix: PathBuf::from("/tmp/p"),
-            state: StatePaths {
-                user_db: PathBuf::from("/tmp/u.db"),
-                system_db: PathBuf::from("/tmp/s.db"),
-            },
-        };
+        let paths = tb_paths(Path::new("/tmp/p"), Path::new("/tmp"));
         let provider = TarballProvider::with_paths(StateScope::User, paths, None, &runner);
-
         for bad in ["rel/path", "/tmp/p/../p", "/tmp/other"] {
-            assert!(
-                matches!(
-                    provider.ensure_matching_scope_prefix(bad),
-                    Err(BackendError::UnsupportedOp(_))
-                ),
-                "expected refusal for {bad}"
-            );
+            assert!(matches!(
+                provider.ensure_matching_scope_prefix(bad),
+                Err(BackendError::UnsupportedOp(_))
+            ));
         }
         assert_eq!(
             provider.ensure_matching_scope_prefix("/tmp/p").ok(),
@@ -2205,22 +2065,16 @@ mod tests {
         );
 
         for invalid_primary in ["rel/path", "/tmp/p/../p"] {
-            let bad_paths = TarballPaths {
-                prefix: PathBuf::from(invalid_primary),
-                state: StatePaths {
-                    user_db: PathBuf::from("/tmp/u.db"),
-                    system_db: PathBuf::from("/tmp/s.db"),
-                },
-            };
-            let bad_provider =
-                TarballProvider::with_paths(StateScope::User, bad_paths, None, &runner);
-            assert!(
-                matches!(
-                    bad_provider.ensure_matching_scope_prefix(invalid_primary),
-                    Err(BackendError::UnsupportedOp(_))
-                ),
-                "expected refusal even when matching invalid primary prefix {invalid_primary}"
+            let bad_provider = TarballProvider::with_paths(
+                StateScope::User,
+                tb_paths(Path::new(invalid_primary), Path::new("/tmp")),
+                None,
+                &runner,
             );
+            assert!(matches!(
+                bad_provider.ensure_matching_scope_prefix(invalid_primary),
+                Err(BackendError::UnsupportedOp(_))
+            ));
         }
     }
 
@@ -2229,16 +2083,9 @@ mod tests {
     #[test]
     fn ensure_matching_scope_prefix_validates_alt_prefix() {
         let runner = NoopRunner;
-        let alt_paths = TarballPaths {
-            prefix: PathBuf::from("/tmp/p"),
-            state: StatePaths {
-                user_db: PathBuf::from("/tmp/u.db"),
-                system_db: PathBuf::from("/tmp/s.db"),
-            },
-        };
-        let alt_ok =
-            TarballProvider::with_paths(StateScope::User, alt_paths.clone(), None, &runner)
-                .with_alt_prefix(PathBuf::from("/tmp/alt-appimages"));
+        let paths = tb_paths(Path::new("/tmp/p"), Path::new("/tmp"));
+        let alt_ok = TarballProvider::with_paths(StateScope::User, paths.clone(), None, &runner)
+            .with_alt_prefix(PathBuf::from("/tmp/alt-appimages"));
         assert_eq!(
             alt_ok
                 .ensure_matching_scope_prefix("/tmp/alt-appimages")
@@ -2247,15 +2094,12 @@ mod tests {
         );
         for bad_alt in ["rel/appimages", "/tmp/../appimages"] {
             let alt_bad =
-                TarballProvider::with_paths(StateScope::User, alt_paths.clone(), None, &runner)
+                TarballProvider::with_paths(StateScope::User, paths.clone(), None, &runner)
                     .with_alt_prefix(PathBuf::from(bad_alt));
-            assert!(
-                matches!(
-                    alt_bad.ensure_matching_scope_prefix(bad_alt),
-                    Err(BackendError::UnsupportedOp(_))
-                ),
-                "expected refusal for invalid alt prefix {bad_alt}"
-            );
+            assert!(matches!(
+                alt_bad.ensure_matching_scope_prefix(bad_alt),
+                Err(BackendError::UnsupportedOp(_))
+            ));
         }
     }
 
@@ -2304,17 +2148,10 @@ mod tests {
         let src = stage.path.join("asset.txt");
         fs::write(&src, "readme\n").expect("write source");
         fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
-
         let runner = Sha256StubRunner;
         let run_case = |scope: StateScope, tag: &str| -> u32 {
             let base = stage.path.join(tag);
-            let paths = TarballPaths {
-                prefix: base.join("prefix"),
-                state: StatePaths {
-                    user_db: base.join("user.db"),
-                    system_db: base.join("system.db"),
-                },
-            };
+            let paths = tb_paths(&base.join("prefix"), &base);
             let provider = TarballProvider::with_paths(scope, paths.clone(), None, &runner);
             let mapping = FileMapping {
                 src: src.clone(),
@@ -2327,91 +2164,175 @@ mod tests {
                 .mode()
                 & 0o777
         };
-
-        assert_eq!(run_case(StateScope::System, "sys"), 0o644);
-        assert_eq!(run_case(StateScope::User, "usr"), 0o600);
+        assert_eq!(
+            (
+                run_case(StateScope::System, "sys"),
+                run_case(StateScope::User, "usr")
+            ),
+            (0o644, 0o600)
+        );
     }
 
+    #[cfg(unix)]
+    struct DownloadArgsRunner(std::cell::RefCell<Vec<CommandRequest>>);
+    #[cfg(unix)]
+    impl CommandRunner for DownloadArgsRunner {
+        fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            self.0.borrow_mut().push(req.clone());
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn tar_verbose_listing_validator_checks_exact_size_bounds_bsd_dates_and_modes() {
-        let mut total = 0u64;
-        assert!(
-            validate_tar_verbose_item(
-                '-',
-                Some(MAX_TARBALL_SINGLE_FILE_BYTES),
-                "max.bin",
-                "max.bin",
-                &mut total
-            )
-            .is_ok()
+    fn tarball_accelerator_clamps_parallelism_and_builds_download_args() {
+        let stage = ArchiveStage::new(StateScope::User).expect("temp stage");
+        let base = stage.path.join("t");
+        let paths = tb_paths(&base.join("prefix"), &base);
+        let noop = NoopRunner;
+        assert_eq!(
+            TarballProvider::with_paths(StateScope::User, paths.clone(), None, &noop)
+                .with_accelerator(DownloadAccelerator::Auto, 0)
+                .parallel_downloads,
+            1
         );
-        assert!(
-            validate_tar_verbose_item(
-                '-',
-                Some(MAX_TARBALL_SINGLE_FILE_BYTES + 1),
-                "too_big.bin",
-                "too_big.bin",
-                &mut total
-            )
-            .is_err()
+        assert_eq!(
+            TarballProvider::with_paths(StateScope::User, paths.clone(), None, &noop)
+                .with_accelerator(DownloadAccelerator::Aria2c, 64)
+                .parallel_downloads,
+            16
         );
-        assert!(validate_tar_verbose_item('d', None, "bin/", "bin/", &mut 0).is_ok());
-        assert!(validate_tar_verbose_item('-', None, "nosize.bin", "nosize.bin", &mut 0).is_err());
-        let mut cap_total = MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES - 16;
+
+        let dl_runner = DownloadArgsRunner(std::cell::RefCell::new(Vec::new()));
+        let curl_p = TarballProvider::with_paths(StateScope::User, paths.clone(), None, &dl_runner)
+            .with_accelerator(DownloadAccelerator::Curl, 4);
         assert!(
-            validate_tar_verbose_item('-', Some(16), "fit.bin", "fit.bin", &mut cap_total).is_ok()
-        );
-        assert_eq!(cap_total, MAX_TARBALL_TOTAL_UNCOMPRESSED_BYTES);
-        assert!(
-            validate_tar_listing_text("-rwxr-xr-x 0 user group 1024 Jan 5 2025 bin/tool\n").is_ok()
-        );
-        assert!(
-            validate_tar_listing_text("-rwxr-xr-x 0/0 1024 2025-01-05 12:00:05 bin/tool2\n")
+            curl_p
+                .fetch_target_archive("https://example.org/demo-1.0.tar.gz")
                 .is_ok()
         );
-        assert!(validate_tar_listing_text("-rwxr-xr-x 0/0 1024 bad-date 12:00 bin/bad\n").is_err());
         assert!(
-            validate_tar_listing_text("-rwxr-xr-x 0/0 1024 2025-01-05 12:00 ../bad\n").is_err()
+            curl_p
+                .fetch_target_archive("http://example.org/demo-1.0.tar.gz")
+                .is_err()
+        );
+        let aria_p = TarballProvider::with_paths(StateScope::User, paths, None, &dl_runner)
+            .with_accelerator(DownloadAccelerator::Aria2c, 4);
+        assert!(
+            aria_p
+                .fetch_target_archive("https://example.org/demo-1.0.tar.gz")
+                .is_ok()
+        );
+        let calls = dl_runner.0.borrow();
+        assert!(calls[0].args.iter().any(|a| a == "=https"));
+        assert!(
+            calls[1]
+                .args
+                .iter()
+                .any(|a| a == "--max-connection-per-server=4")
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn tar_verbose_entry_parser_covers_mode_prefixes_iso_and_bsd_formats() {
-        assert!(is_iso_tar_stamp("2025-01-05", "12:00"));
-        assert!(!is_iso_tar_stamp("bad-date", "12:00"));
-        assert!(!is_iso_tar_stamp("2025-01-05", "bad-time"));
-        assert_eq!(is_tar_mode_prefix("-rwxr-xr-x"), Some('-'));
-        assert_eq!(is_tar_mode_prefix("Zrwxr-xr-x"), None);
-        assert_eq!(is_tar_mode_prefix("-rwxZxr-xr"), None);
-        assert_eq!(
-            parse_tar_verbose_entry("-rwxr-xr-x user group 2048 2025-01-05 12:00 bin/iso_tool"),
-            Some(('-', Some(2048), "bin/iso_tool"))
+    fn tarball_xdg_candidates_includes_helper_binary_names() {
+        let stage = ArchiveStage::new(StateScope::User).expect("temp stage");
+        let base = stage.path.join("t");
+        let provider = TarballProvider::with_paths(
+            StateScope::User,
+            tb_paths(&base.join("prefix"), &base),
+            None,
+            &NoopRunner,
         );
-        assert_eq!(
-            parse_tar_verbose_entry("-rwxr-xr-x user group 2048 2025-01-05 12:00"),
-            Some(('-', None, ""))
+        let cands = provider.tarball_xdg_candidates(
+            "demo",
+            &[
+                InstalledFileEntry {
+                    path: "/opt/bin/demo".into(),
+                    sha256: "a".repeat(64),
+                },
+                InstalledFileEntry {
+                    path: "/opt/bin/helper".into(),
+                    sha256: "b".repeat(64),
+                },
+            ],
         );
-        assert_eq!(
-            parse_tar_verbose_entry("-rwxr-xr-x 1 user group 4096 Jan 5 2025 bin/bsd_tool"),
-            Some(('-', Some(4096), "bin/bsd_tool"))
+        assert!(cands.iter().any(|c| c == "helper"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tarball_prefix_and_destination_ancestors_reject_symlinks_loops_and_escapes() {
+        let stage = ArchiveStage::new(StateScope::User).expect("temp stage");
+        let prefix = stage.path.join("t/prefix");
+        let file_prefix = stage.path.join("not-a-dir");
+        fs::write(&file_prefix, b"x").expect("write file prefix");
+        assert!(ensure_prefix_dir_ready(&file_prefix, StateScope::User).is_err());
+
+        let (loop_a, loop_b) = (stage.path.join("loop-a"), stage.path.join("loop-b"));
+        std::os::unix::fs::symlink(&loop_b, &loop_a).expect("sym a");
+        std::os::unix::fs::symlink(&loop_a, &loop_b).expect("sym b");
+        assert!(
+            matches!(ensure_prefix_dir_ready(&loop_a, StateScope::User), Err(BackendError::Io(msg)) if msg.contains("too many symlink levels"))
         );
-        assert_eq!(
-            parse_tar_verbose_entry("-rwxr-xr-x 1 user group 4096 Jan 5 2025"),
-            Some(('-', None, ""))
+
+        fs::create_dir_all(&prefix).expect("mkdir prefix");
+        assert!(
+            ensure_safe_destination_ancestors(&prefix, Path::new("/outside/bin/demo")).is_err()
         );
-        assert_eq!(
-            parse_tar_verbose_entry("-rwxr-xr-x 1 user group 4096 Janu 5 2025 bin/bsd_tool"),
-            Some(('-', None, ""))
-        );
-        assert_eq!(
-            parse_tar_verbose_entry("-rwxr-xr-x 1 user group 4096 J1n 5 2025 bin/bsd_tool"),
-            Some(('-', None, ""))
-        );
-        assert_eq!(
-            parse_tar_verbose_entry(
-                "-rwxr-xr-x user group 1024 2025-01-05 12:00 2048 2025-01-05 12:00 bin/ambig"
-            ),
-            Some(('-', None, ""))
-        );
+        let sym_sub = prefix.join("symbin");
+        std::os::unix::fs::symlink(&stage.path, &sym_sub).expect("symbin");
+        assert!(ensure_safe_destination_ancestors(&prefix, &sym_sub.join("demo")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tarball_save_backup_and_entry_count_enforce_guards() {
+        let stage = ArchiveStage::new(StateScope::User).expect("temp stage");
+        let base = stage.path.join("bk");
+        let store = StateStore::with_paths(base.join("user.db"), base.join("system.db"));
+        let row = InstalledTarball {
+            scope: StateScope::User,
+            source: "tarball".into(),
+            name: "demo".into(),
+            version: "1.0".into(),
+            prefix: base.to_string_lossy().into_owned(),
+            sha256: None,
+            uri: None,
+            installed_at: 1,
+        };
+        let file_entry = InstalledFileEntry {
+            path: base.join("bin/demo").to_string_lossy().into_owned(),
+            sha256: "a".repeat(64),
+        };
+        let runner = NoopRunner;
+        TarballProvider::with_paths(StateScope::User, tb_paths(&base, &base), None, &runner)
+            .with_backup_policy(true, 3)
+            .save_tarball_backup(&store, &row, &[], "install")
+            .unwrap();
+        TarballProvider::with_paths(StateScope::User, tb_paths(&base, &base), None, &runner)
+            .with_backup_policy(false, 3)
+            .save_tarball_backup(&store, &row, &[file_entry], "install")
+            .unwrap();
+        assert!(matches!(
+            store
+                .list_journal(Some(StateScope::User), Some("tarball"))
+                .unwrap()
+                .as_slice(),
+            []
+        ));
+
+        let f = stage.path.join("one.bin");
+        fs::write(&f, b"ok").expect("write one");
+        let (mut entries, mut bytes) = (MAX_TARBALL_ENTRIES - 1, 0u64);
+        verify_extracted_entry(&f, &mut entries, &mut bytes).expect("exact max entries");
+        assert_eq!(entries, MAX_TARBALL_ENTRIES);
+        assert!(verify_extracted_entry(&f, &mut entries, &mut bytes).is_err());
+        let mut over = MAX_TARBALL_ENTRIES + 1;
+        assert!(verify_extracted_entry(&f, &mut over, &mut 0).is_err());
     }
 }

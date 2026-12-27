@@ -286,41 +286,17 @@ impl PlanDelta {
     /// Computes changes between `original` and `updated`, returning `None` when identical.
     #[must_use]
     pub fn diff(original: &ConfirmPlan, updated: &ConfirmPlan) -> Option<Self> {
-        let mut added = Vec::new();
-        let mut removed = Vec::new();
-        let mut version_changed = Vec::new();
-
-        for upd in &updated.changes {
-            match original.changes.iter().find(|orig| {
-                orig.action == upd.action && orig.name == upd.name && orig.source == upd.source
-            }) {
-                None => added.push(upd.clone()),
-                Some(orig) if orig.version != upd.version => {
-                    version_changed.push((orig.clone(), upd.clone()));
-                }
-                Some(_) => {}
-            }
-        }
-
-        for orig in &original.changes {
-            if !updated.changes.iter().any(|upd| {
-                upd.action == orig.action && upd.name == orig.name && upd.source == orig.source
-            }) {
-                removed.push(orig.clone());
-            }
-        }
-
+        let (added, removed, version_changed) =
+            partition_change_deltas(&original.changes, &updated.changes);
         let elevation_changed = original.requires_elevation != updated.requires_elevation;
         let reboot_changed = original.reboot_required != updated.reboot_required;
-
-        if added.is_empty()
-            && removed.is_empty()
-            && version_changed.is_empty()
-            && !elevation_changed
+        let no_change_deltas = added.is_empty() && removed.is_empty() && version_changed.is_empty();
+        let same_meta = !elevation_changed
             && !reboot_changed
             && original.action == updated.action
-            && original.source == updated.source
-        {
+            && original.source == updated.source;
+
+        if no_change_deltas && same_meta {
             None
         } else {
             Some(Self {
@@ -332,6 +308,39 @@ impl PlanDelta {
             })
         }
     }
+}
+
+fn same_change_key(a: &PlannedChange, b: &PlannedChange) -> bool {
+    a.action == b.action && a.name == b.name && a.source == b.source
+}
+
+fn partition_change_deltas(
+    original: &[PlannedChange],
+    updated: &[PlannedChange],
+) -> (
+    Vec<PlannedChange>,
+    Vec<PlannedChange>,
+    Vec<(PlannedChange, PlannedChange)>,
+) {
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut version_changed = Vec::new();
+
+    for upd in updated {
+        match original.iter().find(|orig| same_change_key(orig, upd)) {
+            None => added.push(upd.clone()),
+            Some(orig) if orig.version != upd.version => {
+                version_changed.push((orig.clone(), upd.clone()));
+            }
+            Some(_) => {}
+        }
+    }
+    for orig in original {
+        if !updated.iter().any(|upd| same_change_key(orig, upd)) {
+            removed.push(orig.clone());
+        }
+    }
+    (added, removed, version_changed)
 }
 
 /// Task submission specification.
@@ -752,6 +761,55 @@ impl InnerState {
         }
         true
     }
+
+    fn record_dispatched_grant(&mut self, id: TaskId, locks: Vec<ResourceLock>, uses_auth: bool) {
+        for lock in locks {
+            self.held_locks.insert(lock, id);
+        }
+        if uses_auth {
+            self.active_auth = Some(id);
+        } else {
+            self.active_unprivileged_count += 1;
+        }
+    }
+
+    fn pop_next_ready_grant(&mut self) -> Option<(DispatchGrant, SchedulerEvent)> {
+        let idx = self.queue_order.iter().position(|id| {
+            self.tasks
+                .get(id)
+                .is_some_and(|task| self.can_schedule(task))
+        })?;
+        let id = self.queue_order.remove(idx);
+        let task = self.tasks.get_mut(&id)?;
+        let locks = task.locks.clone();
+        let step = task.step;
+        let uses_auth = matches!(step, TaskStep::DirectRun | TaskStep::RevalidateAndApply)
+            && task.requires_elevation;
+        let next_state = next_task_state_for_grant(step, task.revalidate_before_commit, uses_auth);
+        let from = task.state;
+        task.state = next_state;
+        task.cancel_mode = CancelMode::Normal;
+        let grant = DispatchGrant {
+            id,
+            step,
+            locks: locks.clone(),
+            uses_auth,
+            requires_elevation: task.requires_elevation,
+            plan_inv: task.plan_inv.clone(),
+            apply_inv: task.apply_inv.clone(),
+            revalidate: task.revalidate_before_commit,
+            confirmed_plan: task.confirmed_plan.clone(),
+        };
+        self.record_dispatched_grant(id, locks, uses_auth);
+        Some((
+            grant,
+            SchedulerEvent::StateChanged {
+                task_id: id,
+                from,
+                to: next_state,
+            },
+        ))
+    }
 }
 
 struct SharedEngine {
@@ -778,64 +836,10 @@ impl SharedEngine {
             if inner.shutdown {
                 return None;
             }
-            let pos = inner.queue_order.iter().position(|id| {
-                inner
-                    .tasks
-                    .get(id)
-                    .is_some_and(|task| inner.can_schedule(task))
-            });
-            if let Some(idx) = pos {
-                let id = inner.queue_order.remove(idx);
-                let task = inner.tasks.get_mut(&id)?;
-                let locks = task.locks.clone();
-                let step = task.step;
-                let uses_auth = matches!(step, TaskStep::DirectRun | TaskStep::RevalidateAndApply)
-                    && task.requires_elevation;
-                let next_state = match step {
-                    TaskStep::InitialPlan => TaskState::ValidatingPlan,
-                    TaskStep::RevalidateAndApply if task.revalidate_before_commit => {
-                        TaskState::ValidatingPlan
-                    }
-                    _ if uses_auth => TaskState::AwaitingAuthorization,
-                    _ => TaskState::Running,
-                };
-                let from = task.state;
-                task.state = next_state;
-                task.cancel_mode = CancelMode::Normal;
-
-                let plan_inv = task.plan_inv.clone();
-                let apply_inv = task.apply_inv.clone();
-                let revalidate = task.revalidate_before_commit;
-                let confirmed_plan = task.confirmed_plan.clone();
-                let requires_elevation = task.requires_elevation;
-
-                for lock in &locks {
-                    inner.held_locks.insert(lock.clone(), id);
-                }
-                if uses_auth {
-                    inner.active_auth = Some(id);
-                } else {
-                    inner.active_unprivileged_count += 1;
-                }
+            if let Some((grant, ev)) = inner.pop_next_ready_grant() {
                 drop(inner);
-
-                self.broadcast(vec![SchedulerEvent::StateChanged {
-                    task_id: id,
-                    from,
-                    to: next_state,
-                }]);
-
-                return Some(DispatchGrant {
-                    id,
-                    step,
-                    locks,
-                    uses_auth,
-                    requires_elevation,
-                    plan_inv,
-                    apply_inv,
-                    revalidate,
-                    confirmed_plan,
-                });
+                self.broadcast(vec![ev]);
+                return Some(grant);
             }
             inner = wait_unpoisoned(&self.cv, inner);
         }
@@ -1232,40 +1236,36 @@ fn record_progress_event(
     }
 }
 
-fn dispatch_envelope(
-    eng_ref: &Arc<SharedEngine>,
-    cap_ref: &Arc<Mutex<RunCapture>>,
+fn promote_task_from_auth(
+    engine: &SharedEngine,
     task_id: TaskId,
-    promote_from_auth: bool,
-    payload: Event,
+    out_events: &mut Vec<SchedulerEvent>,
 ) {
-    let mut out_events = Vec::new();
+    let mut inner = lock_unpoisoned(&engine.inner);
+    if inner
+        .tasks
+        .get(&task_id)
+        .is_some_and(|t| t.state == TaskState::AwaitingAuthorization)
+    {
+        inner.set_state(task_id, TaskState::Running, out_events);
+    }
+}
+
+fn next_task_state_for_grant(
+    step: TaskStep,
+    revalidate_before_commit: bool,
+    uses_auth: bool,
+) -> TaskState {
+    match step {
+        TaskStep::InitialPlan => TaskState::ValidatingPlan,
+        TaskStep::RevalidateAndApply if revalidate_before_commit => TaskState::ValidatingPlan,
+        _ if uses_auth => TaskState::AwaitingAuthorization,
+        _ => TaskState::Running,
+    }
+}
+
+fn capture_envelope_snapshot(cap_ref: &Arc<Mutex<RunCapture>>, payload: Event) -> Option<Event> {
     match payload {
-        Event::Progress {
-            stage,
-            message,
-            percent,
-            cancellable,
-        } => {
-            record_progress_event(
-                eng_ref,
-                &ProgressUpdate {
-                    task_id,
-                    message: &message,
-                    percent,
-                    cancellable,
-                    promote_from_auth,
-                },
-                &mut out_events,
-            );
-            out_events.push(SchedulerEvent::Progress {
-                task_id,
-                stage,
-                message,
-                percent,
-                cancellable,
-            });
-        }
         Event::ConfirmRequired {
             action,
             source,
@@ -1284,17 +1284,78 @@ fn dispatch_envelope(
                     changes,
                 });
             }
+            None
+        }
+        Event::Done {
+            staged,
+            reboot_required,
+            summary,
+            ..
+        } => {
+            if let Ok(mut c) = cap_ref.lock() {
+                c.staged = staged;
+                c.reboot_required = reboot_required;
+                if summary.is_some() {
+                    c.summary = summary;
+                }
+            }
+            None
+        }
+        Event::Start { .. } => None,
+        other => Some(other),
+    }
+}
+
+fn push_progress_envelope(
+    eng_ref: &Arc<SharedEngine>,
+    task_id: TaskId,
+    promote_from_auth: bool,
+    payload: Event,
+    out_events: &mut Vec<SchedulerEvent>,
+) {
+    let Event::Progress {
+        stage,
+        message,
+        percent,
+        cancellable,
+    } = payload
+    else {
+        return;
+    };
+    record_progress_event(
+        eng_ref,
+        &ProgressUpdate {
+            task_id,
+            message: &message,
+            percent,
+            cancellable,
+            promote_from_auth,
+        },
+        out_events,
+    );
+    out_events.push(SchedulerEvent::Progress {
+        task_id,
+        stage,
+        message,
+        percent,
+        cancellable,
+    });
+}
+
+fn dispatch_broadcast_envelope(
+    eng_ref: &Arc<SharedEngine>,
+    task_id: TaskId,
+    promote_from_auth: bool,
+    payload: Event,
+    out_events: &mut Vec<SchedulerEvent>,
+) {
+    match payload {
+        ev @ Event::Progress { .. } => {
+            push_progress_envelope(eng_ref, task_id, promote_from_auth, ev, out_events);
         }
         Event::Item { kind, data } => {
             if promote_from_auth {
-                let mut inner = lock_unpoisoned(&eng_ref.inner);
-                if inner
-                    .tasks
-                    .get(&task_id)
-                    .is_some_and(|t| t.state == TaskState::AwaitingAuthorization)
-                {
-                    inner.set_state(task_id, TaskState::Running, &mut out_events);
-                }
+                promote_task_from_auth(eng_ref, task_id, out_events);
             }
             out_events.push(SchedulerEvent::Item {
                 task_id,
@@ -1321,21 +1382,26 @@ fn dispatch_envelope(
                 hint,
             });
         }
-        Event::Done {
-            staged,
-            reboot_required,
-            summary,
-            ..
-        } => {
-            if let Ok(mut c) = cap_ref.lock() {
-                c.staged = staged;
-                c.reboot_required = reboot_required;
-                if summary.is_some() {
-                    c.summary = summary;
-                }
-            }
-        }
-        Event::Start { .. } => {}
+        Event::ConfirmRequired { .. } | Event::Done { .. } | Event::Start { .. } => {}
+    }
+}
+
+fn dispatch_envelope(
+    eng_ref: &Arc<SharedEngine>,
+    cap_ref: &Arc<Mutex<RunCapture>>,
+    task_id: TaskId,
+    promote_from_auth: bool,
+    payload: Event,
+) {
+    let mut out_events = Vec::new();
+    if let Some(remaining) = capture_envelope_snapshot(cap_ref, payload) {
+        dispatch_broadcast_envelope(
+            eng_ref,
+            task_id,
+            promote_from_auth,
+            remaining,
+            &mut out_events,
+        );
     }
     eng_ref.broadcast(out_events);
 }
@@ -1649,29 +1715,53 @@ fn run_worker_grant(engine: &Arc<SharedEngine>, grant: DispatchGrant) {
 mod tests {
     use super::*;
 
+    fn inv_with(program: &str, args: &[&str]) -> CommandInvocation {
+        CommandInvocation {
+            program: program.to_owned(),
+            args: args.iter().map(|s| (*s).to_owned()).collect(),
+            env: Vec::new(),
+        }
+    }
+
+    fn override_args(
+        program: &str,
+        args: &[&str],
+        scope: Option<ScopeChoice>,
+        delete_data: bool,
+    ) -> Vec<String> {
+        inv_with(program, args)
+            .apply_overrides(
+                &ConfirmOverrides {
+                    scope,
+                    ..Default::default()
+                },
+                delete_data,
+            )
+            .args
+    }
+
     #[test]
     fn apply_overrides_appends_delete_data_only_on_remove_and_is_idempotent() {
-        let base = CommandInvocation {
-            program: "flatpak-spawn".to_owned(),
-            args: vec![
-                "--host".to_owned(),
-                "rpmx".to_owned(),
-                "--output".to_owned(),
-                "json".to_owned(),
-                "--yes".to_owned(),
-                "remove".to_owned(),
-                "--from".to_owned(),
-                "flatpak".to_owned(),
-                "org.example.App".to_owned(),
+        let base = inv_with(
+            "flatpak-spawn",
+            &[
+                "--host",
+                "rpmx",
+                "--output",
+                "json",
+                "--yes",
+                "remove",
+                "--from",
+                "flatpak",
+                "org.example.App",
             ],
-            env: Vec::new(),
-        };
+        );
         let once = base.apply_overrides(&ConfirmOverrides::default(), true);
         let pos = once
             .args
             .iter()
             .position(|a| a == "remove")
-            .expect("remove subcommand");
+            .expect("remove");
         assert_eq!(
             once.args.get(pos + 1).map(String::as_str),
             Some("--delete-data")
@@ -1680,169 +1770,125 @@ mod tests {
         let twice = once.apply_overrides(&ConfirmOverrides::default(), true);
         assert_eq!(
             twice.args.iter().filter(|a| *a == "--delete-data").count(),
-            1,
-            "must not duplicate --delete-data: {:?}",
-            twice.args
+            1
         );
 
-        let sources_remove = CommandInvocation {
-            program: "rpmx".to_owned(),
-            args: vec![
-                "--output".to_owned(),
-                "json".to_owned(),
-                "sources".to_owned(),
-                "remove".to_owned(),
-                "--from".to_owned(),
-                "copr".to_owned(),
-                "foo/bar".to_owned(),
+        let sources_remove = override_args(
+            "rpmx",
+            &[
+                "--output", "json", "sources", "remove", "--from", "copr", "foo/bar",
             ],
-            env: Vec::new(),
-        }
-        .apply_overrides(&ConfirmOverrides::default(), true);
-        assert!(
-            !sources_remove.args.iter().any(|a| a == "--delete-data"),
-            "must never insert --delete-data on `sources remove`: {:?}",
-            sources_remove.args
+            None,
+            true,
         );
+        assert!(!sources_remove.iter().any(|a| a == "--delete-data"));
 
-        let install = CommandInvocation {
-            program: "rpmx".to_owned(),
-            args: vec![
-                "--output".to_owned(),
-                "json".to_owned(),
-                "install".to_owned(),
-                "ripgrep".to_owned(),
-            ],
-            env: Vec::new(),
-        }
-        .apply_overrides(&ConfirmOverrides::default(), true);
-        assert!(!install.args.iter().any(|a| a == "--delete-data"));
+        let install = override_args(
+            "rpmx",
+            &["--output", "json", "install", "ripgrep"],
+            None,
+            true,
+        );
+        assert!(!install.iter().any(|a| a == "--delete-data"));
     }
 
     #[test]
-    fn apply_overrides_strips_delete_data_before_double_dash_and_handles_host_env_wrapper() {
-        let base = CommandInvocation {
-            program: "rpmx".to_owned(),
-            args: vec![
-                "--output".to_owned(),
-                "json".to_owned(),
-                "remove".to_owned(),
-                "--from".to_owned(),
-                "flatpak".to_owned(),
-                "org.example.App".to_owned(),
+    fn apply_overrides_strips_delete_data_on_remove() {
+        let with_flag = override_args(
+            "rpmx",
+            &[
+                "--output",
+                "json",
+                "remove",
+                "--from",
+                "flatpak",
+                "org.example.App",
             ],
-            env: Vec::new(),
-        };
-        let with_flag = base.apply_overrides(&ConfirmOverrides::default(), true);
-        assert!(with_flag.args.iter().any(|a| a == "--delete-data"));
-
-        let stripped = with_flag.apply_overrides(&ConfirmOverrides::default(), false);
-        assert!(
-            !stripped.args.iter().any(|a| a == "--delete-data"),
-            "apply_overrides(..., false) must strip --delete-data: {:?}",
-            stripped.args
+            None,
+            true,
         );
-
-        let multi = CommandInvocation {
-            program: "rpmx".to_owned(),
-            args: vec![
-                "--output".to_owned(),
-                "json".to_owned(),
-                "remove".to_owned(),
-                "--delete-data".to_owned(),
-                "--from".to_owned(),
-                "flatpak".to_owned(),
-                "--delete-data".to_owned(),
-                "org.example.App".to_owned(),
-            ],
-            env: Vec::new(),
-        }
-        .apply_overrides(&ConfirmOverrides::default(), false);
-        assert!(
-            !multi.args.iter().any(|a| a == "--delete-data"),
-            "all --delete-data flags before `--` must be stripped: {:?}",
-            multi.args
+        assert!(with_flag.iter().any(|a| a == "--delete-data"));
+        let stripped = override_args(
+            "rpmx",
+            &with_flag.iter().map(String::as_str).collect::<Vec<_>>(),
+            None,
+            false,
         );
+        assert!(!stripped.iter().any(|a| a == "--delete-data"));
 
-        let double_dash = CommandInvocation {
-            program: "rpmx".to_owned(),
-            args: vec![
-                "--output".to_owned(),
-                "json".to_owned(),
-                "remove".to_owned(),
-                "--".to_owned(),
-                "--delete-data".to_owned(),
+        let multi = override_args(
+            "rpmx",
+            &[
+                "--output",
+                "json",
+                "remove",
+                "--delete-data",
+                "--from",
+                "flatpak",
+                "--delete-data",
+                "org.example.App",
             ],
-            env: Vec::new(),
-        };
-        let dd_false = double_dash.apply_overrides(&ConfirmOverrides::default(), false);
+            None,
+            false,
+        );
+        assert!(!multi.iter().any(|a| a == "--delete-data"));
+    }
+
+    #[test]
+    fn apply_overrides_respects_double_dash_for_delete_data() {
+        let dd_args = ["--output", "json", "remove", "--", "--delete-data"];
         assert_eq!(
-            dd_false.args,
-            vec!["--output", "json", "remove", "--", "--delete-data"],
-            "positional `--delete-data` after `--` must be preserved when false"
+            override_args("rpmx", &dd_args, None, false),
+            ["--output", "json", "remove", "--", "--delete-data"]
         );
-        let dd_true = double_dash.apply_overrides(&ConfirmOverrides::default(), true);
         assert_eq!(
-            dd_true.args,
-            vec![
+            override_args("rpmx", &dd_args, None, true),
+            [
                 "--output",
                 "json",
                 "remove",
                 "--delete-data",
                 "--",
                 "--delete-data"
-            ],
-            "flag `--delete-data` must be inserted before `--` when true"
-        );
-
-        let host_env_args = [
-            "--host".to_owned(),
-            "--env=RPMX_CONFIG=/tmp/c.toml".to_owned(),
-            "rpmx".to_owned(),
-            "--output".to_owned(),
-            "json".to_owned(),
-            "remove".to_owned(),
-            "--from".to_owned(),
-            "flatpak".to_owned(),
-            "org.example.App".to_owned(),
-        ];
-        assert_eq!(remove_subcommand_pos(&host_env_args), Some(5));
-        let host_env_inv = CommandInvocation {
-            program: "flatpak-spawn".to_owned(),
-            args: host_env_args.to_vec(),
-            env: Vec::new(),
-        }
-        .apply_overrides(&ConfirmOverrides::default(), true);
-        assert_eq!(
-            host_env_inv.args.get(6).map(String::as_str),
-            Some("--delete-data"),
-            "expected --delete-data after `remove` under flatpak-spawn --host --env=...: {:?}",
-            host_env_inv.args
+            ]
         );
     }
 
     #[test]
-    fn apply_overrides_scope_places_user_after_rpmx_with_equals_output_under_host_env() {
-        let inv = CommandInvocation {
-            program: "flatpak-spawn".to_owned(),
-            args: vec![
-                "--host".to_owned(),
-                "--env=RPMX_CONFIG=/tmp/c.toml".to_owned(),
-                "rpmx".to_owned(),
-                "--output=json".to_owned(),
-                "remove".to_owned(),
-                "org.example.App".to_owned(),
-            ],
-            env: Vec::new(),
-        };
-        let overrides = ConfirmOverrides {
-            scope: Some(ScopeChoice::User),
-            ..Default::default()
-        };
-        let updated = inv.apply_overrides(&overrides, true);
+    fn apply_overrides_handles_host_env_wrapper_delete_data() {
+        let host_env = [
+            "--host",
+            "--env=RPMX_CONFIG=/tmp/c.toml",
+            "rpmx",
+            "--output",
+            "json",
+            "remove",
+            "--from",
+            "flatpak",
+            "org.example.App",
+        ];
+        assert_eq!(remove_subcommand_pos(&host_env.map(str::to_owned)), Some(5));
+        let host_out = override_args("flatpak-spawn", &host_env, None, true);
+        assert_eq!(host_out.get(6).map(String::as_str), Some("--delete-data"));
+    }
+
+    #[test]
+    fn apply_overrides_handles_host_env_scope_placement() {
         assert_eq!(
-            updated.args,
-            vec![
+            override_args(
+                "flatpak-spawn",
+                &[
+                    "--host",
+                    "--env=RPMX_CONFIG=/tmp/c.toml",
+                    "rpmx",
+                    "--output=json",
+                    "remove",
+                    "org.example.App"
+                ],
+                Some(ScopeChoice::User),
+                true
+            ),
+            [
                 "--host",
                 "--env=RPMX_CONFIG=/tmp/c.toml",
                 "rpmx",
@@ -1850,66 +1896,52 @@ mod tests {
                 "--user",
                 "remove",
                 "--delete-data",
-                "org.example.App",
+                "org.example.App"
             ]
         );
-    }
-
-    #[test]
-    fn apply_overrides_scope_places_user_after_rpmx_without_output_under_host_env() {
-        let inv = CommandInvocation {
-            program: "flatpak-spawn".to_owned(),
-            args: vec![
-                "--host".to_owned(),
-                "--env=RPMX_CONFIG=/tmp/c.toml".to_owned(),
-                "rpmx".to_owned(),
-                "remove".to_owned(),
-                "org.example.App".to_owned(),
-            ],
-            env: Vec::new(),
-        };
-        let overrides = ConfirmOverrides {
-            scope: Some(ScopeChoice::User),
-            ..Default::default()
-        };
-        let updated = inv.apply_overrides(&overrides, true);
         assert_eq!(
-            updated.args,
-            vec![
+            override_args(
+                "flatpak-spawn",
+                &[
+                    "--host",
+                    "--env=RPMX_CONFIG=/tmp/c.toml",
+                    "rpmx",
+                    "remove",
+                    "org.example.App"
+                ],
+                Some(ScopeChoice::User),
+                true
+            ),
+            [
                 "--host",
                 "--env=RPMX_CONFIG=/tmp/c.toml",
                 "rpmx",
                 "--user",
                 "remove",
                 "--delete-data",
-                "org.example.App",
+                "org.example.App"
             ]
         );
     }
 
     #[test]
     fn remove_subcommand_pos_ignores_host_wrapper_flag_ending_in_rpmx() {
-        let inv = CommandInvocation {
-            program: "flatpak-spawn".to_owned(),
-            args: vec![
-                "--host".to_owned(),
-                "--env=PATH=/usr/bin/rpmx".to_owned(),
-                "rpmx".to_owned(),
-                "--output".to_owned(),
-                "json".to_owned(),
-                "remove".to_owned(),
-                "org.example.App".to_owned(),
-            ],
-            env: Vec::new(),
-        };
-        let overrides = ConfirmOverrides {
-            scope: Some(ScopeChoice::User),
-            ..Default::default()
-        };
-        let updated = inv.apply_overrides(&overrides, true);
         assert_eq!(
-            updated.args,
-            vec![
+            override_args(
+                "flatpak-spawn",
+                &[
+                    "--host",
+                    "--env=PATH=/usr/bin/rpmx",
+                    "rpmx",
+                    "--output",
+                    "json",
+                    "remove",
+                    "org.example.App"
+                ],
+                Some(ScopeChoice::User),
+                true,
+            ),
+            [
                 "--host",
                 "--env=PATH=/usr/bin/rpmx",
                 "rpmx",
@@ -1918,143 +1950,88 @@ mod tests {
                 "--user",
                 "remove",
                 "--delete-data",
-                "org.example.App",
-            ]
-        );
-
-        let purge_inv = CommandInvocation {
-            program: "rpmx".to_owned(),
-            args: vec![
-                "--output".to_owned(),
-                "json".to_owned(),
-                "remove".to_owned(),
-                "--purge-data".to_owned(),
-                "org.example.App".to_owned(),
-            ],
-            env: Vec::new(),
-        };
-        let kept_purge = purge_inv.apply_overrides(&ConfirmOverrides::default(), true);
-        assert_eq!(
-            kept_purge.args,
-            vec![
-                "--output",
-                "json",
-                "remove",
-                "--purge-data",
                 "org.example.App"
             ]
         );
-        let stripped_purge = purge_inv.apply_overrides(&ConfirmOverrides::default(), false);
+
+        let purge_args = [
+            "--output",
+            "json",
+            "remove",
+            "--purge-data",
+            "org.example.App",
+        ];
+        assert_eq!(override_args("rpmx", &purge_args, None, true), purge_args);
         assert_eq!(
-            stripped_purge.args,
-            vec!["--output", "json", "remove", "org.example.App"]
+            override_args("rpmx", &purge_args, None, false),
+            ["--output", "json", "remove", "org.example.App"]
         );
     }
 
     #[test]
-    fn apply_overrides_handles_combined_short_flags_and_preserves_scope_flags_after_double_dash() {
+    fn apply_overrides_handles_combined_short_flags() {
         for cluster in ["-yv", "-vy"] {
-            let inv = CommandInvocation {
-                program: "rpmx".to_owned(),
-                args: vec![
-                    "--output".to_owned(),
-                    "json".to_owned(),
-                    cluster.to_owned(),
-                    "remove".to_owned(),
-                    "org.example.App".to_owned(),
-                ],
-                env: Vec::new(),
-            };
-            let updated = inv.apply_overrides(&ConfirmOverrides::default(), true);
             assert_eq!(
-                updated.args,
-                vec![
+                override_args(
+                    "rpmx",
+                    &["--output", "json", cluster, "remove", "org.example.App"],
+                    None,
+                    true
+                ),
+                [
                     "--output",
                     "json",
                     cluster,
                     "remove",
                     "--delete-data",
-                    "org.example.App",
+                    "org.example.App"
                 ]
             );
         }
+    }
 
-        let inv_double_dash_user = CommandInvocation {
-            program: "rpmx".to_owned(),
-            args: vec![
-                "--output".to_owned(),
-                "json".to_owned(),
-                "--yes".to_owned(),
-                "remove".to_owned(),
-                "--".to_owned(),
-                "--user".to_owned(),
-            ],
-            env: Vec::new(),
-        };
-        let updated_sys = inv_double_dash_user.apply_overrides(
-            &ConfirmOverrides {
-                scope: Some(ScopeChoice::System),
-                ..Default::default()
-            },
-            false,
-        );
+    #[test]
+    fn apply_overrides_preserves_scope_flags_after_double_dash() {
         assert_eq!(
-            updated_sys.args,
-            vec![
-                "--output", "json", "--system", "--yes", "remove", "--", "--user",
+            override_args(
+                "rpmx",
+                &["--output", "json", "--yes", "remove", "--", "--user"],
+                Some(ScopeChoice::System),
+                false,
+            ),
+            [
+                "--output", "json", "--system", "--yes", "remove", "--", "--user"
             ]
         );
-
-        let inv_double_dash_system = CommandInvocation {
-            program: "rpmx".to_owned(),
-            args: vec![
-                "--output".to_owned(),
-                "json".to_owned(),
-                "--user".to_owned(),
-                "remove".to_owned(),
-                "--".to_owned(),
-                "--system".to_owned(),
-            ],
-            env: Vec::new(),
-        };
-        let updated_user = inv_double_dash_system.apply_overrides(
-            &ConfirmOverrides {
-                scope: Some(ScopeChoice::User),
-                ..Default::default()
-            },
-            false,
-        );
         assert_eq!(
-            updated_user.args,
-            vec!["--output", "json", "--user", "remove", "--", "--system"]
+            override_args(
+                "rpmx",
+                &["--output", "json", "--user", "remove", "--", "--system"],
+                Some(ScopeChoice::User),
+                false,
+            ),
+            ["--output", "json", "--user", "remove", "--", "--system"]
         );
     }
 
     #[test]
     fn apply_overrides_handles_two_token_host_wrapper_with_equals_output() {
-        let inv = CommandInvocation {
-            program: "flatpak-spawn".to_owned(),
-            args: vec![
-                "--host".to_owned(),
-                "--env".to_owned(),
-                "RPMX_CONFIG=/tmp/c.toml".to_owned(),
-                "rpmx".to_owned(),
-                "--output=json".to_owned(),
-                "remove".to_owned(),
-                "org.example.App".to_owned(),
-            ],
-            env: Vec::new(),
-        };
-        let updated = inv.apply_overrides(
-            &ConfirmOverrides {
-                scope: Some(ScopeChoice::User),
-                ..Default::default()
-            },
-            true,
-        );
         assert_eq!(
-            updated.args,
-            vec![
+            override_args(
+                "flatpak-spawn",
+                &[
+                    "--host",
+                    "--env",
+                    "RPMX_CONFIG=/tmp/c.toml",
+                    "rpmx",
+                    "--output=json",
+                    "remove",
+                    "org.example.App"
+                ],
+                Some(ScopeChoice::User),
+                true,
+            ),
+            [
                 "--host",
                 "--env",
                 "RPMX_CONFIG=/tmp/c.toml",
@@ -2063,35 +2040,28 @@ mod tests {
                 "--user",
                 "remove",
                 "--delete-data",
-                "org.example.App",
+                "org.example.App"
             ]
         );
     }
 
     #[test]
     fn apply_overrides_handles_two_token_host_wrapper_without_output() {
-        let inv = CommandInvocation {
-            program: "flatpak-spawn".to_owned(),
-            args: vec![
-                "--host".to_owned(),
-                "--env".to_owned(),
-                "RPMX_CONFIG=/tmp/c.toml".to_owned(),
-                "rpmx".to_owned(),
-                "remove".to_owned(),
-                "org.example.App".to_owned(),
-            ],
-            env: Vec::new(),
-        };
-        let updated = inv.apply_overrides(
-            &ConfirmOverrides {
-                scope: Some(ScopeChoice::User),
-                ..Default::default()
-            },
-            true,
-        );
         assert_eq!(
-            updated.args,
-            vec![
+            override_args(
+                "flatpak-spawn",
+                &[
+                    "--host",
+                    "--env",
+                    "RPMX_CONFIG=/tmp/c.toml",
+                    "rpmx",
+                    "remove",
+                    "org.example.App"
+                ],
+                Some(ScopeChoice::User),
+                true,
+            ),
+            [
                 "--host",
                 "--env",
                 "RPMX_CONFIG=/tmp/c.toml",
@@ -2099,78 +2069,44 @@ mod tests {
                 "--user",
                 "remove",
                 "--delete-data",
-                "org.example.App",
+                "org.example.App"
             ]
         );
     }
 
     #[test]
-    fn apply_overrides_skips_scope_and_delete_data_when_host_wrapper_lacks_rpmx() {
+    fn apply_overrides_skips_host_wrapper_without_rpmx_and_handles_directory_flag() {
         for pkg in ["org.example.App", "rpmx"] {
-            let inv = CommandInvocation {
-                program: "flatpak-spawn".to_owned(),
-                args: vec![
-                    "--host".to_owned(),
-                    "--env=RPMX_CONFIG=/tmp/c.toml".to_owned(),
-                    "remove".to_owned(),
-                    pkg.to_owned(),
-                ],
-                env: Vec::new(),
-            };
-            let updated = inv.apply_overrides(
-                &ConfirmOverrides {
-                    scope: Some(ScopeChoice::User),
-                    ..Default::default()
-                },
-                true,
-            );
+            let args = ["--host", "--env=RPMX_CONFIG=/tmp/c.toml", "remove", pkg];
             assert_eq!(
-                updated.args,
-                vec!["--host", "--env=RPMX_CONFIG=/tmp/c.toml", "remove", pkg]
+                override_args("flatpak-spawn", &args, Some(ScopeChoice::User), true),
+                args
             );
         }
-
-        let truncated_env = CommandInvocation {
-            program: "flatpak-spawn".to_owned(),
-            args: vec!["--host".to_owned(), "--env".to_owned()],
-            env: Vec::new(),
-        };
         assert_eq!(
-            truncated_env
-                .apply_overrides(
-                    &ConfirmOverrides {
-                        scope: Some(ScopeChoice::User),
-                        ..Default::default()
-                    },
-                    true,
-                )
-                .args,
-            vec!["--host", "--env"]
+            override_args(
+                "flatpak-spawn",
+                &["--host", "--env"],
+                Some(ScopeChoice::User),
+                true
+            ),
+            ["--host", "--env"]
         );
-
-        let with_dir = CommandInvocation {
-            program: "flatpak-spawn".to_owned(),
-            args: vec![
-                "--host".to_owned(),
-                "--directory".to_owned(),
-                "/tmp".to_owned(),
-                "rpmx".to_owned(),
-                "remove".to_owned(),
-                "org.example.App".to_owned(),
-            ],
-            env: Vec::new(),
-        };
         assert_eq!(
-            with_dir
-                .apply_overrides(
-                    &ConfirmOverrides {
-                        scope: Some(ScopeChoice::System),
-                        ..Default::default()
-                    },
-                    true,
-                )
-                .args,
-            vec![
+            override_args(
+                "flatpak-spawn",
+                &[
+                    "--host",
+                    "--directory",
+                    "/tmp",
+                    "rpmx",
+                    "remove",
+                    "org.example.App"
+                ],
+                Some(ScopeChoice::System),
+                true,
+            ),
+            [
                 "--host",
                 "--directory",
                 "/tmp",
@@ -2178,77 +2114,71 @@ mod tests {
                 "--system",
                 "remove",
                 "--delete-data",
-                "org.example.App",
+                "org.example.App"
             ]
         );
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn confirm_with_explicit_elevation_override_syncs_confirmed_plan_without_reprompt() {
-        struct NoopCancel;
-        impl CancelHandle for NoopCancel {
-            fn cancel(&self) {}
-        }
-        struct StaticExitHandle(i32);
-        impl RunningCommand for StaticExitHandle {
-            fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
-                Arc::new(NoopCancel)
-            }
-            fn wait(self: Box<Self>) -> Result<i32, String> {
-                Ok(self.0)
-            }
-        }
-        struct ScopeEscalatingExecutor;
-        impl CommandExecutor for ScopeEscalatingExecutor {
-            fn spawn(
-                &self,
-                invocation: &CommandInvocation,
-                mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
-            ) -> Result<Box<dyn RunningCommand>, String> {
-                let is_system = invocation.args.iter().any(|a| a == "--system");
-                let is_yes = invocation.args.iter().any(|a| a == "--yes");
-                if is_yes {
-                    on_event(EventEnvelope::now(Event::Done {
-                        ok: true,
-                        exit_code: 0,
-                        staged: false,
-                        reboot_required: false,
-                        summary: Some("Installed".to_owned()),
-                    }));
-                    Ok(Box::new(StaticExitHandle(0)))
-                } else {
-                    on_event(EventEnvelope::now(Event::ConfirmRequired {
-                        action: "install".to_owned(),
-                        source: "tarball".to_owned(),
-                        requires_elevation: is_system,
-                        reboot_required: false,
-                        summary: "Install demo.tar.gz".to_owned(),
-                        changes: vec![PlannedChange {
-                            action: "install".to_owned(),
-                            name: "demo".to_owned(),
-                            version: Some("1.0".to_owned()),
-                            source: "tarball".to_owned(),
-                        }],
-                    }));
-                    on_event(EventEnvelope::now(Event::Done {
-                        ok: true,
-                        exit_code: 10,
-                        staged: false,
-                        reboot_required: false,
-                        summary: None,
-                    }));
-                    Ok(Box::new(StaticExitHandle(10)))
-                }
-            }
-        }
+    struct NoopCancel;
+    impl CancelHandle for NoopCancel {
+        fn cancel(&self) {}
+    }
 
-        let sched = ExecutionScheduler::new(
-            Arc::new(ScopeEscalatingExecutor),
-            SchedulerConfig::default(),
-        );
-        let rx = sched.subscribe();
-        let id = sched.submit(TaskRequest::two_phase(
+    struct StaticExitHandle(i32);
+    impl RunningCommand for StaticExitHandle {
+        fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+            Arc::new(NoopCancel)
+        }
+        fn wait(self: Box<Self>) -> Result<i32, String> {
+            Ok(self.0)
+        }
+    }
+
+    struct ScopeEscalatingExecutor;
+    impl CommandExecutor for ScopeEscalatingExecutor {
+        fn spawn(
+            &self,
+            invocation: &CommandInvocation,
+            mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+        ) -> Result<Box<dyn RunningCommand>, String> {
+            let is_system = invocation.args.iter().any(|a| a == "--system");
+            let is_yes = invocation.args.iter().any(|a| a == "--yes");
+            if is_yes {
+                on_event(EventEnvelope::now(Event::Done {
+                    ok: true,
+                    exit_code: 0,
+                    staged: false,
+                    reboot_required: false,
+                    summary: Some("Installed".to_owned()),
+                }));
+                return Ok(Box::new(StaticExitHandle(0)));
+            }
+            on_event(EventEnvelope::now(Event::ConfirmRequired {
+                action: "install".to_owned(),
+                source: "tarball".to_owned(),
+                requires_elevation: is_system,
+                reboot_required: false,
+                summary: "Install demo.tar.gz".to_owned(),
+                changes: vec![PlannedChange {
+                    action: "install".to_owned(),
+                    name: "demo".to_owned(),
+                    version: Some("1.0".to_owned()),
+                    source: "tarball".to_owned(),
+                }],
+            }));
+            on_event(EventEnvelope::now(Event::Done {
+                ok: true,
+                exit_code: 10,
+                staged: false,
+                reboot_required: false,
+                summary: None,
+            }));
+            Ok(Box::new(StaticExitHandle(10)))
+        }
+    }
+
+    fn two_phase_demo_install_request() -> TaskRequest {
+        TaskRequest::two_phase(
             "Install demo".to_owned(),
             CommandInvocation {
                 program: "rpmx".to_owned(),
@@ -2273,7 +2203,17 @@ mod tests {
             },
             vec![ResourceLock::TarballTarget("demo".to_owned())],
             true,
-        ));
+        )
+    }
+
+    #[test]
+    fn confirm_with_explicit_elevation_override_syncs_confirmed_plan_without_reprompt() {
+        let sched = ExecutionScheduler::new(
+            Arc::new(ScopeEscalatingExecutor),
+            SchedulerConfig::default(),
+        );
+        let rx = sched.subscribe();
+        let id = sched.submit(two_phase_demo_install_request());
         let mut saw_first_confirm = false;
         while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
             if matches!(ev, SchedulerEvent::PlanReady { task_id, .. } if task_id == id) {
@@ -2661,5 +2601,154 @@ mod tests {
             resolve_terminal_task_state(false, 0, false, false),
             TaskState::Succeeded
         );
+    }
+
+    fn make_queue_task(
+        id: u64,
+        step: TaskStep,
+        requires_elevation: bool,
+        revalidate_before_commit: bool,
+    ) -> TaskRecord {
+        TaskRecord {
+            id: TaskId(id),
+            label: format!("t{id}"),
+            locks: Vec::new(),
+            requires_elevation,
+            state: TaskState::Queued,
+            step,
+            plan_inv: None,
+            apply_inv: CommandInvocation {
+                program: "true".to_owned(),
+                args: Vec::new(),
+                env: Vec::new(),
+            },
+            revalidate_before_commit,
+            confirmed_plan: None,
+            active_cancel: None,
+            cancel_mode: CancelMode::Normal,
+            progress_message: None,
+            progress_percent: None,
+        }
+    }
+
+    fn queue_state(items: &[(u64, TaskStep, bool, bool)]) -> InnerState {
+        let tasks = items
+            .iter()
+            .map(|&(id, step, elev, reval)| (TaskId(id), make_queue_task(id, step, elev, reval)))
+            .collect();
+        InnerState {
+            next_id: items.len() as u64 + 1,
+            tasks,
+            queue_order: items.iter().map(|&(id, ..)| TaskId(id)).collect(),
+            held_locks: HashMap::new(),
+            active_auth: None,
+            active_unprivileged_count: 0,
+            max_parallel_unprivileged: 5,
+            shutdown: false,
+        }
+    }
+
+    fn assert_next_grant(
+        state: &mut InnerState,
+        expected_id: u64,
+        expected_auth: bool,
+        expected_to: TaskState,
+    ) {
+        let (grant, event) = state.pop_next_ready_grant().expect("pop grant");
+        assert_eq!(grant.id, TaskId(expected_id));
+        assert_eq!(grant.uses_auth, expected_auth);
+        assert!(matches!(
+            event,
+            SchedulerEvent::StateChanged { to, .. } if to == expected_to
+        ));
+    }
+
+    #[test]
+    fn pop_next_ready_grant_handles_plan_and_auth_steps() {
+        let mut state = queue_state(&[
+            (1, TaskStep::InitialPlan, true, false),
+            (2, TaskStep::RevalidateAndApply, true, true),
+            (3, TaskStep::RevalidateAndApply, true, false),
+        ]);
+        assert_next_grant(&mut state, 1, false, TaskState::ValidatingPlan);
+        assert_eq!(state.active_auth, None);
+        assert_eq!(state.active_unprivileged_count, 1);
+
+        assert_next_grant(&mut state, 2, true, TaskState::ValidatingPlan);
+        assert_eq!(state.active_auth, Some(TaskId(2)));
+
+        state.active_auth = None;
+        assert_next_grant(&mut state, 3, true, TaskState::AwaitingAuthorization);
+        assert_eq!(state.active_auth, Some(TaskId(3)));
+    }
+
+    #[test]
+    fn pop_next_ready_grant_tracks_unprivileged_counters() {
+        let mut state = queue_state(&[
+            (4, TaskStep::DirectRun, false, false),
+            (5, TaskStep::DirectRun, false, false),
+        ]);
+        assert_next_grant(&mut state, 4, false, TaskState::Running);
+        assert_eq!(state.active_unprivileged_count, 1);
+        assert_next_grant(&mut state, 5, false, TaskState::Running);
+        assert_eq!(state.active_unprivileged_count, 2);
+    }
+
+    #[test]
+    fn promote_task_from_auth_transitions_only_awaiting_authorization() {
+        let engine_auth = make_test_scheduler_engine(TaskState::AwaitingAuthorization);
+        let mut ev = Vec::new();
+        promote_task_from_auth(&engine_auth, TaskId(1), &mut ev);
+        assert_eq!(
+            lock_unpoisoned(&engine_auth.inner)
+                .tasks
+                .get(&TaskId(1))
+                .unwrap()
+                .state,
+            TaskState::Running
+        );
+        assert!(matches!(
+            ev.as_slice(),
+            [SchedulerEvent::StateChanged {
+                task_id: TaskId(1),
+                from: TaskState::AwaitingAuthorization,
+                to: TaskState::Running,
+            }]
+        ));
+
+        let engine_queued = make_test_scheduler_engine(TaskState::Queued);
+        let mut ev_none = Vec::new();
+        promote_task_from_auth(&engine_queued, TaskId(1), &mut ev_none);
+        assert_eq!(
+            lock_unpoisoned(&engine_queued.inner)
+                .tasks
+                .get(&TaskId(1))
+                .unwrap()
+                .state,
+            TaskState::Queued
+        );
+        assert!(ev_none.is_empty());
+    }
+
+    #[test]
+    fn plan_delta_diff_detects_version_changed_pairs() {
+        let ch = |ver: &str| PlannedChange {
+            action: "upgrade".to_owned(),
+            name: "ripgrep".to_owned(),
+            version: Some(ver.to_owned()),
+            source: "native".to_owned(),
+        };
+        let plan = |ver: &str| ConfirmPlan {
+            action: "upgrade".to_owned(),
+            source: "native".to_owned(),
+            requires_elevation: false,
+            reboot_required: false,
+            summary: "upgrade".to_owned(),
+            changes: vec![ch(ver)],
+        };
+        assert!(PlanDelta::diff(&plan("1.0"), &plan("1.0")).is_none());
+        let delta = PlanDelta::diff(&plan("1.0"), &plan("2.0")).expect("version delta");
+        assert!(delta.added.is_empty() && delta.removed.is_empty());
+        assert_eq!(delta.version_changed, vec![(ch("1.0"), ch("2.0"))]);
     }
 }
