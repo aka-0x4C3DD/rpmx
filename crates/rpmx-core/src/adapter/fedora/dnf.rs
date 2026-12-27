@@ -211,7 +211,7 @@ impl<'r> DnfAdapter<'r> {
     }
 
     fn parallel_prefix_opts(&self, op: &MutatingOp) -> Vec<String> {
-        if let Some(parallel) = self.max_parallel_downloads.filter(|n| *n > 0)
+        if let Some(parallel) = self.max_parallel_downloads
             && matches!(
                 op,
                 MutatingOp::Install { .. } | MutatingOp::Update { .. } | MutatingOp::Upgrade

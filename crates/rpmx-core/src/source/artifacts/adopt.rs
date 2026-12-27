@@ -414,7 +414,7 @@ fn sanitize_binary_name(raw: &str) -> Result<String, BackendError> {
             }
         })
         .collect();
-    if cleaned.is_empty() || matches!(cleaned.as_str(), "." | "..") || cleaned.starts_with('-') {
+    if cleaned.starts_with('-') {
         return Err(BackendError::UnsupportedOp(format!(
             "cannot derive valid package ID from `{raw}`"
         )));

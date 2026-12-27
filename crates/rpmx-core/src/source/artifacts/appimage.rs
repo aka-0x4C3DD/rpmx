@@ -622,6 +622,10 @@ struct AppImageBackupMeta {
     bin_sha256: Option<String>,
     desktop_sha256: Option<String>,
     mode: u32,
+    #[serde(default)]
+    dest_bin_path: Option<String>,
+    #[serde(default)]
+    dest_desktop_path: Option<String>,
 }
 
 impl AppImageProvider<'_> {
@@ -771,38 +775,70 @@ impl AppImageProvider<'_> {
         let meta: AppImageBackupMeta = serde_json::from_str(meta_raw)
             .map_err(|e| BackendError::Io(format!("invalid AppImage backup metadata: {e}")))?;
         safe_single_component(&meta.id, "AppImage ID")?;
-        let dest_bin = self
-            .paths
-            .appimages_dir
-            .join(format!("{}.AppImage", meta.id));
+        let (dest_bin, dest_desktop) = self.resolve_rollback_destinations(&meta)?;
         self.ensure_not_github_owned(&dest_bin)?;
         self.verify_backup(&dir, &meta)?;
         regular_file_exists(&dest_bin)?;
         if meta.desktop_blob.is_some() {
-            regular_file_exists(&self.desktop_path(&meta.id))?;
+            regular_file_exists(&dest_desktop)?;
         }
         Ok((store, entry, meta, dir))
+    }
+
+    fn resolve_rollback_destinations(
+        &self,
+        meta: &AppImageBackupMeta,
+    ) -> Result<(PathBuf, PathBuf), BackendError> {
+        let managed_bin = self
+            .paths
+            .appimages_dir
+            .join(format!("{}.AppImage", meta.id));
+        let managed_desk = self.desktop_path(&meta.id);
+        let Some(ref raw_bin) = meta.dest_bin_path else {
+            return Ok((managed_bin, managed_desk));
+        };
+        let bin_target = validate_rollback_external_path(
+            raw_bin,
+            &self.adoption_allowed_roots()?,
+            has_appimage_ext,
+            "AppImage restore path",
+        )?;
+        let desk_target = match meta.dest_desktop_path.as_deref() {
+            Some(raw_desk) => {
+                let app_root =
+                    crate::source::canonical_non_symlink_dir(&self.paths.applications_dir)
+                        .map(|canon| vec![(Some(self.paths.applications_dir.clone()), canon)])
+                        .unwrap_or_default();
+                validate_rollback_external_path(
+                    raw_desk,
+                    &app_root,
+                    |n| n.ends_with(".desktop"),
+                    "AppImage launcher restore path",
+                )?
+            }
+            None => managed_desk,
+        };
+        Ok((bin_target, desk_target))
     }
 
     fn snapshot_appimage_backup(
         &self,
         id: &str,
         bin_path: &Path,
+        desktop_src: &Path,
+        is_adopted: bool,
         dir: &Path,
     ) -> Result<AppImageBackupMeta, BackendError> {
         let bin_blob = "app.AppImage".to_owned();
-        let desktop_path = self.desktop_path(id);
         let mode = copy_regular_file_no_symlinks(bin_path, &dir.join(&bin_blob), None)?;
-        let (desktop_blob, desktop_sha256) = if regular_file_exists(&desktop_path)? {
+        let (desktop_blob, desktop_sha256) = if regular_file_exists(desktop_src)? {
             let dname = "app.desktop".to_owned();
-            let _ = copy_regular_file_no_symlinks(&desktop_path, &dir.join(&dname), None)?;
-            (
-                Some(dname),
-                Some(compute_sha256(self.runner, &desktop_path)?),
-            )
+            let _ = copy_regular_file_no_symlinks(desktop_src, &dir.join(&dname), None)?;
+            (Some(dname), Some(compute_sha256(self.runner, desktop_src)?))
         } else {
             (None, None)
         };
+        let has_desktop = desktop_blob.is_some();
         let meta = AppImageBackupMeta {
             id: id.to_owned(),
             bin_blob,
@@ -810,6 +846,9 @@ impl AppImageProvider<'_> {
             desktop_blob,
             desktop_sha256,
             mode,
+            dest_bin_path: is_adopted.then(|| bin_path.to_string_lossy().into_owned()),
+            dest_desktop_path: (is_adopted && has_desktop)
+                .then(|| desktop_src.to_string_lossy().into_owned()),
         };
         self.verify_backup(dir, &meta)?;
         Ok(meta)
@@ -821,9 +860,12 @@ impl AppImageProvider<'_> {
         jid: i64,
         id: &str,
         bin_path: &Path,
+        desktop_src: &Path,
+        is_adopted: bool,
     ) -> Result<(), BackendError> {
         let dir = reserve_backup_dir(store, StateScope::User, "appimage", jid)?;
-        let meta = match self.snapshot_appimage_backup(id, bin_path, &dir) {
+        let meta = match self.snapshot_appimage_backup(id, bin_path, desktop_src, is_adopted, &dir)
+        {
             Ok(m) => m,
             Err(err) => {
                 let _ = fs::remove_dir_all(&dir);
@@ -850,6 +892,7 @@ impl AppImageProvider<'_> {
         &self,
         id: &str,
         bin_path: &Path,
+        desktop_src: Option<&Path>,
         op: &str,
         origin_hint: Option<&str>,
     ) -> Result<(), BackendError> {
@@ -857,6 +900,14 @@ impl AppImageProvider<'_> {
             return Ok(());
         }
         safe_single_component(id, "AppImage ID")?;
+        let canon_managed = fs::canonicalize(&self.paths.appimages_dir).ok();
+        let is_adopted = !crate::source::appimage_external::is_inside_managed_dir(
+            bin_path,
+            &self.paths.appimages_dir,
+            canon_managed.as_deref(),
+        );
+        let default_desktop = self.desktop_path(id);
+        let desktop = desktop_src.unwrap_or(&default_desktop);
         let store = self.state_store();
         let jid = store.record_journal(
             StateScope::User,
@@ -870,7 +921,7 @@ impl AppImageProvider<'_> {
                 ts: unix_now_secs(),
             },
         )?;
-        self.persist_backup_snapshot(&store, jid, id, bin_path)?;
+        self.persist_backup_snapshot(&store, jid, id, bin_path, desktop, is_adopted)?;
         let _ = store.prune_backup_dirs(StateScope::User, "appimage", self.max_backups)?;
         Ok(())
     }
@@ -878,21 +929,36 @@ impl AppImageProvider<'_> {
     /// Restores an `AppImage` binary and optional `.desktop` entry from a verified backup directory.
     fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
         let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
-        let dest_bin = self
-            .paths
-            .appimages_dir
-            .join(format!("{}.AppImage", meta.id));
+        let (dest_bin, dest_desktop) = self.resolve_rollback_destinations(&meta)?;
+        if let Some(parent) = dest_bin.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| BackendError::Io(format!("failed creating restore dir: {e}")))?;
+        }
         #[cfg(unix)]
         let restore_mode = Some(meta.mode | 0o755);
         #[cfg(not(unix))]
         let restore_mode = Some(meta.mode);
         let _ = copy_regular_file_no_symlinks(&dir.join(&meta.bin_blob), &dest_bin, restore_mode)?;
+        let mut restored_desktops = Vec::new();
         if let Some(ref desk_blob) = meta.desktop_blob {
-            let _ = copy_regular_file_no_symlinks(
-                &dir.join(desk_blob),
-                &self.desktop_path(&meta.id),
-                None,
+            if let Some(parent) = dest_desktop.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    BackendError::Io(format!("failed creating desktop restore dir: {e}"))
+                })?;
+            }
+            let _ = copy_regular_file_no_symlinks(&dir.join(desk_blob), &dest_desktop, None)?;
+            restored_desktops.push(dest_desktop);
+        }
+        if meta.dest_bin_path.is_some()
+            && let Some(ref bin_sha) = meta.bin_sha256
+        {
+            let entries = crate::source::appimage_external::build_adopted_file_entries(
+                self.runner,
+                &dest_bin,
+                bin_sha.clone(),
+                &restored_desktops,
             )?;
+            self.persist_adopted_appimage(&meta.id, &dest_bin, bin_sha.clone(), &entries)?;
         }
         store.mark_journal_rolled_back(StateScope::User, entry.id)?;
         Ok(ActionOutcome {
@@ -998,6 +1064,7 @@ impl AppImageProvider<'_> {
         self.save_backup(
             id,
             dest_bin,
+            None,
             "install",
             prev_origin.as_deref().or(Some("overwritten")),
         )?;
@@ -1033,6 +1100,7 @@ impl AppImageProvider<'_> {
         delete_data: bool,
         _op: &MutatingOp,
     ) -> Result<ActionOutcome, BackendError> {
+        ensure_unprivileged_for_data_cleanup()?;
         let (id, bin_path, launchers) = self.removal_files(pkg)?;
         let (candidates, sidecars) = self.preflight_remove_cleanup(&id, &bin_path, delete_data)?;
         let prev_origin = launchers
@@ -1041,6 +1109,7 @@ impl AppImageProvider<'_> {
         self.save_backup(
             &id,
             &bin_path,
+            launchers.first().map(PathBuf::as_path),
             "remove",
             prev_origin.as_deref().or(Some("installed")),
         )?;
@@ -1300,7 +1369,62 @@ fn format_appimage_remove_paths(bin_path: &Path, launchers: &[PathBuf]) -> Strin
     parts.join(", ")
 }
 
+fn verify_restore_parent_dir(
+    parent: &Path,
+    roots: &[crate::source::appimage_external::RootPair],
+    label: &str,
+) -> Result<PathBuf, BackendError> {
+    if let Some(canon_parent) = crate::source::canonical_non_symlink_dir(parent)
+        && roots.iter().any(|(raw_r, canon_r)| {
+            canon_parent == *canon_r && raw_r.as_deref().is_none_or(|r| r == parent)
+        })
+    {
+        return Ok(canon_parent);
+    }
+    crate::source::verify_path_strictly_inside_roots(
+        parent,
+        roots,
+        &format!("refusing {label} outside allowed directories"),
+    )
+}
+
+fn validate_rollback_external_path<F>(
+    raw: &str,
+    roots: &[crate::source::appimage_external::RootPair],
+    ext_ok: F,
+    label: &str,
+) -> Result<PathBuf, BackendError>
+where
+    F: Fn(&str) -> bool,
+{
+    let target = Path::new(raw);
+    if !target.is_absolute()
+        || target
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing unsafe {label} `{raw}`"
+        )));
+    }
+    let Some(fname) = target.file_name().and_then(|s| s.to_str()) else {
+        return Err(BackendError::UnsupportedOp(format!("invalid {label}")));
+    };
+    safe_single_component(fname, label)?;
+    if !ext_ok(fname) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "unexpected extension for {label} `{raw}`"
+        )));
+    }
+    let Some(parent) = target.parent() else {
+        return Err(BackendError::UnsupportedOp(format!("invalid {label}")));
+    };
+    let canon_parent = verify_restore_parent_dir(parent, roots, label)?;
+    Ok(canon_parent.join(fname))
+}
+
 fn trash_or_unlink_file(path: &Path, data_home: Option<&Path>) -> Result<(), BackendError> {
+    ensure_unprivileged_for_data_cleanup()?;
     if let Some(dh) = data_home
         && move_to_xdg_trash(path, Some(dh))?.is_some()
     {

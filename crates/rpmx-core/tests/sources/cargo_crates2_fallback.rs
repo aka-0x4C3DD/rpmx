@@ -237,3 +237,90 @@ fn cargo_binstall_fallback_rejects_missing_bins_path_escape_and_symlinks() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+fn apply_fallback_remove(paths: &CargoBinstallPaths, pkg: &str) -> Result<(), BackendError> {
+    let runner = ResultRunner::new(vec![Err(BackendError::NotFound("cargo".to_owned()))]);
+    let provider = CargoBinstallProvider::with_paths(paths.clone(), &runner);
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: pkg.to_owned(),
+            delete_data: false,
+        })
+        .map(|_| ())
+}
+
+#[test]
+fn cargo_binstall_fallback_covers_case_insensitive_missing_bin_and_corrupt_metadata() {
+    let (base, paths) = cargo_tmp("rpmx-crates2-more-edges");
+
+    // 1. Missing `.crates2.json` yields NotFound.
+    assert!(matches!(
+        apply_fallback_remove(&paths, "absent"),
+        Err(BackendError::NotFound(_))
+    ));
+
+    // 2. Corrupt JSON yields BackendError::Io; missing `installs` object yields NotFound.
+    fs::write(paths.cargo_home.join(".crates2.json"), "{bad").expect("write bad json");
+    assert!(matches!(
+        apply_fallback_remove(&paths, "any"),
+        Err(BackendError::Io(_))
+    ));
+    fs::write(paths.cargo_home.join(".crates2.json"), r#"{"v":1}"#).expect("write no installs");
+    assert!(matches!(
+        apply_fallback_remove(&paths, "any"),
+        Err(BackendError::NotFound(_))
+    ));
+
+    // 3. Non-string bin item and empty bins array return UnsupportedOp.
+    fs::write(
+        paths.cargo_home.join(".crates2.json"),
+        r#"{"installs":{"badtype 1.0.0":{"bins":[123]},"empty 1.0.0":{"bins":[]}}}"#,
+    )
+    .expect("write invalid bin entries");
+    for pkg in ["badtype", "empty"] {
+        assert!(matches!(
+            apply_fallback_remove(&paths, pkg),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+    }
+
+    // 4. Case-insensitive match, already-deleted binary, `.crates.toml` [other] section & no trailing `\n`.
+    fs::write(
+        paths.cargo_home.join(".crates2.json"),
+        r#"{"installs":{"My-Tool 0.3.0 (registry)":{"bins":["my-tool"]},"CliTwo 0.1.0 (registry)":{"bins":["clitwo"]}}}"#,
+    )
+    .expect("write two crates");
+    fs::write(
+        paths.cargo_home.join(".crates.toml"),
+        "[other]\nx = 1\n[v1]\n\"My-Tool 0.3.0 (registry)\" = [\"my-tool\"]",
+    )
+    .expect("write .crates.toml");
+    apply_fallback_remove(&paths, "my-tool").expect("case-insensitive missing bin succeeds");
+    let toml_after =
+        fs::read_to_string(paths.cargo_home.join(".crates.toml")).expect("read .crates.toml");
+    assert_eq!(toml_after, "[other]\nx = 1\n[v1]");
+
+    // 5. Symlinked bin/ directory is rejected; missing bin/ directory succeeds gracefully.
+    #[cfg(unix)]
+    {
+        let bin_dir = paths.cargo_home.join("bin");
+        fs::remove_dir_all(&bin_dir).expect("rm empty bin dir");
+        let esc = base.join("escape-bin");
+        fs::create_dir_all(&esc).expect("mkdir escape");
+        symlink(&esc, &bin_dir).expect("symlink bin dir");
+        assert!(matches!(
+            apply_fallback_remove(&paths, "clitwo"),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        fs::remove_file(&bin_dir).expect("rm symlink bin dir");
+    }
+    #[cfg(not(unix))]
+    let _ = fs::remove_dir_all(paths.cargo_home.join("bin"));
+
+    apply_fallback_remove(&paths, "clitwo").expect("missing bin dir still cleans .crates2.json");
+    let final_json =
+        fs::read_to_string(paths.cargo_home.join(".crates2.json")).expect("read final json");
+    assert!(!final_json.contains("CliTwo"));
+
+    let _ = fs::remove_dir_all(&base);
+}

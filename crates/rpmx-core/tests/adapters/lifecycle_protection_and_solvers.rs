@@ -30,7 +30,7 @@ fn test_tmp_dir(tag: &str) -> PathBuf {
         .join(format!("part1a-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create test tmp dir");
-    dir
+    fs::canonicalize(&dir).unwrap_or(dir)
 }
 
 const PROTECTED_TARGETS: &[&str] = &[
@@ -1053,4 +1053,340 @@ fn solver_formatters_and_empty_parser_paths_work_cleanly() {
         parse_zypper_unneeded_xml("<stream/>"),
         Vec::<PlannedChange>::new()
     );
+    assert_eq!(
+        parse_zypper_remove_xml(
+            "<stream><to-remove-extra><solvable name=\"bash\"/></to-remove-extra></stream>"
+        )
+        .changes,
+        Vec::<PlannedChange>::new()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rpm_ostree_override_replace_rejects_symlink_traversal_and_failed_rpm_qp() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = test_tmp_dir("ostree-replace-hardened");
+    let prot_target = tmp.join("systemd-256.rpm");
+    let custom_rpm = tmp.join("mesa-override.rpm");
+    let link_rpm = tmp.join("innocent-link.rpm");
+    fs::write(&prot_target, b"rpm").unwrap();
+    fs::write(&custom_rpm, b"rpm").unwrap();
+    let _ = fs::remove_file(&link_rpm);
+    symlink(&prot_target, &link_rpm).unwrap();
+
+    let runner = StubRunner::new(vec![MockResponse {
+        expect_program: "rpm",
+        expect_args_contain: &["-qp", "--qf", "--"],
+        expect_elevate: Some(false),
+        output: CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "error: invalid rpm".to_owned(),
+        },
+    }]);
+    let adapter = RpmOstreeAdapter::new(&runner).with_offline(true);
+
+    assert!(matches!(
+        adapter.plan_ostree_override(&OstreeOverrideOp::Replace(
+            link_rpm.to_string_lossy().into_owned()
+        )),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    let trav = format!(
+        "{}/../ostree-replace-hardened/mesa-override.rpm",
+        tmp.display()
+    );
+    assert!(matches!(
+        adapter.plan_ostree_override(&OstreeOverrideOp::Replace(trav)),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        adapter.plan_ostree_override(&OstreeOverrideOp::Replace(
+            custom_rpm.to_string_lossy().into_owned()
+        )),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+struct ExactArgsRunner {
+    calls: std::sync::Mutex<Vec<Vec<String>>>,
+    outputs: std::sync::Mutex<std::collections::VecDeque<Result<CommandOutput, BackendError>>>,
+}
+
+impl ExactArgsRunner {
+    fn new(outputs: Vec<Result<CommandOutput, BackendError>>) -> Self {
+        Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            outputs: std::sync::Mutex::new(outputs.into()),
+        }
+    }
+
+    fn calls(&self) -> Vec<Vec<String>> {
+        self.calls.lock().expect("lock calls").clone()
+    }
+}
+
+impl CommandRunner for ExactArgsRunner {
+    fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+        self.calls
+            .lock()
+            .expect("lock calls")
+            .push(req.args.clone());
+        self.outputs
+            .lock()
+            .expect("lock outputs")
+            .pop_front()
+            .expect("queued mock output")
+    }
+}
+
+#[test]
+fn dnf_parallel_zero_and_stderr_preview_fallbacks_work() {
+    let runner = ExactArgsRunner::new(vec![
+        Ok(ok("Nothing to do.\n")),
+        Ok(CommandOutput {
+            exit_code: 1,
+            stdout: "Operation aborted.\nFreed space: 5 MiB\n".to_owned(),
+            stderr: "   \n".to_owned(),
+        }),
+        Ok(CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "Removing:\n foo x86_64 1.0 updates 1 M\nOperation aborted.\n".to_owned(),
+        }),
+        Ok(CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "Removing unused dependencies:\n orphan x86_64 1.0 updates 1 M\nOperation aborted.\n".to_owned(),
+        }),
+        Ok(ok("")),
+    ]);
+    let dnf = DnfAdapter::new(true, &runner).with_parallel_downloads(0);
+    dnf.plan(&MutatingOp::Install {
+        target: "fd".to_owned(),
+    })
+    .expect("parallel 0 plan");
+    assert!(
+        runner.calls()[0]
+            .iter()
+            .any(|a| a == "--setopt=max_parallel_downloads=1")
+    );
+    let kept = dnf
+        .plan(&MutatingOp::Remove {
+            pkg: "foo".to_owned(),
+            delete_data: false,
+        })
+        .expect("keep freed space");
+    assert!(kept.summary.contains("5 MiB"));
+    let from_err = dnf
+        .plan(&MutatingOp::Remove {
+            pkg: "foo".to_owned(),
+            delete_data: false,
+        })
+        .expect("stderr table");
+    assert_eq!(from_err.changes[0].version.as_deref(), Some("1.0"));
+    assert_eq!(dnf.plan_autoremove().expect("auto stderr").changes.len(), 1);
+    assert_eq!(dnf.plan_autoremove().expect("auto empty").changes, []);
+}
+
+#[test]
+fn zypper_solver_covers_fractions_self_closing_and_rpm_empty_sizes() {
+    assert_eq!(format_bytes_iec(1536), "1.5 KiB");
+    let xml = r#"<stream><install-summary space-usage-diff="0"/><to-remove/><to-remove><solvable type="package" name="ok" edition="" size="2048"/><solvable name="-bad"/></to-remove></stream>"#;
+    let plan = parse_zypper_remove_xml(xml);
+    assert_eq!(plan.changes.len(), 1);
+    assert_eq!(plan.changes[0].version, None);
+    assert_eq!(plan.freed_space.as_deref(), Some("2.0 KiB"));
+    assert_eq!(
+        parse_zypper_remove_xml(r#"<stream><install-summary space-usage-diff="0"/></stream>"#)
+            .freed_space,
+        None
+    );
+
+    let table = "\nno pipe\ni+ |\ni+ | Name | package\ni+ | bad name | package\ni+ | -flag | package\ni+ | good.x86_64 | package\n";
+    assert_eq!(
+        parse_zypper_user_installed(table),
+        Some(HashSet::from(["good".to_owned()]))
+    );
+    let unneeded = parse_zypper_unneeded_xml(
+        r#"<stream><solvable name="-bad"/><solvable name="ok" edition=""/></stream>"#,
+    );
+    assert_eq!(unneeded.len(), 1);
+    assert_eq!(unneeded[0].version, None);
+
+    let runner = ExactArgsRunner::new(vec![
+        Ok(CommandOutput {
+            exit_code: 5,
+            stdout: String::new(),
+            stderr: "Root privileges are required to run this command.\n".to_owned(),
+        }),
+        Ok(ok("foo\t\t0\n")),
+        Ok(ok("")),
+    ]);
+    let zyp = ZypperAdapter::new(UpgradeMode::Dup, &runner);
+    let fb = zyp
+        .plan(&MutatingOp::Remove {
+            pkg: "foo".to_owned(),
+            delete_data: false,
+        })
+        .expect("empty version fallback");
+    assert_eq!(fb.changes[0].version, None);
+    assert!(!fb.summary.contains("frees"));
+}
+
+#[test]
+fn transactional_update_covers_pending_notfound_missing_bin_and_nothing_to_do() {
+    let pending = ok("number,default,active\n1,no,yes\n2,yes,no\n");
+    let runner = ExactArgsRunner::new(vec![
+        Ok(ok("i+ | bat | package\n")),
+        Ok(pending.clone()),
+        Ok(CommandOutput {
+            exit_code: 104,
+            stdout: String::new(),
+            stderr: "package bat not found".to_owned(),
+        }),
+        Ok(ok("Please reboot.\n")),
+        Ok(ok("number,default,active\n1,yes,yes\n")),
+        Ok(CommandOutput {
+            exit_code: 104,
+            stdout: String::new(),
+            stderr: "not found".to_owned(),
+        }),
+        Ok(pending.clone()),
+        Err(BackendError::NotFound(
+            "mock backend binary not found".to_owned(),
+        )),
+        Ok(ok("Nothing to do.\n")),
+        Ok(pending),
+        Err(BackendError::NotFound("executable not found".to_owned())),
+        Ok(ok("Nothing to do. Please reboot.\n")),
+    ]);
+    let tu = TransactionalUpdateAdapter::new(UpgradeMode::Dup, &runner);
+    assert_eq!(
+        tu.user_installed_packages(),
+        Some(HashSet::from(["bat".into()]))
+    );
+    let ok_single = tu
+        .apply_remove_many(&["bat".into()])
+        .expect("pending ignores zypper 104");
+    assert_eq!(ok_single.summary, "Remove bat (staged; reboot required)");
+    for _ in 0..2 {
+        assert!(matches!(
+            tu.apply_remove_many(&["bat".into()]),
+            Err(BackendError::NotFound(_))
+        ));
+    }
+    let ok_many = tu
+        .apply_remove_many(&["bat".into(), "fd".into()])
+        .expect("nothing to do with reboot notice");
+    assert!(ok_many.summary.contains("Remove 2 packages (bat, fd)"));
+}
+
+#[test]
+fn ostree_adapter_covers_exit77_inactive_overrides_and_rpm_edges() {
+    let no_rollback = serde_json::json!({
+        "deployments": [
+            { "id": "d1", "version": "41.5", "booted": false, "staged": true, "requested-packages": ["htop"] },
+            { "id": "d0", "version": "41.4", "booted": true, "staged": false, "requested-packages": ["htop"] }
+        ]
+    });
+    let no_staged = serde_json::json!({
+        "deployments": [{ "id": "d0", "version": "41.4", "booted": true, "staged": false }]
+    });
+    let unbooted = serde_json::json!({
+        "deployments": [{ "id": "d0", "version": "41.5", "booted": false, "staged": false, "requested-packages": ["htop"] }]
+    });
+    let staged_status = serde_json::json!({
+        "deployments": [
+            {"id": "d1", "version": "41.9", "booted": false, "staged": true, "requested-packages": ["ripgrep"]},
+            {"id": "d0", "version": "41.8", "booted": false, "staged": false, "base-removals": ["inactive-rm"]}
+        ]
+    });
+    let sum_nr = build_ostree_overrides_summary(&no_rollback);
+    assert!(sum_nr.staged_pending && !sum_nr.rollback_available);
+    assert!(!build_ostree_overrides_summary(&no_staged).staged_pending);
+    let s_only = build_ostree_overrides_summary(&staged_status);
+    assert!(s_only.staged_pending && s_only.rollback_available);
+
+    let runner = ExactArgsRunner::new(vec![
+        Ok(CommandOutput {
+            exit_code: 77,
+            stdout: String::new(),
+            stderr: String::new(),
+        }),
+        Ok(ok(
+            r#"{"deployments":[{"booted":true,"requested-packages":["htop"]}]}"#,
+        )),
+        Ok(ok("basepkg\t1.0-1\t\n")),
+        Ok(ok(
+            r#"{"deployments":[{"booted":true,"requested-packages":["htop"]}]}"#,
+        )),
+        Ok(CommandOutput {
+            exit_code: 1,
+            stdout: "error text\n".to_owned(),
+            stderr: String::new(),
+        }),
+        Ok(ok(&unbooted.to_string())),
+        Ok(ok("no package requires htop\n-bad\n")),
+        Ok(ok("firefox-1.0\n")),
+        Ok(ok("no package requires firefox\n-bad\n")),
+        Ok(ok(&staged_status.to_string())),
+    ]);
+    let adapter = RpmOstreeAdapter::new(&runner).with_offline(true);
+    assert_eq!(adapter.list(ListFilter::Updates).expect("exit 77"), []);
+    let listed = adapter.list(ListFilter::Installed).expect("base list");
+    assert_eq!(
+        (listed[1].scope.as_deref(), listed[1].summary.as_ref()),
+        (Some("base"), None)
+    );
+    assert_eq!(
+        adapter
+            .list(ListFilter::Installed)
+            .expect("bad rpm -qa")
+            .len(),
+        1
+    );
+    let batch = adapter
+        .plan_remove_many(&["htop".into()])
+        .expect("fallback deployment chain");
+    assert!(
+        batch
+            .summary
+            .contains("Remove htop (staged; reboot required)")
+    );
+    let ov_rm = adapter
+        .plan_ostree_override(&OstreeOverrideOp::Remove(vec!["firefox".into()]))
+        .expect("ov rm");
+    assert_eq!(ov_rm.changes[0].action, "override-remove");
+    assert!(matches!(
+        adapter.plan_ostree_override(&OstreeOverrideOp::Reset(vec!["inactive-rm".into()])),
+        Err(BackendError::NotFound(_))
+    ));
+}
+
+#[test]
+fn ostree_override_replace_rejects_dir_and_empty_rpm_qp() {
+    let tmp = test_tmp_dir("ostree-empty-qp");
+    let dir_rpm = tmp.join("folder.rpm");
+    let custom_rpm = tmp.join("mesa.rpm");
+    fs::create_dir_all(&dir_rpm).expect("mkdir .rpm");
+    fs::write(&custom_rpm, b"stub").expect("write rpm");
+    let runner = ExactArgsRunner::new(vec![Ok(ok(""))]);
+    let adapter = RpmOstreeAdapter::new(&runner);
+    assert!(matches!(
+        adapter.plan_ostree_override(&OstreeOverrideOp::Replace(
+            dir_rpm.to_string_lossy().into_owned()
+        )),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        adapter.plan_ostree_override(&OstreeOverrideOp::Replace(
+            custom_rpm.to_string_lossy().into_owned()
+        )),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    let _ = fs::remove_dir_all(&tmp);
 }

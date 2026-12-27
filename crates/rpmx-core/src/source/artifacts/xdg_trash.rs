@@ -113,7 +113,8 @@ fn inspect_trash_source(path: &Path) -> Result<Option<fs::Metadata>, BackendErro
         Err(err) => return Err(trash_io("failed inspecting Trash source", path, err)),
         Ok(m) => m,
     };
-    if meta.file_type().is_symlink() || (!meta.is_file() && !meta.is_dir()) {
+    // `symlink_metadata` uses `lstat`, so `is_file()` and `is_dir()` are false for symlinks.
+    if !meta.is_file() && !meta.is_dir() {
         return Err(BackendError::UnsupportedOp(format!(
             "refusing symlink or non-regular `{}`",
             path.display()
@@ -124,9 +125,10 @@ fn inspect_trash_source(path: &Path) -> Result<Option<fs::Metadata>, BackendErro
 
 fn ensure_private_dir(dir: &Path, label: &str) -> Result<(), BackendError> {
     match fs::symlink_metadata(dir) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => Err(BackendError::UnsupportedOp(
-            format!("refusing symlinked/non-dir {label} `{}`", dir.display()),
-        )),
+        Ok(m) if !m.is_dir() => Err(BackendError::UnsupportedOp(format!(
+            "refusing symlinked/non-dir {label} `{}`",
+            dir.display()
+        ))),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let mut b = DirBuilder::new();
@@ -188,7 +190,7 @@ fn format_trash_candidate(name: &str, attempt: usize) -> String {
     let (stem, ext) = match p
         .extension()
         .and_then(|s| s.to_str())
-        .filter(|e| !e.is_empty() && raw_stem != name)
+        .filter(|e| !e.is_empty())
     {
         Some(e) => (raw_stem, Some(e)),
         None => (name, None),
@@ -352,16 +354,21 @@ fn cross_device_trash_move(
 mod tests {
     use super::*;
 
-    #[test]
-    fn exdev_fallback_stages_and_cleans_up_source() {
+    fn trash_test_root(tag: &str) -> PathBuf {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
             .expect("workspace root")
             .join("target/rpmx-test-tmp")
-            .join(format!("rpmx-trash-exdev-{}", std::process::id()));
+            .join(format!("{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("mkdir");
+        fs::canonicalize(&root).expect("canon")
+    }
+
+    #[test]
+    fn exdev_fallback_stages_and_cleans_up_source() {
+        let root = trash_test_root("rpmx-trash-exdev");
         let (data_home, src) = (root.join("data"), root.join("Tool #1.AppImage"));
         fs::write(&src, b"payload-bytes").expect("write");
         let moved = move_to_xdg_trash_with_rename(&src, Some(&data_home), |_, _| {
@@ -377,6 +384,67 @@ mod tests {
                 && info.contains("DeletionDate=")
                 && !info.ends_with("Z\n")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trash_covers_extensionless_collisions() {
+        let root = trash_test_root("rpmx-trash-extless");
+        let (data_home, src_dir) = (root.join("fresh-data"), root.join("src"));
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        for payload in [b"one".as_slice(), b"two".as_slice()] {
+            let p = src_dir.join("ToolBin");
+            fs::write(&p, payload).expect("write");
+            move_to_xdg_trash(&p, Some(&data_home)).expect("trash extensionless");
+        }
+        assert!(data_home.join("Trash/files/ToolBin").is_file());
+        assert!(data_home.join("Trash/files/ToolBin.2").is_file());
+        fs::write(data_home.join("Trash/info/ToolBin.3.trashinfo"), b"orphan")
+            .expect("orphan info");
+        let bin3 = src_dir.join("ToolBin");
+        fs::write(&bin3, b"four").expect("write 4");
+        let moved4 = move_to_xdg_trash(&bin3, Some(&data_home))
+            .expect("trash 4")
+            .expect("some 4");
+        assert_eq!(
+            moved4.file_name().and_then(|s| s.to_str()),
+            Some("ToolBin.4")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trash_covers_non_exdev_and_dir_exdev_errors() {
+        let root = trash_test_root("rpmx-trash-errors");
+        let (data_home, src_dir) = (root.join("fresh-data"), root.join("src"));
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+
+        let perm = src_dir.join("perm.bin");
+        fs::write(&perm, b"perm").expect("write perm");
+        let err = move_to_xdg_trash_with_rename(&perm, Some(&data_home), |_, _| {
+            Err(io::Error::new(ErrorKind::PermissionDenied, "denied"))
+        });
+        assert!(matches!(err, Err(BackendError::Io(_))));
+        assert!(!data_home.join("Trash/info/perm.bin.trashinfo").exists());
+
+        let dir_src = src_dir.join("folder");
+        fs::create_dir_all(&dir_src).expect("mkdir folder");
+        let dir_res = move_to_xdg_trash_with_rename(&dir_src, Some(&data_home), |_, _| {
+            Err(io::Error::new(ErrorKind::CrossesDevices, "EXDEV"))
+        })
+        .expect("dir exdev");
+        assert_eq!(dir_res, None);
+        assert!(!data_home.join("Trash/info/folder.trashinfo").exists());
+
+        let gone = src_dir.join("vanish.bin");
+        fs::write(&gone, b"bye").expect("write vanish");
+        let gone_clone = gone.clone();
+        let gone_err = move_to_xdg_trash_with_rename(&gone, Some(&data_home), move |_, _| {
+            let _ = fs::remove_file(&gone_clone);
+            Err(io::Error::new(ErrorKind::CrossesDevices, "EXDEV"))
+        });
+        assert!(matches!(gone_err, Err(BackendError::Io(_))));
+        assert!(!data_home.join("Trash/info/vanish.bin.trashinfo").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

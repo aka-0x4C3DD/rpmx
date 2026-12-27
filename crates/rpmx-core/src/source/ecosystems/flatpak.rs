@@ -1827,4 +1827,44 @@ mod tests {
         assert!(!out.contains_key("org.x.Deep"));
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn unused_parser_handles_headers_numbered_rows_and_edge_lines() {
+        let sample = "\
+\n\
+Error: unrelated notice\n\
+Info: ignoring header\n\
+ID\tBranch\tOp\n\
+ID   Branch\n\
+These runtimes in installation 'user' are pinned:\n\
+1. org.kde.Platform/x86_64/6.7 6.7 r\n\
+2. runtimewithoutdot x86_64\n\
+org.gnome.Sdk/x86_64/47\n\
+org.example.Bare/\n\
+org.example.TrailingDot.\n\
+some prose without dot\n\
+org.two words\n";
+        let refs = parse_unused_flatpak_refs(sample);
+        assert_eq!(
+            refs,
+            vec![
+                (
+                    "org.kde.Platform/x86_64/6.7".to_owned(),
+                    Some("6.7".to_owned())
+                ),
+                ("org.gnome.Sdk/x86_64/47".to_owned(), Some("47".to_owned())),
+                ("org.example.Bare/".to_owned(), None),
+            ]
+        );
+        assert!(looks_like_nothing_unused(&crate::adapter::CommandOutput {
+            exit_code: 0,
+            stdout: "Nothing unused to uninstall".to_owned(),
+            stderr: String::new(),
+        }));
+        assert!(!looks_like_nothing_unused(&crate::adapter::CommandOutput {
+            exit_code: 0,
+            stdout: "1. org.kde.Platform".to_owned(),
+            stderr: String::new(),
+        }));
+    }
 }

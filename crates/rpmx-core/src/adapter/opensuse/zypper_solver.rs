@@ -61,16 +61,15 @@ fn parse_summary_freed_bytes(xml: &str) -> Option<u64> {
 fn extract_to_remove_blocks(xml: &str) -> Vec<&str> {
     let mut blocks = Vec::new();
     let mut cursor = xml;
-    while let Some(pos) = cursor.find("<to-remove") {
+    while let Some(pos) = crate::adapter::zypper::find_xml_tag_start(cursor, "to-remove") {
         let after = &cursor[pos..];
-        let Some(gt) = after.find('>') else {
+        let Some((tag_head, body)) = after.split_once('>') else {
             break;
         };
-        if after[..gt].ends_with('/') {
-            cursor = &after[gt + 1..];
+        if tag_head.ends_with('/') {
+            cursor = body;
             continue;
         }
-        let body = &after[gt + 1..];
         let Some((inner, rest)) = body.split_once("</to-remove>") else {
             blocks.push(body);
             break;

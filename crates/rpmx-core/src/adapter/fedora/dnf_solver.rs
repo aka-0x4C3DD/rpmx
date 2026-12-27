@@ -249,11 +249,39 @@ Operation aborted by the user.
             parse_dnf_userinstalled("Last metadata expiration check: 0:05:00 ago.\n"),
             None
         );
-        let parsed =
-            parse_dnf_userinstalled("ripgrep.x86_64\nfd-find\nLast metadata note\n-flag\n")
-                .expect("valid userinstalled set");
+        let parsed = parse_dnf_userinstalled(
+            "ripgrep.x86_64\nfd-find\nLast metadata note\nfoo bar\n-flag\n",
+        )
+        .expect("valid userinstalled set");
         assert!(parsed.contains("ripgrep"));
         assert!(parsed.contains("fd-find"));
         assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn parser_rejects_boundaries_invalid_wrapped_names_and_headers() {
+        let noisy = "\
+Removing:
+ package x86_64 1.0 repo 1K
+ epoch:1
+ 999
+ -badflag
+ validpkg x86_64 1.0 repo 2K
+=== Banner
+ skipped_after_banner x86_64 1.0 repo 1K
+Removing dependent packages:
+--- Separator
+ skipped_after_dashes x86_64 1.0 repo 1K
+Removing unused dependencies:
+Custom Header:
+ skipped_after_colon x86_64 1.0 repo 1K
+Removing:
+Operation aborted before summary
+";
+        let plan = parse_dnf_remove_output(noisy);
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0].name, "validpkg");
+        assert!(!is_section_boundary("plain line", "plain line"));
+        assert!(is_section_boundary("Nothing to do.", "nothing to do."));
     }
 }

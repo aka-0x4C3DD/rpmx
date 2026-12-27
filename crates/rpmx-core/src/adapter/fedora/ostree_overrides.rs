@@ -332,26 +332,42 @@ fn verify_local_rpm_package_name(
     rpm_path: &str,
 ) -> Result<(), BackendError> {
     let Some(out) = run_rpm_unpriv(runner, &["-qp", "--qf", "%{NAME}\n", "--", rpm_path]) else {
-        return Ok(());
+        return Err(BackendError::UnsupportedOp(
+            "cannot inspect local RPM package header (`rpm -qp` unavailable)".to_owned(),
+        ));
     };
-    if out.exit_code != 0 {
-        return Ok(());
+    let names: Vec<&str> = out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if out.exit_code != 0 || names.is_empty() {
+        return Err(BackendError::UnsupportedOp(format!(
+            "failed inspecting local RPM package `{rpm_path}` (`rpm -qp` exit {})",
+            out.exit_code
+        )));
     }
-    for pkg_name in out.stdout.lines().map(str::trim).filter(|s| !s.is_empty()) {
+    for pkg_name in names {
         ensure_not_protected_package(pkg_name)?;
     }
     Ok(())
 }
 
-fn plan_override_replace(
-    runner: &dyn CommandRunner,
-    rpm_path: &str,
-) -> Result<ActionOutcome, BackendError> {
+fn check_rpm_path_shape(rpm_path: &str) -> Result<(&Path, String), BackendError> {
     validate_non_flag(rpm_path, "override replace RPM path")?;
     let path = Path::new(rpm_path);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing parent traversal in `{rpm_path}`"
+        )));
+    }
     if !path
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("rpm"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("rpm"))
     {
         return Err(BackendError::UnsupportedOp(format!(
             "override replace requires a local `.rpm` file path, got `{rpm_path}`"
@@ -360,23 +376,59 @@ fn plan_override_replace(
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
         ensure_not_protected_package(stem)?;
     }
-    if !path.is_file() {
-        return Err(BackendError::NotFound(format!(
-            "local RPM file not found: {rpm_path}"
+    Ok((path, rpm_path.to_owned()))
+}
+
+fn verify_regular_canon_rpm(path: &Path, raw: &str) -> Result<std::path::PathBuf, BackendError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            BackendError::NotFound(format!("local RPM file not found: {raw}"))
+        } else {
+            BackendError::Io(format!("failed inspecting local RPM `{raw}`: {err}"))
+        }
+    })?;
+    // `symlink_metadata` uses `lstat`, so `is_file()` is false for symlinks.
+    if !meta.is_file() {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing symlink or non-regular file `{raw}`"
         )));
     }
-    verify_local_rpm_package_name(runner, rpm_path)?;
-    Ok(ActionOutcome {
+    let canon = std::fs::canonicalize(path)
+        .map_err(|err| BackendError::Io(format!("failed resolving `{raw}`: {err}")))?;
+    if let Some(stem) = canon.file_stem().and_then(|s| s.to_str()) {
+        ensure_not_protected_package(stem)?;
+    }
+    Ok(canon)
+}
+
+fn validate_override_replace_rpm(
+    runner: &dyn CommandRunner,
+    rpm_path: &str,
+) -> Result<std::path::PathBuf, BackendError> {
+    let (path, raw) = check_rpm_path_shape(rpm_path)?;
+    let canon = verify_regular_canon_rpm(path, &raw)?;
+    verify_local_rpm_package_name(runner, &canon.to_string_lossy())?;
+    Ok(canon)
+}
+
+fn plan_override_replace(
+    runner: &dyn CommandRunner,
+    rpm_path: &str,
+) -> Result<(ActionOutcome, String), BackendError> {
+    let canon = validate_override_replace_rpm(runner, rpm_path)?;
+    let canon_s = canon.to_string_lossy().into_owned();
+    let outcome = ActionOutcome {
         staged: true,
         reboot_required: true,
-        summary: format!("Override replace base package with {rpm_path} (staged; reboot required)"),
+        summary: format!("Override replace base package with {canon_s} (staged; reboot required)"),
         changes: vec![PlannedChange {
             action: "override-replace".to_owned(),
-            name: rpm_path.to_owned(),
+            name: canon_s.clone(),
             version: None,
             source: "native".to_owned(),
         }],
-    })
+    };
+    Ok((outcome, canon_s))
 }
 
 fn collect_active_override_entries(status: &Value) -> Vec<String> {
@@ -439,7 +491,7 @@ pub(crate) fn plan_override(
 ) -> Result<ActionOutcome, BackendError> {
     match op {
         OstreeOverrideOp::Remove(pkgs) => plan_override_remove(runner, pkgs),
-        OstreeOverrideOp::Replace(rpm_path) => plan_override_replace(runner, rpm_path),
+        OstreeOverrideOp::Replace(rpm_path) => Ok(plan_override_replace(runner, rpm_path)?.0),
         OstreeOverrideOp::Reset(pkgs) => plan_override_reset(status, pkgs),
     }
 }
@@ -453,22 +505,27 @@ pub(crate) fn apply_override(
     status: &Value,
     op: &OstreeOverrideOp,
 ) -> Result<ActionOutcome, BackendError> {
-    let outcome = plan_override(runner, status, op)?;
     let mut args = vec!["override".to_owned()];
-    match op {
+    let outcome = match op {
         OstreeOverrideOp::Remove(pkgs) => {
+            let out = plan_override_remove(runner, pkgs)?;
             args.push("remove".to_owned());
             args.extend(pkgs.iter().cloned());
+            out
         }
         OstreeOverrideOp::Replace(rpm_path) => {
+            let (out, canon_s) = plan_override_replace(runner, rpm_path)?;
             args.push("replace".to_owned());
-            args.push(rpm_path.clone());
+            args.push(canon_s);
+            out
         }
         OstreeOverrideOp::Reset(pkgs) => {
+            let out = plan_override_reset(status, pkgs)?;
             args.push("reset".to_owned());
             args.extend(pkgs.iter().cloned());
+            out
         }
-    }
+    };
     let _ = run_checked(runner, "rpm-ostree", &args, true)?;
     Ok(outcome)
 }

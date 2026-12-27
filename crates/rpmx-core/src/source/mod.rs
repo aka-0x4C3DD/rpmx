@@ -301,7 +301,8 @@ pub(crate) fn verify_no_symlink_under_root(
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn canonical_non_symlink_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let meta = std::fs::symlink_metadata(dir).ok()?;
-    (!meta.file_type().is_symlink() && meta.is_dir())
+    // `symlink_metadata` uses `lstat`, so `is_dir()` is false for symlinks.
+    meta.is_dir()
         .then(|| std::fs::canonicalize(dir).ok())
         .flatten()
 }
@@ -1276,5 +1277,27 @@ mod tests {
         assert!(!is_version_suffix_token("app", "1.2-rc1"));
         assert!(is_version_suffix_token("app", "v1.2+git"));
         assert!(is_version_suffix_token("app", "V2.0.1"));
+    }
+
+    #[cfg(all(unix, any(feature = "provider-appimage", feature = "provider-tarball")))]
+    #[test]
+    fn verify_path_rejects_symlink_component_pointing_back_into_same_root() {
+        with_srcmod_dir("srcmod-self-sym", |dir, src| {
+            let real_sub = dir.join("real");
+            let real_file = real_sub.join("app.bin");
+            let sym_sub = dir.join("sym");
+            std::fs::create_dir_all(&real_sub).expect("mkdir real");
+            std::fs::write(&real_file, b"ok").expect("write real");
+            std::os::unix::fs::symlink(&real_sub, &sym_sub).expect("symlink sub");
+            let _ = src;
+            let canon_root = canonical_non_symlink_dir(dir).expect("canon dir");
+            assert_eq!(canonical_non_symlink_dir(&sym_sub), None);
+            let roots = [(Some(dir.to_path_buf()), canon_root)];
+            assert!(verify_path_strictly_inside_roots(&real_file, &roots, "outside").is_ok());
+            assert!(matches!(
+                verify_path_strictly_inside_roots(&sym_sub.join("app.bin"), &roots, "outside"),
+                Err(BackendError::UnsupportedOp(_))
+            ));
+        });
     }
 }

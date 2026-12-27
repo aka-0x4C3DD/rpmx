@@ -626,7 +626,9 @@ fn adopt_target_with_paths_handles_user_binaries_and_tarball_removal() {
     let bin_dir = home.join(".local/bin");
     fs::create_dir_all(&bin_dir).expect("mkdir bin");
     let paths = build_adopt_paths(&base, &home);
-    let _env_paths = AdoptPaths::from_env();
+    let env_paths = AdoptPaths::from_env();
+    assert!(!env_paths.user_prefix.as_os_str().is_empty());
+    assert!(!env_paths.appimages_dir.as_os_str().is_empty());
     let runner = ShaRunner::new();
 
     let tool = bin_dir.join("mytool");
@@ -771,5 +773,270 @@ fn adopt_target_with_paths_supports_appimage_standalone_when_tarball_disabled() 
     let res =
         apply_adopt_target_with_paths(&paths, &appimg, None, None, &runner).expect("adopt ai");
     assert_eq!(res.changes[0].source, "appimage");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn adopted_appimage_remove_and_rollback_restore_original_external_paths() {
+    let base = workspace_tmp("rpmx-adopted-rollback");
+    let home = base.join("home");
+    let ext_bin = home.join("Apps/Kdenlive.AppImage");
+    let apps_dir = home.join(".local/share/applications");
+    let desktop = apps_dir.join("kdenlive.desktop");
+    write_elf_appimage(&ext_bin, "kdenlive-ext");
+    fs::create_dir_all(desktop.parent().expect("apps parent")).expect("mkdir apps");
+    fs::write(
+        &desktop,
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Kdenlive\nExec=\"{}\" %U\n",
+            ext_bin.display()
+        ),
+    )
+    .expect("write desktop");
+
+    let paths = AppImagePaths {
+        appimages_dir: home.join(".local/share/rpmx/appimages"),
+        applications_dir: apps_dir,
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+    };
+    let runner = ShaRunner::new();
+    let mut prov = AppImageProvider::with_paths(paths.clone(), false, &runner)
+        .with_home_dir(home.clone())
+        .with_backup_policy(true, 3);
+    prov = prov.with_xdg_dirs(Some(home.join(".local/share")), None);
+
+    let adopted = prov
+        .adopt_external_appimage(&ext_bin, None, false)
+        .expect("adopt");
+    assert_eq!(adopted.changes[0].action, "adopt");
+
+    prov.apply(&MutatingOp::Remove {
+        pkg: "Kdenlive".to_owned(),
+        delete_data: false,
+    })
+    .expect("remove trashes adopted appimage");
+    assert!(!ext_bin.exists());
+    assert!(!desktop.exists());
+
+    let rb = prov
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback");
+    assert_eq!(rb.changes[0].action, "rollback");
+    assert!(
+        ext_bin.is_file(),
+        "rollback must restore original external path"
+    );
+    assert!(
+        desktop.is_file(),
+        "rollback must restore original desktop path"
+    );
+    assert!(
+        !paths.appimages_dir.join("Kdenlive.AppImage").exists(),
+        "rollback must not move adopted binary into managed appimages_dir"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn external_appimage_collisions_and_info_lookup_work() {
+    let base = workspace_tmp("rpmx-ext-dups");
+    let home = base.join("home");
+    let (d1, d2, d3) = (home.join("a/sub"), home.join("b/sub"), home.join("c/sub"));
+    for d in [&d1, &d2, &d3] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+    let (t1, t2, t3) = (
+        d1.join("Dup.AppImage"),
+        d2.join("Dup.AppImage"),
+        d3.join("Dup.AppImage"),
+    );
+    for (p, l) in [(&t1, "1"), (&t2, "2"), (&t3, "3")] {
+        write_elf_appimage(p, l);
+    }
+    let runner = ShaRunner::new();
+    let prov = AppImageProvider::with_paths(
+        AppImagePaths {
+            appimages_dir: home.join(".local/share/rpmx/appimages"),
+            applications_dir: home.join(".local/share/applications"),
+            state: StatePaths {
+                user_db: base.join("u.db"),
+                system_db: base.join("s.db"),
+            },
+        },
+        false,
+        &runner,
+    )
+    .with_home_dir(home)
+    .with_external_dirs(vec![d1, d2, d3]);
+    let items = prov.list(ListFilter::Installed).expect("list dups");
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["Dup", "Dup#2", "Dup@sub"]);
+    assert!(prov.info(&t3.to_string_lossy()).is_ok());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn appimage_launchers_and_portable_sidecar_cleanup_work() {
+    let base = workspace_tmp("rpmx-ext-sidecar");
+    let home = base.join("home");
+    let appimages_dir = home.join(".local/share/rpmx/appimages");
+    let apps_dir = home.join(".local/share/applications");
+    let custom_dir = home.join("Custom");
+    let (xdg_data, xdg_cache) = (home.join(".local/share"), home.join(".cache"));
+    for d in [
+        &appimages_dir,
+        &apps_dir,
+        &custom_dir,
+        &xdg_data,
+        &xdg_cache,
+    ] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+    let ext_ai = custom_dir.join("Custom.AppImage");
+    let alt_desk = apps_dir.join("custom-alt.desktop");
+    let other_apps = home.join(".local/share/empty-applications");
+    fs::create_dir_all(&other_apps).expect("mkdir other apps");
+    write_elf_appimage(&ext_ai, "c");
+    fs::write(
+        &alt_desk,
+        format!(
+            "[Desktop Entry]\nType=Application\nExec={}\n",
+            ext_ai.display()
+        ),
+    )
+    .expect("write alt desktop");
+    let runner = ShaRunner::new();
+    let state = StatePaths {
+        user_db: base.join("u.db"),
+        system_db: base.join("s.db"),
+    };
+    let prov = AppImageProvider::with_paths(
+        AppImagePaths {
+            appimages_dir: appimages_dir.clone(),
+            applications_dir: apps_dir.clone(),
+            state: state.clone(),
+        },
+        false,
+        &runner,
+    )
+    .with_home_dir(home.clone())
+    .with_external_dirs(vec![custom_dir])
+    .with_xdg_dirs(Some(xdg_data.clone()), Some(xdg_cache.clone()));
+    prov.adopt_external_appimage(&ext_ai, Some("AdoptedDup"), false)
+        .expect("adopt");
+    let prov_rm = AppImageProvider::with_paths(
+        AppImagePaths {
+            appimages_dir: appimages_dir.clone(),
+            applications_dir: other_apps,
+            state,
+        },
+        false,
+        &runner,
+    )
+    .with_home_dir(home)
+    .with_xdg_dirs(Some(xdg_data.clone()), Some(xdg_cache));
+    let out = prov_rm
+        .apply(&MutatingOp::Remove {
+            pkg: "AdoptedDup".into(),
+            delete_data: false,
+        })
+        .expect("rm");
+    assert!(!alt_desk.exists() && out.changes.len() == 3);
+
+    let mgd = appimages_dir.join("Side.AppImage");
+    let side_desk = apps_dir.join("side-third.desktop");
+    write_elf_appimage(&mgd, "side");
+    fs::write(
+        &side_desk,
+        format!(
+            "[Desktop Entry]\nType=Application\nExec={}\n",
+            mgd.display()
+        ),
+    )
+    .expect("write third desktop");
+    fs::create_dir_all(appimages_dir.join("Side.AppImage.home")).expect("mkdir home sidecar");
+    fs::create_dir_all(xdg_data.join("side")).expect("mkdir xdg data");
+    let rm_side = prov
+        .apply(&MutatingOp::Remove {
+            pkg: "Side".into(),
+            delete_data: true,
+        })
+        .expect("rm");
+    assert!(!side_desk.exists() && rm_side.summary.contains("cleaned 2 user data/cache dir(s)"));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(all(feature = "provider-appimage", feature = "provider-tarball"))]
+#[test]
+fn adopt_binary_naming_symlink_and_external_dir_edges_work() {
+    let base = workspace_tmp("rpmx-adopt-more");
+    let home = base.join("home");
+    let extra_ext = home.join("CustomExt");
+    let bin_dir = home.join("outside-prefix");
+    for d in [&extra_ext, &bin_dir] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+    let ext_ai = extra_ext.join("Solo.AppImage");
+    write_elf_appimage(&ext_ai, "solo");
+    let state = StatePaths {
+        user_db: base.join("u.db"),
+        system_db: base.join("s.db"),
+    };
+    let runner = ShaRunner::new();
+    let paths_no_home = AdoptPaths {
+        home_dir: None,
+        user_prefix: home.join(".local"),
+        appimages_dir: home.join(".local/share/rpmx/appimages"),
+        applications_dir: home.join(".local/share/applications"),
+        state: state.clone(),
+        external_appimage_dirs: vec![extra_ext],
+    };
+    assert!(plan_adopt_target_with_paths(&paths_no_home, &ext_ai, None, None, &runner).is_ok());
+
+    let paths = AdoptPaths {
+        home_dir: Some(home.clone()),
+        external_appimage_dirs: Vec::new(),
+        ..paths_no_home
+    };
+    for (fname, expected_id) in [
+        ("tool.2", "tool.2"),
+        ("tool.sh", "tool"),
+        (".dotbin", ".dotbin"),
+    ] {
+        let p = bin_dir.join(fname);
+        fs::write(&p, b"bin").expect("write bin");
+        let res =
+            apply_adopt_target_with_paths(&paths, &p, None, None, &runner).expect("adopt bin");
+        assert_eq!(res.changes[0].name, expected_id);
+    }
+    let store = StateStore::with_paths(state.user_db, state.system_db);
+    let (row, _) = store
+        .find_manifest_for_source(StateScope::User, "tarball", "tool")
+        .expect("find")
+        .expect("manifest");
+    assert_eq!(row.prefix, bin_dir.to_string_lossy());
+
+    let dash = bin_dir.join("-bad");
+    fs::write(&dash, b"x").expect("write dash");
+    assert!(matches!(
+        apply_adopt_target_with_paths(&paths, &dash, None, None, &runner),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        apply_adopt_target_with_paths(
+            &paths,
+            &bin_dir.join("tool.sh"),
+            Some("different-alias"),
+            None,
+            &runner
+        ),
+        Err(BackendError::UnsupportedOp(_))
+    ));
     let _ = fs::remove_dir_all(&base);
 }

@@ -76,7 +76,7 @@ pub(crate) fn format_cargo_remove_outcome(
     let bin_dir = cargo_home.join("bin");
     let bins: Vec<String> = read_crates2_records(&cargo_home.join(".crates2.json"))
         .into_iter()
-        .find(|rec| rec.name == pkg || rec.name.eq_ignore_ascii_case(pkg))
+        .find(|rec| rec.name.eq_ignore_ascii_case(pkg))
         .map(|rec| {
             rec.bins
                 .into_iter()
@@ -158,7 +158,8 @@ fn verify_optional_regular_file(path: &Path, label: &str) -> Result<bool, Backen
         Err(e) => return Err(crates_io(&format!("failed inspecting {label}"), path, e)),
         Ok(m) => m,
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    // `symlink_metadata` uses `lstat`, so `is_file()` is false for symlinks.
+    if !meta.is_file() {
         return Err(BackendError::UnsupportedOp(format!(
             "refusing symlinked/non-regular {label} `{}`",
             path.display()
@@ -271,7 +272,8 @@ fn verify_bin_dir_canon(bin_dir: &Path) -> Result<Option<PathBuf>, BackendError>
         Err(e) => return Err(crates_io("failed inspecting Cargo bin dir", bin_dir, e)),
         Ok(m) => m,
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    // `symlink_metadata` uses `lstat`, so `is_dir()` is false for symlinks.
+    if !meta.is_dir() {
         return Err(BackendError::UnsupportedOp(format!(
             "refusing symlinked Cargo bin dir `{}`",
             bin_dir.display()
@@ -345,11 +347,7 @@ fn prune_crates_toml_v1(path: &Path, matched_keys: &[String]) -> Result<(), Back
         }
     }
     if changed {
-        let suffix = if raw.ends_with('\n') && !kept.is_empty() {
-            "\n"
-        } else {
-            ""
-        };
+        let suffix = if raw.ends_with('\n') { "\n" } else { "" };
         write_atomic_sibling(path, format!("{}{suffix}", kept.join("\n")).as_bytes())?;
     }
     Ok(())

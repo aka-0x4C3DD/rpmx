@@ -122,7 +122,7 @@ impl AppImageProvider<'_> {
         Ok((abs_target, canon_target, id))
     }
 
-    fn persist_adopted_appimage(
+    pub(super) fn persist_adopted_appimage(
         &self,
         id: &str,
         abs_target: &Path,
@@ -196,7 +196,7 @@ impl AppImageProvider<'_> {
         roots
     }
 
-    fn adoption_allowed_roots(&self) -> Result<Vec<RootPair>, BackendError> {
+    pub(super) fn adoption_allowed_roots(&self) -> Result<Vec<RootPair>, BackendError> {
         let mut roots = Vec::new();
         if let Some(ref home) = self.home_dir {
             push_non_symlink_root(&mut roots, home);
@@ -290,9 +290,11 @@ fn verify_adopt_target_file(target: &Path) -> Result<PathBuf, BackendError> {
     Ok(abs_target)
 }
 
-pub(super) fn parse_external_appimage_dirs_env() -> Option<Vec<PathBuf>> {
-    let raw = env::var_os("RPMX_EXTERNAL_APPIMAGE_DIRS").filter(|v| !v.is_empty())?;
-    let dirs: Vec<PathBuf> = env::split_paths(&raw)
+pub(super) fn parse_external_appimage_dirs_raw(raw: &std::ffi::OsStr) -> Option<Vec<PathBuf>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let dirs: Vec<PathBuf> = env::split_paths(raw)
         .filter(|p| {
             p.is_absolute()
                 && p != Path::new("/")
@@ -300,6 +302,11 @@ pub(super) fn parse_external_appimage_dirs_env() -> Option<Vec<PathBuf>> {
         })
         .collect();
     (!dirs.is_empty()).then_some(dirs)
+}
+
+pub(super) fn parse_external_appimage_dirs_env() -> Option<Vec<PathBuf>> {
+    let raw = env::var_os("RPMX_EXTERNAL_APPIMAGE_DIRS")?;
+    parse_external_appimage_dirs_raw(&raw)
 }
 
 fn sort_external_results(by_canon: BTreeMap<PathBuf, ExternalAppImage>) -> Vec<ExternalAppImage> {
@@ -325,7 +332,11 @@ fn insert_path_variants(set: &mut HashSet<PathBuf>, path: &Path) {
     }
 }
 
-fn is_inside_managed_dir(path: &Path, managed_dir: &Path, canon_managed: Option<&Path>) -> bool {
+pub(super) fn is_inside_managed_dir(
+    path: &Path,
+    managed_dir: &Path,
+    canon_managed: Option<&Path>,
+) -> bool {
     path.starts_with(managed_dir)
         || canon_managed.is_some_and(|c| fs::canonicalize(path).is_ok_and(|cp| cp.starts_with(c)))
 }
@@ -402,7 +413,7 @@ fn derive_adopt_app_id(
     Ok(id)
 }
 
-fn build_adopted_file_entries(
+pub(super) fn build_adopted_file_entries(
     runner: &dyn crate::adapter::CommandRunner,
     abs_target: &Path,
     bin_sha: String,
@@ -437,4 +448,53 @@ fn format_adopt_summary(id: &str, entries: &[InstalledFileEntry], dry_run: bool)
     let verb = if dry_run { "Adopt" } else { "Adopted" };
     let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     format!("{verb} external AppImage {id} ({})", paths.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static EXT_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn external_appimage_dir_env_parser_and_root_helpers_enforce_guards() {
+        assert_eq!(parse_external_appimage_dirs_raw(&OsString::from("")), None);
+        let bad = std::env::join_paths(["/", "rel/path", "/opt/../bad"]).expect("join bad");
+        assert_eq!(parse_external_appimage_dirs_raw(&bad), None);
+        let mixed = std::env::join_paths(["/", "/opt/ext1", "rel", "/opt/ext2"]).expect("join");
+        assert_eq!(
+            parse_external_appimage_dirs_raw(&mixed),
+            Some(vec![PathBuf::from("/opt/ext1"), PathBuf::from("/opt/ext2")])
+        );
+
+        let seq = EXT_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("ext-unit-{}-{seq}", std::process::id()));
+        let managed = dir.join("managed");
+        fs::create_dir_all(&managed).expect("mkdir managed");
+        let mut roots = Vec::new();
+        push_non_symlink_root(&mut roots, &managed);
+        push_non_symlink_root(&mut roots, &managed);
+        assert_eq!(roots.len(), 1);
+        assert!(is_inside_managed_dir(
+            &managed.join("Foo.AppImage"),
+            &managed,
+            None
+        ));
+        assert!(!is_inside_managed_dir(
+            &dir.join("other/Foo.AppImage"),
+            &managed,
+            fs::canonicalize(&managed).ok().as_deref()
+        ));
+        let entries = [InstalledFileEntry {
+            path: "/tmp/Foo.AppImage".to_owned(),
+            sha256: "a".to_owned(),
+        }];
+        assert!(format_adopt_summary("Foo", &entries, true).starts_with("Adopt external"));
+        assert!(format_adopt_summary("Foo", &entries, false).starts_with("Adopted external"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

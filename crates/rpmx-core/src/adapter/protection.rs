@@ -109,6 +109,11 @@ pub fn ensure_cascade_unprotected(
             if normalized_req.contains(&norm_dep) {
                 return ensure_not_protected_package(&change.name);
             }
+            if requested.is_empty() {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "refusing orphan cleanup: transaction would cascade-remove protected critical system package `{norm_dep}`"
+                )));
+            }
             let target_label = requested.join(", ");
             return Err(BackendError::UnsupportedOp(format!(
                 "refusing to remove `{target_label}`: transaction would cascade-remove protected critical system package `{norm_dep}`"

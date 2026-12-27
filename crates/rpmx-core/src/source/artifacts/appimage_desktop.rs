@@ -182,3 +182,63 @@ fn step_exec_char(
         cur.push(ch);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DESKTOP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_desktop_dir(tag: &str) -> PathBuf {
+        let seq = DESKTOP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("ai-desk-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn desktop_parser_handles_env_vars_sections_size_limit_and_quotes() {
+        assert_eq!(MAX_DESKTOP_ENTRY_BYTES, 256 * 1024);
+        let dir = temp_desktop_dir("parse");
+        let exact = dir.join("exact.desktop");
+        let exact_head = b"[Desktop Entry]\n# comment\n\nType=Application\nExec=/usr/bin/env FOO=1 BAR=2 /opt/ext/App.AppImage --flag\n[Desktop Action Alt]\nExec=/opt/Other.AppImage\n";
+        let mut padded = exact_head.to_vec();
+        padded.resize(
+            usize::try_from(MAX_DESKTOP_ENTRY_BYTES).expect("fits usize"),
+            b' ',
+        );
+        fs::write(&exact, &padded).expect("write exact limit");
+        assert_eq!(
+            parse_desktop_exec_appimage(&exact),
+            Some(PathBuf::from("/opt/ext/App.AppImage"))
+        );
+
+        let too_big = dir.join("toobig.desktop");
+        padded.push(b' ');
+        fs::write(&too_big, &padded).expect("write oversize");
+        assert_eq!(parse_desktop_exec_appimage(&too_big), None);
+
+        let rpmx_managed = dir.join("rpmx-appimage-mine.desktop");
+        let not_desk = dir.join("notes.txt");
+        fs::write(&rpmx_managed, b"[Desktop Entry]\n").expect("write managed");
+        fs::write(&not_desk, b"[Desktop Entry]\n").expect("write txt");
+        assert!(is_third_party_desktop_file(&exact));
+        assert!(!is_third_party_desktop_file(&rpmx_managed));
+        assert!(!is_third_party_desktop_file(&not_desk));
+        assert_eq!(
+            extract_appimage_exec_path("env FOO=1 rel/My.AppImage"),
+            None
+        );
+        assert_eq!(extract_appimage_exec_path("/opt/../bad/My.AppImage"), None);
+        assert_eq!(extract_appimage_exec_path("/opt/bin/notapp"), None);
+        assert_eq!(
+            split_desktop_exec_args("\"/opt/One.AppImage\" \"/opt/Two"),
+            vec!["/opt/One.AppImage", "/opt/Two"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
