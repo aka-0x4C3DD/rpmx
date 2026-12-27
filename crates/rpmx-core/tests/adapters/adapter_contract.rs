@@ -1,5 +1,6 @@
 #[path = "../common/mod.rs"]
 mod common;
+mod lifecycle_protection_and_solvers;
 
 use common::{MockResponse, StubRunner, ok};
 use rpmx_core::adapter::{
@@ -248,6 +249,14 @@ fn rpm_ostree_models_staged_reboot_required_and_parses_status_json() {
             output: ok(status_json),
         },
         MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-qa", "--qf"],
+            expect_elevate: Some(false),
+            output: ok(
+                "htop\t3.3.0-1.fc41\tProcess viewer\nbash\t5.2.32-1.fc41\tGNU Bourne Again shell\n",
+            ),
+        },
+        MockResponse {
             expect_program: "rpm-ostree",
             expect_args_contain: &["status", "--json"],
             expect_elevate: Some(false),
@@ -268,8 +277,13 @@ fn rpm_ostree_models_staged_reboot_required_and_parses_status_json() {
     assert!(adapter.is_immutable());
 
     let installed = adapter.list(ListFilter::Installed).expect("installed");
-    assert_eq!(installed.len(), 2);
+    assert_eq!(installed.len(), 3);
     assert_eq!(installed[0].name, "htop");
+    assert_eq!(installed[0].scope, None);
+    assert_eq!(installed[1].name, "ripgrep");
+    assert_eq!(installed[1].scope, None);
+    assert_eq!(installed[2].name, "bash");
+    assert_eq!(installed[2].scope.as_deref(), Some("base"));
 
     let history = adapter.history().expect("history");
     assert_eq!(history.len(), 2);
@@ -299,6 +313,12 @@ fn transactional_update_delegates_queries_to_zypper_and_sets_reboot_required() {
             expect_args_contain: &["--non-interactive", "--xmlout", "lr"],
             expect_elevate: Some(false),
             output: ok(xml_repos),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list", "--columns", "number,active,default"],
+            expect_elevate: Some(false),
+            output: ok("number,active,default\n0,no,no\n1,yes,yes\n"),
         },
         MockResponse {
             expect_program: "transactional-update",
@@ -511,6 +531,16 @@ fn rpm_ostree_install_remove_rollback_plan_avoids_privileged_update_deployment()
             output: ok(status_json),
         },
         MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-q", "--whatrequires", "--", "vim"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "no package requires vim\n".to_owned(),
+            },
+        },
+        MockResponse {
             expect_program: "rpm-ostree",
             expect_args_contain: &["status", "--json"],
             expect_elevate: Some(false),
@@ -555,7 +585,7 @@ fn rpm_ostree_install_remove_rollback_plan_avoids_privileged_update_deployment()
     assert!(rollback_plan.reboot_required);
 
     let calls = runner.calls();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert!(
         calls
             .iter()
@@ -600,12 +630,24 @@ fn rpm_ostree_lists_requested_local_and_fileoverride_packages() {
       ]
     }"#;
 
-    let runner = StubRunner::new(vec![MockResponse {
-        expect_program: "rpm-ostree",
-        expect_args_contain: &["status", "--json"],
-        expect_elevate: Some(false),
-        output: ok(status_json),
-    }]);
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-qa", "--qf"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "rpmdb unavailable".to_owned(),
+            },
+        },
+    ]);
 
     let adapter = adapter_for(
         &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
@@ -711,10 +753,22 @@ fn transactional_update_rollback_defaults_to_last_when_no_tx_id_given() {
 fn transactional_update_upgrade_omits_unsupported_y_flag() {
     let runner = StubRunner::new(vec![
         MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list", "--columns", "number,active,default"],
+            expect_elevate: Some(false),
+            output: ok("number,active,default\n0,no,no\n1,yes,yes\n"),
+        },
+        MockResponse {
             expect_program: "transactional-update",
             expect_args_contain: &["--non-interactive", "dup"],
             expect_elevate: Some(true),
             output: ok("Please reboot your machine to activate the changes.\n"),
+        },
+        MockResponse {
+            expect_program: "snapper",
+            expect_args_contain: &["--csvout", "list", "--columns", "number,active,default"],
+            expect_elevate: Some(false),
+            output: ok("number,active,default\n0,no,no\n1,yes,yes\n"),
         },
         MockResponse {
             expect_program: "transactional-update",
@@ -1216,6 +1270,17 @@ fn dnf5_remove_exit_zero_with_no_packages_to_remove_maps_to_not_found() {
         },
         MockResponse {
             expect_program: "dnf5",
+            expect_args_contain: &["remove", "--assumeno", "rpmx-nonexistent-pkg"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: "Removing:\n rpmx-nonexistent-pkg x86_64 1.0-1 fedora 1 MiB\nOperation aborted.\n"
+                    .to_owned(),
+                stderr: String::new(),
+            },
+        },
+        MockResponse {
+            expect_program: "dnf5",
             expect_args_contain: &["remove", "-y", "rpmx-nonexistent-pkg"],
             expect_elevate: Some(true),
             output: CommandOutput {
@@ -1243,16 +1308,28 @@ fn dnf5_remove_exit_zero_with_no_packages_to_remove_maps_to_not_found() {
 
 #[test]
 fn rpm_ostree_uninstall_unlayered_maps_not_found() {
-    let runner = StubRunner::new(vec![MockResponse {
-        expect_program: "rpm-ostree",
-        expect_args_contain: &["uninstall", "-y", "vim"],
-        expect_elevate: Some(true),
-        output: CommandOutput {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "error: Package/capability 'vim' is not currently requested\n".to_owned(),
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-q", "--whatrequires", "--", "vim"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "no package requires vim\n".to_owned(),
+            },
         },
-    }]);
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["uninstall", "-y", "vim"],
+            expect_elevate: Some(true),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "error: Package/capability 'vim' is not currently requested\n".to_owned(),
+            },
+        },
+    ]);
     let adapter = adapter_for(
         &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
         &runner,
@@ -1295,6 +1372,16 @@ fn rpm_ostree_propagates_offline_cache_only_only_where_supported() {
             ok("Staging deployment... done\n"),
         ),
         req(&["upgrade", "-C"], true, ok("Staging deployment... done\n")),
+        MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-q", "--whatrequires", "--", "vim"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "no package requires vim\n".to_owned(),
+            },
+        },
         req(
             &["uninstall", "-y", "vim"],
             true,
@@ -1330,26 +1417,25 @@ fn rpm_ostree_propagates_offline_cache_only_only_where_supported() {
 
     let calls = runner.calls();
     assert!(
-        !calls[4]
+        !calls[5]
             .args
             .iter()
             .any(|a| a == "-C" || a == "--cache-only"),
         "uninstall must not pass -C: {:?}",
-        calls[4].args
+        calls[5].args
     );
     assert!(
-        !calls[6]
+        !calls[7]
             .args
             .iter()
             .any(|a| a == "-C" || a == "--cache-only"),
         "rollback must not pass -C: {:?}",
-        calls[6].args
+        calls[7].args
     );
 }
 
-#[test]
-fn rpm_ostree_plan_remove_checks_status_json_for_layered_and_local_packages() {
-    let status_json = r#"{
+fn rpm_ostree_layered_status_json() -> &'static str {
+    r#"{
       "deployments": [
         {
           "id": "fedora-41-staged",
@@ -1369,7 +1455,12 @@ fn rpm_ostree_plan_remove_checks_status_json_for_layered_and_local_packages() {
           "requested-local-fileoverride-packages": []
         }
       ]
-    }"#;
+    }"#
+}
+
+#[test]
+fn rpm_ostree_plan_remove_checks_status_json_for_layered_and_local_packages() {
+    let status_json = rpm_ostree_layered_status_json();
     let runner = StubRunner::new(vec![
         MockResponse {
             expect_program: "rpm-ostree",
@@ -1384,10 +1475,14 @@ fn rpm_ostree_plan_remove_checks_status_json_for_layered_and_local_packages() {
             output: ok(status_json),
         },
         MockResponse {
-            expect_program: "rpm-ostree",
-            expect_args_contain: &["status", "--json"],
+            expect_program: "rpm",
+            expect_args_contain: &["-q", "--whatrequires", "--"],
             expect_elevate: Some(false),
-            output: ok(status_json),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "no package requires".to_owned(),
+            },
         },
         MockResponse {
             expect_program: "rpm-ostree",
@@ -1395,44 +1490,64 @@ fn rpm_ostree_plan_remove_checks_status_json_for_layered_and_local_packages() {
             expect_elevate: Some(false),
             output: ok(status_json),
         },
+        MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-q", "--whatrequires", "--", "rpmx-dummy"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "no package requires".to_owned(),
+            },
+        },
+        MockResponse {
+            expect_program: "rpm-ostree",
+            expect_args_contain: &["status", "--json"],
+            expect_elevate: Some(false),
+            output: ok(status_json),
+        },
+        MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-q", "--whatrequires", "--", "ripgrep"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "no package requires".to_owned(),
+            },
+        },
     ]);
     let adapter = adapter_for(
         &distro(PackageManager::RpmOstree, UpgradeMode::Upgrade, true),
         &runner,
     );
 
-    let base_err = adapter
+    let protected_err = adapter
         .plan(&MutatingOp::Remove {
             pkg: "bash".to_owned(),
             delete_data: false,
         })
+        .expect_err("protected critical pkg must fail plan(Remove) immediately");
+    assert!(matches!(protected_err, BackendError::UnsupportedOp(_)));
+    assert_eq!(runner.calls(), Vec::new());
+
+    let base_err = adapter
+        .plan(&MutatingOp::Remove {
+            pkg: "less".to_owned(),
+            delete_data: false,
+        })
         .expect_err("base/non-layered pkg must fail plan(Remove)");
     assert!(matches!(base_err, BackendError::NotFound(_)));
-
-    assert!(
-        adapter
-            .plan(&MutatingOp::Remove {
-                pkg: "htop".to_owned(),
-                delete_data: false,
-            })
-            .is_ok()
-    );
-    assert!(
-        adapter
-            .plan(&MutatingOp::Remove {
-                pkg: "rpmx-dummy".to_owned(),
-                delete_data: false,
-            })
-            .is_ok()
-    );
-    assert!(
-        adapter
-            .plan(&MutatingOp::Remove {
-                pkg: "ripgrep".to_owned(),
-                delete_data: false,
-            })
-            .is_ok()
-    );
+    for layered in ["htop", "rpmx-dummy", "ripgrep"] {
+        assert!(
+            adapter
+                .plan(&MutatingOp::Remove {
+                    pkg: layered.to_owned(),
+                    delete_data: false,
+                })
+                .is_ok()
+        );
+    }
 
     let calls_before_install = runner.calls().len();
     assert!(
@@ -2510,13 +2625,37 @@ fn transactional_update_and_zypper_remove_missing_map_to_not_found() {
             stderr: stderr.to_owned(),
         },
     };
+    let snapper_idle = || MockResponse {
+        expect_program: "snapper",
+        expect_args_contain: &["--csvout", "list", "--columns", "number,active,default"],
+        expect_elevate: Some(false),
+        output: ok("number,active,default\n0,no,no\n1,yes,yes\n"),
+    };
+    let zypper_dry_ok = || MockResponse {
+        expect_program: "zypper",
+        expect_args_contain: &[
+            "--non-interactive",
+            "--xmlout",
+            "rm",
+            "--dry-run",
+            "rpmx-nonexistent-pkg",
+        ],
+        expect_elevate: Some(false),
+        output: ok(""),
+    };
     let tu_runner = StubRunner::new(vec![
+        snapper_idle(),
+        zypper_dry_ok(),
         tu_call(104, "", ""),
+        snapper_idle(),
+        zypper_dry_ok(),
         tu_call(
             1,
             "",
             "ERROR: `zypper -R /.snapshots/4/snapshot --non-interactive rm -y rpmx-nonexistent-pkg` returned with error code 104.\n",
         ),
+        snapper_idle(),
+        zypper_dry_ok(),
         tu_call(0, "Nothing to do.\nDiscarding snapshot 4.\n", ""),
     ]);
     let tu = adapter_for(
@@ -2530,12 +2669,20 @@ fn transactional_update_and_zypper_remove_missing_map_to_not_found() {
             "transactional-update ({case}) must map missing remove to NotFound, got {res:?}"
         );
     }
+}
 
+#[test]
+fn zypper_remove_missing_maps_to_not_found_across_plan_and_apply() {
+    let rm_op = MutatingOp::Remove {
+        pkg: "rpmx-nonexistent-pkg".to_owned(),
+        delete_data: false,
+    };
     let zyp_runner = StubRunner::new(vec![
         MockResponse {
             expect_program: "zypper",
             expect_args_contain: &[
                 "--non-interactive",
+                "--xmlout",
                 "rm",
                 "--dry-run",
                 "rpmx-nonexistent-pkg",
@@ -2545,6 +2692,42 @@ fn transactional_update_and_zypper_remove_missing_map_to_not_found() {
                 exit_code: 104,
                 stdout: "Keine Anbieter gefunden.\n".to_owned(),
                 stderr: String::new(),
+            },
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &[
+                "--non-interactive",
+                "--xmlout",
+                "rm",
+                "--dry-run",
+                "rpmx-nonexistent-pkg",
+            ],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 5,
+                stdout: String::new(),
+                stderr: "Root privileges are required to run this command.\n".to_owned(),
+            },
+        },
+        MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-q", "--qf", "--", "rpmx-nonexistent-pkg"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "package rpmx-nonexistent-pkg is not installed\n".to_owned(),
+            },
+        },
+        MockResponse {
+            expect_program: "rpm",
+            expect_args_contain: &["-q", "--whatrequires", "--", "rpmx-nonexistent-pkg"],
+            expect_elevate: Some(false),
+            output: CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "no package requires rpmx-nonexistent-pkg\n".to_owned(),
             },
         },
         MockResponse {

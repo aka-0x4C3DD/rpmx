@@ -1,0 +1,775 @@
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+use std::fs;
+#[cfg(all(unix, feature = "provider-appimage"))]
+use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+use std::path::{Path, PathBuf};
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(feature = "provider-appimage")]
+use rpmx_core::adapter::ListFilter;
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+use rpmx_core::adapter::{BackendError, CommandOutput, CommandRequest, CommandRunner, MutatingOp};
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+use rpmx_core::source::{
+    AdoptPaths, SourceProvider as _, apply_adopt_target_with_paths, plan_adopt_target_with_paths,
+};
+#[cfg(feature = "provider-appimage")]
+use rpmx_core::source::{AppImagePaths, AppImageProvider, move_to_xdg_trash};
+#[cfg(feature = "provider-tarball")]
+use rpmx_core::source::{TarballPaths, TarballProvider};
+#[cfg(feature = "provider-appimage")]
+use rpmx_core::state::{InstalledFileEntry, InstalledTarball};
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+use rpmx_core::state::{StatePaths, StateScope, StateStore};
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+static EXT_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn workspace_tmp(prefix: &str) -> PathBuf {
+    let seq = EXT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .join("target/rpmx-test-tmp")
+        .join(format!("{prefix}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir workspace_tmp");
+    dir
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+struct ShaRunner;
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+impl ShaRunner {
+    fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+impl CommandRunner for ShaRunner {
+    fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+        if req.program == "sha256sum" {
+            let target = req.args.last().map_or("file", String::as_str);
+            let bytes = fs::read(target).unwrap_or_else(|_| target.as_bytes().to_vec());
+            let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+            for b in bytes {
+                h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                h2 = h2.rotate_left(7) ^ u64::from(b).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            }
+            let hex = format!(
+                "{h1:016x}{h2:016x}{:016x}{:016x}",
+                h1 ^ h2,
+                h1.wrapping_add(h2)
+            );
+            return Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("{hex}  {target}\n"),
+                stderr: String::new(),
+            });
+        }
+        Err(BackendError::UnsupportedOp(format!(
+            "unexpected command {} in adopt test",
+            req.program
+        )))
+    }
+}
+
+#[cfg(feature = "provider-appimage")]
+fn write_elf_appimage(path: &Path, label: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("mkdir appimage parent");
+    }
+    let mut bytes = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+    bytes.extend_from_slice(label.as_bytes());
+    fs::write(path, bytes).expect("write fake ELF AppImage");
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn xdg_trash_moves_file_encodes_path_and_handles_collisions() {
+    let base = workspace_tmp("rpmx-xdg-trash-spec");
+    let data_home = base.join("xdg-data");
+
+    assert_eq!(
+        move_to_xdg_trash(&base.join("absent.AppImage"), Some(&data_home)).expect("absent ok"),
+        None
+    );
+    assert!(!data_home.join("Trash").exists());
+
+    let src_dir = base.join("src");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+    let first = src_dir.join("My App #1.AppImage");
+    fs::write(&first, b"v1").expect("write v1");
+    let trashed_1 = move_to_xdg_trash(&first, Some(&data_home))
+        .expect("trash 1")
+        .expect("moved 1");
+    assert!(!first.exists());
+    assert_eq!(fs::read(&trashed_1).expect("read 1"), b"v1");
+    #[cfg(unix)]
+    {
+        let files_mode = fs::metadata(data_home.join("Trash/files"))
+            .expect("files meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(files_mode, 0o700);
+    }
+    let info_1 = fs::read_to_string(data_home.join("Trash/info/My App #1.AppImage.trashinfo"))
+        .expect("info1");
+    assert!(info_1.starts_with("[Trash Info]\n"));
+    let path_line = info_1
+        .lines()
+        .find(|l| l.starts_with("Path="))
+        .expect("Path");
+    assert!(path_line.ends_with("/My%20App%20%231.AppImage"));
+    let stamp = info_1
+        .lines()
+        .find(|l| l.starts_with("DeletionDate="))
+        .expect("DeletionDate")
+        .trim_start_matches("DeletionDate=");
+    assert_eq!(stamp.len(), 19);
+    assert!(!stamp.ends_with('Z'));
+
+    fs::write(
+        data_home.join("Trash/files/My App #1.2.AppImage"),
+        b"orphan",
+    )
+    .expect("write orphan collision");
+    let second = src_dir.join("My App #1.AppImage");
+    fs::write(&second, b"v2").expect("write v2");
+    let trashed_2 = move_to_xdg_trash(&second, Some(&data_home))
+        .expect("trash 2")
+        .expect("moved 2");
+    assert_eq!(
+        trashed_2.file_name().and_then(|s| s.to_str()),
+        Some("My App #1.3.AppImage")
+    );
+    assert!(
+        data_home
+            .join("Trash/info/My App #1.3.AppImage.trashinfo")
+            .exists()
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn xdg_trash_rejects_unsafe_paths_forbidden_bases_and_symlinks() {
+    let base = workspace_tmp("rpmx-xdg-trash-guards");
+    let data_home = base.join("xdg-data");
+    let src_dir = base.join("src");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+
+    let existing = src_dir.join("a.AppImage");
+    fs::write(&existing, b"elf").expect("write a.AppImage");
+    for bad in [
+        move_to_xdg_trash(Path::new("rel.AppImage"), Some(&data_home)),
+        move_to_xdg_trash(&base.join("sub/../a.AppImage"), Some(&data_home)),
+        move_to_xdg_trash(&base.join("missing.AppImage"), Some(Path::new("/tmp"))),
+        move_to_xdg_trash(&existing, Some(Path::new("/tmp"))),
+    ] {
+        assert!(matches!(bad, Err(BackendError::UnsupportedOp(_))));
+    }
+
+    #[cfg(unix)]
+    {
+        let link_target = src_dir.join("real.txt");
+        fs::write(&link_target, b"x").expect("write target");
+        let link_path = src_dir.join("link.txt");
+        symlink(&link_target, &link_path).expect("symlink src");
+        assert!(matches!(
+            move_to_xdg_trash(&link_path, Some(&data_home)),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        assert!(link_target.exists());
+
+        let bad_data = base.join("bad-xdg");
+        fs::create_dir_all(bad_data.join("Trash/files")).expect("mkdir files");
+        symlink(base.join("escape"), bad_data.join("Trash/info")).expect("symlink trash info");
+        assert!(matches!(
+            move_to_xdg_trash(&link_target, Some(&bad_data)),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+struct ExternalFixture {
+    base: PathBuf,
+    home: PathBuf,
+    appimages_dir: PathBuf,
+    apps_dir: PathBuf,
+    xdg_data: PathBuf,
+    xdg_cache: PathBuf,
+    state: StatePaths,
+    obsidian_bin: PathBuf,
+    krita_bin: PathBuf,
+    outside_bin: PathBuf,
+    krita_desktop_1: PathBuf,
+    krita_desktop_2: PathBuf,
+}
+
+#[cfg(feature = "provider-appimage")]
+fn seed_external_launchers(
+    apps_dir: &Path,
+    krita_bin: &Path,
+    obsidian_bin: &Path,
+    outside_bin: &Path,
+) -> (PathBuf, PathBuf) {
+    let krita_desktop_1 = apps_dir.join("krita.desktop");
+    let krita_desktop_2 = apps_dir.join("krita-alt.desktop");
+    let files = [
+        (
+            &krita_desktop_1,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Krita\nExec=env QT_SCALE=1 \"{}\" %U\n",
+                krita_bin.display()
+            ),
+        ),
+        (
+            &krita_desktop_2,
+            format!(
+                "[Desktop Entry]\nName=Krita Alt\nExec='{}' --new-instance\n",
+                krita_bin.display()
+            ),
+        ),
+        (
+            &apps_dir.join("rpmx-appimage-Ignore.desktop"),
+            format!("[Desktop Entry]\nExec=\"{}\"\n", obsidian_bin.display()),
+        ),
+        (
+            &apps_dir.join("link-only.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Link\nExec=\"{}\"\n",
+                krita_bin.display()
+            ),
+        ),
+        (
+            &apps_dir.join("relative.desktop"),
+            "[Desktop Entry]\nType=Application\nExec=Krita-5.2.AppImage\n".to_owned(),
+        ),
+        (
+            &apps_dir.join("outside.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nExec={}\n",
+                outside_bin.display()
+            ),
+        ),
+    ];
+    for (p, body) in files {
+        fs::write(p, body).expect("write desktop fixture");
+    }
+    (krita_desktop_1, krita_desktop_2)
+}
+
+#[cfg(feature = "provider-appimage")]
+fn setup_external_fixture(tag: &str) -> ExternalFixture {
+    let base = workspace_tmp(tag);
+    let home = base.join("home");
+    let appimages_dir = base.join("managed-appimages");
+    let apps_dir = home.join(".local/share/applications");
+    let (gear_dir, user_apps_dir) = (home.join("AppImages"), home.join("Applications"));
+    let (custom_dir, xdg_data, xdg_cache) = (
+        home.join("Downloads/Portable"),
+        home.join(".local/share"),
+        home.join(".cache"),
+    );
+    for d in [
+        &appimages_dir,
+        &apps_dir,
+        &gear_dir,
+        &user_apps_dir,
+        &custom_dir,
+        &xdg_data,
+        &xdg_cache,
+    ] {
+        fs::create_dir_all(d).expect("mkdir test tree");
+    }
+    let (obsidian_bin, tool_bin, krita_bin) = (
+        gear_dir.join("Obsidian.AppImage"),
+        user_apps_dir.join("Tool-1.0.AppImage"),
+        custom_dir.join("Krita-5.2.AppImage"),
+    );
+    let (gh_bin, managed_bin, outside_bin) = (
+        gear_dir.join("GhOwned.AppImage"),
+        appimages_dir.join("Managed.AppImage"),
+        base.join("outside/Outside.AppImage"),
+    );
+    for (p, label) in [
+        (&obsidian_bin, "obs"),
+        (&tool_bin, "tool"),
+        (&krita_bin, "krita"),
+        (&gh_bin, "gh"),
+        (&managed_bin, "managed"),
+        (&outside_bin, "outside"),
+    ] {
+        write_elf_appimage(p, label);
+    }
+    fs::write(gear_dir.join("readme.txt"), b"ignore").expect("write txt");
+    let (krita_desktop_1, krita_desktop_2) =
+        seed_external_launchers(&apps_dir, &krita_bin, &obsidian_bin, &outside_bin);
+    #[cfg(unix)]
+    {
+        symlink(&obsidian_bin, gear_dir.join("Symlinked.AppImage")).expect("symlink appimage");
+        symlink(&krita_desktop_1, apps_dir.join("sym.desktop")).expect("symlink desktop");
+    }
+    let state = StatePaths {
+        user_db: base.join("user.db"),
+        system_db: base.join("system.db"),
+    };
+    StateStore::with_paths(state.user_db.clone(), state.system_db.clone())
+        .record_tarball(
+            &InstalledTarball {
+                scope: StateScope::User,
+                source: "github-releases".to_owned(),
+                name: "owner/gh".to_owned(),
+                version: "1.0".to_owned(),
+                prefix: gear_dir.to_string_lossy().into_owned(),
+                sha256: Some("a".repeat(64)),
+                uri: None,
+                installed_at: 1,
+            },
+            &[InstalledFileEntry {
+                path: gh_bin.to_string_lossy().into_owned(),
+                sha256: "a".repeat(64),
+            }],
+        )
+        .expect("record gh manifest");
+    ExternalFixture {
+        base,
+        home,
+        appimages_dir,
+        apps_dir,
+        xdg_data,
+        xdg_cache,
+        state,
+        obsidian_bin,
+        krita_bin,
+        outside_bin,
+        krita_desktop_1,
+        krita_desktop_2,
+    }
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn external_appimage_discovers_read_only_and_guards_unadopted_remove() {
+    let fx = setup_external_fixture("rpmx-ext-discover");
+    let runner = ShaRunner::new();
+    let provider = AppImageProvider::with_paths(
+        AppImagePaths {
+            appimages_dir: fx.appimages_dir.clone(),
+            applications_dir: fx.apps_dir.clone(),
+            state: fx.state.clone(),
+        },
+        false,
+        &runner,
+    )
+    .with_home_dir(fx.home.clone())
+    .with_xdg_dirs(Some(fx.xdg_data.clone()), Some(fx.xdg_cache.clone()));
+
+    let discovered = provider.discover_external_appimages().expect("discover");
+    let ids: Vec<&str> = discovered.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, vec!["Krita-5.2", "Obsidian", "Tool-1.0"]);
+    assert_eq!(
+        discovered[0].desktop_paths,
+        vec![fx.krita_desktop_2.clone(), fx.krita_desktop_1.clone()]
+    );
+
+    let listed = provider.list(ListFilter::Installed).expect("list");
+    let ext_row = listed
+        .iter()
+        .find(|p| p.name == "Krita-5.2")
+        .expect("Krita");
+    assert_eq!(ext_row.scope.as_deref(), Some("external"));
+    assert!(
+        ext_row
+            .summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("External AppImage")
+    );
+
+    for res in [
+        provider.plan(&MutatingOp::Remove {
+            pkg: "Obsidian".to_owned(),
+            delete_data: false,
+        }),
+        provider.apply(&MutatingOp::Remove {
+            pkg: "Obsidian".to_owned(),
+            delete_data: false,
+        }),
+    ] {
+        match res {
+            Err(BackendError::UnsupportedOp(msg)) => {
+                assert!(
+                    msg.contains("Manage with YAPA") && msg.contains("rpmx adopt"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected UnsupportedOp guard, got {other:?}"),
+        }
+    }
+    let _ = fs::remove_dir_all(&fx.base);
+}
+
+#[cfg(feature = "provider-appimage")]
+fn external_provider<'r>(fx: &ExternalFixture, runner: &'r ShaRunner) -> AppImageProvider<'r> {
+    AppImageProvider::with_paths(
+        AppImagePaths {
+            appimages_dir: fx.appimages_dir.clone(),
+            applications_dir: fx.apps_dir.clone(),
+            state: fx.state.clone(),
+        },
+        false,
+        runner,
+    )
+    .with_home_dir(fx.home.clone())
+    .with_xdg_dirs(Some(fx.xdg_data.clone()), Some(fx.xdg_cache.clone()))
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn external_appimage_adoption_and_validation_guards() {
+    let fx = setup_external_fixture("rpmx-ext-adopt");
+    let store = StateStore::with_paths(fx.state.user_db.clone(), fx.state.system_db.clone());
+    let runner = ShaRunner::new();
+    let provider = external_provider(&fx, &runner);
+
+    let dry = provider
+        .adopt_external_appimage(&fx.krita_bin, None, true)
+        .expect("dry adopt");
+    assert_eq!(dry.changes.len(), 3);
+    assert!(
+        store
+            .find_manifest_for_source(StateScope::User, "appimage", "Krita-5.2")
+            .expect("lookup")
+            .is_none()
+    );
+
+    let adopted = provider
+        .adopt_external_appimage(&fx.krita_bin, None, false)
+        .expect("apply adopt");
+    assert_eq!(adopted.changes.len(), 3);
+    assert!(fx.krita_bin.exists());
+    assert!(
+        !provider
+            .discover_external_appimages()
+            .expect("discover after")
+            .iter()
+            .any(|e| e.id == "Krita-5.2")
+    );
+    let listed_after = provider.list(ListFilter::Installed).expect("list after");
+    let matches: Vec<_> = listed_after
+        .iter()
+        .filter(|p| p.name == "Krita-5.2")
+        .collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].scope.as_deref(), Some("user"));
+
+    let bad_payload = fx.home.join("AppImages/Empty.AppImage");
+    fs::write(&bad_payload, b"not-elf").expect("write bad payload");
+    for bad_call in [
+        provider.adopt_external_appimage(&fx.krita_bin, None, false),
+        provider.adopt_external_appimage(&fx.outside_bin, None, false),
+        provider.adopt_external_appimage(&bad_payload, None, false),
+        provider.adopt_external_appimage(&fx.obsidian_bin, Some("Managed"), false),
+    ] {
+        assert!(matches!(bad_call, Err(BackendError::UnsupportedOp(_))));
+    }
+    assert!(matches!(
+        provider.adopt_external_appimage(&fx.home.join("AppImages/NoSuch.AppImage"), None, false),
+        Err(BackendError::NotFound(_))
+    ));
+    let _ = fs::remove_dir_all(&fx.base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn external_appimage_plan_and_trash_removal_preserve_data() {
+    let fx = setup_external_fixture("rpmx-ext-remove");
+    let store = StateStore::with_paths(fx.state.user_db.clone(), fx.state.system_db.clone());
+    let runner = ShaRunner::new();
+    let provider = external_provider(&fx, &runner);
+
+    provider
+        .adopt_external_appimage(&fx.krita_bin, None, false)
+        .expect("adopt krita");
+
+    let plan_keep = provider
+        .plan(&MutatingOp::Remove {
+            pkg: "Krita-5.2".to_owned(),
+            delete_data: false,
+        })
+        .expect("plan keep");
+    let plan_del = provider
+        .plan(&MutatingOp::Remove {
+            pkg: "Krita-5.2".to_owned(),
+            delete_data: true,
+        })
+        .expect("plan del");
+    assert_eq!(plan_keep.changes[0].name, "Krita-5.2");
+    assert_eq!(plan_keep.changes, plan_del.changes);
+    assert_ne!(plan_keep.summary, plan_del.summary);
+    assert!(
+        plan_keep
+            .summary
+            .contains(&fx.krita_bin.display().to_string())
+    );
+    assert!(
+        plan_keep
+            .summary
+            .contains(&fx.krita_desktop_1.display().to_string())
+    );
+
+    let (data_dir, cache_dir) = (fx.xdg_data.join("krita"), fx.xdg_cache.join("krita"));
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&cache_dir).expect("mkdir cache");
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "Krita-5.2".to_owned(),
+            delete_data: false,
+        })
+        .expect("apply remove adopted");
+    assert!(!fx.krita_bin.exists() && !fx.krita_desktop_1.exists() && !fx.krita_desktop_2.exists());
+    assert!(fx.xdg_data.join("Trash/files/Krita-5.2.AppImage").exists());
+    assert!(fx.xdg_data.join("Trash/files/krita.desktop").exists());
+    assert!(fx.xdg_data.join("Trash/files/krita-alt.desktop").exists());
+    assert!(data_dir.exists() && cache_dir.exists());
+    assert!(
+        store
+            .find_manifest_for_source(StateScope::User, "appimage", "Krita-5.2")
+            .expect("lookup deleted")
+            .is_none()
+    );
+    let _ = fs::remove_dir_all(&fx.base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn external_appimage_extra_dirs_and_delete_data_work_without_appimages_dir() {
+    let base = workspace_tmp("rpmx-ext-nodir");
+    let home = base.join("home");
+    let appimages_dir = base.join("absent-appimages");
+    let apps_dir = home.join(".local/share/applications");
+    let (xdg_data, xdg_cache) = (home.join(".local/share"), home.join(".cache"));
+    let extra_dir = base.join("extra-ext");
+    for d in [&apps_dir, &xdg_data, &xdg_cache, &extra_dir] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+    let extra_bin = extra_dir.join("Blender.AppImage");
+    write_elf_appimage(&extra_bin, "blender");
+
+    let runner = ShaRunner::new();
+    let provider = AppImageProvider::with_paths(
+        AppImagePaths {
+            appimages_dir,
+            applications_dir: apps_dir,
+            state: StatePaths {
+                user_db: base.join("user.db"),
+                system_db: base.join("sys.db"),
+            },
+        },
+        false,
+        &runner,
+    )
+    .with_external_dirs(vec![extra_dir])
+    .with_xdg_dirs(Some(xdg_data.clone()), Some(xdg_cache));
+
+    assert_eq!(
+        provider.discover_external_appimages().expect("scan").len(),
+        1
+    );
+    provider
+        .adopt_external_appimage(&extra_bin, None, false)
+        .expect("adopt");
+    let blender_data = xdg_data.join("blender");
+    fs::create_dir_all(&blender_data).expect("mkdir blender data");
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "Blender".to_owned(),
+            delete_data: true,
+        })
+        .expect("remove with delete_data");
+    assert!(!blender_data.exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-tarball")]
+fn build_adopt_paths(base: &Path, home: &Path) -> AdoptPaths {
+    AdoptPaths {
+        home_dir: Some(home.to_path_buf()),
+        user_prefix: home.join(".local"),
+        appimages_dir: home.join(".local/share/rpmx/appimages"),
+        applications_dir: home.join(".local/share/applications"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+        external_appimage_dirs: Vec::new(),
+    }
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn adopt_target_with_paths_handles_user_binaries_and_tarball_removal() {
+    let base = workspace_tmp("rpmx-adopt-tar");
+    let home = base.join("home");
+    let bin_dir = home.join(".local/bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let paths = build_adopt_paths(&base, &home);
+    let _env_paths = AdoptPaths::from_env();
+    let runner = ShaRunner::new();
+
+    let tool = bin_dir.join("mytool");
+    fs::write(&tool, b"#!/bin/sh\necho hi\n").expect("write tool");
+    let dry = plan_adopt_target_with_paths(&paths, &tool, None, None, &runner).expect("dry adopt");
+    assert!(dry.summary.contains("tarball") && dry.changes[0].name == "mytool");
+
+    let store = StateStore::with_paths(paths.state.user_db.clone(), paths.state.system_db.clone());
+    assert!(
+        store
+            .find_manifest_for_source(StateScope::User, "tarball", "mytool")
+            .expect("lookup")
+            .is_none()
+    );
+
+    let applied =
+        apply_adopt_target_with_paths(&paths, &tool, None, None, &runner).expect("apply adopt");
+    assert_eq!(applied.changes[0].source, "tarball");
+    let (row, files) = store
+        .find_manifest_for_source(StateScope::User, "tarball", "mytool")
+        .expect("find tarball")
+        .expect("tarball manifest recorded");
+    assert_eq!(row.prefix, paths.user_prefix.to_string_lossy());
+    assert_eq!(files[0].path, tool.to_string_lossy());
+
+    let tar_provider = TarballProvider::with_paths(
+        StateScope::User,
+        TarballPaths {
+            prefix: paths.user_prefix,
+            state: paths.state,
+        },
+        None,
+        &runner,
+    );
+    let tar_remove = tar_provider
+        .apply(&MutatingOp::Remove {
+            pkg: "mytool".to_owned(),
+            delete_data: false,
+        })
+        .expect("tarball remove adopted binary");
+    assert_eq!(tar_remove.changes[0].name, "mytool");
+    assert!(!tool.exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn adopt_target_with_paths_validates_guards_appimages_and_github_releases() {
+    let base = workspace_tmp("rpmx-adopt-guards");
+    let home = base.join("home");
+    let bin_dir = home.join(".local/bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(home.join(".local/share/applications")).expect("mkdir apps");
+    let paths = build_adopt_paths(&base, &home);
+    let runner = ShaRunner::new();
+
+    let tool2 = bin_dir.join("custom-bin");
+    fs::write(&tool2, b"binary").expect("write tool2");
+    apply_adopt_target_with_paths(&paths, &tool2, Some("my-cli"), None, &runner).expect("adopt 2");
+
+    let outside = base.join("outside.bin");
+    fs::write(&outside, b"x").expect("write outside");
+    let no_home = AdoptPaths {
+        home_dir: None,
+        ..paths.clone()
+    };
+    for bad in [
+        apply_adopt_target_with_paths(&paths, &tool2, Some("other"), None, &runner),
+        plan_adopt_target_with_paths(&paths, Path::new("/etc/hosts"), None, None, &runner),
+        plan_adopt_target_with_paths(&paths, &outside, None, None, &runner),
+        plan_adopt_target_with_paths(&no_home, &tool2, Some("z"), None, &runner),
+    ] {
+        assert!(matches!(bad, Err(BackendError::UnsupportedOp(_))));
+    }
+    assert!(matches!(
+        apply_adopt_target_with_paths(&paths, &bin_dir.join("absent"), None, None, &runner),
+        Err(BackendError::NotFound(_))
+    ));
+
+    #[cfg(feature = "provider-appimage")]
+    {
+        let appimg = home.join("AppImages/Sample.AppImage");
+        write_elf_appimage(&appimg, "sample");
+        assert!(matches!(
+            plan_adopt_target_with_paths(&paths, &appimg, None, Some("a/b"), &runner),
+            Err(BackendError::UnsupportedOp(_))
+        ));
+        let ai_res =
+            apply_adopt_target_with_paths(&paths, &appimg, None, None, &runner).expect("adopt ai");
+        assert_eq!(ai_res.changes[0].source, "appimage");
+    }
+
+    #[cfg(feature = "provider-github-releases")]
+    {
+        let gh_tool = bin_dir.join("rg");
+        fs::write(&gh_tool, b"rg-bin").expect("write rg");
+        let gh_res = apply_adopt_target_with_paths(
+            &paths,
+            &gh_tool,
+            None,
+            Some("https://github.com/BurntSushi/ripgrep"),
+            &runner,
+        )
+        .expect("adopt github-releases");
+        assert_eq!(gh_res.changes[0].source, "github-releases");
+        let store = StateStore::with_paths(paths.state.user_db.clone(), paths.state.system_db);
+        let (gh_row, _) = store
+            .find_manifest_for_source(StateScope::User, "github-releases", "BurntSushi/ripgrep")
+            .expect("find gh")
+            .expect("gh manifest present");
+        assert_eq!(
+            gh_row.uri.as_deref(),
+            Some("https://github.com/BurntSushi/ripgrep")
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(all(feature = "provider-appimage", not(feature = "provider-tarball")))]
+#[test]
+fn adopt_target_with_paths_supports_appimage_standalone_when_tarball_disabled() {
+    let base = workspace_tmp("rpmx-adopt-ai-only");
+    let home = base.join("home");
+    let appimg = home.join("AppImages/Solo.AppImage");
+    write_elf_appimage(&appimg, "solo");
+    let paths = AdoptPaths {
+        home_dir: Some(home.clone()),
+        user_prefix: home.join(".local"),
+        appimages_dir: home.join(".local/share/rpmx/appimages"),
+        applications_dir: home.join(".local/share/applications"),
+        state: StatePaths {
+            user_db: base.join("user.db"),
+            system_db: base.join("sys.db"),
+        },
+        external_appimage_dirs: Vec::new(),
+    };
+    let runner = ShaRunner::new();
+    let dry =
+        plan_adopt_target_with_paths(&paths, &appimg, None, None, &runner).expect("dry adopt ai");
+    assert_eq!(dry.changes[0].source, "appimage");
+    let res =
+        apply_adopt_target_with_paths(&paths, &appimg, None, None, &runner).expect("adopt ai");
+    assert_eq!(res.changes[0].source, "appimage");
+    let _ = fs::remove_dir_all(&base);
+}

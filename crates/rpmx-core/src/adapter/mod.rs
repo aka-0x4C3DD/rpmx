@@ -3,12 +3,19 @@
 
 #[path = "fedora/dnf.rs"]
 mod dnf;
+#[path = "fedora/dnf_solver.rs"]
+pub mod dnf_solver;
+#[path = "fedora/ostree_overrides.rs"]
+pub mod ostree_overrides;
+pub mod protection;
 #[path = "fedora/rpm_ostree.rs"]
 mod rpm_ostree;
 #[path = "opensuse/transactional_update.rs"]
 mod transactional_update;
 #[path = "opensuse/zypper.rs"]
 pub(crate) mod zypper;
+#[path = "opensuse/zypper_solver.rs"]
+pub mod zypper_solver;
 
 use std::collections::HashSet;
 use std::env;
@@ -30,8 +37,10 @@ use crate::distro::{DistroInfo, PackageManager, UpgradeMode, is_executable};
 use crate::events::{ExitCode, PlannedChange};
 
 pub use dnf::DnfAdapter;
+pub use ostree_overrides::{OstreeOverrideOp, OstreeOverridesSummary};
+pub use protection::{ensure_not_protected_package, is_protected_system_package};
 pub use rpm_ostree::RpmOstreeAdapter;
-pub use transactional_update::TransactionalUpdateAdapter;
+pub use transactional_update::{TransactionalUpdateAdapter, has_pending_unbooted_snapshot};
 pub use zypper::ZypperAdapter;
 
 /// Command invocation descriptor passed to a [`CommandRunner`].
@@ -927,6 +936,94 @@ pub trait DistroAdapter {
     /// # Errors
     /// Returns [`BackendError`] if execution or elevation fails.
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError>;
+
+    /// Returns the set of explicitly user-installed package names when supported by the backend.
+    fn user_installed_packages(&self) -> Option<HashSet<String>> {
+        None
+    }
+
+    /// Plans removal of multiple packages in a single backend transaction.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if planning, validation, or protection checks fail.
+    fn plan_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        if pkgs.len() == 1 {
+            return self.plan(&MutatingOp::Remove {
+                pkg: pkgs[0].clone(),
+                delete_data: false,
+            });
+        }
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support batch package removal",
+            self.backend().as_str()
+        )))
+    }
+
+    /// Applies removal of multiple packages in a single backend transaction.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if execution, elevation, or protection checks fail.
+    fn apply_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        if pkgs.len() == 1 {
+            return self.apply(&MutatingOp::Remove {
+                pkg: pkgs[0].clone(),
+                delete_data: false,
+            });
+        }
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support batch package removal",
+            self.backend().as_str()
+        )))
+    }
+
+    /// Plans cleanup of unused/orphan dependencies (`autoremove` / `--unneeded`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if unsupported or if planning/protection checks fail.
+    fn plan_autoremove(&self) -> Result<ActionOutcome, BackendError> {
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support orphan package cleanup",
+            self.backend().as_str()
+        )))
+    }
+
+    /// Applies cleanup of unused/orphan dependencies (`autoremove` / `--unneeded`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if unsupported or if execution/protection checks fail.
+    fn apply_autoremove(&self) -> Result<ActionOutcome, BackendError> {
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support orphan package cleanup",
+            self.backend().as_str()
+        )))
+    }
+
+    /// Returns active `rpm-ostree` layered/override deployment status when applicable.
+    fn ostree_overrides_summary(&self) -> Option<OstreeOverridesSummary> {
+        None
+    }
+
+    /// Plans a Fedora Atomic `rpm-ostree override` operation without mutating state.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if unsupported or validation/protection checks fail.
+    fn plan_ostree_override(&self, _op: &OstreeOverrideOp) -> Result<ActionOutcome, BackendError> {
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support `rpm-ostree override`",
+            self.backend().as_str()
+        )))
+    }
+
+    /// Applies a Fedora Atomic `rpm-ostree override` operation.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if unsupported or execution/protection checks fail.
+    fn apply_ostree_override(&self, _op: &OstreeOverrideOp) -> Result<ActionOutcome, BackendError> {
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support `rpm-ostree override`",
+            self.backend().as_str()
+        )))
+    }
 }
 
 /// Builds the matching [`DistroAdapter`] for a detected [`DistroInfo`].

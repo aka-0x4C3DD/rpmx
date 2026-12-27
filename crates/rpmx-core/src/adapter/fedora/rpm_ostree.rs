@@ -4,6 +4,11 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+use crate::adapter::ostree_overrides::{
+    OstreeOverrideOp, OstreeOverridesSummary, append_rpm_base_packages, apply_override,
+    build_ostree_overrides_summary, check_layered_reverse_deps, plan_override,
+};
+use crate::adapter::protection::ensure_all_unprotected;
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,
     ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, first_non_empty,
@@ -11,6 +16,7 @@ use crate::adapter::{
     strip_rpm_arch, validate_non_flag, validate_op, validate_query,
 };
 use crate::distro::PackageManager;
+use crate::events::PlannedChange;
 
 const REQUESTED_FIELDS: [&str; 3] = [
     "requested-packages",
@@ -39,6 +45,57 @@ impl<'r> RpmOstreeAdapter<'r> {
     pub const fn with_offline(mut self, offline: bool) -> Self {
         self.offline = offline;
         self
+    }
+
+    /// Returns layered packages, active base overrides, and deployment staging state.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if `rpm-ostree status --json` fails or emits invalid JSON.
+    pub fn ostree_overrides_summary(&self) -> Result<OstreeOverridesSummary, BackendError> {
+        let status = self.status_json()?;
+        Ok(build_ostree_overrides_summary(&status))
+    }
+
+    /// Validates and plans a Fedora Atomic `rpm-ostree override` operation.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on invalid/protected operands, missing targets, or command failure.
+    pub fn plan_ostree_override(
+        &self,
+        op: &OstreeOverrideOp,
+    ) -> Result<ActionOutcome, BackendError> {
+        let status = if matches!(op, OstreeOverrideOp::Reset(_)) {
+            self.status_json()?
+        } else {
+            Value::Null
+        };
+        plan_override(self.runner, &status, op)
+    }
+
+    /// Validates and executes a Fedora Atomic `rpm-ostree override` operation.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on validation failure, protection refusal, or backend error.
+    pub fn apply_ostree_override(
+        &self,
+        op: &OstreeOverrideOp,
+    ) -> Result<ActionOutcome, BackendError> {
+        let status = if matches!(op, OstreeOverrideOp::Reset(_)) {
+            self.status_json()?
+        } else {
+            Value::Null
+        };
+        apply_override(self.runner, &status, op)
+    }
+
+    fn plan_non_remove(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
+        let args = self.build_mutating_args(op, true)?;
+        if matches!(op, MutatingOp::Rollback { .. }) {
+            self.ensure_valid_rollback_if_requested(op)?;
+        } else if is_ostree_upgrade_op(op) {
+            let _ = self.run_allow_unchanged(args)?;
+        }
+        Ok(staged_ostree_outcome(op))
     }
 
     fn status_json(&self) -> Result<Value, BackendError> {
@@ -122,6 +179,52 @@ impl<'r> RpmOstreeAdapter<'r> {
         }
         Ok(())
     }
+
+    fn list_installed(&self) -> Result<Vec<PackageSummary>, BackendError> {
+        let status = self.status_json()?;
+        let Some(deployments) = status["deployments"].as_array() else {
+            return Ok(Vec::new());
+        };
+        let target = deployments
+            .iter()
+            .find(|d| d["booted"].as_bool() == Some(true))
+            .or_else(|| deployments.first());
+        let Some(deployment) = target else {
+            return Ok(Vec::new());
+        };
+        let mut pkgs = collect_deployment_packages(deployment);
+        append_rpm_base_packages(self.runner, &mut pkgs);
+        Ok(pkgs)
+    }
+
+    fn list_updates(&self) -> Result<Vec<PackageSummary>, BackendError> {
+        let mut args = vec!["upgrade".to_owned()];
+        if self.offline {
+            args.push("-C".to_owned());
+        }
+        args.push("--check".to_owned());
+        let out = self.run_allow_unchanged(args)?;
+        if out.exit_code == 77 {
+            return Ok(Vec::new());
+        }
+        Ok(out
+            .stdout
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("Version:")
+                    .map(|rest| PackageSummary {
+                        name: "ostree-deployment".to_owned(),
+                        version: Some(rest.trim().to_owned()),
+                        source: "native".to_owned(),
+                        installed: false,
+                        summary: Some("Available rpm-ostree deployment upgrade".to_owned()),
+                        verified: None,
+                        scope: None,
+                    })
+            })
+            .collect())
+    }
 }
 
 impl DistroAdapter for RpmOstreeAdapter<'_> {
@@ -187,47 +290,8 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
 
     fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
         match filter {
-            ListFilter::Installed => {
-                let status = self.status_json()?;
-                let Some(deployments) = status["deployments"].as_array() else {
-                    return Ok(Vec::new());
-                };
-                let target = deployments
-                    .iter()
-                    .find(|d| d["booted"].as_bool() == Some(true))
-                    .or_else(|| deployments.first());
-                let Some(deployment) = target else {
-                    return Ok(Vec::new());
-                };
-                Ok(collect_deployment_packages(deployment))
-            }
-            ListFilter::Updates => {
-                let mut args = vec!["upgrade".to_owned()];
-                if self.offline {
-                    args.push("-C".to_owned());
-                }
-                args.push("--check".to_owned());
-                let out = self.run_allow_unchanged(args)?;
-                if out.exit_code == 77 {
-                    return Ok(Vec::new());
-                }
-                let mut items = Vec::new();
-                for line in out.stdout.lines() {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed.strip_prefix("Version:") {
-                        items.push(PackageSummary {
-                            name: "ostree-deployment".to_owned(),
-                            version: Some(rest.trim().to_owned()),
-                            source: "native".to_owned(),
-                            installed: false,
-                            summary: Some("Available rpm-ostree deployment upgrade".to_owned()),
-                            verified: None,
-                            scope: None,
-                        });
-                    }
-                }
-                Ok(items)
-            }
+            ListFilter::Installed => self.list_installed(),
+            ListFilter::Updates => self.list_updates(),
         }
     }
 
@@ -280,48 +344,119 @@ impl DistroAdapter for RpmOstreeAdapter<'_> {
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         reject_delete_data_if_requested(op, self.backend().as_str())?;
-        let args = self.build_mutating_args(op, true)?;
-        // `rpm-ostree install/uninstall --dry-run` requires privileged D-Bus `UpdateDeployment`;
-        // keep phase-1 planning unprivileged via `status --json` for `Remove`/`Rollback`,
-        // zero calls for `Install`, and `upgrade --preview` for upgrades.
         if let MutatingOp::Remove { pkg, .. } = op {
-            let status = self.status_json()?;
-            let deployments = status["deployments"]
-                .as_array()
-                .map_or(&[][..], Vec::as_slice);
-            let active_or_staged = deployments
-                .iter()
-                .filter(|d| {
-                    d["booted"].as_bool() == Some(true) || d["staged"].as_bool() == Some(true)
-                })
-                .any(|d| deployment_has_requested_pkg(d, pkg));
-            let fallback_first = !deployments.iter().any(|d| {
-                d["booted"].as_bool() == Some(true) || d["staged"].as_bool() == Some(true)
-            }) && deployments
-                .first()
-                .is_some_and(|d| deployment_has_requested_pkg(d, pkg));
-            if !active_or_staged && !fallback_first {
-                return Err(BackendError::NotFound(format!(
-                    "package `{pkg}` is not currently requested in rpm-ostree"
-                )));
-            }
-        } else if matches!(op, MutatingOp::Rollback { .. }) {
-            self.ensure_valid_rollback_if_requested(op)?;
-        } else if matches!(op, MutatingOp::Update { pkg: None } | MutatingOp::Upgrade)
-            || matches!(op, MutatingOp::Update { pkg: Some(p) } if p == "ostree-deployment")
-        {
-            let _ = self.run_allow_unchanged(args)?;
+            return self.plan_remove_many(std::slice::from_ref(pkg));
         }
-        Ok(staged_ostree_outcome(op))
+        self.plan_non_remove(op)
     }
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         reject_delete_data_if_requested(op, self.backend().as_str())?;
+        if let MutatingOp::Remove { pkg, .. } = op {
+            return self.apply_remove_many(std::slice::from_ref(pkg));
+        }
         self.ensure_valid_rollback_if_requested(op)?;
         let args = self.build_mutating_args(op, false)?;
         let _ = run_checked(self.runner, "rpm-ostree", &args, true)?;
         Ok(staged_ostree_outcome(op))
+    }
+
+    fn plan_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        validate_ostree_remove_targets(pkgs)?;
+        let status = self.status_json()?;
+        let deployments = status["deployments"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        for pkg in pkgs {
+            if !deployment_chain_has_pkg(deployments, pkg) {
+                return Err(BackendError::NotFound(format!(
+                    "package `{pkg}` is not currently requested in rpm-ostree"
+                )));
+            }
+        }
+        check_layered_reverse_deps(self.runner, pkgs)?;
+        Ok(staged_ostree_remove_outcome(pkgs))
+    }
+
+    fn apply_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        validate_ostree_remove_targets(pkgs)?;
+        check_layered_reverse_deps(self.runner, pkgs)?;
+        let mut args = vec!["uninstall".to_owned(), "-y".to_owned()];
+        args.extend(pkgs.iter().cloned());
+        let _ = run_checked(self.runner, "rpm-ostree", &args, true)?;
+        Ok(staged_ostree_remove_outcome(pkgs))
+    }
+
+    fn ostree_overrides_summary(&self) -> Option<OstreeOverridesSummary> {
+        self.ostree_overrides_summary().ok()
+    }
+
+    fn plan_ostree_override(&self, op: &OstreeOverrideOp) -> Result<ActionOutcome, BackendError> {
+        Self::plan_ostree_override(self, op)
+    }
+
+    fn apply_ostree_override(&self, op: &OstreeOverrideOp) -> Result<ActionOutcome, BackendError> {
+        Self::apply_ostree_override(self, op)
+    }
+}
+
+fn is_ostree_upgrade_op(op: &MutatingOp) -> bool {
+    matches!(op, MutatingOp::Update { pkg: None } | MutatingOp::Upgrade)
+        || matches!(op, MutatingOp::Update { pkg: Some(p) } if p == "ostree-deployment")
+}
+
+fn validate_ostree_remove_targets(pkgs: &[String]) -> Result<(), BackendError> {
+    if pkgs.is_empty() {
+        return Err(BackendError::UnsupportedOp(
+            "remove requires at least one package name".to_owned(),
+        ));
+    }
+    for pkg in pkgs {
+        validate_non_flag(pkg, "package name")?;
+    }
+    ensure_all_unprotected(pkgs)
+}
+
+fn deployment_chain_has_pkg(deployments: &[Value], pkg: &str) -> bool {
+    let has_active_or_staged = deployments
+        .iter()
+        .any(|d| d["booted"].as_bool() == Some(true) || d["staged"].as_bool() == Some(true));
+    if has_active_or_staged {
+        return deployments
+            .iter()
+            .filter(|d| d["booted"].as_bool() == Some(true) || d["staged"].as_bool() == Some(true))
+            .any(|d| deployment_has_requested_pkg(d, pkg));
+    }
+    deployments
+        .first()
+        .is_some_and(|d| deployment_has_requested_pkg(d, pkg))
+}
+
+fn staged_ostree_remove_outcome(pkgs: &[String]) -> ActionOutcome {
+    let summary = if pkgs.len() == 1 {
+        format!("Remove {} (staged; reboot required)", pkgs[0])
+    } else {
+        format!(
+            "Remove {} packages ({}) (staged; reboot required)",
+            pkgs.len(),
+            pkgs.join(", ")
+        )
+    };
+    let changes = pkgs
+        .iter()
+        .map(|name| PlannedChange {
+            action: "remove".to_owned(),
+            name: name.clone(),
+            version: None,
+            source: "native".to_owned(),
+        })
+        .collect();
+    ActionOutcome {
+        staged: true,
+        reboot_required: true,
+        summary,
+        changes,
     }
 }
 

@@ -1373,3 +1373,6 @@ fn binstall_online_apply_and_plan_cover_supported_mutations_and_reject_unsupport
     assert_ne!(provider.history().expect("history"), Vec::new());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-cargo-binstall")]
+mod cargo_crates2_fallback;

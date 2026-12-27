@@ -2,6 +2,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use crate::adapter::dnf_solver::{
+    DnfRemovePlan, format_dnf_remove_summary, parse_dnf_remove_output, parse_dnf_userinstalled,
+};
+use crate::adapter::protection::{ensure_all_unprotected, ensure_cascade_unprotected};
 use crate::adapter::{
     ActionOutcome, BackendError, CommandOutput, CommandRequest, CommandRunner, DistroAdapter,
     HistoryRecord, ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource, is_hms_time,
@@ -10,6 +14,7 @@ use crate::adapter::{
     validate_non_flag, validate_op, validate_query,
 };
 use crate::distro::PackageManager;
+use crate::events::PlannedChange;
 
 /// Adapter for Fedora `dnf` (dnf4) and `dnf5`.
 pub struct DnfAdapter<'r> {
@@ -183,15 +188,7 @@ impl<'r> DnfAdapter<'r> {
         dry_run: bool,
     ) -> Result<Vec<String>, BackendError> {
         let confirm_flag = if dry_run { "--assumeno" } else { "-y" };
-        let mut prefix_opts = Vec::new();
-        if let Some(parallel) = self.max_parallel_downloads.filter(|n| *n > 0)
-            && matches!(
-                op,
-                MutatingOp::Install { .. } | MutatingOp::Update { .. } | MutatingOp::Upgrade
-            )
-        {
-            prefix_opts.push(format!("--setopt=max_parallel_downloads={parallel}"));
-        }
+        let mut prefix_opts = self.parallel_prefix_opts(op);
         let args = match op {
             MutatingOp::Install { target } => vec!["install", confirm_flag, target.as_str()],
             MutatingOp::Remove { pkg, .. } => vec!["remove", confirm_flag, pkg.as_str()],
@@ -206,17 +203,73 @@ impl<'r> DnfAdapter<'r> {
                 return self.build_source_disable_args(name, dry_run);
             }
             MutatingOp::Rollback { tx_id } => {
-                let id = tx_id.as_deref().unwrap_or("last");
-                return Ok(vec![
-                    "history".to_owned(),
-                    "rollback".to_owned(),
-                    confirm_flag.to_owned(),
-                    id.to_owned(),
-                ]);
+                return Ok(build_dnf_rollback_args(tx_id.as_deref(), confirm_flag));
             }
         };
         prefix_opts.extend(args.into_iter().map(str::to_owned));
         Ok(prefix_opts)
+    }
+
+    fn parallel_prefix_opts(&self, op: &MutatingOp) -> Vec<String> {
+        if let Some(parallel) = self.max_parallel_downloads.filter(|n| *n > 0)
+            && matches!(
+                op,
+                MutatingOp::Install { .. } | MutatingOp::Update { .. } | MutatingOp::Upgrade
+            )
+        {
+            return vec![format!("--setopt=max_parallel_downloads={parallel}")];
+        }
+        Vec::new()
+    }
+
+    fn run_remove_solver_preview(&self, pkgs: &[String]) -> Result<DnfRemovePlan, BackendError> {
+        validate_dnf_remove_targets(pkgs)?;
+        let mut args = vec!["remove".to_owned(), "--assumeno".to_owned()];
+        args.extend(pkgs.iter().cloned());
+        let out = self.runner.run(&CommandRequest {
+            program: self.program().to_owned(),
+            args,
+            elevate: false,
+        })?;
+        let (combined, detail) = redacted_combined_output(&out);
+        ensure_remove_matched_str(&combined, &detail)?;
+        check_dnf_plan_status(self.program(), &out, &combined, &detail)?;
+        parse_remove_preview_output(pkgs, &out)
+    }
+
+    fn run_autoremove_preview(&self) -> Result<(DnfRemovePlan, ActionOutcome), BackendError> {
+        let args = vec!["autoremove".to_owned(), "--assumeno".to_owned()];
+        let out = self.runner.run(&CommandRequest {
+            program: self.program().to_owned(),
+            args,
+            elevate: false,
+        })?;
+        let (combined, detail) = redacted_combined_output(&out);
+        check_dnf_plan_status(self.program(), &out, &combined, &detail)?;
+        let mut parsed = parse_dnf_remove_output(&out.stdout);
+        if parsed.changes.is_empty() && !out.stderr.trim().is_empty() {
+            parsed = parse_dnf_remove_output(&out.stderr);
+        }
+        ensure_cascade_unprotected(&[], &parsed.changes)?;
+        if parsed.changes.is_empty() {
+            return Ok((
+                parsed,
+                ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: "No unused dependencies to remove".to_owned(),
+                    changes: Vec::new(),
+                },
+            ));
+        }
+        let summary = format_dnf_autoremove_summary(&parsed);
+        let outcome = ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary,
+            changes: parsed.changes.clone(),
+        };
+        Ok((parsed, outcome))
     }
 
     fn enrich_search_verified(&self, results: &mut [PackageSummary]) -> Result<(), BackendError> {
@@ -438,49 +491,183 @@ impl DistroAdapter for DnfAdapter<'_> {
     }
 
     fn plan(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
-        let args = self.prepare_mutating_args(op, true)?;
+        validate_op(op)?;
+        reject_delete_data_if_requested(op, self.backend().as_str())?;
+        if let MutatingOp::Remove { pkg, .. } = op {
+            return self.plan_remove_many(std::slice::from_ref(pkg));
+        }
+        let args = self.build_mutating_args(op, true)?;
         let out = self.runner.run(&CommandRequest {
             program: self.program().to_owned(),
             args,
             elevate: false,
         })?;
         let (combined, detail) = redacted_combined_output(&out);
-        ensure_remove_matched(op, &combined, &detail)?;
-        if out.exit_code != 0 {
-            if looks_like_not_found(&combined) {
-                return Err(BackendError::NotFound(detail));
-            }
-            // `dnf --assumeno` normally exits 1 when aborting at the confirmation prompt.
-            if !(out.exit_code == 1 && is_expected_dnf_dry_run_abort(&combined)) {
-                return Err(BackendError::CommandFailed {
-                    program: self.program().to_owned(),
-                    exit_code: out.exit_code,
-                    stderr: detail,
-                });
-            }
-        }
+        check_dnf_plan_status(self.program(), &out, &combined, &detail)?;
         Ok(dnf_outcome(op))
     }
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
-        let args = self.prepare_mutating_args(op, false)?;
+        validate_op(op)?;
+        reject_delete_data_if_requested(op, self.backend().as_str())?;
+        if let MutatingOp::Remove { pkg, .. } = op {
+            return self.apply_remove_many(std::slice::from_ref(pkg));
+        }
+        let args = self.build_mutating_args(op, false)?;
+        let _ = run_checked(self.runner, self.program(), &args, true)?;
+        Ok(dnf_outcome(op))
+    }
+
+    fn user_installed_packages(&self) -> Option<HashSet<String>> {
+        let args = self.query_args(&["repoquery", "--userinstalled", "--qf", "%{name}\n"]);
+        let out = self
+            .runner
+            .run(&CommandRequest {
+                program: self.program().to_owned(),
+                args,
+                elevate: false,
+            })
+            .ok()?;
+        if out.exit_code != 0 {
+            return None;
+        }
+        parse_dnf_userinstalled(&out.stdout)
+    }
+
+    fn plan_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        let plan = self.run_remove_solver_preview(pkgs)?;
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format_dnf_remove_summary(pkgs, &plan),
+            changes: plan.changes,
+        })
+    }
+
+    fn apply_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        let plan = self.run_remove_solver_preview(pkgs)?;
+        let mut args = vec!["remove".to_owned(), "-y".to_owned()];
+        args.extend(pkgs.iter().cloned());
         let out = run_checked(self.runner, self.program(), &args, true)?;
         let (combined, detail) = redacted_combined_output(&out);
-        ensure_remove_matched(op, &combined, &detail)?;
-        Ok(dnf_outcome(op))
+        ensure_remove_matched_str(&combined, &detail)?;
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format_dnf_remove_summary(pkgs, &plan),
+            changes: plan.changes,
+        })
+    }
+
+    fn plan_autoremove(&self) -> Result<ActionOutcome, BackendError> {
+        let (_, outcome) = self.run_autoremove_preview()?;
+        Ok(outcome)
+    }
+
+    fn apply_autoremove(&self) -> Result<ActionOutcome, BackendError> {
+        let (plan, outcome) = self.run_autoremove_preview()?;
+        if outcome.changes.is_empty() {
+            return Ok(outcome);
+        }
+        let args = vec!["autoremove".to_owned(), "-y".to_owned()];
+        let _ = run_checked(self.runner, self.program(), &args, true)?;
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format_dnf_autoremove_summary(&plan),
+            changes: plan.changes,
+        })
     }
 }
 
-impl DnfAdapter<'_> {
-    fn prepare_mutating_args(
-        &self,
-        op: &MutatingOp,
-        dry_run: bool,
-    ) -> Result<Vec<String>, BackendError> {
-        validate_op(op)?;
-        reject_delete_data_if_requested(op, self.backend().as_str())?;
-        self.build_mutating_args(op, dry_run)
+fn build_dnf_rollback_args(tx_id: Option<&str>, confirm_flag: &str) -> Vec<String> {
+    let id = tx_id.unwrap_or("last");
+    vec![
+        "history".to_owned(),
+        "rollback".to_owned(),
+        confirm_flag.to_owned(),
+        id.to_owned(),
+    ]
+}
+
+fn parse_remove_preview_output(
+    pkgs: &[String],
+    out: &CommandOutput,
+) -> Result<DnfRemovePlan, BackendError> {
+    let mut parsed = parse_dnf_remove_output(&out.stdout);
+    if parsed.changes.is_empty() && !out.stderr.trim().is_empty() {
+        parsed = parse_dnf_remove_output(&out.stderr);
     }
+    if parsed.changes.is_empty() {
+        parsed.changes = fallback_remove_changes(pkgs);
+    } else {
+        ensure_cascade_unprotected(pkgs, &parsed.changes)?;
+    }
+    Ok(parsed)
+}
+
+fn validate_dnf_remove_targets(pkgs: &[String]) -> Result<(), BackendError> {
+    if pkgs.is_empty() {
+        return Err(BackendError::UnsupportedOp(
+            "remove requires at least one package name".to_owned(),
+        ));
+    }
+    for pkg in pkgs {
+        validate_non_flag(pkg, "package name")?;
+    }
+    ensure_all_unprotected(pkgs)
+}
+
+fn fallback_remove_changes(pkgs: &[String]) -> Vec<PlannedChange> {
+    pkgs.iter()
+        .map(|name| PlannedChange {
+            action: "remove".to_owned(),
+            name: name.clone(),
+            version: None,
+            source: "native".to_owned(),
+        })
+        .collect()
+}
+
+fn format_dnf_autoremove_summary(plan: &DnfRemovePlan) -> String {
+    let base = format!("Remove {} unused dependencies", plan.changes.len());
+    match &plan.freed_space {
+        Some(space) => format!("{base} (frees {space})"),
+        None => base,
+    }
+}
+
+fn check_dnf_plan_status(
+    program: &str,
+    out: &CommandOutput,
+    combined: &str,
+    detail: &str,
+) -> Result<(), BackendError> {
+    if out.exit_code == 0 {
+        return Ok(());
+    }
+    if looks_like_not_found(combined) {
+        return Err(BackendError::NotFound(detail.to_owned()));
+    }
+    // `dnf --assumeno` normally exits 1 when aborting at the confirmation prompt.
+    if out.exit_code == 1 && is_expected_dnf_dry_run_abort(combined) {
+        return Ok(());
+    }
+    Err(BackendError::CommandFailed {
+        program: program.to_owned(),
+        exit_code: out.exit_code,
+        stderr: detail.to_owned(),
+    })
+}
+
+fn ensure_remove_matched_str(
+    lower_combined: &str,
+    redacted_detail: &str,
+) -> Result<(), BackendError> {
+    if lower_combined.contains("no packages to remove") {
+        return Err(BackendError::NotFound(redacted_detail.to_owned()));
+    }
+    Ok(())
 }
 
 fn redacted_combined_output(out: &CommandOutput) -> (String, String) {
@@ -489,22 +676,13 @@ fn redacted_combined_output(out: &CommandOutput) -> (String, String) {
     (combined, detail)
 }
 
-fn ensure_remove_matched(
-    op: &MutatingOp,
-    lower_combined: &str,
-    redacted_detail: &str,
-) -> Result<(), BackendError> {
-    if matches!(op, MutatingOp::Remove { .. }) && lower_combined.contains("no packages to remove") {
-        return Err(BackendError::NotFound(redacted_detail.to_owned()));
-    }
-    Ok(())
-}
-
 fn is_expected_dnf_dry_run_abort(lower_combined: &str) -> bool {
     [
         "aborted",
         "installing:",
         "removing:",
+        "removing dependent packages:",
+        "removing unused dependencies:",
         "upgrading:",
         "transaction summary",
     ]
