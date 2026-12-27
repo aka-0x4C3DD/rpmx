@@ -42,11 +42,14 @@ use crate::catalog::{
     resolve_package_icon_with, spawn_remote_and_flathub_icon_downloads, user_icon_cache_dir,
 };
 use crate::model::{
-    GuiLaunchOptions, GuiModel, LayoutMode, MAX_CONCURRENT_ICON_DOWNLOADS, PackageSortOrder,
-    TwoStepRepoTrust, UiBanner, ViewTab, classify_local_artifact, format_task_state_label,
-    ignore_update_package, local_cache_root, move_source_priority, read_updates_cache_timestamp_at,
-    record_updates_cache_now_at, should_refresh_updates_cache, unignore_update_package,
+    BatchSelectionTarget, GuiLaunchOptions, GuiModel, InstalledFilterChip, LayoutMode,
+    MAX_CONCURRENT_ICON_DOWNLOADS, PackageSortOrder, TwoStepRepoTrust, UiBanner, ViewTab,
+    classify_local_artifact, format_task_state_label, ignore_update_package, local_cache_root,
+    move_source_priority, read_updates_cache_timestamp_at, record_updates_cache_now_at,
+    should_refresh_updates_cache, unignore_update_package,
 };
+
+const LIST_INSTALLED_ARGS: &[&str] = &["list", "--installed", "--include-meta"];
 
 const TABS: [(&str, &str, ViewTab); 6] = [
     ("Dashboard", "user-home-symbolic", ViewTab::Dashboard),
@@ -115,6 +118,18 @@ pub enum AppMsg {
     UpdatesPage(usize),
     InstalledFilter(String),
     InstalledSort(PackageSortOrder),
+    InstalledChip(InstalledFilterChip),
+    InstalledToggleSelect(bool),
+    InstalledTogglePkg {
+        target: BatchSelectionTarget,
+        selected: bool,
+    },
+    InstalledRemoveSelected,
+    InstalledCleanUnused,
+    AdoptAppImage(String),
+    OstreeOverrideRemove(Vec<String>),
+    OstreeOverrideReplace(String),
+    OstreeOverrideReset(Vec<String>),
     UpdatesFilter(String),
     UpdatesSort(PackageSortOrder),
     ListFilterInput(String),
@@ -166,6 +181,7 @@ pub enum AppMsg {
     ThemeAppearanceChanged,
     ViewportCollapsed(bool),
     StatStripCompact(bool),
+    PackageRowCompact(bool),
     RefreshAfterConfirm,
     FocusSearch,
     QuitApp,
@@ -216,6 +232,7 @@ pub struct AppModel {
     config_path: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     skip_startup_queries: bool,
+    pending_batch_remove_task: Option<TaskId>,
     sender: ComponentSender<Self>,
 }
 
@@ -343,6 +360,42 @@ impl pages::PageCallbacks for UiCallbacks {
 
     fn on_installed_sort(&self, sort: PackageSortOrder) {
         let _ = self.0.send(AppMsg::InstalledSort(sort));
+    }
+
+    fn on_installed_chip(&self, chip: InstalledFilterChip) {
+        let _ = self.0.send(AppMsg::InstalledChip(chip));
+    }
+
+    fn on_installed_toggle_select(&self, active: bool) {
+        let _ = self.0.send(AppMsg::InstalledToggleSelect(active));
+    }
+
+    fn on_installed_toggle_pkg(&self, target: BatchSelectionTarget, selected: bool) {
+        let _ = self.0.send(AppMsg::InstalledTogglePkg { target, selected });
+    }
+
+    fn on_installed_remove_selected(&self) {
+        let _ = self.0.send(AppMsg::InstalledRemoveSelected);
+    }
+
+    fn on_installed_clean_unused(&self) {
+        let _ = self.0.send(AppMsg::InstalledCleanUnused);
+    }
+
+    fn on_adopt_appimage(&self, binary_path: String) {
+        let _ = self.0.send(AppMsg::AdoptAppImage(binary_path));
+    }
+
+    fn on_ostree_override_remove(&self, pkgs: Vec<String>) {
+        let _ = self.0.send(AppMsg::OstreeOverrideRemove(pkgs));
+    }
+
+    fn on_ostree_override_replace(&self, rpm_path: String) {
+        let _ = self.0.send(AppMsg::OstreeOverrideReplace(rpm_path));
+    }
+
+    fn on_ostree_override_reset(&self, pkgs: Vec<String>) {
+        let _ = self.0.send(AppMsg::OstreeOverrideReset(pkgs));
     }
 
     fn on_updates_filter(&self, query: String) {
@@ -1200,25 +1253,40 @@ impl AppModel {
         }
     }
 
+    fn package_item_matches_tab(&self, task_id: TaskId, tab: ViewTab) -> bool {
+        (self.model.is_browse_task(task_id) && tab == ViewTab::Browse)
+            || (self.model.is_installed_task(task_id)
+                && matches!(tab, ViewTab::Installed | ViewTab::Dashboard))
+            || (self.model.is_updates_task(task_id)
+                && matches!(tab, ViewTab::Updates | ViewTab::Dashboard))
+    }
+
     fn item_matches_tab(&self, task_id: TaskId, kind: &str, tab: ViewTab) -> bool {
         match kind {
             "distro" => tab == ViewTab::Dashboard,
-            "package" => {
-                (self.model.is_browse_task(task_id) && tab == ViewTab::Browse)
-                    || (self.model.is_installed_task(task_id)
-                        && matches!(tab, ViewTab::Installed | ViewTab::Dashboard))
-                    || (self.model.is_updates_task(task_id)
-                        && matches!(tab, ViewTab::Updates | ViewTab::Dashboard))
-            }
+            "package" => self.package_item_matches_tab(task_id, tab),
             "source" => matches!(tab, ViewTab::Sources | ViewTab::Dashboard),
             "history-entry" => matches!(tab, ViewTab::Activity | ViewTab::Dashboard),
+            "installed-meta" => {
+                self.model.is_installed_task(task_id)
+                    && matches!(tab, ViewTab::Installed | ViewTab::Dashboard)
+            }
             _ => false,
+        }
+    }
+
+    fn clear_completed_batch_selection(&mut self, tid: TaskId) {
+        if self.pending_batch_remove_task == Some(tid) {
+            self.pending_batch_remove_task = None;
+            self.model.set_installed_select_mode(false);
+            self.content_dirty = true;
         }
     }
 
     fn process_completed_mutations(&mut self, completed_mutations: Vec<TaskId>) {
         let mut need_refresh = false;
         for tid in completed_mutations {
+            self.clear_completed_batch_selection(tid);
             if let Some(flow) = self.model.take_ready_two_step(tid)
                 && let MutatingOp::Install { target } = flow.op_step_2()
             {
@@ -1277,11 +1345,7 @@ impl AppModel {
                 || self.model.has_queried_installed()
                 || !self.model.installed_items().is_empty())
         {
-            self.dispatch_query(
-                "List installed",
-                &["list", "--installed"],
-                QueryKind::Installed,
-            );
+            self.dispatch_query("List installed", LIST_INSTALLED_ARGS, QueryKind::Installed);
         }
         if !self.model.is_sources_loading()
             && (self.model.tab() == ViewTab::Sources
@@ -1338,11 +1402,9 @@ impl AppModel {
             return None;
         }
         match tab {
-            ViewTab::Installed => Some((
-                "List installed",
-                &["list", "--installed"],
-                QueryKind::Installed,
-            )),
+            ViewTab::Installed => {
+                Some(("List installed", LIST_INSTALLED_ARGS, QueryKind::Installed))
+            }
             ViewTab::Sources => Some(("List sources", &["sources", "list"], QueryKind::Sources)),
             ViewTab::Updates => Some(("Check updates", &["list", "--updates"], QueryKind::Updates)),
             ViewTab::Activity => Some(("Load history", &["history"], QueryKind::History)),
@@ -1456,7 +1518,7 @@ impl AppModel {
             ViewTab::Installed => self.dispatch_query_if_idle(
                 self.model.is_installed_loading(),
                 "List installed",
-                &["list", "--installed"],
+                LIST_INSTALLED_ARGS,
                 QueryKind::Installed,
             ),
             ViewTab::Sources => self.dispatch_query_if_idle(
@@ -1511,7 +1573,12 @@ impl AppModel {
         let _ = self.dispatch_two_phase(&format!("{title_verb} {source_id}"), &plan, &apply, locks);
     }
 
-    fn handle_remove_msg(&mut self, source: String, pkg: String, scope: Option<&str>) {
+    fn handle_remove_msg(
+        &mut self,
+        source: String,
+        pkg: String,
+        scope: Option<&str>,
+    ) -> Option<TaskId> {
         let cfg = self.model.config();
         let explicit_scope = match scope.map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("user") => Some(ScopeSetting::User),
@@ -1549,7 +1616,142 @@ impl AppModel {
             source,
             pkg,
         ]);
-        let _ = self.dispatch_two_phase(&label, &plan_args, &apply_args, locks);
+        self.dispatch_two_phase(&label, &plan_args, &apply_args, locks)
+    }
+
+    fn explicit_scope_for_str(raw: Option<&str>) -> Option<ScopeSetting> {
+        match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("user") => Some(ScopeSetting::User),
+            Some(s) if s.eq_ignore_ascii_case("system") => Some(ScopeSetting::System),
+            _ => None,
+        }
+    }
+
+    fn build_batch_remove_locks(&self, targets: &[BatchSelectionTarget]) -> Vec<ResourceLock> {
+        let cfg = self.model.config();
+        let mut locks = Vec::new();
+        for target in targets {
+            let explicit = Self::explicit_scope_for_str(target.scope.as_deref());
+            let fp = explicit.unwrap_or(cfg.flatpak_scope_setting);
+            let tb = explicit.unwrap_or(cfg.tarball_scope_setting);
+            for lock in infer_locks_for_action(&target.source, fp, tb, &target.name) {
+                if !locks.contains(&lock) {
+                    locks.push(lock);
+                }
+            }
+        }
+        locks
+    }
+
+    fn homogeneous_target_source(targets: &[BatchSelectionTarget]) -> Option<&str> {
+        let first = targets.first()?.source.as_str();
+        targets.iter().all(|t| t.source == first).then_some(first)
+    }
+
+    fn homogeneous_target_scope(targets: &[BatchSelectionTarget]) -> Option<ScopeSetting> {
+        let first = Self::explicit_scope_for_str(targets.first()?.scope.as_deref())?;
+        targets
+            .iter()
+            .all(|t| Self::explicit_scope_for_str(t.scope.as_deref()) == Some(first))
+            .then_some(first)
+    }
+
+    fn build_batch_plan_args(targets: &[BatchSelectionTarget]) -> Vec<String> {
+        let homogeneous_source = Self::homogeneous_target_source(targets);
+        let mut plan_args = Vec::with_capacity(targets.len() + 4);
+        if homogeneous_source.is_some()
+            && let Some(sc) = Self::homogeneous_target_scope(targets)
+        {
+            let flag = match sc {
+                ScopeSetting::User => "--user",
+                ScopeSetting::System => "--system",
+                ScopeSetting::Ask => unreachable!("explicit scope"),
+            };
+            plan_args.push(flag.into());
+        }
+        plan_args.push("remove".into());
+        if let Some(src) = homogeneous_source {
+            plan_args.extend(["--from".into(), src.into()]);
+        }
+        plan_args.extend(targets.iter().map(|t| t.name.clone()));
+        plan_args
+    }
+
+    fn handle_batch_remove_msg(&mut self) {
+        let targets = self.model.selected_installed_targets();
+        if targets.is_empty() {
+            return;
+        }
+        if targets.len() == 1 {
+            let t = &targets[0];
+            self.pending_batch_remove_task =
+                self.handle_remove_msg(t.source.clone(), t.name.clone(), t.scope.as_deref());
+            return;
+        }
+        let plan_args = Self::build_batch_plan_args(&targets);
+        let mut apply_args = Vec::with_capacity(plan_args.len() + 1);
+        apply_args.push("--yes".into());
+        apply_args.extend(plan_args.iter().cloned());
+        let label = format!("Remove {} packages", targets.len());
+        let locks = self.build_batch_remove_locks(&targets);
+        self.pending_batch_remove_task =
+            self.dispatch_two_phase(&label, &plan_args, &apply_args, locks);
+    }
+
+    fn handle_clean_unused_msg(&mut self) {
+        let plan_args = vec!["cleanup".to_owned()];
+        let apply_args = vec!["--yes".to_owned(), "cleanup".to_owned()];
+        let locks = crate::model::clean_unused_locks(self.model.config().flatpak_scope_setting);
+        let _ = self.dispatch_two_phase("Clean unused packages", &plan_args, &apply_args, locks);
+    }
+
+    fn handle_adopt_appimage_msg(&mut self, binary_path: &str) {
+        let trimmed = binary_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let plan_args = vec!["adopt".to_owned(), "--".to_owned(), trimmed.to_owned()];
+        let apply_args = vec![
+            "--yes".to_owned(),
+            "adopt".to_owned(),
+            "--".to_owned(),
+            trimmed.to_owned(),
+        ];
+        let locks = infer_locks_for_action(
+            "appimage",
+            self.model.config().flatpak_scope_setting,
+            self.model.config().tarball_scope_setting,
+            trimmed,
+        );
+        let _ = self.dispatch_two_phase("Adopt AppImage", &plan_args, &apply_args, locks);
+    }
+
+    fn handle_ostree_override_msg(&mut self, subcmd: &str, targets: Vec<String>) {
+        let clean: Vec<String> = targets
+            .into_iter()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if clean.is_empty() {
+            return;
+        }
+        let mut plan_args = Vec::with_capacity(clean.len() + 3);
+        plan_args.extend([
+            "ostree-override".to_owned(),
+            subcmd.to_owned(),
+            "--".to_owned(),
+        ]);
+        plan_args.extend(clean);
+        let mut apply_args = Vec::with_capacity(plan_args.len() + 1);
+        apply_args.push("--yes".to_owned());
+        apply_args.extend(plan_args.iter().cloned());
+        let label = format!("Base override {subcmd}");
+        let _ = self.dispatch_two_phase(
+            &label,
+            &plan_args,
+            &apply_args,
+            vec![ResourceLock::NativeSystem],
+        );
     }
 
     fn open_local_file_chooser(&self, root: &adw::ApplicationWindow) {
@@ -1706,6 +1908,21 @@ impl AppModel {
         }
     }
 
+    fn update_compact_flag(&mut self, is_row: bool, compact: bool) {
+        let changed = if is_row {
+            let prev = self.model.is_package_row_compact();
+            self.model.set_package_row_compact(compact);
+            self.model.is_package_row_compact() != prev
+        } else {
+            let prev = self.model.is_stat_strip_compact();
+            self.model.set_stat_strip_compact(compact);
+            self.model.is_stat_strip_compact() != prev
+        };
+        if changed {
+            self.content_dirty = true;
+        }
+    }
+
     fn handle_ui_layout_msg(
         &mut self,
         msg: AppMsg,
@@ -1723,13 +1940,8 @@ impl AppModel {
                     .apply(root, self.model.config(), self.model.distro(), false);
             }
             AppMsg::ViewportCollapsed(collapsed) => self.handle_viewport_collapsed(collapsed),
-            AppMsg::StatStripCompact(compact) => {
-                let prev = self.model.is_stat_strip_compact();
-                self.model.set_stat_strip_compact(compact);
-                if self.model.is_stat_strip_compact() != prev {
-                    self.content_dirty = true;
-                }
-            }
+            AppMsg::StatStripCompact(compact) => self.update_compact_flag(false, compact),
+            AppMsg::PackageRowCompact(compact) => self.update_compact_flag(true, compact),
             AppMsg::RefreshAfterConfirm => {
                 self.content_dirty = true;
                 self.maybe_present_next_confirmation(root);
@@ -1761,7 +1973,7 @@ impl AppModel {
             AppMsg::RefreshInstalled => self.dispatch_query_if_idle(
                 self.model.is_installed_loading(),
                 "List installed",
-                &["list", "--installed"],
+                LIST_INSTALLED_ARGS,
                 QueryKind::Installed,
             ),
             AppMsg::RefreshSources => self.dispatch_query_if_idle(
@@ -1854,7 +2066,7 @@ impl AppModel {
                 self.handle_install(source, pkg, repo.as_deref());
             }
             AppMsg::Remove { source, pkg, scope } => {
-                self.handle_remove_msg(source, pkg, scope.as_deref());
+                let _ = self.handle_remove_msg(source, pkg, scope.as_deref());
             }
             AppMsg::UpdatePkg { source, pkg } => {
                 self.dispatch_scoped_pkg_action("Update", "update", source, pkg);
@@ -1891,6 +2103,44 @@ impl AppModel {
         }
     }
 
+    fn handle_installed_batch_msg(&mut self, msg: AppMsg) -> Option<AppMsg> {
+        match msg {
+            AppMsg::InstalledChip(chip) => {
+                self.model.set_installed_chip(chip);
+                self.content_dirty = true;
+            }
+            AppMsg::InstalledToggleSelect(active) => {
+                self.model.set_installed_select_mode(active);
+                self.content_dirty = true;
+            }
+            AppMsg::InstalledTogglePkg { target, selected } => {
+                self.model.set_installed_pkg_selected(&target, selected);
+                self.content_dirty = true;
+            }
+            AppMsg::InstalledRemoveSelected => self.handle_batch_remove_msg(),
+            AppMsg::InstalledCleanUnused => self.handle_clean_unused_msg(),
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn handle_installed_adopt_ostree_msg(&mut self, msg: AppMsg) -> Option<AppMsg> {
+        match msg {
+            AppMsg::AdoptAppImage(path) => self.handle_adopt_appimage_msg(&path),
+            AppMsg::OstreeOverrideRemove(pkgs) => {
+                self.handle_ostree_override_msg("remove", pkgs);
+            }
+            AppMsg::OstreeOverrideReplace(rpm_path) => {
+                self.handle_ostree_override_msg("replace", vec![rpm_path]);
+            }
+            AppMsg::OstreeOverrideReset(pkgs) => {
+                self.handle_ostree_override_msg("reset", pkgs);
+            }
+            other => return Some(other),
+        }
+        None
+    }
+
     fn handle_input(&mut self, msg: AppMsg, root: &adw::ApplicationWindow) {
         if self.handle_refresh_query_msg(&msg) {
             return;
@@ -1899,6 +2149,8 @@ impl AppModel {
             .handle_window_or_dialog_msg(msg, root)
             .and_then(|m| self.handle_browse_or_file_msg(m, root))
             .and_then(|m| self.handle_pkg_mutation_msg(m))
+            .and_then(|m| self.handle_installed_batch_msg(m))
+            .and_then(|m| self.handle_installed_adopt_ostree_msg(m))
             .and_then(|m| self.handle_list_bar_msg(m))
             .and_then(|m| self.handle_ui_layout_msg(m, root))
         {
@@ -2503,11 +2755,7 @@ fn dispatch_startup_queries(
         let _ = out.send(AppCmd::CatalogLoaded(Box::new(cat)));
     });
     app.dispatch_query("Detect host", &["detect"], QueryKind::Detect);
-    app.dispatch_query(
-        "List installed",
-        &["list", "--installed"],
-        QueryKind::Installed,
-    );
+    app.dispatch_query("List installed", LIST_INSTALLED_ARGS, QueryKind::Installed);
     app.dispatch_query("List sources", &["sources", "list"], QueryKind::Sources);
     app.dispatch_query("Load history", &["history"], QueryKind::History);
     let ttl = app.model.config().cache_ttl_minutes;
@@ -2592,6 +2840,14 @@ fn connect_split_collapse_sync(
     });
 }
 
+fn build_sp_breakpoint(max_width_sp: f64) -> adw::Breakpoint {
+    adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        max_width_sp,
+        adw::LengthUnit::Sp,
+    ))
+}
+
 fn build_stat_strip_breakpoint_overlay(
     main_col: &gtk::Box,
     tx: &relm4::Sender<AppMsg>,
@@ -2603,21 +2859,34 @@ fn build_stat_strip_breakpoint_overlay(
         .can_focus(false)
         .child(&gtk::Box::new(gtk::Orientation::Horizontal, 0))
         .build();
-    let stat_bp_cond = adw::BreakpointCondition::new_length(
-        adw::BreakpointConditionLengthType::MaxWidth,
-        480.0,
-        adw::LengthUnit::Sp,
-    );
-    let stat_bp = adw::Breakpoint::new(stat_bp_cond);
-    let tx_apply = tx.clone();
-    stat_bp.connect_apply(move |_| {
-        let _ = tx_apply.send(AppMsg::StatStripCompact(true));
+    let row_medium_bp = build_sp_breakpoint(760.0);
+    let row_compact_bp = build_sp_breakpoint(600.0);
+    let stat_bp = build_sp_breakpoint(480.0);
+    for bp in [&row_medium_bp, &row_compact_bp, &stat_bp] {
+        bp_probe_bin.add_breakpoint(bp.clone());
+    }
+
+    let col_apply = main_col.clone();
+    let tx_bp = tx.clone();
+    let prev_row = Cell::new(false);
+    let prev_stat = Cell::new(false);
+    bp_probe_bin.connect_current_breakpoint_notify(move |bin| {
+        let cur = bin.current_breakpoint();
+        let is_stat = cur.as_ref() == Some(&stat_bp);
+        let is_row = is_stat || cur.as_ref() == Some(&row_compact_bp);
+        let is_medium = is_row || cur.as_ref() == Some(&row_medium_bp);
+        if is_medium {
+            col_apply.add_css_class("rpmx-row-medium");
+        } else {
+            col_apply.remove_css_class("rpmx-row-medium");
+        }
+        if prev_row.replace(is_row) != is_row {
+            let _ = tx_bp.send(AppMsg::PackageRowCompact(is_row));
+        }
+        if prev_stat.replace(is_stat) != is_stat {
+            let _ = tx_bp.send(AppMsg::StatStripCompact(is_stat));
+        }
     });
-    let tx_unapply = tx.clone();
-    stat_bp.connect_unapply(move |_| {
-        let _ = tx_unapply.send(AppMsg::StatStripCompact(false));
-    });
-    bp_probe_bin.add_breakpoint(stat_bp);
 
     let content_overlay = gtk::Overlay::new();
     content_overlay.set_child(Some(main_col));
@@ -2683,6 +2952,7 @@ fn build_app_model(
         config_path: init.config_path.clone(),
         cache_dir: init.cache_dir.clone(),
         skip_startup_queries: init.skip_startup_queries,
+        pending_batch_remove_task: None,
         sender: sender.clone(),
     }
 }

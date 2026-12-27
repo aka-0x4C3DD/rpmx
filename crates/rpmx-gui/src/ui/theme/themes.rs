@@ -957,6 +957,24 @@ button.rpmx-category-card {
 .rpmx-distro-theme row.expander:checked image.expander-row-arrow {
   color: @window_fg_color;
 }
+
+.rpmx-row-trailing-track {
+  min-width: 24em;
+}
+.rpmx-row-medium .rpmx-row-trailing-track {
+  min-width: 19.5em;
+}
+.rpmx-row-center-col {
+  min-width: 8.5em;
+}
+.rpmx-row-subtext {
+  font-size: 0.85em;
+  font-weight: 500;
+  color: alpha(@window_fg_color, 0.74);
+  background: none;
+  border: none;
+  padding: 0;
+}
 ";
 
 #[cfg(test)]
@@ -1455,5 +1473,26 @@ mod tests {
         let explicit_css = render_token_css(&cfg, Some(&suse), true);
         assert!(explicit_css.contains("@define-color accent_color"));
         assert!(explicit_css.contains("--accent-color:"));
+    }
+
+    #[test]
+    fn package_row_three_column_css_rules_and_subtext_contrast_hold() {
+        assert!(!KIT_CSS.contains('#'));
+        assert_kit_contains_all(
+            &[
+                ".rpmx-row-trailing-track {\n  min-width: 24em;\n}",
+                ".rpmx-row-medium .rpmx-row-trailing-track {\n  min-width: 19.5em;\n}",
+                ".rpmx-row-center-col {\n  min-width: 8.5em;\n}",
+                ".rpmx-row-subtext {\n  font-size: 0.85em;\n  font-weight: 500;\n  color: alpha(@window_fg_color, 0.74);\n  background: none;\n  border: none;\n  padding: 0;\n}",
+            ],
+            "KIT_CSS package row rule missing",
+        );
+        for (bg, fg) in [
+            ((255, 255, 255), (36, 36, 40)),
+            ((52, 52, 56), (255, 255, 255)),
+        ] {
+            let eff = mix_rgb(bg, fg, 0.74);
+            assert!(test_contrast_ratio(eff, bg) >= 4.5);
+        }
     }
 }

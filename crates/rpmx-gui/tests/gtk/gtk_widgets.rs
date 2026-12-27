@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use relm4::adw::prelude::*;
 use relm4::gtk::{gio, glib, graphene, gsk};
 use relm4::{Component, ComponentController, adw, gtk};
-use rpmx_core::adapter::{HistoryRecord, PackageSummary, RepoSource};
+use rpmx_core::adapter::{HistoryRecord, OstreeOverridesSummary, PackageSummary, RepoSource};
 use rpmx_core::config::{RpmxConfig, ScopeSetting, UpdatesConfig};
 use rpmx_core::diagnostics::{DiagnosticReport, MAX_GITHUB_URL_LEN};
 use rpmx_core::distro::{DistroFamily, DistroInfo, PackageManager, UpgradeMode};
@@ -24,8 +24,8 @@ use rpmx_core::scheduler::{
 use rpmx_gui::bridge::CliBridge;
 use rpmx_gui::catalog::{AppStreamCatalog, AppStreamComponent};
 use rpmx_gui::model::{
-    ConfirmationDraft, GuiModel, LayoutMode, PackageSortOrder, UiBanner, ViewTab,
-    parse_diagnostics_ndjson_output,
+    ConfirmationDraft, GuiModel, InstalledFilterChip, LayoutMode, PackageSortOrder, UiBanner,
+    ViewTab, parse_diagnostics_ndjson_output,
 };
 use rpmx_gui::ui::{
     AppInit, AppModel, AppMsg, dialogs,
@@ -856,6 +856,8 @@ fn run_widget_checks() {
     verify_sources_provider_logos(&dir);
     verify_app_model_dispatch_and_source_logos(&dir);
     verify_dialog_and_pagination_edge_paths(&dir);
+    verify_part3_package_row_alignment_and_responsive(&dir, shots_dir.as_deref());
+    verify_part1_installed_lifecycle_ui(&dir, shots_dir.as_deref());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2931,8 +2933,6 @@ fn verify_m2_dashboard_and_installed(
     flush_events(10);
     controller.emit(AppMsg::SelectTab(ViewTab::Installed));
     flush_events(10);
-    let rm_btn = find_button_by_label(content, "Remove").expect("Remove button");
-    assert!(!rm_btn.has_css_class("destructive-action"));
     assert!(
         controller
             .widgets()
@@ -2944,14 +2944,29 @@ fn verify_m2_dashboard_and_installed(
     flush_events(8);
     assert_eq!(controller.model().state().tab(), ViewTab::Installed);
 
-    let exp = find_first_expander_row(content).expect("Installed ExpanderRow");
-    let source_pill = find_all_matching(exp.upcast_ref(), |w| w.has_css_class("rpmx-pill-tag"))
-        .into_iter()
-        .next()
-        .expect("source_pill");
-    let pill_bounds = source_pill.compute_bounds(&exp).expect("pill bounds");
-    let btn_bounds = rm_btn.compute_bounds(&exp).expect("rm_btn bounds");
-    assert!(pill_bounds.x() < btn_bounds.x());
+    let bash_row = find_widget_by_name(content, "pkg-row::native::bash").expect("bash row");
+    let protected_btn =
+        find_button_by_label(bash_row.upcast_ref(), "Protected").expect("Protected button on bash");
+    assert!(!protected_btn.is_sensitive());
+    let bash_sub =
+        find_widget_by_name(bash_row.upcast_ref(), "pkg-row-subtext").expect("bash subtext");
+    assert!(bash_sub.has_css_class("rpmx-row-subtext"));
+    assert!(
+        bash_sub.compute_bounds(&bash_row).expect("b").x()
+            < protected_btn.compute_bounds(&bash_row).expect("b").x()
+    );
+
+    let curl_row = find_widget_by_name(content, "pkg-row::native::curl").expect("curl row");
+    let rm_btn =
+        find_button_by_label(curl_row.upcast_ref(), "Remove").expect("Remove button on curl");
+    assert!(!rm_btn.has_css_class("destructive-action"));
+    let curl_sub =
+        find_widget_by_name(curl_row.upcast_ref(), "pkg-row-subtext").expect("curl subtext");
+    assert!(curl_sub.has_css_class("rpmx-row-subtext"));
+    assert!(
+        curl_sub.compute_bounds(&curl_row).expect("b").x()
+            < rm_btn.compute_bounds(&curl_row).expect("b").x()
+    );
 }
 
 fn verify_m2_sources_and_browse(
@@ -3027,13 +3042,12 @@ fn verify_m2_updates_and_compact_strip(
             && controller.widgets().list_filter_bar.is_search_mode()
     );
     let upd_exp = find_first_expander_row(content).expect("Updates ExpanderRow");
-    let upd_pill = find_all_matching(upd_exp.upcast_ref(), |w| w.has_css_class("rpmx-pill-tag"))
-        .into_iter()
-        .next()
-        .expect("source_pill");
+    let upd_sub = find_widget_by_name(upd_exp.upcast_ref(), "pkg-row-subtext")
+        .expect("Updates pkg-row-subtext");
+    assert!(upd_sub.has_css_class("rpmx-row-subtext"));
     let ign_btn = find_button_by_label(upd_exp.upcast_ref(), "Ignore").expect("Ignore");
     assert!(
-        upd_pill.compute_bounds(&upd_exp).expect("b1").x()
+        upd_sub.compute_bounds(&upd_exp).expect("b1").x()
             < ign_btn.compute_bounds(&upd_exp).expect("b2").x()
     );
     controller.emit(AppMsg::FocusSearch);
@@ -7959,9 +7973,16 @@ fn verify_dual_scope_installed_and_reboot_warning(base_dir: &Path) {
     .expect("duplicate second flatpak row");
     let tb_row = find_widget_by_name(win.upcast_ref(), "pkg-row::tarball::demo-tar")
         .expect("tarball installed row");
-    assert!(find_widget_by_name(&user_row, "scope-pill:user").is_some());
-    assert!(find_widget_by_name(&sys_row, "scope-pill:system").is_some());
-    assert!(find_widget_by_name(&tb_row, "scope-pill:user").is_some());
+    let row_subtext = |row: &gtk::Widget| -> String {
+        find_widget_by_name(row, "pkg-row-subtext")
+            .and_downcast::<gtk::Label>()
+            .expect("pkg-row-subtext label")
+            .text()
+            .to_string()
+    };
+    assert!(row_subtext(&user_row).contains("Flatpak · User"));
+    assert!(row_subtext(&sys_row).contains("Flatpak · System"));
+    assert!(row_subtext(&tb_row).contains("Tarball · User"));
 
     let sys_tip =
         assert_scoped_remove_plan_call(&sys_row, &win, &calls, "org.example.SharedApp", "system");
@@ -8837,6 +8858,1067 @@ fn run_in_isolated_display() {
     drop(runtime_guard);
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+fn part1_pkg(
+    name: &str,
+    version: Option<&str>,
+    source: &str,
+    installed: bool,
+    scope: Option<&str>,
+    summary: Option<&str>,
+) -> PackageSummary {
+    PackageSummary {
+        name: name.to_owned(),
+        version: version.map(str::to_owned),
+        source: source.to_owned(),
+        installed,
+        summary: summary.map(str::to_owned),
+        verified: Some(true),
+        scope: scope.map(str::to_owned),
+    }
+}
+
+fn assert_trailing_track_alignment(group_widget: &gtk::Widget, ctx: &str) {
+    let tracks = find_all_matching(group_widget, |w| w.has_css_class("rpmx-row-trailing-track"));
+    assert!(
+        tracks.len() >= 2,
+        "{ctx}: expected >= 2 trailing tracks, got {}",
+        tracks.len()
+    );
+    let track_bounds: Vec<_> = tracks
+        .iter()
+        .map(|t| {
+            t.compute_bounds(group_widget)
+                .unwrap_or_else(|| panic!("{ctx}: missing track bounds"))
+        })
+        .collect();
+    let min_x = track_bounds
+        .iter()
+        .map(graphene::Rect::x)
+        .fold(f32::INFINITY, f32::min);
+    let max_x = track_bounds
+        .iter()
+        .map(graphene::Rect::x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let min_w = track_bounds
+        .iter()
+        .map(graphene::Rect::width)
+        .fold(f32::INFINITY, f32::min);
+    let max_w = track_bounds
+        .iter()
+        .map(graphene::Rect::width)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (max_x - min_x) <= 1.0 && (max_w - min_w) <= 1.0,
+        "{ctx}: trailing track misaligned x=({min_x}..{max_x}), w=({min_w}..{max_w})"
+    );
+
+    let centers = find_all_matching(group_widget, |w| w.has_css_class("rpmx-row-center-col"));
+    assert_eq!(
+        centers.len(),
+        tracks.len(),
+        "{ctx}: every trailing track must own one center column"
+    );
+    let center_bounds: Vec<_> = centers
+        .iter()
+        .map(|c| {
+            c.compute_bounds(group_widget)
+                .unwrap_or_else(|| panic!("{ctx}: missing center bounds"))
+        })
+        .collect();
+    assert_center_column_and_subtext_alignment(group_widget, &center_bounds, ctx);
+}
+
+fn assert_center_column_and_subtext_alignment(
+    group_widget: &gtk::Widget,
+    center_bounds: &[graphene::Rect],
+    ctx: &str,
+) {
+    let c_min_x = center_bounds
+        .iter()
+        .map(graphene::Rect::x)
+        .fold(f32::INFINITY, f32::min);
+    let c_max_x = center_bounds
+        .iter()
+        .map(graphene::Rect::x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let c_min_w = center_bounds
+        .iter()
+        .map(graphene::Rect::width)
+        .fold(f32::INFINITY, f32::min);
+    let c_max_w = center_bounds
+        .iter()
+        .map(graphene::Rect::width)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (c_max_x - c_min_x) <= 1.0 && (c_max_w - c_min_w) <= 1.0,
+        "{ctx}: center subtext column misaligned x=({c_min_x}..{c_max_x}), w=({c_min_w}..{c_max_w})"
+    );
+    let sub_centers: Vec<f32> =
+        find_all_matching(group_widget, |w| w.has_css_class("rpmx-row-subtext"))
+            .into_iter()
+            .map(|lbl| {
+                let b = lbl
+                    .compute_bounds(group_widget)
+                    .unwrap_or_else(|| panic!("{ctx}: missing subtext bounds"));
+                b.x() + (b.width() * 0.5)
+            })
+            .collect();
+    let s_min = sub_centers.iter().copied().fold(f32::INFINITY, f32::min);
+    let s_max = sub_centers
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (s_max - s_min) <= 1.0,
+        "{ctx}: subtext label center-X misaligned ({s_min}..{s_max})"
+    );
+    let action_rights: Vec<f32> =
+        find_all_matching(group_widget, |w| w.has_css_class("rpmx-row-action-col"))
+            .into_iter()
+            .map(|act| {
+                let target = act.first_child().unwrap_or(act);
+                let b = target
+                    .compute_bounds(group_widget)
+                    .unwrap_or_else(|| panic!("{ctx}: missing action suffix bounds"));
+                b.x() + b.width()
+            })
+            .collect();
+    let a_min = action_rights.iter().copied().fold(f32::INFINITY, f32::min);
+    let a_max = action_rights
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (a_max - a_min) <= 1.0,
+        "{ctx}: action column right-edge misaligned ({a_min}..{a_max})"
+    );
+}
+
+fn seed_part3_alignment_model() -> GuiModel {
+    let mut model = direct_gui_model(RpmxConfig::default());
+    let mut cat = AppStreamCatalog::default();
+    cat.insert_components(vec![AppStreamComponent {
+        id: "org.example.Mixed".to_owned(),
+        pkgname: Some("firefox".to_owned()),
+        name: "Firefox Browser".to_owned(),
+        summary: Some("Browse the web cleanly across sessions".to_owned()),
+        ..Default::default()
+    }]);
+    model.set_catalog(cat);
+
+    let search_id = TaskId(810);
+    model.begin_browse_search("app", Some(search_id));
+    let mut search_events: Vec<SchedulerEvent> = [
+        part1_pkg(
+            "org.gnome.Done",
+            Some("46.0"),
+            "flatpak",
+            true,
+            Some("user"),
+            Some("Already installed app"),
+        ),
+        part1_pkg(
+            "ripgrep",
+            Some("14.1.0"),
+            "native",
+            false,
+            None,
+            Some("Fast recursive line-oriented search tool"),
+        ),
+        part1_pkg("tiny", None, "copr", false, None, None),
+    ]
+    .into_iter()
+    .map(|p| SchedulerEvent::Item {
+        task_id: search_id,
+        kind: "package".to_owned(),
+        data: serde_json::to_value(p).expect("browse pkg"),
+    })
+    .collect();
+    search_events.push(SchedulerEvent::Finished {
+        task_id: search_id,
+        state: TaskState::Succeeded,
+        staged: false,
+        reboot_required: false,
+        exit_code: 0,
+        summary: None,
+    });
+    model.ingest_events(&search_events);
+    seed_part3_installed_and_updates(&mut model);
+    model
+}
+
+fn seed_part3_installed_and_updates(model: &mut GuiModel) {
+    let inst_id = TaskId(811);
+    model.set_active_installed_task(Some(inst_id));
+    let mut inst_events: Vec<SchedulerEvent> = [
+        part1_pkg(
+            "org.example.App",
+            Some("1.2"),
+            "flatpak",
+            true,
+            Some("user"),
+            Some("User Flatpak app"),
+        ),
+        part1_pkg(
+            "org.example.Sys",
+            Some("3.4"),
+            "flatpak",
+            true,
+            Some("system"),
+            Some("System Flatpak app"),
+        ),
+        part1_pkg(
+            "Kdenlive",
+            None,
+            "appimage",
+            true,
+            Some("external"),
+            Some("External AppImage (/tmp/Kdenlive.AppImage)"),
+        ),
+        part1_pkg("firefox", Some("128.0"), "native", true, None, None),
+    ]
+    .into_iter()
+    .map(|p| SchedulerEvent::Item {
+        task_id: inst_id,
+        kind: "package".to_owned(),
+        data: serde_json::to_value(p).expect("inst pkg"),
+    })
+    .collect();
+    inst_events.push(SchedulerEvent::Finished {
+        task_id: inst_id,
+        state: TaskState::Succeeded,
+        staged: false,
+        reboot_required: false,
+        exit_code: 0,
+        summary: None,
+    });
+    model.ingest_events(&inst_events);
+
+    let upd_id = TaskId(812);
+    model.set_active_updates_task(Some(upd_id));
+    let mut upd_events: Vec<SchedulerEvent> = [
+        part1_pkg(
+            "firefox",
+            Some("129.0"),
+            "native",
+            true,
+            None,
+            Some("Security update"),
+        ),
+        part1_pkg(
+            "org.example.App",
+            Some("1.3"),
+            "flatpak",
+            true,
+            Some("user"),
+            None,
+        ),
+    ]
+    .into_iter()
+    .map(|p| SchedulerEvent::Item {
+        task_id: upd_id,
+        kind: "package".to_owned(),
+        data: serde_json::to_value(p).expect("upd pkg"),
+    })
+    .collect();
+    upd_events.push(SchedulerEvent::Finished {
+        task_id: upd_id,
+        state: TaskState::Succeeded,
+        staged: false,
+        reboot_required: false,
+        exit_code: 0,
+        summary: None,
+    });
+    model.ingest_events(&upd_events);
+}
+
+fn assert_part3_installed_subtexts_and_select(
+    group_widget: &gtk::Widget,
+    content: &gtk::Widget,
+    scale_name: &str,
+) {
+    let mut subtexts = Vec::new();
+    for w in find_all_matching(group_widget, |w| w.has_css_class("rpmx-row-subtext")) {
+        if let Ok(lbl) = w.downcast::<gtk::Label>() {
+            subtexts.push(lbl.text().to_string());
+        }
+    }
+    for expected in [
+        "Flatpak · User",
+        "Flatpak · System",
+        "AppImage · External",
+        "Native",
+    ] {
+        assert!(
+            subtexts.iter().any(|s| s == expected),
+            "{scale_name}: missing subtext '{expected}' in {subtexts:?}"
+        );
+    }
+    let select_btn = find_widget_by_name(content, "installed-select-toggle")
+        .and_downcast::<gtk::ToggleButton>()
+        .expect("Select toggle");
+    select_btn.set_active(true);
+    flush_events(10);
+    let sel_group = find_first_typed::<adw::PreferencesGroup>(content)
+        .expect("Installed PreferencesGroup in select mode");
+    assert_trailing_track_alignment(
+        sel_group.upcast_ref(),
+        &format!("{scale_name} Installed+Select"),
+    );
+}
+
+fn assert_part3_desktop_scales(
+    base_dir: &Path,
+    icon_dir: &Path,
+    sched: &Arc<ExecutionScheduler>,
+    gtk_settings: &gtk::Settings,
+    shots_dir: Option<&Path>,
+) {
+    for (scale_name, dpi, win_w, win_h) in [
+        ("1x", 96 * 1024, 1280, 800),
+        ("1.5x", 96 * 1024 * 3 / 2, 1280, 800),
+        ("2x", 96 * 1024 * 2, 1800, 900),
+    ] {
+        gtk_settings.set_gtk_xft_dpi(dpi);
+        let (ctrl, win) = launch_app_with_size(
+            base_dir,
+            &format!("part3-{scale_name}"),
+            seed_part3_alignment_model(),
+            Arc::clone(sched),
+            Some(icon_dir.to_path_buf()),
+            win_w,
+            win_h,
+        );
+        flush_events(8);
+        if scale_name == "2x" && ctrl.model().state().is_package_row_compact() {
+            close_controller(ctrl, &win);
+            continue;
+        }
+        for (tab, shot_name) in [
+            (ViewTab::Browse, Some("part3-browse-align-1280.png")),
+            (ViewTab::Installed, None),
+            (ViewTab::Updates, Some("part3-updates-align-1280.png")),
+        ] {
+            ctrl.emit(AppMsg::SelectTab(tab));
+            flush_events(12);
+            let content_w = ctrl.widgets().content_box.clone();
+            let content = content_w.upcast_ref::<gtk::Widget>();
+            let group = find_first_typed::<adw::PreferencesGroup>(content)
+                .unwrap_or_else(|| panic!("{scale_name} {tab:?}: missing PreferencesGroup"));
+            assert_trailing_track_alignment(group.upcast_ref(), &format!("{scale_name} {tab:?}"));
+            if scale_name == "1x"
+                && let Some(file) = shot_name
+            {
+                maybe_capture_shot(shots_dir, &win, file, 1280, 800);
+            }
+            if tab == ViewTab::Installed {
+                assert_part3_installed_subtexts_and_select(group.upcast_ref(), content, scale_name);
+            }
+        }
+        close_controller(ctrl, &win);
+    }
+}
+
+fn verify_part3_package_row_alignment_and_responsive(base_dir: &Path, shots_dir: Option<&Path>) {
+    let icon_dir = base_dir.join("icons-part3");
+    let _ = fs::create_dir_all(&icon_dir);
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let gtk_settings = gtk::Settings::default().expect("gtk::Settings");
+    let orig_dpi = gtk_settings.gtk_xft_dpi();
+    let _dpi_guard = DpiResetGuard(gtk_settings.clone(), orig_dpi);
+
+    assert_part3_desktop_scales(base_dir, &icon_dir, &sched, &gtk_settings, shots_dir);
+
+    gtk_settings.set_gtk_xft_dpi(96 * 1024);
+    let (med_ctrl, med_win) = launch_app_with_size(
+        base_dir,
+        "part3-medium",
+        seed_part3_alignment_model(),
+        Arc::clone(&sched),
+        Some(icon_dir.clone()),
+        920,
+        800,
+    );
+    med_ctrl.emit(AppMsg::SelectTab(ViewTab::Installed));
+    assert!(
+        wait_for_condition(Duration::from_secs(3), || {
+            !find_all_matching(med_win.upcast_ref(), |w| w.has_css_class("rpmx-row-medium"))
+                .is_empty()
+        }),
+        "920x800 (<760sp content pane) must apply .rpmx-row-medium"
+    );
+    assert!(!med_ctrl.model().state().is_package_row_compact());
+    let med_group =
+        find_first_typed::<adw::PreferencesGroup>(med_ctrl.widgets().content_box.upcast_ref())
+            .expect("medium PreferencesGroup");
+    assert_trailing_track_alignment(med_group.upcast_ref(), "920x800 medium desktop");
+    close_controller(med_ctrl, &med_win);
+
+    let (cmp_ctrl, cmp_win) = launch_app_with_size(
+        base_dir,
+        "part3-compact-320",
+        seed_part3_alignment_model(),
+        sched,
+        Some(icon_dir),
+        320,
+        700,
+    );
+    assert!(wait_for_condition(Duration::from_secs(3), || {
+        cmp_ctrl.model().state().is_package_row_compact()
+    }));
+    for tab in [ViewTab::Browse, ViewTab::Installed, ViewTab::Updates] {
+        cmp_ctrl.emit(AppMsg::SelectTab(tab));
+        flush_events(12);
+        let content_w = cmp_ctrl.widgets().content_box.clone();
+        let content = content_w.upcast_ref::<gtk::Widget>();
+        assert!(
+            find_all_matching(content, |w| w.has_css_class("rpmx-row-trailing-track")).is_empty(),
+            "{tab:?} compact mode must collapse 3-column tracks"
+        );
+        for row in find_all_matching(content, |w| w.downcast_ref::<adw::ExpanderRow>().is_some()) {
+            let exp = row.downcast::<adw::ExpanderRow>().expect("ExpanderRow");
+            let sub = exp.subtitle().to_string();
+            assert!(
+                !sub.contains("latest"),
+                "{tab:?}: placeholder 'latest' leaked in '{sub}'"
+            );
+            assert!(
+                !sub.contains("No summary available"),
+                "{tab:?}: placeholder summary leaked in '{sub}'"
+            );
+        }
+        let (min_w, _, _, _) = cmp_ctrl
+            .widgets()
+            .content_box
+            .measure(gtk::Orientation::Horizontal, -1);
+        assert!(min_w <= 320, "{tab:?}: compact min_w {min_w} exceeds 320");
+        if tab == ViewTab::Browse {
+            maybe_capture_shot(shots_dir, &cmp_win, "part3-browse-320.png", 360, 700);
+        }
+    }
+    close_controller(cmp_ctrl, &cmp_win);
+}
+
+fn part1_seed_packages() -> Vec<PackageSummary> {
+    vec![
+        part1_pkg(
+            "firefox",
+            Some("128.0"),
+            "native",
+            true,
+            None,
+            Some("Web Browser"),
+        ),
+        part1_pkg(
+            "ripgrep",
+            Some("14.1"),
+            "native",
+            true,
+            None,
+            Some("Fast search CLI"),
+        ),
+        part1_pkg(
+            "libwayland-cursor",
+            Some("1.23"),
+            "native",
+            true,
+            None,
+            Some("Auto dependency"),
+        ),
+        part1_pkg(
+            "bash",
+            Some("5.2"),
+            "native",
+            true,
+            None,
+            Some("System shell"),
+        ),
+        part1_pkg(
+            "toolbox",
+            Some("0.0.99"),
+            "native",
+            true,
+            Some("base"),
+            Some("Base OS tool"),
+        ),
+        part1_pkg(
+            "org.gnome.Calculator",
+            Some("46.0"),
+            "flatpak",
+            true,
+            Some("user"),
+            Some("Calculator"),
+        ),
+        part1_pkg(
+            "Kdenlive",
+            None,
+            "appimage",
+            true,
+            Some("external"),
+            Some("External AppImage (/tmp/mock-kdenlive.AppImage)"),
+        ),
+        part1_pkg(
+            "Obsidian",
+            Some("1.6"),
+            "appimage",
+            true,
+            Some("user"),
+            Some("Adopted AppImage"),
+        ),
+    ]
+}
+
+fn part1_installed_meta_json() -> serde_json::Value {
+    serde_json::json!({
+        "user_installed_known": true,
+        "user_installed_native": ["firefox", "ripgrep"],
+        "protected_native": ["systemd"],
+        "external_appimages": [{
+            "id": "Kdenlive",
+            "binary_path": "/tmp/mock-kdenlive.AppImage",
+            "desktop_paths": ["/tmp/mock-kdenlive.desktop"]
+        }],
+        "ostree_overrides": OstreeOverridesSummary {
+            layered_packages: vec!["htop".to_owned()],
+            base_removals: vec!["toolbox".to_owned()],
+            base_local_replacements: vec!["mesa".to_owned()],
+            base_remote_replacements: Vec::new(),
+            staged_pending: true,
+            staged_summary: Some("Deployment staged for reboot".to_owned()),
+            rollback_available: true,
+        }
+    })
+}
+
+fn emit_part1_installed_list(args: &[String], on_event: &mut Box<dyn FnMut(EventEnvelope) + Send>) {
+    assert!(
+        args.iter().any(|a| a == "--include-meta"),
+        "Installed refresh must pass --include-meta: {args:?}"
+    );
+    on_event(EventEnvelope::now(Event::Start {
+        command: "list".to_owned(),
+        dry_run: false,
+        elevated: false,
+    }));
+    for pkg in part1_seed_packages() {
+        on_event(EventEnvelope::now(Event::Item {
+            kind: "package".to_owned(),
+            data: serde_json::to_value(pkg).expect("list pkg"),
+        }));
+    }
+    on_event(EventEnvelope::now(Event::Item {
+        kind: "installed-meta".to_owned(),
+        data: part1_installed_meta_json(),
+    }));
+    on_event(EventEnvelope::now(Event::Done {
+        ok: true,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Listed 8 package(s)".to_owned()),
+    }));
+}
+
+fn build_part1_confirm_plan(
+    cmd: &str,
+    args: &[String],
+) -> (String, String, bool, bool, Vec<PlannedChange>) {
+    match cmd {
+        "adopt" => (
+            "adopt".to_owned(),
+            "appimage".to_owned(),
+            false,
+            false,
+            vec![
+                PlannedChange {
+                    action: "adopt".to_owned(),
+                    name: "/tmp/mock-kdenlive.AppImage".to_owned(),
+                    version: None,
+                    source: "appimage".to_owned(),
+                },
+                PlannedChange {
+                    action: "adopt".to_owned(),
+                    name: "/tmp/mock-kdenlive.desktop".to_owned(),
+                    version: None,
+                    source: "appimage".to_owned(),
+                },
+            ],
+        ),
+        "cleanup" => (
+            "cleanup".to_owned(),
+            "mixed".to_owned(),
+            true,
+            false,
+            vec![PlannedChange {
+                action: "remove".to_owned(),
+                name: "libunused-dep".to_owned(),
+                version: Some("1.0".to_owned()),
+                source: "native".to_owned(),
+            }],
+        ),
+        "ostree-override" => {
+            let sub = args
+                .iter()
+                .skip_while(|a| *a != "ostree-override")
+                .nth(1)
+                .map_or("remove", String::as_str);
+            let act = format!("ostree-override-{sub}");
+            let target = args.last().cloned().unwrap_or_default();
+            (
+                act.clone(),
+                "native".to_owned(),
+                true,
+                true,
+                vec![PlannedChange {
+                    action: act,
+                    name: target,
+                    version: None,
+                    source: "native".to_owned(),
+                }],
+            )
+        }
+        _ => {
+            let src = args
+                .windows(2)
+                .find(|w| w[0] == "--from")
+                .map_or_else(|| "mixed".to_owned(), |w| w[1].clone());
+            let targets: Vec<PlannedChange> = args
+                .iter()
+                .skip_while(|a| *a != "remove")
+                .skip(1)
+                .filter(|a| !a.starts_with('-') && **a != src)
+                .map(|n| PlannedChange {
+                    action: "remove".to_owned(),
+                    name: n.clone(),
+                    version: Some("1.0".to_owned()),
+                    source: src.clone(),
+                })
+                .collect();
+            ("remove".to_owned(), src, false, false, targets)
+        }
+    }
+}
+
+struct Part1LifecycleExecutor {
+    calls: Arc<std::sync::Mutex<Vec<CommandInvocation>>>,
+}
+
+impl CommandExecutor for Part1LifecycleExecutor {
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        self.calls
+            .lock()
+            .expect("part1 calls lock")
+            .push(invocation.clone());
+        let is_yes = invocation.args.iter().any(|a| a == "--yes");
+        let cmd = invocation
+            .args
+            .iter()
+            .find(|a| !a.starts_with('-') && *a != "json")
+            .cloned()
+            .unwrap_or_default();
+        if cmd == "list" && invocation.args.iter().any(|a| a == "--installed") {
+            emit_part1_installed_list(&invocation.args, &mut on_event);
+            return Ok(Box::new(ScriptedDummyHandle(0)));
+        }
+        if !is_yes
+            && matches!(
+                cmd.as_str(),
+                "remove" | "adopt" | "cleanup" | "ostree-override"
+            )
+        {
+            let (action, source, elevation, reboot, changes) =
+                build_part1_confirm_plan(&cmd, &invocation.args);
+            let summary = match action.as_str() {
+                "adopt" => "Adopt external AppImage Kdenlive".to_owned(),
+                "cleanup" => "Clean Unused Packages and Runtimes".to_owned(),
+                _ => format!("Planned {action}"),
+            };
+            on_event(EventEnvelope::now(Event::ConfirmRequired {
+                action,
+                source,
+                requires_elevation: elevation,
+                reboot_required: reboot,
+                summary,
+                changes,
+            }));
+            on_event(EventEnvelope::now(Event::Done {
+                ok: true,
+                exit_code: 10,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Confirmation required".to_owned()),
+            }));
+            return Ok(Box::new(ScriptedDummyHandle(10)));
+        }
+        on_event(EventEnvelope::now(Event::Done {
+            ok: true,
+            exit_code: 0,
+            staged: cmd == "ostree-override",
+            reboot_required: cmd == "ostree-override",
+            summary: Some("Done".to_owned()),
+        }));
+        Ok(Box::new(ScriptedDummyHandle(0)))
+    }
+}
+
+fn seed_part1_lifecycle_model() -> GuiModel {
+    let mut model = direct_gui_model(RpmxConfig {
+        flatpak_scope_setting: ScopeSetting::User,
+        tarball_scope_setting: ScopeSetting::User,
+        ..Default::default()
+    });
+    let mut cat = AppStreamCatalog::default();
+    cat.insert_components(vec![AppStreamComponent {
+        id: "org.mozilla.firefox".to_owned(),
+        pkgname: Some("firefox".to_owned()),
+        name: "Firefox".to_owned(),
+        summary: Some("Web Browser".to_owned()),
+        ..Default::default()
+    }]);
+    model.set_catalog(cat);
+
+    let tid = TaskId(920);
+    model.set_active_installed_task(Some(tid));
+    let mut events: Vec<SchedulerEvent> = part1_seed_packages()
+        .into_iter()
+        .map(|p| SchedulerEvent::Item {
+            task_id: tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(p).expect("part1 pkg"),
+        })
+        .collect();
+    events.push(SchedulerEvent::Item {
+        task_id: tid,
+        kind: "installed-meta".to_owned(),
+        data: part1_installed_meta_json(),
+    });
+    events.push(SchedulerEvent::Finished {
+        task_id: tid,
+        state: TaskState::Succeeded,
+        staged: false,
+        reboot_required: false,
+        exit_code: 0,
+        summary: None,
+    });
+    model.ingest_events(&events);
+    model
+}
+
+fn assert_part1_chips_adopt_and_trash(
+    ctrl: &relm4::Controller<AppModel>,
+    win: &adw::ApplicationWindow,
+    content: &gtk::Widget,
+    calls: &Arc<std::sync::Mutex<Vec<CommandInvocation>>>,
+    shots_dir: Option<&Path>,
+) {
+    assert_eq!(
+        ctrl.model().state().installed_chip(),
+        InstalledFilterChip::UserInstalled
+    );
+    assert!(find_widget_by_name(content, "pkg-row::native::libwayland-cursor").is_none());
+    assert!(find_widget_by_name(content, "pkg-row::native::toolbox").is_none());
+    assert!(find_widget_by_name(content, "pkg-row::native::ripgrep").is_some());
+    maybe_capture_shot(shots_dir, win, "part1-installed-user-1280.png", 1280, 800);
+
+    find_widget_by_name(content, "installed-chip-apps")
+        .and_downcast::<gtk::ToggleButton>()
+        .expect("Apps chip")
+        .set_active(true);
+    flush_events(10);
+    assert!(find_widget_by_name(content, "pkg-row::native::ripgrep").is_none());
+    assert!(find_widget_by_name(content, "pkg-row::native::firefox").is_some());
+
+    let ext_row =
+        find_widget_by_name(content, "pkg-row::appimage::Kdenlive").expect("External Kdenlive row");
+    assert!(find_button_by_label(&ext_row, "Remove").is_none());
+    find_button_by_label(&ext_row, "Manage with YAPA")
+        .expect("Manage with YAPA")
+        .emit_clicked();
+    let adopt_dlg = wait_for_mapped_confirm_dialog(win);
+    let dlg_root = adopt_dlg.child().expect("adopt dialog child");
+    assert!(find_widget_by_name(&dlg_root, "confirm-adopt-notice").is_some());
+    let adopt_confirm = find_button_by_label(&dlg_root, "Adopt").expect("Adopt button");
+    maybe_capture_shot(shots_dir, win, "part1-adopt-confirm-1024.png", 1280, 800);
+    adopt_confirm.emit_clicked();
+    assert!(wait_for_condition(Duration::from_secs(3), || {
+        calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .any(|c| c.args.iter().any(|a| a == "--yes") && c.args.iter().any(|a| a == "adopt"))
+    }));
+    close_visible_dialog(win);
+    calls.lock().expect("calls").clear();
+    assert!(wait_for_condition(Duration::from_secs(3), || {
+        !ctrl.model().state().is_installed_loading()
+            && find_widget_by_name(content, "pkg-row::appimage::Obsidian").is_some()
+    }));
+
+    let obsidian_row =
+        find_widget_by_name(content, "pkg-row::appimage::Obsidian").expect("Obsidian row");
+    find_button_by_label(&obsidian_row, "Remove")
+        .expect("Remove Obsidian")
+        .emit_clicked();
+    let obs_dlg = wait_for_mapped_confirm_dialog(win);
+    let obs_root = obs_dlg.child().expect("obs dlg child");
+    assert!(find_widget_by_name(&obs_root, "confirm-trash-default-notice").is_some());
+    let del_sw = find_widget_by_name(&obs_root, "confirm-delete-data-switch")
+        .and_downcast::<adw::SwitchRow>()
+        .expect("delete-data switch");
+    assert!(!del_sw.is_active());
+    close_visible_dialog(win);
+    calls.lock().expect("calls").clear();
+}
+
+fn assert_part1_select_batch_and_cleanup(
+    ctrl: &relm4::Controller<AppModel>,
+    win: &adw::ApplicationWindow,
+    content: &gtk::Widget,
+    calls: &Arc<std::sync::Mutex<Vec<CommandInvocation>>>,
+    shots_dir: Option<&Path>,
+) {
+    find_widget_by_name(content, "installed-chip-all")
+        .and_downcast::<gtk::ToggleButton>()
+        .expect("All Packages chip")
+        .set_active(true);
+    flush_events(10);
+    let base_row = find_widget_by_name(content, "pkg-row::native::toolbox").expect("base toolbox");
+    assert!(
+        !find_button_by_label(&base_row, "Base Image")
+            .expect("Base Image btn")
+            .is_sensitive()
+    );
+    let prot_row = find_widget_by_name(content, "pkg-row::native::bash").expect("protected bash");
+    assert!(
+        !find_button_by_label(&prot_row, "Protected")
+            .expect("Protected btn")
+            .is_sensitive()
+    );
+    let all_group = find_first_typed::<adw::PreferencesGroup>(content).expect("All Packages group");
+    assert_trailing_track_alignment(
+        all_group.upcast_ref(),
+        "Part 1 All Packages mixed-button rows",
+    );
+    maybe_capture_shot(
+        shots_dir,
+        win,
+        "part1-installed-all-ostree-1280.png",
+        1280,
+        800,
+    );
+
+    assert!(find_widget_by_name(content, "installed-batch-bar").is_none());
+    let sel_toggle = find_widget_by_name(content, "installed-select-toggle")
+        .and_downcast::<gtk::ToggleButton>()
+        .expect("Select toggle");
+    assert!(!sel_toggle.is_active());
+    sel_toggle.set_active(true);
+    flush_events(10);
+    assert!(find_widget_by_name(content, "installed-batch-bar").is_some());
+    assert!(
+        !find_widget_by_name(content, "installed-remove-selected-btn")
+            .expect("Remove Selected")
+            .is_sensitive()
+    );
+    for ineligible in [
+        "installed-select::native::bash::default",
+        "installed-select::native::toolbox::base",
+        "installed-select::appimage::Kdenlive::external",
+    ] {
+        assert!(
+            !find_widget_by_name(content, ineligible)
+                .expect(ineligible)
+                .is_sensitive()
+        );
+    }
+    find_widget_by_name(content, "installed-select::native::firefox::default")
+        .and_downcast::<gtk::CheckButton>()
+        .expect("firefox check")
+        .set_active(true);
+    find_widget_by_name(
+        content,
+        "installed-select::flatpak::org.gnome.Calculator::user",
+    )
+    .and_downcast::<gtk::CheckButton>()
+    .expect("Calc check")
+    .set_active(true);
+    flush_events(8);
+    maybe_capture_shot(shots_dir, win, "part1-installed-select-1280.png", 1280, 800);
+    let ready_batch_btn = find_widget_by_name(content, "installed-remove-selected-btn")
+        .and_downcast::<gtk::Button>()
+        .expect("updated Remove Selected button");
+    assert!(ready_batch_btn.is_sensitive());
+    ready_batch_btn.emit_clicked();
+    let batch_dlg = wait_for_mapped_confirm_dialog(win);
+    let batch_root = batch_dlg.child().expect("batch dlg child");
+    find_button_by_label(&batch_root, "Remove")
+        .expect("confirm Remove")
+        .emit_clicked();
+    assert!(wait_for_condition(Duration::from_secs(3), || {
+        calls.lock().expect("calls").iter().any(|c| {
+            c.args.iter().any(|a| a == "--yes")
+                && c.args.iter().any(|a| a == "firefox")
+                && c.args.iter().any(|a| a == "org.gnome.Calculator")
+        })
+    }));
+    close_visible_dialog(win);
+    assert!(wait_for_condition(Duration::from_secs(3), || {
+        !ctrl.model().state().is_installed_select_mode()
+    }));
+    calls.lock().expect("calls").clear();
+    assert_part1_clean_unused(ctrl, win, content, calls);
+}
+
+fn assert_part1_clean_unused(
+    ctrl: &relm4::Controller<AppModel>,
+    win: &adw::ApplicationWindow,
+    content: &gtk::Widget,
+    calls: &Arc<std::sync::Mutex<Vec<CommandInvocation>>>,
+) {
+    find_button_by_label(content, "Clean Unused")
+        .expect("Clean Unused")
+        .emit_clicked();
+    let clean_dlg = wait_for_mapped_confirm_dialog(win);
+    let clean_root = clean_dlg.child().expect("clean dlg");
+    find_button_by_label(&clean_root, "Clean Unused")
+        .expect("confirm Clean Unused")
+        .emit_clicked();
+    assert!(wait_for_condition(Duration::from_secs(3), || {
+        calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .any(|c| c.args.iter().any(|a| a == "--yes") && c.args.iter().any(|a| a == "cleanup"))
+    }));
+    close_visible_dialog(win);
+    assert!(wait_for_condition(Duration::from_secs(3), || {
+        !ctrl.model().state().is_installed_loading()
+    }));
+    calls.lock().expect("calls").clear();
+}
+
+fn assert_part1_ostree_overrides(
+    ctrl: &relm4::Controller<AppModel>,
+    win: &adw::ApplicationWindow,
+    content: &gtk::Widget,
+    calls: &Arc<std::sync::Mutex<Vec<CommandInvocation>>>,
+) {
+    for (entry_name, val, btn_label, expected_subcmd) in [
+        (
+            "ostree-override-remove-entry",
+            "firefox",
+            "Override Remove",
+            "remove",
+        ),
+        (
+            "ostree-override-replace-entry",
+            "/tmp/custom.rpm",
+            "Override Replace",
+            "replace",
+        ),
+        (
+            "ostree-override-reset-entry",
+            "toolbox",
+            "Reset Override",
+            "reset",
+        ),
+    ] {
+        assert!(wait_for_condition(Duration::from_secs(3), || {
+            !ctrl.model().state().is_installed_loading()
+                && find_widget_by_name(content, "ostree-base-overrides-expander").is_some()
+        }));
+        let exp = find_widget_by_name(content, "ostree-base-overrides-expander")
+            .and_downcast::<adw::ExpanderRow>()
+            .expect("ostree expander");
+        assert!(find_widget_by_name(exp.upcast_ref(), "ostree-staged-warning-row").is_some());
+        exp.set_expanded(true);
+        flush_events(6);
+        let entry = find_widget_by_name(exp.upcast_ref(), entry_name)
+            .and_downcast::<adw::EntryRow>()
+            .unwrap_or_else(|| panic!("missing {entry_name}"));
+        entry.set_text(val);
+        find_button_by_label(exp.upcast_ref(), btn_label)
+            .unwrap_or_else(|| panic!("missing {btn_label}"))
+            .emit_clicked();
+        let ovr_dlg = wait_for_mapped_confirm_dialog(win);
+        let ovr_root = ovr_dlg.child().expect("ovr dlg");
+        find_button_by_label(&ovr_root, btn_label)
+            .unwrap_or_else(|| panic!("confirm {btn_label}"))
+            .emit_clicked();
+        assert!(wait_for_condition(Duration::from_secs(3), || {
+            calls.lock().expect("calls").iter().any(|c| {
+                c.args.iter().any(|a| a == "--yes")
+                    && c.args.iter().any(|a| a == "ostree-override")
+                    && c.args.iter().any(|a| a == expected_subcmd)
+            })
+        }));
+        close_visible_dialog(win);
+        calls.lock().expect("calls").clear();
+    }
+}
+
+fn verify_part1_installed_lifecycle_ui(base_dir: &Path, shots_dir: Option<&Path>) {
+    let icon_dir = base_dir.join("icons-part1");
+    let _ = fs::create_dir_all(&icon_dir);
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(Part1LifecycleExecutor {
+            calls: Arc::clone(&calls),
+        }),
+        SchedulerConfig::default(),
+    ));
+    let (ctrl, win) = launch_app_with_size(
+        base_dir,
+        "part1-lifecycle",
+        seed_part1_lifecycle_model(),
+        sched,
+        Some(icon_dir.clone()),
+        1280,
+        800,
+    );
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Installed));
+    flush_events(12);
+    let content_w = ctrl.widgets().content_box.clone();
+    let content = content_w.upcast_ref::<gtk::Widget>();
+
+    assert_part1_chips_adopt_and_trash(&ctrl, &win, content, &calls, shots_dir);
+    assert_part1_select_batch_and_cleanup(&ctrl, &win, content, &calls, shots_dir);
+    assert_part1_ostree_overrides(&ctrl, &win, content, &calls);
+    close_controller(ctrl, &win);
+
+    if shots_dir.is_some() {
+        let c_sched = Arc::new(ExecutionScheduler::new(
+            Arc::new(MockUiExecutor),
+            SchedulerConfig::default(),
+        ));
+        let (c_ctrl, c_win) = launch_app_with_size(
+            base_dir,
+            "part1-compact-320",
+            seed_part1_lifecycle_model(),
+            c_sched,
+            Some(icon_dir),
+            320,
+            700,
+        );
+        c_ctrl.emit(AppMsg::SelectTab(ViewTab::Installed));
+        flush_events(12);
+        let (min_w, _, _, _) = c_ctrl
+            .widgets()
+            .content_box
+            .measure(gtk::Orientation::Horizontal, -1);
+        assert!(min_w <= 320, "Part 1 compact min_w {min_w} exceeds 320");
+        maybe_capture_shot(shots_dir, &c_win, "part1-installed-320.png", 320, 700);
+        close_controller(c_ctrl, &c_win);
     }
 }
 

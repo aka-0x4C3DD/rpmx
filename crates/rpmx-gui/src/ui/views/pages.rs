@@ -1,11 +1,21 @@
 //! View builders for Dashboard, Browse/Search, Installed, Updates, Sources, and Activity.
 
+#[path = "installed_batch.rs"]
+mod installed_batch;
+#[path = "installed_page.rs"]
+mod installed_page;
+#[path = "ostree_overrides_view.rs"]
+mod ostree_overrides_view;
+#[path = "package_row.rs"]
+mod package_row;
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use package_row::{PackageRowColumns, PackageRowSpec, build_package_expander_row};
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk;
@@ -15,14 +25,11 @@ use rpmx_core::scheduler::{ResourceLock, SchedulerSnapshot};
 
 use super::source_logos::source_logo_image;
 use crate::bridge::infer_locks_for_action;
-use crate::catalog::{
-    AppStreamComponent, IconResolution, IconResolveQuery, resolve_package_icon_with,
-};
 use crate::model::{
-    ActionAvailability, GuiModel, LayoutMode, PackageSortOrder, ViewTab,
-    action_availability_for_locks, locks_for_updates, source_badge_label, source_css_class,
-    source_icon_name, source_provider_id, source_supports_toggle, third_party_repo_id,
-    verification_badge_label, verification_detail_text,
+    ActionAvailability, BatchSelectionTarget, GuiModel, InstalledFilterChip, LayoutMode,
+    PackageSortOrder, ViewTab, action_availability_for_locks, locks_for_updates,
+    source_badge_label, source_css_class, source_provider_id, source_supports_toggle,
+    third_party_repo_id, verification_badge_label, verification_detail_text,
 };
 
 /// UI callbacks emitted from content pages back into the main Relm4 controller.
@@ -67,6 +74,24 @@ pub trait PageCallbacks: Clone + 'static {
     fn on_installed_filter(&self, query: String);
     /// Changes the Installed package sort order.
     fn on_installed_sort(&self, sort: PackageSortOrder);
+    /// Selects an Installed packages filter chip (`User-Installed`, `Apps`, or `All Packages`).
+    fn on_installed_chip(&self, chip: InstalledFilterChip);
+    /// Toggles opt-in batch selection mode on Installed.
+    fn on_installed_toggle_select(&self, active: bool);
+    /// Toggles batch selection for `target` on Installed.
+    fn on_installed_toggle_pkg(&self, target: BatchSelectionTarget, selected: bool);
+    /// Initiates batch removal of all selected Installed packages.
+    fn on_installed_remove_selected(&self);
+    /// Runs orphan and unused runtime cleanup from the Installed page.
+    fn on_installed_clean_unused(&self);
+    /// Initiates non-destructive YAPA adoption preview for an external `AppImage` `binary_path`.
+    fn on_adopt_appimage(&self, binary_path: String);
+    /// Stages `rpm-ostree override remove` for `pkgs`.
+    fn on_ostree_override_remove(&self, pkgs: Vec<String>);
+    /// Stages `rpm-ostree override replace` for a local `.rpm` path.
+    fn on_ostree_override_replace(&self, rpm_path: String);
+    /// Resets active `rpm-ostree` base overrides for `pkgs`.
+    fn on_ostree_override_reset(&self, pkgs: Vec<String>);
     /// Filters the Updates list by `query`.
     fn on_updates_filter(&self, query: String);
     /// Changes the Updates sort order.
@@ -573,13 +598,14 @@ fn build_browse_results_group<C: PageCallbacks>(
     clear_btn.connect_clicked(move |_| c.on_clear_search());
     group.set_header_suffix(Some(&clear_btn));
 
+    let cols = PackageRowColumns::new();
     for pkg in visible {
-        group.add(&build_browse_package_row(pkg, ctx, cb));
+        group.add(&build_browse_package_row(pkg, ctx, &cols, cb));
     }
     group
 }
 
-fn begin_list_rebuild(container: &gtk::Box) -> HashSet<String> {
+pub(super) fn begin_list_rebuild(container: &gtk::Box) -> HashSet<String> {
     let mut expanded = HashSet::new();
     collect_expanded_rows(container.upcast_ref(), &mut expanded);
     clear_children(container);
@@ -685,6 +711,7 @@ fn build_browse_install_button<C: PageCallbacks>(
 fn build_browse_package_row<C: PageCallbacks>(
     pkg: &rpmx_core::adapter::PackageSummary,
     ctx: &BrowseRowCtx<'_>,
+    columns: &PackageRowColumns,
     cb: &C,
 ) -> adw::ExpanderRow {
     let comp = ctx.model.catalog().find_for_package(&pkg.name);
@@ -702,103 +729,16 @@ fn build_browse_package_row<C: PageCallbacks>(
         comp,
         icon_dirs: ctx.icon_dirs,
         model: ctx.model,
+        columns,
+        prefix: None,
         suffix: &suffix,
         expanded: ctx.expanded,
         scoped_dup_key: false,
-        show_scope_pill: false,
     });
     if let Some((btn, a11y_label)) = install_btn_a11y {
         set_button_a11y_label(&btn, &a11y_label, Some(row.upcast_ref()));
     }
     row
-}
-
-fn resolve_pkg_scope(scope: Option<&str>, fallback: ScopeSetting) -> ScopeSetting {
-    match scope {
-        Some("user") => ScopeSetting::User,
-        Some("system") => ScopeSetting::System,
-        _ => fallback,
-    }
-}
-
-struct InstalledGroupCtx<'a> {
-    model: &'a GuiModel,
-    snap: &'a SchedulerSnapshot,
-    icon_dirs: &'a [PathBuf],
-    expanded: &'a HashSet<String>,
-}
-
-fn build_installed_row<C: PageCallbacks>(
-    pkg: &rpmx_core::adapter::PackageSummary,
-    ctx: &InstalledGroupCtx<'_>,
-    is_dup: bool,
-    cb: &C,
-) -> adw::ExpanderRow {
-    let comp = ctx.model.catalog().find_for_package(&pkg.name);
-    let cfg = ctx.model.config();
-    let fp_scope = resolve_pkg_scope(pkg.scope.as_deref(), cfg.flatpak_scope_setting);
-    let tb_scope = resolve_pkg_scope(pkg.scope.as_deref(), cfg.tarball_scope_setting);
-    let locks = infer_locks_for_action(&pkg.source, fp_scope, tb_scope, &pkg.name);
-    let display_name = comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
-    let btn = styled_button("Remove");
-    btn.set_valign(gtk::Align::Center);
-    apply_lock_state(&btn, action_availability_for_locks(ctx.snap, &locks));
-    let (c, src, name, scope) = (
-        cb.clone(),
-        pkg.source.clone(),
-        pkg.name.clone(),
-        pkg.scope.clone(),
-    );
-    btn.connect_clicked(move |_| c.on_remove(src.clone(), name.clone(), scope.clone()));
-    let row = build_package_expander_row(&PackageRowSpec {
-        pkg,
-        comp,
-        icon_dirs: ctx.icon_dirs,
-        model: ctx.model,
-        suffix: btn.upcast_ref(),
-        expanded: ctx.expanded,
-        scoped_dup_key: is_dup,
-        show_scope_pill: true,
-    });
-    let a11y_label = match pkg.scope.as_deref() {
-        Some(sc) if !sc.is_empty() => format!("Remove {display_name} ({sc})"),
-        _ => format!("Remove {display_name}"),
-    };
-    set_button_a11y_label(&btn, &a11y_label, Some(row.upcast_ref()));
-    row
-}
-
-fn build_installed_group<C: PageCallbacks>(
-    inst_count: usize,
-    ctx: &InstalledGroupCtx<'_>,
-    cb: &C,
-) -> adw::PreferencesGroup {
-    let noun = if inst_count == 1 {
-        "Package"
-    } else {
-        "Packages"
-    };
-    let group = adw::PreferencesGroup::builder()
-        .title(format!("{inst_count} Installed {noun}"))
-        .build();
-    let refresh_btn = styled_button("Refresh");
-    refresh_btn.set_valign(gtk::Align::Center);
-    set_button_a11y_label(&refresh_btn, "Refresh installed packages", None);
-    apply_loading_state(
-        &refresh_btn,
-        ctx.model.is_installed_loading(),
-        "Refreshing installed packages…",
-    );
-    let c = cb.clone();
-    refresh_btn.connect_clicked(move |_| c.on_refresh_installed());
-    group.set_header_suffix(Some(&refresh_btn));
-
-    let mut seen_row_pairs: HashSet<(&str, &str)> = HashSet::new();
-    for pkg in ctx.model.installed_visible_page() {
-        let is_dup = !seen_row_pairs.insert((pkg.source.as_str(), pkg.name.as_str()));
-        group.add(&build_installed_row(pkg, ctx, is_dup, cb));
-    }
-    group
 }
 
 /// Rebuilds the paginated Installed packages view with `AppStream` icons, filter state, and details.
@@ -809,34 +749,7 @@ pub fn populate_installed<C: PageCallbacks>(
     icon_dirs: &[PathBuf],
     cb: &C,
 ) {
-    let expanded = begin_list_rebuild(container);
-
-    if model.is_installed_loading() && model.installed_total_raw_items() == 0 {
-        container.append(&loading_status_page(
-            "Loading Installed Packages…",
-            "Reading native packages, Flatpaks, AppImages, and tarballs.",
-        ));
-        return;
-    }
-    let items = model.installed_items();
-    if items.is_empty() {
-        container.append(&build_installed_empty_view(model, cb));
-        return;
-    }
-    let ctx = InstalledGroupCtx {
-        model,
-        snap,
-        icon_dirs,
-        expanded: &expanded,
-    };
-    container.append(&build_installed_group(items.len(), &ctx, cb));
-    let c = cb.clone();
-    append_pagination(
-        container,
-        model.installed_page(),
-        model.installed_total_pages(),
-        move |p| c.on_installed_page(p),
-    );
+    installed_page::populate_installed_view(container, model, snap, icon_dirs, cb);
 }
 
 fn attach_updates_top_actions(
@@ -997,7 +910,10 @@ fn build_updates_top_actions<C: PageCallbacks>(
     (update_all_btn, check_btn)
 }
 
-fn build_installed_empty_view<C: PageCallbacks>(model: &GuiModel, cb: &C) -> adw::StatusPage {
+pub(super) fn build_installed_empty_view<C: PageCallbacks>(
+    model: &GuiModel,
+    cb: &C,
+) -> adw::StatusPage {
     if model.installed_total_raw_items() > 0 && !model.installed_filter().trim().is_empty() {
         let compact = model.layout() == LayoutMode::Compact;
         let clear_btn = styled_button_compact("Clear Filter", compact);
@@ -1279,9 +1195,9 @@ fn build_updates_group<C: PageCallbacks>(
             }
         ))
         .build();
-    let compact = ctx.model.layout() == LayoutMode::Compact;
+    let cols = PackageRowColumns::new();
     for (idx, pkg) in ctx.visible.iter().enumerate() {
-        group.add(&build_update_row(idx, pkg, ctx, compact, cb));
+        group.add(&build_update_row(idx, pkg, ctx, &cols, cb));
     }
     group
 }
@@ -1327,21 +1243,23 @@ fn build_update_row<C: PageCallbacks>(
     idx: usize,
     pkg: &rpmx_core::adapter::PackageSummary,
     ctx: &UpdatesGroupCtx<'_>,
-    compact: bool,
+    columns: &PackageRowColumns,
     cb: &C,
 ) -> adw::ExpanderRow {
     let comp = ctx.model.catalog().find_for_package(&pkg.name);
     let display_name = comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
+    let compact = ctx.model.layout() == LayoutMode::Compact;
     let (btn_box, ignore_btn, btn) = build_update_action_buttons(idx, pkg, ctx, compact, cb);
     let row = build_package_expander_row(&PackageRowSpec {
         pkg,
         comp,
         icon_dirs: ctx.icon_dirs,
         model: ctx.model,
+        columns,
+        prefix: None,
         suffix: btn_box.upcast_ref(),
         expanded: ctx.expanded,
         scoped_dup_key: false,
-        show_scope_pill: false,
     });
     set_button_a11y_label(
         &ignore_btn,
@@ -2254,7 +2172,7 @@ fn error_status_page(title: &str, err: &str, on_retry: impl Fn() + 'static) -> a
         .build()
 }
 
-fn loading_status_page(title: &str, description: &str) -> adw::StatusPage {
+pub(super) fn loading_status_page(title: &str, description: &str) -> adw::StatusPage {
     let spinner = adw::Spinner::new();
     spinner.set_width_request(32);
     spinner.set_height_request(32);
@@ -2280,142 +2198,6 @@ fn collect_expanded_rows(root: &gtk::Widget, out: &mut HashSet<String>) {
         collect_expanded_rows(&c, out);
         child = c.next_sibling();
     }
-}
-
-struct PackageRowSpec<'a> {
-    pkg: &'a rpmx_core::adapter::PackageSummary,
-    comp: Option<&'a AppStreamComponent>,
-    icon_dirs: &'a [PathBuf],
-    model: &'a GuiModel,
-    suffix: &'a gtk::Widget,
-    expanded: &'a HashSet<String>,
-    scoped_dup_key: bool,
-    show_scope_pill: bool,
-}
-
-fn add_selectable_detail_row(
-    expander: &adw::ExpanderRow,
-    title: &str,
-    subtitle: &str,
-) -> adw::ActionRow {
-    let detail = plain_row(title, Some(subtitle));
-    detail.set_title_selectable(true);
-    detail.set_subtitle_selectable(true);
-    expander.add_row(&detail);
-    detail
-}
-
-fn append_package_detail_rows(
-    row: &adw::ExpanderRow,
-    pkg: &rpmx_core::adapter::PackageSummary,
-    comp: Option<&AppStreamComponent>,
-    display_name: &str,
-    desc_text: &str,
-) {
-    let id_subtitle = pkg.scope.as_deref().map_or_else(
-        || format!("{} ({})", pkg.name, pkg.source),
-        |sc| format!("{} ({} • {sc})", pkg.name, pkg.source),
-    );
-    add_selectable_detail_row(row, "Identifier & Source", &id_subtitle);
-    let verif_row =
-        add_selectable_detail_row(row, "Verification", verification_detail_text(pkg.verified));
-    if verification_badge_label(pkg.verified).is_some() {
-        verif_row.add_suffix(&verified_badge());
-    }
-    add_selectable_detail_row(row, "Description", desc_text);
-    let Some(c) = comp else {
-        return;
-    };
-    if let Some(ref lic) = c.license {
-        add_selectable_detail_row(row, "License", lic);
-    }
-    if !c.categories.is_empty() {
-        add_selectable_detail_row(row, "Categories", &c.categories.join(", "));
-    }
-    if let Some(ref url) = c.homepage {
-        let link_row = plain_row("Homepage", Some(url));
-        link_row.set_subtitle_selectable(true);
-        if url.starts_with("https://") {
-            let link_btn = gtk::LinkButton::with_label(url, "Website");
-            link_btn.set_valign(gtk::Align::Center);
-            bind_row_action_button(
-                &link_row,
-                &link_btn,
-                &format!("Open {display_name} website"),
-            );
-        } else {
-            link_row.set_title_selectable(true);
-        }
-        row.add_row(&link_row);
-    }
-}
-
-fn package_row_widget_key(
-    pkg: &rpmx_core::adapter::PackageSummary,
-    scoped_dup_key: bool,
-) -> String {
-    if scoped_dup_key {
-        let sc = pkg.scope.as_deref().unwrap_or("dup");
-        format!("pkg-row::{}::{}::{sc}", pkg.source, pkg.name)
-    } else {
-        format!("pkg-row::{}::{}", pkg.source, pkg.name)
-    }
-}
-
-fn append_package_row_pills(
-    row: &adw::ExpanderRow,
-    pkg: &rpmx_core::adapter::PackageSummary,
-    show_scope_pill: bool,
-    compact: bool,
-) {
-    if compact {
-        return;
-    }
-    if show_scope_pill
-        && matches!(pkg.source.as_str(), "flatpak" | "tarball")
-        && let Some(ref sc) = pkg.scope
-    {
-        row.add_suffix(&scope_pill(sc));
-    }
-    row.add_suffix(&source_pill(&pkg.source));
-}
-
-fn build_package_expander_row(spec: &PackageRowSpec<'_>) -> adw::ExpanderRow {
-    let pkg = spec.pkg;
-    let display_name = spec.comp.map_or(pkg.name.as_str(), |c| c.name.as_str());
-    let desc_text = pkg
-        .summary
-        .as_deref()
-        .or_else(|| spec.comp.and_then(|c| c.summary.as_deref()))
-        .unwrap_or("No summary available");
-    let compact = spec.model.layout() == LayoutMode::Compact;
-    let ver = pkg.version.as_deref().unwrap_or("latest");
-    let subtitle = if compact {
-        format!("{ver} • {} • {desc_text}", source_badge_label(&pkg.source))
-    } else {
-        format!("{ver} • {desc_text}")
-    };
-    let row = adw::ExpanderRow::builder()
-        .use_markup(false)
-        .title_lines(2)
-        .subtitle_lines(2)
-        .build();
-    let key = package_row_widget_key(pkg, spec.scoped_dup_key);
-    row.set_widget_name(&key);
-    if spec.expanded.contains(&key) {
-        row.set_expanded(true);
-    }
-    row.set_title(display_name);
-    row.set_subtitle(&subtitle);
-    let icon = package_icon_widget(&pkg.name, &pkg.source, spec.icon_dirs, spec.model, compact);
-    row.add_prefix(&icon_frame(&icon));
-    row.add_suffix(spec.suffix);
-    append_package_row_pills(&row, pkg, spec.show_scope_pill, compact);
-    if verification_badge_label(pkg.verified).is_some() {
-        attach_expander_title_badge(&row, &verified_badge());
-    }
-    append_package_detail_rows(&row, pkg, spec.comp, display_name, desc_text);
-    row
 }
 
 /// Bundled fallback vector logos for supported host distribution families.
@@ -2623,53 +2405,12 @@ pub(super) fn can_load_icon_file(path: &Path) -> bool {
     gtk::gdk::Texture::from_file(&gtk::gio::File::for_path(path)).is_ok()
 }
 
-fn package_icon_widget(
-    pkg_name: &str,
-    source: &str,
-    icon_dirs: &[PathBuf],
-    model: &GuiModel,
-    compact: bool,
-) -> gtk::Image {
-    let pixel_size = if compact { 24 } else { 32 };
-    let display_theme = gtk::gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
-    let resolved = resolve_package_icon_with(
-        IconResolveQuery {
-            catalog: model.catalog(),
-            pkg_name,
-            icon_dirs,
-            config: model.config(),
-            force_offline: model.is_effective_offline(),
-        },
-        can_load_icon_file,
-        |name| resolve_full_color_theme_icon(display_theme.as_ref(), name, pixel_size),
-    );
-    let img = match resolved {
-        IconResolution::CachedFile(path) => {
-            if let Ok(tex) = gtk::gdk::Texture::from_file(&gtk::gio::File::for_path(&path)) {
-                if path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-                {
-                    gtk::Image::from_file(&path)
-                } else {
-                    gtk::Image::from_paintable(Some(&tex))
-                }
-            } else {
-                gtk::Image::from_icon_name(resolve_source_row_icon(source_icon_name(source)))
-            }
-        }
-        IconResolution::ThemeIcon(name) => gtk::Image::from_icon_name(&name),
-        IconResolution::FallbackIcon(_) | IconResolution::RemoteDownload(_) => {
-            gtk::Image::from_icon_name(resolve_source_row_icon(source_icon_name(source)))
-        }
-    };
-    img.set_pixel_size(pixel_size);
-    img.set_valign(gtk::Align::Center);
-    img
-}
-
-fn append_pagination<F>(container: &gtk::Box, current_page: usize, total_pages: usize, on_page: F)
-where
+pub(super) fn append_pagination<F>(
+    container: &gtk::Box,
+    current_page: usize,
+    total_pages: usize,
+    on_page: F,
+) where
     F: Fn(usize) + Clone + 'static,
 {
     if total_pages <= 1 {
@@ -2714,36 +2455,19 @@ fn set_button_wrap(btn: &gtk::Button, wrap: bool) {
     }
 }
 
-fn styled_button(label: &str) -> gtk::Button {
+pub(super) fn styled_button(label: &str) -> gtk::Button {
     let btn = gtk::Button::with_label(label);
     set_button_wrap(&btn, false);
     btn.add_css_class("rpmx-btn");
     btn
 }
 
-fn styled_button_compact(label: &str, compact: bool) -> gtk::Button {
+pub(super) fn styled_button_compact(label: &str, compact: bool) -> gtk::Button {
     let btn = styled_button(label);
     if compact {
         set_button_wrap(&btn, true);
     }
     btn
-}
-
-fn resolve_source_row_icon(primary: &str) -> &str {
-    let Some(display) = gtk::gdk::Display::default() else {
-        return primary;
-    };
-    let theme = gtk::IconTheme::for_display(&display);
-    if theme.has_icon(primary) {
-        return primary;
-    }
-    [
-        "package-x-generic-symbolic",
-        "system-software-install-symbolic",
-    ]
-    .into_iter()
-    .find(|name| theme.has_icon(name))
-    .unwrap_or("package-x-generic-symbolic")
 }
 
 pub(super) fn pill_tag(text: &str, css_class: &str) -> gtk::Label {
@@ -2757,60 +2481,6 @@ pub(super) fn pill_tag(text: &str, css_class: &str) -> gtk::Label {
 
 pub(super) fn source_pill(source: &str) -> gtk::Label {
     pill_tag(source_badge_label(source), source_css_class(source))
-}
-
-fn scope_pill(scope: &str) -> gtk::Label {
-    let clean = scope.trim().to_ascii_lowercase();
-    let label = if clean == "system" { "System" } else { "User" };
-    let pill = pill_tag(label, "rpmx-scope-pill");
-    pill.set_widget_name(&format!("scope-pill:{clean}"));
-    pill
-}
-
-fn find_expander_header_title_box_and_label(
-    widget: &gtk::Widget,
-) -> Option<(gtk::Box, gtk::Label)> {
-    if let Ok(title_box) = widget.clone().downcast::<gtk::Box>()
-        && title_box.has_css_class("title")
-    {
-        let mut ch = title_box.first_child();
-        while let Some(c) = ch {
-            if let Ok(lbl) = c.clone().downcast::<gtk::Label>()
-                && lbl.has_css_class("title")
-            {
-                return Some((title_box, lbl));
-            }
-            ch = c.next_sibling();
-        }
-    }
-    let mut child = widget.first_child();
-    while let Some(c) = child {
-        if !c.is::<gtk::Revealer>()
-            && let Some(found) = find_expander_header_title_box_and_label(&c)
-        {
-            return Some(found);
-        }
-        child = c.next_sibling();
-    }
-    None
-}
-
-fn attach_expander_title_badge(row: &adw::ExpanderRow, badge: &impl IsA<gtk::Widget>) {
-    if let Some((title_box, title_lbl)) = find_expander_header_title_box_and_label(row.upcast_ref())
-    {
-        title_lbl.set_hexpand(false);
-        title_lbl.set_halign(gtk::Align::Start);
-        title_box.remove(&title_lbl);
-        let hbox = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
-            .halign(gtk::Align::Start)
-            .valign(gtk::Align::Center)
-            .build();
-        hbox.append(&title_lbl);
-        hbox.append(badge);
-        title_box.prepend(&hbox);
-    }
 }
 
 pub(super) fn verified_badge() -> gtk::Image {
@@ -2857,7 +2527,7 @@ fn browse_category_icon(category: &str) -> &'static str {
     }
 }
 
-fn plain_row(title: &str, subtitle: Option<&str>) -> adw::ActionRow {
+pub(super) fn plain_row(title: &str, subtitle: Option<&str>) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(title)
         .use_markup(false)
@@ -2912,7 +2582,7 @@ pub(super) fn link_entry_error_relation(entry: &adw::EntryRow, err_lbl: &gtk::La
     }
 }
 
-fn apply_loading_state(btn: &gtk::Button, loading: bool, busy_reason: &str) {
+pub(super) fn apply_loading_state(btn: &gtk::Button, loading: bool, busy_reason: &str) {
     btn.set_sensitive(!loading);
     if loading {
         btn.set_tooltip_text(Some(busy_reason));
@@ -2923,7 +2593,7 @@ fn apply_loading_state(btn: &gtk::Button, loading: bool, busy_reason: &str) {
     }
 }
 
-fn apply_lock_state(btn: &gtk::Button, availability: ActionAvailability) {
+pub(super) fn apply_lock_state(btn: &gtk::Button, availability: ActionAvailability) {
     match availability {
         ActionAvailability::Available => {
             btn.set_sensitive(true);

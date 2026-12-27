@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -5,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rpmx_core::adapter::{MutatingOp, PackageSummary};
+use rpmx_core::adapter::{MutatingOp, OstreeOverridesSummary, PackageSummary};
 use rpmx_core::config::{
     DownloadsConfig, FlatpakScope, RpmxConfig, ScopeSetting, StartupTab, UiColorScheme, UiDensity,
     UiSurfaceStyle, UiTheme,
@@ -26,16 +27,19 @@ use rpmx_gui::catalog::{
     resolve_package_icon_with, spawn_remote_and_flathub_icon_downloads,
 };
 use rpmx_gui::model::{
-    ActionAvailability, ArtifactKind, ConfirmationDraft, FeedbackDraft, GuiModel, LayoutMode,
-    MAX_ACTIVITY_LOG_LINES, PackageSortOrder, PreferencesPageId, TwoStepRepoTrust, UiBanner,
-    ViewTab, action_availability_for_locks, build_opt_out_report_with_context,
-    classify_local_artifact, clear_local_caches_at, fetch_host_diagnostics_via_bridge,
-    filter_preferences_entries, format_task_state_label, ignore_update_package,
-    local_cache_root_with_inputs, locks_for_updates, measure_cache_bytes_at,
-    merge_redacted_activity_logs, move_source_priority, parse_diagnostics_ndjson_output,
-    render_systemd_user_units, should_refresh_updates_cache, source_provider_id,
-    source_supports_toggle, supports_delete_data_for, third_party_repo_id, toggle_enabled_source,
-    unignore_update_package, verification_badge_label, verification_detail_text,
+    ActionAvailability, ArtifactKind, BatchSelectionTarget, ConfirmationDraft,
+    ExternalAppImageMeta, FeedbackDraft, GuiModel, InstalledFilterChip, InstalledRowRole,
+    LayoutMode, MAX_ACTIVITY_LOG_LINES, PackageSortOrder, PreferencesPageId, TwoStepRepoTrust,
+    UiBanner, ViewTab, action_availability_for_locks, build_opt_out_report_with_context,
+    classify_installed_row, classify_local_artifact, clear_local_caches_at,
+    fetch_host_diagnostics_via_bridge, filter_preferences_entries, format_package_row_subtitle,
+    format_package_source_subtext, format_task_state_label, ignore_update_package,
+    is_batch_selectable, local_cache_root_with_inputs, locks_for_updates, measure_cache_bytes_at,
+    merge_redacted_activity_logs, move_source_priority, normalize_scope_label,
+    parse_diagnostics_ndjson_output, render_systemd_user_units, should_refresh_updates_cache,
+    source_provider_id, source_supports_toggle, supports_delete_data_for, third_party_repo_id,
+    toggle_enabled_source, unignore_update_package, verification_badge_label,
+    verification_detail_text,
 };
 use rpmx_gui::systemd::{
     FlatpakHostProbe, TimerOperation, TimerProbe, TimerStatus, TimerTarget,
@@ -4969,4 +4973,715 @@ fn systemd_fake_path_covers_notification_and_systemctl() {
     assert_eq!(gdbus_log.lines().count(), 1);
     assert!(gdbus_log.contains("org.freedesktop.Notifications.Notify"));
     assert!(gdbus_log.contains("4 software update(s) ready in YAPA."));
+}
+
+#[test]
+fn normalize_scope_label_handles_known_custom_and_empty_scopes() {
+    assert_eq!(normalize_scope_label(None), None);
+    assert_eq!(normalize_scope_label(Some("")), None);
+    assert_eq!(normalize_scope_label(Some("   \t\n ")), None);
+
+    assert_eq!(
+        normalize_scope_label(Some("user")),
+        Some(Cow::Borrowed("User"))
+    );
+    assert_eq!(
+        normalize_scope_label(Some(" USER ")),
+        Some(Cow::Borrowed("User"))
+    );
+    assert_eq!(
+        normalize_scope_label(Some("System")),
+        Some(Cow::Borrowed("System"))
+    );
+    assert_eq!(
+        normalize_scope_label(Some("EXTERNAL")),
+        Some(Cow::Borrowed("External"))
+    );
+    assert_eq!(
+        normalize_scope_label(Some("base")),
+        Some(Cow::Borrowed("Base Image"))
+    );
+    assert_eq!(
+        normalize_scope_label(Some("Base-Image")),
+        Some(Cow::Borrowed("Base Image"))
+    );
+    assert_eq!(
+        normalize_scope_label(Some("layered")),
+        Some(Cow::Borrowed("Layered"))
+    );
+
+    assert_eq!(
+        normalize_scope_label(Some("  customRepo  ")),
+        Some(Cow::Owned("CustomRepo".to_owned()))
+    );
+    assert_eq!(
+        normalize_scope_label(Some("sandbox")),
+        Some(Cow::Owned("Sandbox".to_owned()))
+    );
+}
+
+#[test]
+fn format_package_source_subtext_combines_provider_and_normalized_scope() {
+    assert_eq!(format_package_source_subtext("native", None), "Native");
+    assert_eq!(
+        format_package_source_subtext("native", Some("   ")),
+        "Native"
+    );
+    assert_eq!(
+        format_package_source_subtext("flatpak", Some("user")),
+        "Flatpak · User"
+    );
+    assert_eq!(
+        format_package_source_subtext("flatpak", Some("SYSTEM")),
+        "Flatpak · System"
+    );
+    assert_eq!(
+        format_package_source_subtext("appimage", Some("external")),
+        "AppImage · External"
+    );
+    assert_eq!(
+        format_package_source_subtext("rpm-ostree", Some("base-image")),
+        "Native · Base Image"
+    );
+    assert_eq!(
+        format_package_source_subtext("rpm-ostree", Some("layered")),
+        "Native · Layered"
+    );
+    assert_eq!(format_package_source_subtext("unknown", None), "Source");
+    assert_eq!(
+        format_package_source_subtext("tarball", Some(" local ")),
+        "Tarball · Local"
+    );
+}
+
+#[test]
+fn format_package_row_subtitle_desktop_and_compact_omit_empty_and_never_fabricate() {
+    // Desktop: only non-empty version + description, never provider/scope or fabricated placeholders.
+    assert_eq!(
+        format_package_row_subtitle(
+            Some(" 14.1.0 "),
+            "flatpak",
+            Some("user"),
+            Some("  Fast search tool  "),
+            false,
+        ),
+        "14.1.0 · Fast search tool"
+    );
+    assert_eq!(
+        format_package_row_subtitle(None, "flatpak", Some("user"), Some("Fast search"), false),
+        "Fast search"
+    );
+    assert_eq!(
+        format_package_row_subtitle(Some("  "), "flatpak", Some("user"), Some("Fast"), false),
+        "Fast"
+    );
+    assert_eq!(
+        format_package_row_subtitle(Some("1.0"), "native", Some("system"), None, false),
+        "1.0"
+    );
+    assert_eq!(
+        format_package_row_subtitle(Some("1.0"), "native", Some("system"), Some("   "), false),
+        "1.0"
+    );
+    assert_eq!(
+        format_package_row_subtitle(None, "native", Some("user"), None, false),
+        ""
+    );
+
+    // Compact: version + provider + scope + description joined with middle dot, omitting empties.
+    assert_eq!(
+        format_package_row_subtitle(
+            Some("14.1.0"),
+            "flatpak",
+            Some("user"),
+            Some("Fast search tool"),
+            true,
+        ),
+        "14.1.0 · Flatpak · User · Fast search tool"
+    );
+    assert_eq!(
+        format_package_row_subtitle(None, "native", Some("   "), Some("Fast search"), true),
+        "Native · Fast search"
+    );
+    assert_eq!(
+        format_package_row_subtitle(None, "unknown", None, None, true),
+        "Source"
+    );
+    assert_eq!(
+        format_package_row_subtitle(Some("2.0"), "tarball", Some(" local "), None, true),
+        "2.0 · Tarball · Local"
+    );
+
+    for compact in [false, true] {
+        let out = format_package_row_subtitle(None, "native", None, None, compact);
+        assert!(
+            !out.contains("latest"),
+            "must never fabricate latest: {out}"
+        );
+        assert!(
+            !out.contains("No summary available"),
+            "must never fabricate summary: {out}"
+        );
+    }
+}
+
+#[test]
+fn gui_model_package_row_compact_tracks_width_and_layout_breakpoints() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    assert!(!model.is_package_row_compact());
+    assert_eq!(model.layout(), LayoutMode::Desktop);
+
+    // 599px sets both LayoutMode::Compact and package_row_compact = true.
+    model.set_width(599);
+    assert_eq!(model.layout(), LayoutMode::Compact);
+    assert!(model.is_package_row_compact());
+    model.set_layout_collapsed(false);
+    assert_eq!(model.layout(), LayoutMode::Desktop);
+    assert!(model.is_package_row_compact());
+
+    // 600px clears package_row_compact (< 600 is false), while < 720 keeps LayoutMode::Compact.
+    model.set_width(600);
+    assert_eq!(model.layout(), LayoutMode::Compact);
+    assert!(model.is_package_row_compact());
+    model.set_layout_collapsed(false);
+    assert_eq!(model.layout(), LayoutMode::Desktop);
+    assert!(!model.is_package_row_compact());
+
+    // 720px is LayoutMode::Desktop and package_row_compact = false.
+    model.set_width(720);
+    assert_eq!(model.layout(), LayoutMode::Desktop);
+    assert!(!model.is_package_row_compact());
+
+    // Independent breakpoint override and sidebar collapse interaction.
+    model.set_package_row_compact(true);
+    assert!(model.is_package_row_compact());
+    model.set_package_row_compact(false);
+    assert!(!model.is_package_row_compact());
+    model.set_layout_collapsed(true);
+    assert!(model.is_package_row_compact());
+    model.set_layout_collapsed(false);
+    assert!(!model.is_package_row_compact());
+}
+
+fn make_pkg(
+    name: &str,
+    source: &str,
+    scope: Option<&str>,
+    summary: Option<&str>,
+) -> PackageSummary {
+    PackageSummary {
+        name: name.to_owned(),
+        version: Some("1.0".to_owned()),
+        source: source.to_owned(),
+        installed: true,
+        summary: summary.map(str::to_owned),
+        verified: None,
+        scope: scope.map(str::to_owned),
+    }
+}
+
+#[test]
+fn installed_meta_parses_and_fallback_preserves_native_packages_before_meta_arrives() {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let tid = TaskId(701);
+    model.set_active_installed_task(Some(tid));
+    model.ingest_events(&[
+        SchedulerEvent::Item {
+            task_id: tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(make_pkg("curl", "native", None, Some("HTTP tool")))
+                .expect("curl"),
+        },
+        SchedulerEvent::Item {
+            task_id: tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(make_pkg("kernel-core", "native", Some("base"), None))
+                .expect("base"),
+        },
+    ]);
+    assert!(model.installed_meta().is_none());
+    let before_meta: Vec<&str> = model
+        .installed_items()
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(before_meta, vec!["curl"]);
+
+    model.ingest_events(&[SchedulerEvent::Item {
+        task_id: tid,
+        kind: "installed-meta".to_owned(),
+        data: serde_json::json!({
+            "user_installed_known": true,
+            "user_installed_native": ["ripgrep"],
+            "protected_native": ["systemd", "rpm"],
+            "external_appimages": [{
+                "id": "kdenlive",
+                "binary_path": "/home/user/Downloads/Kdenlive.AppImage",
+                "desktop_paths": ["/home/user/.local/share/applications/kdenlive.desktop"]
+            }],
+            "ostree_overrides": {
+                "layered_packages": ["htop"],
+                "base_removals": ["toolbox"],
+                "base_local_replacements": ["mesa-dri-drivers"],
+                "base_remote_replacements": [],
+                "staged_pending": true,
+                "staged_summary": "Deployment staged for next boot",
+                "rollback_available": true
+            }
+        }),
+    }]);
+    let meta = model.installed_meta().expect("installed-meta ingested");
+    assert!(meta.user_installed_known);
+    assert!(meta.is_user_installed("ripgrep"));
+    assert!(meta.is_protected_native("systemd"));
+    assert!(!meta.is_user_installed("curl"));
+    assert!(model.is_rpm_ostree_host());
+    assert_eq!(
+        model.ostree_overrides().map(|o| o.staged_pending),
+        Some(true)
+    );
+    assert_eq!(
+        model.external_appimage_for(&make_pkg("kdenlive#2", "appimage", Some("external"), None)),
+        Some(&ExternalAppImageMeta {
+            id: "kdenlive".to_owned(),
+            binary_path: "/home/user/Downloads/Kdenlive.AppImage".to_owned(),
+            desktop_paths: vec!["/home/user/.local/share/applications/kdenlive.desktop".to_owned()],
+        })
+    );
+    assert_eq!(
+        model.external_appimage_for(&make_pkg(
+            "OtherName",
+            "appimage",
+            Some("external"),
+            Some("External AppImage (/home/user/Downloads/Kdenlive.AppImage)")
+        )),
+        Some(&ExternalAppImageMeta {
+            id: "kdenlive".to_owned(),
+            binary_path: "/home/user/Downloads/Kdenlive.AppImage".to_owned(),
+            desktop_paths: vec!["/home/user/.local/share/applications/kdenlive.desktop".to_owned()],
+        })
+    );
+}
+
+fn seed_part1_chip_and_batch_model() -> GuiModel {
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    let mut catalog = AppStreamCatalog::default();
+    catalog.insert_components(parse_appstream_xml(
+        r#"<components version="0.8"><component type="desktop-application">
+            <id>org.mozilla.firefox</id><name>Firefox</name><pkgname>firefox</pkgname>
+        </component></components>"#,
+    ));
+    model.set_catalog(catalog);
+
+    let tid = TaskId(702);
+    model.set_active_installed_task(Some(tid));
+    let pkgs = [
+        make_pkg("firefox", "native", None, Some("Web Browser")),
+        make_pkg("libfoo", "native", None, Some("Auto dep library")),
+        make_pkg("bash", "native", None, Some("Bourne shell")),
+        make_pkg("toolbox", "native", Some("base"), Some("Base tool")),
+        make_pkg(
+            "org.gnome.Calculator",
+            "flatpak",
+            Some("user"),
+            Some("Calc"),
+        ),
+        make_pkg(
+            "Obsidian",
+            "appimage",
+            Some("external"),
+            Some("External AppImage: /home/u/Obsidian.AppImage"),
+        ),
+        make_pkg("bat", "tarball", Some("user"), Some("Cat clone")),
+    ];
+    let mut events: Vec<SchedulerEvent> = pkgs
+        .into_iter()
+        .map(|p| SchedulerEvent::Item {
+            task_id: tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(p).expect("pkg"),
+        })
+        .collect();
+    events.push(SchedulerEvent::Item {
+        task_id: tid,
+        kind: "installed-meta".to_owned(),
+        data: serde_json::json!({
+            "user_installed_known": true,
+            "user_installed_native": ["firefox"],
+            "protected_native": ["rpm"],
+            "external_appimages": [{
+                "id": "Obsidian",
+                "binary_path": "/home/u/Obsidian.AppImage",
+                "desktop_paths": []
+            }],
+            "ostree_overrides": OstreeOverridesSummary::default()
+        }),
+    });
+    events.push(SchedulerEvent::Finished {
+        task_id: tid,
+        state: TaskState::Succeeded,
+        staged: false,
+        reboot_required: false,
+        exit_code: 0,
+        summary: None,
+    });
+    model.ingest_events(&events);
+    model
+}
+
+#[test]
+fn installed_filter_chips_filter_expected_package_sets() {
+    let mut model = seed_part1_chip_and_batch_model();
+
+    assert_eq!(model.installed_chip(), InstalledFilterChip::UserInstalled);
+    let user_names: Vec<&str> = model
+        .installed_items()
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(
+        user_names,
+        vec!["bat", "firefox", "Obsidian", "org.gnome.Calculator"]
+    );
+
+    model.set_installed_chip(InstalledFilterChip::Apps);
+    let app_names: Vec<&str> = model
+        .installed_items()
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(
+        app_names,
+        vec!["bat", "firefox", "Obsidian", "org.gnome.Calculator"]
+    );
+
+    model.set_installed_chip(InstalledFilterChip::All);
+    assert_eq!(model.installed_items().len(), 7);
+}
+
+#[test]
+fn installed_row_classification_and_batch_selection_work_end_to_end() {
+    let mut model = seed_part1_chip_and_batch_model();
+    let meta = model.installed_meta();
+    assert_eq!(
+        classify_installed_row(
+            &make_pkg("Obsidian", "appimage", Some("external"), None),
+            meta
+        ),
+        InstalledRowRole::ExternalAppImage
+    );
+    assert_eq!(
+        classify_installed_row(&make_pkg("toolbox", "native", Some("base"), None), meta),
+        InstalledRowRole::BaseImage
+    );
+    assert_eq!(
+        classify_installed_row(&make_pkg("bash", "native", None, None), meta),
+        InstalledRowRole::ProtectedSystem
+    );
+    for ineligible in [
+        make_pkg("bash", "native", None, None),
+        make_pkg("Obsidian", "appimage", Some("external"), None),
+        make_pkg("toolbox", "native", Some("base"), None),
+    ] {
+        assert!(!is_batch_selectable(&ineligible, meta));
+    }
+
+    assert!(!model.is_installed_select_mode());
+    model.set_installed_select_mode(true);
+    assert!(model.is_installed_select_mode());
+    let ff = make_pkg("firefox", "native", None, Some("Browser"));
+    let calc = make_pkg(
+        "org.gnome.Calculator",
+        "flatpak",
+        Some("user"),
+        Some("Calc"),
+    );
+    let bash = make_pkg("bash", "native", None, Some("Bourne shell"));
+    model.set_installed_pkg_selected(&BatchSelectionTarget::from_package(&bash), true);
+    assert_eq!(model.selected_installed_count(), 0);
+    assert!(!model.is_installed_pkg_selected(&bash));
+    model.set_installed_pkg_selected(&BatchSelectionTarget::from_package(&ff), true);
+    model.set_installed_pkg_selected(&BatchSelectionTarget::from_package(&calc), true);
+    assert!(model.is_installed_pkg_selected(&ff));
+    let selected: Vec<String> = model
+        .selected_installed_targets()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(selected, vec!["firefox", "org.gnome.Calculator"]);
+
+    // Mid-stream reload must keep prior selections until Finished triggers pruning.
+    let reload = TaskId(90);
+    model.set_active_installed_task(Some(reload));
+    model.ingest_events(&[SchedulerEvent::Item {
+        task_id: reload,
+        kind: "package".to_owned(),
+        data: serde_json::to_value(&ff).expect("ff item"),
+    }]);
+    assert_eq!(model.selected_installed_count(), 2);
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: reload,
+        state: TaskState::Succeeded,
+        staged: false,
+        reboot_required: false,
+        exit_code: 0,
+        summary: None,
+    }]);
+    let pruned: Vec<String> = model
+        .selected_installed_targets()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(pruned, vec!["firefox"]);
+    model.clear_installed_selection();
+    assert_eq!(model.selected_installed_count(), 0);
+
+    model.set_installed_select_mode(true);
+    model.set_installed_pkg_selected(&BatchSelectionTarget::from_package(&ff), true);
+    assert_eq!(model.selected_installed_count(), 1);
+    model.set_installed_select_mode(false);
+    assert!(!model.is_installed_select_mode());
+    assert_eq!(model.selected_installed_count(), 0);
+}
+
+#[test]
+fn confirmation_draft_lifecycle_actions_preserve_delete_data_rules() {
+    let cfg = RpmxConfig {
+        flatpak_scope_setting: ScopeSetting::User,
+        tarball_scope_setting: ScopeSetting::User,
+        ..Default::default()
+    };
+    let base_plan = |action: &str, source: &str| ConfirmPlan {
+        action: action.to_owned(),
+        source: source.to_owned(),
+        summary: format!("{action} preview"),
+        changes: vec![PlannedChange {
+            action: action.to_owned(),
+            name: "demo".to_owned(),
+            version: None,
+            source: source.to_owned(),
+        }],
+        requires_elevation: false,
+        reboot_required: false,
+    };
+
+    let adopt = ConfirmationDraft::from_plan(TaskId(1), base_plan("adopt", "appimage"), None, &cfg);
+    assert!(!adopt.supports_delete_data());
+
+    let appimage_rm =
+        ConfirmationDraft::from_plan(TaskId(2), base_plan("remove", "appimage"), None, &cfg);
+    assert!(appimage_rm.supports_delete_data());
+    assert!(appimage_rm.can_delete_data());
+
+    let fp_single =
+        ConfirmationDraft::from_plan(TaskId(30), base_plan("remove", "flatpak"), None, &cfg);
+    assert!(fp_single.supports_delete_data());
+    let mut fp_batch_plan = base_plan("remove", "flatpak");
+    fp_batch_plan.changes.push(PlannedChange {
+        action: "remove".to_owned(),
+        name: "demo2".to_owned(),
+        version: None,
+        source: "flatpak".to_owned(),
+    });
+    let fp_batch = ConfirmationDraft::from_plan(TaskId(31), fp_batch_plan, None, &cfg);
+    assert!(!fp_batch.supports_delete_data());
+
+    let cleanup =
+        ConfirmationDraft::from_plan(TaskId(3), base_plan("cleanup", "native"), None, &cfg);
+    assert!(!cleanup.supports_delete_data());
+
+    let ovr = ConfirmationDraft::from_plan(
+        TaskId(4),
+        base_plan("ostree-override-remove", "native"),
+        None,
+        &cfg,
+    );
+    assert!(!ovr.supports_delete_data());
+}
+
+#[test]
+fn set_catalog_mixed_badge_and_ostree_host_detection() {
+    assert_eq!(
+        rpmx_gui::model::source_badge_label("mixed"),
+        "Multiple Sources"
+    );
+
+    let mut model = GuiModel::new(
+        RpmxConfig::default(),
+        CliBridge::Direct {
+            program: "rpmx".to_owned(),
+        },
+    );
+    assert!(!model.is_rpm_ostree_host());
+
+    let tid = TaskId(77);
+    model.set_active_installed_task(Some(tid));
+    model.set_installed_chip(InstalledFilterChip::Apps);
+    model.ingest_events(&[
+        SchedulerEvent::Item {
+            task_id: tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(PackageSummary {
+                name: "libfoo".to_owned(),
+                version: Some("1.0".to_owned()),
+                source: "native".to_owned(),
+                installed: true,
+                summary: Some("Demo app".to_owned()),
+                verified: None,
+                scope: None,
+            })
+            .expect("pkg"),
+        },
+        SchedulerEvent::Finished {
+            task_id: tid,
+            state: TaskState::Succeeded,
+            staged: false,
+            reboot_required: false,
+            exit_code: 0,
+            summary: None,
+        },
+    ]);
+    assert_eq!(model.installed_items(), []);
+
+    let mut catalog = AppStreamCatalog::default();
+    catalog.insert_components(vec![AppStreamComponent {
+        id: "org.example.LibFoo".to_owned(),
+        pkgname: Some("libfoo".to_owned()),
+        name: "LibFoo".to_owned(),
+        summary: Some("Demo app".to_owned()),
+        ..Default::default()
+    }]);
+    model.set_catalog(catalog);
+    assert_eq!(model.installed_items().len(), 1);
+    assert_eq!(model.installed_items()[0].name, "libfoo");
+
+    assert!(!make_reboot_test_model(false).is_rpm_ostree_host());
+    assert!(make_reboot_test_model(true).is_rpm_ostree_host());
+}
+
+#[test]
+fn installed_state_meta_labels_widget_keys_and_clean_locks() {
+    let meta = rpmx_gui::model::InstalledMeta::from_json_value(&serde_json::json!({
+        "user_installed_known": true,
+        "user_installed_native": ["firefox"],
+        "protected_native": ["rpm"],
+        "external_appimages": [
+            {"id": "no-bin", "binary_path": " "},
+            {"id": " ", "binary_path": "/a"},
+            {"id": "ok", "binary_path": "/b"}
+        ]
+    }))
+    .expect("meta");
+    assert_eq!(meta.external_appimages.len(), 1);
+    assert_eq!(meta.external_appimages[0].id, "ok");
+    assert!(meta.is_user_installed("Firefox-128.0-1.fc41.x86_64"));
+    assert!(meta.is_protected_native("rpm-4.19.1-1.fc41.x86_64"));
+
+    assert_eq!(InstalledFilterChip::UserInstalled.label(), "User-Installed");
+    assert_eq!(InstalledFilterChip::Apps.label(), "Apps");
+    assert_eq!(InstalledFilterChip::All.label(), "All Packages");
+    assert_eq!(
+        InstalledFilterChip::UserInstalled.widget_name(),
+        "installed-chip-user"
+    );
+    assert_eq!(
+        InstalledFilterChip::Apps.widget_name(),
+        "installed-chip-apps"
+    );
+    assert_eq!(InstalledFilterChip::All.widget_name(), "installed-chip-all");
+
+    let fp_target =
+        BatchSelectionTarget::from_package(&make_pkg("app", "flatpak", Some("user"), None));
+    let cli_target = BatchSelectionTarget::from_package(&make_pkg("cli", "native", None, None));
+    assert_eq!(fp_target.widget_key(), "flatpak::app::user");
+    assert_eq!(cli_target.widget_key(), "native::cli::default");
+
+    assert_eq!(
+        rpmx_gui::model::clean_unused_locks(ScopeSetting::System),
+        vec![ResourceLock::NativeSystem]
+    );
+    assert_eq!(
+        rpmx_gui::model::clean_unused_locks(ScopeSetting::User),
+        vec![ResourceLock::NativeSystem, ResourceLock::FlatpakUser]
+    );
+    assert_eq!(
+        rpmx_gui::model::clean_unused_locks(ScopeSetting::Ask),
+        vec![ResourceLock::NativeSystem, ResourceLock::FlatpakUser]
+    );
+}
+
+#[test]
+fn installed_apps_chip_respects_nodisplay_and_summary_text_filter() {
+    let dir = env::temp_dir().join(format!("rpmx-nodisplay-filter-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(
+        dir.join("visapp.desktop"),
+        "[Desktop Entry]\nType=Application\nIcon=vis\nNoDisplay=false\n",
+    )
+    .expect("write visapp");
+    fs::write(
+        dir.join("hidapp.desktop"),
+        "[Desktop Entry]\nType=Application\nIcon=hid\nNoDisplay=true\n",
+    )
+    .expect("write hidapp");
+
+    let mut catalog = AppStreamCatalog::default();
+    catalog.load_desktop_icons_from_dirs(std::slice::from_ref(&dir));
+
+    let mut model = seed_part1_chip_and_batch_model();
+    let tid = TaskId(92);
+    model.set_active_installed_task(Some(tid));
+    model.ingest_events(&[
+        SchedulerEvent::Item {
+            task_id: tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(make_pkg("visapp", "native", None, Some("Visible")))
+                .expect("vis"),
+        },
+        SchedulerEvent::Item {
+            task_id: tid,
+            kind: "package".to_owned(),
+            data: serde_json::to_value(make_pkg("hidapp", "native", None, Some("Hidden")))
+                .expect("hid"),
+        },
+        SchedulerEvent::Finished {
+            task_id: tid,
+            state: TaskState::Succeeded,
+            staged: false,
+            reboot_required: false,
+            exit_code: 0,
+            summary: None,
+        },
+    ]);
+    model.set_catalog(catalog);
+    model.set_installed_chip(InstalledFilterChip::Apps);
+    let app_names: Vec<&str> = model
+        .installed_items()
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert!(app_names.contains(&"visapp"));
+    assert!(!app_names.contains(&"hidapp"));
+
+    model.set_installed_chip(InstalledFilterChip::All);
+    model.set_installed_filter("visible");
+    assert_eq!(model.installed_items().len(), 1);
+    assert_eq!(model.installed_items()[0].name, "visapp");
+    let _ = fs::remove_dir_all(&dir);
 }

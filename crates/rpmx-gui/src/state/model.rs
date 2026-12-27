@@ -5,13 +5,15 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rpmx_core::adapter::{HistoryRecord, MutatingOp, PackageSummary, RepoSource};
+use rpmx_core::adapter::{
+    HistoryRecord, MutatingOp, OstreeOverridesSummary, PackageSummary, RepoSource,
+};
 use rpmx_core::config::{FlatpakScope, RpmxConfig, ScopeSetting, StartupTab};
 use rpmx_core::diagnostics::{
     DEFAULT_REPO_URL, DiagnosticLogger, DiagnosticReport, IssueTemplate, RedactionContext,
     build_github_issue_url, collect_diagnostics, export_report, redact_text,
 };
-use rpmx_core::distro::DistroInfo;
+use rpmx_core::distro::{DistroInfo, PackageManager};
 use rpmx_core::events::{Event, read_v1_stdout, unix_now_secs};
 use rpmx_core::scheduler::{
     CommandInvocation, ConfirmOverrides, ConfirmPlan, PlanDelta, ResourceLock, SchedulerEvent,
@@ -20,6 +22,19 @@ use rpmx_core::scheduler::{
 
 use crate::bridge::{CliBridge, infer_locks_for_action};
 use crate::catalog::AppStreamCatalog;
+
+#[path = "installed_state.rs"]
+mod installed_state;
+pub use installed_state::{
+    BatchSelectionTarget, ExternalAppImageMeta, InstalledFilterChip, InstalledMeta,
+    InstalledRowRole, classify_installed_row, clean_unused_locks, is_batch_selectable,
+    parse_external_binary_from_summary,
+};
+#[path = "row_format.rs"]
+mod row_format;
+pub use row_format::{
+    format_package_row_subtitle, format_package_source_subtext, normalize_scope_label,
+};
 
 /// Upper bound of retained live log lines rendered inside the Activity view.
 pub const MAX_ACTIVITY_LOG_LINES: usize = 500;
@@ -292,6 +307,9 @@ impl ConfirmationDraft {
         let src = self.plan.source.trim().to_ascii_lowercase();
         if matches!(src.as_str(), "appimage" | "github-releases") {
             return !self.plan.requires_elevation;
+        }
+        if matches!(src.as_str(), "flatpak" | "tarball") && self.plan.changes.len() > 1 {
+            return false;
         }
         supports_delete_data_for(&self.plan.action, &src, self.configured_scope)
     }
@@ -1187,6 +1205,7 @@ pub fn source_badge_label(source: &str) -> &'static str {
         "tarball" => "Tarball",
         "cargo-binstall" => "Cargo",
         "github-releases" => "GitHub",
+        "mixed" => "Multiple Sources",
         _ => "Source",
     }
 }
@@ -1378,6 +1397,7 @@ pub struct GuiModel {
     tab: ViewTab,
     layout: LayoutMode,
     stat_strip_compact: bool,
+    package_row_compact: bool,
     banner: UiBanner,
     distro: Option<DistroInfo>,
     catalog: AppStreamCatalog,
@@ -1411,6 +1431,10 @@ pub struct GuiModel {
     browse_page: usize,
     raw_installed_items: Vec<PackageSummary>,
     installed_items: Vec<PackageSummary>,
+    installed_meta: Option<InstalledMeta>,
+    installed_chip: InstalledFilterChip,
+    installed_select_mode: bool,
+    installed_selected: HashSet<BatchSelectionTarget>,
     installed_filter: String,
     installed_sort: PackageSortOrder,
     installed_page: usize,
@@ -1459,6 +1483,7 @@ impl GuiModel {
             tab: initial_tab,
             layout: LayoutMode::Desktop,
             stat_strip_compact: false,
+            package_row_compact: false,
             banner,
             distro: None,
             catalog: AppStreamCatalog::default(),
@@ -1492,6 +1517,10 @@ impl GuiModel {
             browse_page: 0,
             raw_installed_items: Vec::new(),
             installed_items: Vec::new(),
+            installed_meta: None,
+            installed_chip: InstalledFilterChip::UserInstalled,
+            installed_select_mode: false,
+            installed_selected: HashSet::new(),
             installed_filter: String::new(),
             installed_sort: PackageSortOrder::NameAsc,
             installed_page: 0,
@@ -1514,6 +1543,9 @@ impl GuiModel {
     /// Sets preloaded offline `AppStream` catalog metadata.
     pub fn set_catalog(&mut self, catalog: AppStreamCatalog) {
         self.catalog = catalog;
+        if !self.raw_installed_items.is_empty() {
+            self.rebuild_installed_view();
+        }
     }
 
     /// Returns the loaded offline `AppStream` catalog.
@@ -1656,10 +1688,11 @@ impl GuiModel {
         self.layout
     }
 
-    /// Recomputes layout and compact stat-strip state for `width_px`.
+    /// Recomputes layout, compact stat-strip, and compact package-row state for `width_px`.
     pub fn set_width(&mut self, width_px: i32) {
         self.layout = LayoutMode::for_width(width_px);
         self.stat_strip_compact = width_px <= 960;
+        self.package_row_compact = width_px < 600;
     }
 
     /// Updates only the sidebar collapse layout mode, leaving `stat_strip_compact`
@@ -1681,6 +1714,17 @@ impl GuiModel {
     /// Sets whether the dashboard stat strip uses compact mode.
     pub fn set_stat_strip_compact(&mut self, compact: bool) {
         self.stat_strip_compact = compact;
+    }
+
+    /// Sets whether package rows use compact inline metadata layout.
+    pub fn set_package_row_compact(&mut self, compact: bool) {
+        self.package_row_compact = compact;
+    }
+
+    /// Returns whether package rows should render in compact inline metadata mode.
+    #[must_use]
+    pub const fn is_package_row_compact(&self) -> bool {
+        matches!(self.layout, LayoutMode::Compact) || self.package_row_compact
     }
 
     /// Returns whether the active tab is currently loading data.
@@ -1954,6 +1998,7 @@ impl GuiModel {
             self.installed_queried = false;
             self.raw_installed_items.clear();
             self.installed_items.clear();
+            self.installed_meta = None;
             self.installed_page = 0;
         }
     }
@@ -2104,13 +2149,139 @@ impl GuiModel {
     }
 
     fn rebuild_installed_view(&mut self) {
-        self.installed_items = filter_and_sort_packages(
+        self.installed_items = installed_state::filter_installed_packages(
             &self.raw_installed_items,
-            &self.installed_filter,
-            self.installed_sort,
-            &[],
+            &installed_state::InstalledFilterQuery {
+                chip: self.installed_chip,
+                meta: self.installed_meta.as_ref(),
+                catalog: &self.catalog,
+                text: &self.installed_filter,
+                sort: self.installed_sort,
+            },
         );
         self.installed_page = clamp_page_for(self.installed_items.len(), self.installed_page);
+        if !self.installed_loading {
+            self.prune_installed_selection();
+        }
+    }
+
+    fn prune_installed_selection(&mut self) {
+        if self.installed_selected.is_empty() {
+            return;
+        }
+        let meta = self.installed_meta.as_ref();
+        let eligible: HashSet<BatchSelectionTarget> = self
+            .installed_items
+            .iter()
+            .filter(|pkg| is_batch_selectable(pkg, meta))
+            .map(BatchSelectionTarget::from_package)
+            .collect();
+        self.installed_selected.retain(|k| eligible.contains(k));
+    }
+
+    /// Returns parsed `installed-meta` host metadata when received from `rpmx list --installed --include-meta`.
+    #[must_use]
+    pub const fn installed_meta(&self) -> Option<&InstalledMeta> {
+        self.installed_meta.as_ref()
+    }
+
+    /// Returns the active [`InstalledFilterChip`] on the `Installed` view.
+    #[must_use]
+    pub const fn installed_chip(&self) -> InstalledFilterChip {
+        self.installed_chip
+    }
+
+    /// Updates the active [`InstalledFilterChip`] and rebuilds the `Installed` view.
+    pub fn set_installed_chip(&mut self, chip: InstalledFilterChip) {
+        self.installed_chip = chip;
+        self.installed_page = 0;
+        self.rebuild_installed_view();
+    }
+
+    /// Returns whether opt-in `Select` batch removal mode is active on `Installed`.
+    #[must_use]
+    pub const fn is_installed_select_mode(&self) -> bool {
+        self.installed_select_mode
+    }
+
+    /// Enables or disables opt-in `Select` batch removal mode, clearing selections when turned off.
+    pub fn set_installed_select_mode(&mut self, active: bool) {
+        self.installed_select_mode = active;
+        if !active {
+            self.installed_selected.clear();
+        }
+    }
+
+    /// Returns `true` when `pkg` is currently checked in batch selection mode.
+    #[must_use]
+    pub fn is_installed_pkg_selected(&self, pkg: &PackageSummary) -> bool {
+        self.installed_selected
+            .contains(&BatchSelectionTarget::from_package(pkg))
+    }
+
+    /// Updates batch selection state for `target`, ignoring ineligible packages.
+    pub fn set_installed_pkg_selected(&mut self, target: &BatchSelectionTarget, selected: bool) {
+        if !selected {
+            self.installed_selected.remove(target);
+            return;
+        }
+        let meta = self.installed_meta.as_ref();
+        let eligible = self.installed_items.iter().any(|pkg| {
+            BatchSelectionTarget::from_package(pkg) == *target && is_batch_selectable(pkg, meta)
+        });
+        if eligible {
+            self.installed_selected.insert(target.clone());
+        }
+    }
+
+    /// Clears all selected packages in `Installed` batch selection mode.
+    pub fn clear_installed_selection(&mut self) {
+        self.installed_selected.clear();
+    }
+
+    /// Returns the number of selected packages in `Installed` batch selection mode.
+    #[must_use]
+    pub fn selected_installed_count(&self) -> usize {
+        self.installed_selected.len()
+    }
+
+    /// Returns deterministically ordered selected packages eligible for batch removal.
+    #[must_use]
+    pub fn selected_installed_targets(&self) -> Vec<BatchSelectionTarget> {
+        let mut out: Vec<BatchSelectionTarget> = self.installed_selected.iter().cloned().collect();
+        out.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.source.cmp(&b.source))
+                .then_with(|| a.scope.cmp(&b.scope))
+        });
+        out
+    }
+
+    /// Returns active `rpm-ostree` layered/override deployment status when available.
+    #[must_use]
+    pub fn ostree_overrides(&self) -> Option<&OstreeOverridesSummary> {
+        self.installed_meta
+            .as_ref()
+            .and_then(|m| m.ostree_overrides.as_ref())
+    }
+
+    /// Returns `true` when the detected host or `installed-meta` indicates `rpm-ostree`.
+    #[must_use]
+    pub fn is_rpm_ostree_host(&self) -> bool {
+        self.distro
+            .as_ref()
+            .is_some_and(|d| d.package_manager == PackageManager::RpmOstree)
+            || self.ostree_overrides().is_some()
+    }
+
+    /// Resolves external `.AppImage` metadata for `pkg`, if available.
+    #[must_use]
+    pub fn external_appimage_for(&self, pkg: &PackageSummary) -> Option<&ExternalAppImageMeta> {
+        self.installed_meta
+            .as_ref()
+            .and_then(|m| m.find_external_appimage(&pkg.name, pkg.summary.as_deref()))
     }
 
     fn rebuild_updates_view(&mut self) {
@@ -2429,6 +2600,7 @@ impl GuiModel {
         }
         if self.active_installed_task == Some(task_id) {
             self.installed_loading = false;
+            self.prune_installed_selection();
         }
         if self.active_updates_task == Some(task_id) {
             self.updates_loading = false;
@@ -2647,6 +2819,15 @@ impl GuiModel {
                         self.raw_updates_items.push(pkg);
                         return (false, true);
                     }
+                }
+            }
+            "installed-meta" => {
+                if self.active_installed_task.is_none_or(|id| id == task_id)
+                    && let Some(meta) = InstalledMeta::from_json_value(data)
+                {
+                    self.installed_queried = true;
+                    self.installed_meta = Some(meta);
+                    return (true, false);
                 }
             }
             "source" => {

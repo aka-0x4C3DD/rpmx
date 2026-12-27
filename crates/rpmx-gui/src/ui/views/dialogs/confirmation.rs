@@ -21,16 +21,32 @@ use crate::model::ConfirmationDraft;
 /// Maps a [`rpmx_core::scheduler::ConfirmPlan`] action string to a verb label and destructive flag.
 #[must_use]
 pub fn confirmation_action_style(action: &str) -> (&'static str, bool) {
-    match action.trim().to_ascii_lowercase().as_str() {
-        "remove" | "sources-remove" | "source-remove" => ("Remove", true),
-        "rollback" => ("Roll Back", true),
-        "install" => ("Install", false),
-        "update" => ("Update", false),
-        "upgrade" => ("Upgrade", false),
-        "sources-add" | "source-add" => ("Add Source", false),
-        "sources-disable" | "source-disable" => ("Disable", false),
-        _ => ("Apply", false),
-    }
+    const TABLE: &[(&str, (&str, bool))] = &[
+        ("remove", ("Remove", true)),
+        ("sources-remove", ("Remove", true)),
+        ("source-remove", ("Remove", true)),
+        ("cleanup", ("Clean Unused", true)),
+        ("ostree-override-remove", ("Override Remove", true)),
+        ("override-remove", ("Override Remove", true)),
+        ("ostree-override-replace", ("Override Replace", false)),
+        ("override-replace", ("Override Replace", false)),
+        ("ostree-override-reset", ("Reset Override", false)),
+        ("override-reset", ("Reset Override", false)),
+        ("adopt", ("Adopt", false)),
+        ("rollback", ("Roll Back", true)),
+        ("install", ("Install", false)),
+        ("update", ("Update", false)),
+        ("upgrade", ("Upgrade", false)),
+        ("sources-add", ("Add Source", false)),
+        ("source-add", ("Add Source", false)),
+        ("sources-disable", ("Disable", false)),
+        ("source-disable", ("Disable", false)),
+    ];
+    let key = action.trim();
+    TABLE
+        .iter()
+        .find(|(name, _)| key.eq_ignore_ascii_case(name))
+        .map_or(("Apply", false), |(_, style)| *style)
 }
 
 fn build_confirm_dialog_chrome() -> (adw::Dialog, adw::ToolbarView, gtk::Box, gtk::Box, gtk::Box) {
@@ -62,6 +78,41 @@ fn maybe_append_reboot_warning(body: &gtk::Box, msg: Option<&str>) {
     body.append(&warn_group);
 }
 
+fn maybe_append_lifecycle_notice(body: &gtk::Box, draft: &ConfirmationDraft) {
+    let is_adopt = draft.plan.action.trim().eq_ignore_ascii_case("adopt");
+    let is_appimage_remove = draft.plan.action.trim().eq_ignore_ascii_case("remove")
+        && draft.plan.source.trim().eq_ignore_ascii_case("appimage");
+    let (widget_name, icon, title, subtitle) = if is_adopt {
+        (
+            "confirm-adopt-notice",
+            "emblem-readonly-symbolic",
+            "Keep Files in Place (Read-Only Adoption)",
+            "Verified binary and .desktop launchers stay in place without auto-moving until you remove them later.",
+        )
+    } else if is_appimage_remove {
+        (
+            "confirm-trash-default-notice",
+            "user-trash-symbolic",
+            "Moves to Trash by Default",
+            "AppImage binary and verified .desktop launchers move to Trash. User data and config stay untouched unless enabled below.",
+        )
+    } else {
+        return;
+    };
+    let group = adw::PreferencesGroup::builder().build();
+    let row = adw::ActionRow::builder()
+        .title(title)
+        .subtitle(subtitle)
+        .subtitle_lines(3)
+        .use_markup(false)
+        .build();
+    row.set_widget_name(widget_name);
+    row.set_focusable(false);
+    row.add_prefix(&gtk::Image::from_icon_name(icon));
+    group.add(&row);
+    body.append(&group);
+}
+
 /// Presents a non-blocking Confirmation sheet supporting `ask` scope toggle, SHA256, and delta diff.
 pub fn present_confirmation_dialog<F>(
     parent: &adw::ApplicationWindow,
@@ -76,6 +127,7 @@ pub fn present_confirmation_dialog<F>(
     outer.append(&header_box);
 
     maybe_append_reboot_warning(&body, draft.pending_reboot_warning.as_deref());
+    maybe_append_lifecycle_notice(&body, draft);
     append_confirmation_changes(&body, draft);
     if let Some(ref delta) = draft.delta {
         append_delta_group(&body, delta);
@@ -108,25 +160,45 @@ pub fn present_confirmation_dialog<F>(
 }
 
 pub(super) fn format_change_action_verb(action: &str) -> String {
+    const TABLE: &[(&str, &str)] = &[
+        ("rollback", "Roll Back"),
+        ("adopt", "Adopt"),
+        ("cleanup", "Clean Unused"),
+        ("ostree-override-remove", "Override Remove"),
+        ("override-remove", "Override Remove"),
+        ("ostree-override-replace", "Override Replace"),
+        ("override-replace", "Override Replace"),
+        ("ostree-override-reset", "Reset Override"),
+        ("override-reset", "Reset Override"),
+        ("sources-add", "Add Source"),
+        ("source-add", "Add Source"),
+        ("sources-remove", "Remove Source"),
+        ("source-remove", "Remove Source"),
+        ("sources-enable", "Enable Source"),
+        ("source-enable", "Enable Source"),
+        ("sources-disable", "Disable Source"),
+        ("source-disable", "Disable Source"),
+    ];
     let trimmed = action.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "rollback" => "Roll Back".to_owned(),
-        "sources-add" | "source-add" => "Add Source".to_owned(),
-        "sources-remove" | "source-remove" => "Remove Source".to_owned(),
-        "sources-enable" | "source-enable" => "Enable Source".to_owned(),
-        "sources-disable" | "source-disable" => "Disable Source".to_owned(),
-        _ => trimmed
-            .split(['-', '_', ' '])
-            .filter(|w| !w.is_empty())
-            .map(|w| {
-                let mut chars = w.chars();
-                match chars.next() {
-                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                    None => String::new(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+    if let Some((_, label)) = TABLE
+        .iter()
+        .find(|(name, _)| trimmed.eq_ignore_ascii_case(name))
+    {
+        return (*label).to_owned();
+    }
+    trimmed
+        .split(['-', '_', ' '])
+        .filter(|w| !w.is_empty())
+        .map(capitalize_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn capitalize_word(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
     }
 }
 
