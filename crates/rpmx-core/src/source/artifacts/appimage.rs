@@ -1982,4 +1982,66 @@ mod tests {
         assert_eq!(adopted.changes[0].source, "appimage");
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn appimage_internal_backup_scan_restore_and_unlink_guards() {
+        struct ShaOkRunner;
+        impl CommandRunner for ShaOkRunner {
+            fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: format!("{}  f\n", "a".repeat(64)),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let root = appimage_test_dir("internal-guards");
+        let paths = test_appimage_paths(&root, "appimages");
+        let reg_file = root.join("f.AppImage");
+        let desk = root.join("a.desktop");
+        let bdir = root.join("bkp");
+        fs::create_dir_all(paths.appimages_dir.join("Dir.AppImage")).expect("mkdir Dir");
+        fs::create_dir_all(&bdir).expect("mkdir bkp");
+        fs::write(&reg_file, b"\x7fELF\x02\x01\x01ok").expect("write app");
+        fs::write(&desk, b"[Desktop Entry]\n").expect("write desk");
+        let gh_ai = paths.appimages_dir.join("Gh.AppImage");
+        fs::write(&gh_ai, b"\x7fELF\x02\x01\x01gh").expect("write gh");
+        let runner = ShaOkRunner;
+        let prov = AppImageProvider::with_paths(paths.clone(), false, &runner);
+        let meta = prov
+            .snapshot_appimage_backup("id", &reg_file, &desk, false, &bdir)
+            .expect("backup");
+        assert_eq!(meta.dest_desktop_path, None);
+        assert!(open_optional_appimages_dir(&reg_file).is_err());
+        let gh_set = HashSet::from([gh_ai]);
+        for entry in fs::read_dir(&paths.appimages_dir)
+            .expect("readdir")
+            .flatten()
+        {
+            assert_eq!(
+                read_managed_appimage_entry(&entry, &gh_set).expect("ok"),
+                None
+            );
+        }
+        let canon_root = fs::canonicalize(&root).expect("canon");
+        assert!(
+            verify_restore_parent_dir(
+                &root,
+                &[(Some(PathBuf::from("/mismatch")), canon_root)],
+                "l"
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            validate_rollback_external_path("rel/A.AppImage", &[], has_appimage_ext, "l"),
+            Err(BackendError::UnsupportedOp(msg)) if msg.contains("refusing unsafe")
+        ));
+        assert!(matches!(
+            validate_rollback_external_path("/abs/../A.AppImage", &[], has_appimage_ext, "l"),
+            Err(BackendError::UnsupportedOp(msg)) if msg.contains("refusing unsafe")
+        ));
+        assert!(trash_or_unlink_file(&root.join("absent"), None).is_ok());
+        assert!(trash_or_unlink_file(&reg_file.join("child"), None).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

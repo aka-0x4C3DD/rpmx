@@ -369,16 +369,7 @@ fn scan_external_dir(
     excl: &ExternalExclusions,
     by_canon: &mut BTreeMap<PathBuf, ExternalAppImage>,
 ) {
-    let Some(canon_dir) = canonical_non_symlink_dir(dir) else {
-        return;
-    };
-    if !roots.iter().any(|(_, r)| canon_dir.starts_with(r))
-        || is_inside_managed_dir(
-            &canon_dir,
-            &excl.managed_dir,
-            excl.canon_managed_dir.as_deref(),
-        )
-    {
+    if canonical_non_symlink_dir(dir).is_none() {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -495,6 +486,93 @@ mod tests {
         }];
         assert!(format_adopt_summary("Foo", &entries, true).starts_with("Adopt external"));
         assert!(format_adopt_summary("Foo", &entries, false).starts_with("Adopted external"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_external_appimage_dirs_env_reads_subprocess_env() {
+        if let Some(mode) = std::env::var_os("RPMX_CHILD_EXT_ENV_CASE") {
+            if mode == "set" {
+                assert_eq!(
+                    parse_external_appimage_dirs_env(),
+                    Some(vec![
+                        PathBuf::from("/opt/ext-a"),
+                        PathBuf::from("/opt/ext-b")
+                    ])
+                );
+            } else {
+                assert_eq!(parse_external_appimage_dirs_env(), None);
+            }
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        let mod_rel = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, r)| r);
+        let filter = format!("{mod_rel}::parse_external_appimage_dirs_env_reads_subprocess_env");
+        let st1 = std::process::Command::new(&exe)
+            .args(["--exact", &filter])
+            .env("RPMX_EXTERNAL_APPIMAGE_DIRS", "/opt/ext-a:/opt/ext-b")
+            .env("RPMX_CHILD_EXT_ENV_CASE", "set")
+            .status()
+            .expect("spawn set");
+        assert!(st1.success());
+        let st2 = std::process::Command::new(&exe)
+            .args(["--exact", &filter])
+            .env_remove("RPMX_EXTERNAL_APPIMAGE_DIRS")
+            .env("RPMX_CHILD_EXT_ENV_CASE", "unset")
+            .status()
+            .expect("spawn unset");
+        assert!(st2.success());
+    }
+
+    #[test]
+    fn exclusion_and_scan_dir_guards_cover_all_branches() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("ext-excl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root_dir = dir.join("root");
+        let managed = root_dir.join("managed");
+        let outer = dir.join("outer");
+        for d in [&managed, &outer] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        fs::write(managed.join("InManaged.AppImage"), b"\x7fELF").expect("write");
+        fs::write(outer.join("Out.AppImage"), b"\x7fELF").expect("write");
+        let mut excl = ExternalExclusions {
+            managed_dir: managed.clone(),
+            canon_managed_dir: fs::canonicalize(&managed).ok(),
+            owned_paths: HashSet::from([PathBuf::from("/raw/Only.AppImage")]),
+        };
+        assert!(is_excluded_path(
+            Path::new("/raw/Only.AppImage"),
+            Path::new("/c/Other.AppImage"),
+            &excl
+        ));
+        excl.owned_paths = HashSet::from([PathBuf::from("/canon/Only.AppImage")]);
+        assert!(is_excluded_path(
+            Path::new("/raw/Other.AppImage"),
+            Path::new("/canon/Only.AppImage"),
+            &excl
+        ));
+        excl.owned_paths.clear();
+        assert!(is_excluded_path(
+            Path::new("/raw/Other.AppImage"),
+            &managed.join("X.AppImage"),
+            &excl
+        ));
+        assert!(!is_excluded_path(
+            Path::new("/raw/Other.AppImage"),
+            &outer.join("X.AppImage"),
+            &excl
+        ));
+        let mut roots = Vec::new();
+        push_non_symlink_root(&mut roots, &root_dir);
+        let mut by_canon = BTreeMap::new();
+        scan_external_dir(&managed, &roots, &excl, &mut by_canon);
+        scan_external_dir(&outer, &roots, &excl, &mut by_canon);
+        assert!(by_canon.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

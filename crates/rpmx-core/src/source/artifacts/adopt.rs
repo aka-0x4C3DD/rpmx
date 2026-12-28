@@ -221,43 +221,43 @@ fn adopt_appimage_branch(
     }
 }
 
-#[cfg(not(feature = "provider-tarball"))]
-fn adopt_binary_branch(
-    _req: &AdoptRequest<'_>,
-    _runner: &dyn CommandRunner,
-) -> Result<ActionOutcome, BackendError> {
-    Err(BackendError::UnsupportedOp(
-        "`tarball` provider feature is disabled".to_owned(),
-    ))
-}
-
-#[cfg(feature = "provider-tarball")]
 fn adopt_binary_branch(
     req: &AdoptRequest<'_>,
     runner: &dyn CommandRunner,
 ) -> Result<ActionOutcome, BackendError> {
-    let (abs_target, canon_target) =
-        validate_adopt_binary_path(req.target, req.paths.home_dir.as_deref())?;
-    let (source, manifest_name, uri) =
-        resolve_binary_identity(&abs_target, req.name_override, req.github_repo)?;
-    let store = StateStore::with_paths(
-        req.paths.state.user_db.clone(),
-        req.paths.state.system_db.clone(),
-    );
-    ensure_not_already_tracked(&store, &manifest_name, &abs_target, &canon_target)?;
-    let sha = compute_sha256(runner, &abs_target)?;
-    let prefix = resolve_binary_manifest_prefix(&abs_target, &canon_target, &req.paths.user_prefix);
-    let row = build_adopted_tarball_row(source, &manifest_name, prefix, &sha, uri);
-    let target_str = abs_target.to_string_lossy().into_owned();
-    if !req.dry_run {
-        persist_adopted_binary(&store, &row, &target_str, sha)?;
+    #[cfg(feature = "provider-tarball")]
+    {
+        let (abs_target, canon_target) =
+            validate_adopt_binary_path(req.target, req.paths.home_dir.as_deref())?;
+        let (source, manifest_name, uri) =
+            resolve_binary_identity(&abs_target, req.name_override, req.github_repo)?;
+        let store = StateStore::with_paths(
+            req.paths.state.user_db.clone(),
+            req.paths.state.system_db.clone(),
+        );
+        ensure_not_already_tracked(&store, &manifest_name, &abs_target, &canon_target)?;
+        let sha = compute_sha256(runner, &abs_target)?;
+        let prefix =
+            resolve_binary_manifest_prefix(&abs_target, &canon_target, &req.paths.user_prefix);
+        let row = build_adopted_tarball_row(source, &manifest_name, prefix, &sha, uri);
+        let target_str = abs_target.to_string_lossy().into_owned();
+        if !req.dry_run {
+            persist_adopted_binary(&store, &row, &target_str, sha)?;
+        }
+        Ok(build_adopted_binary_outcome(
+            source,
+            manifest_name,
+            &target_str,
+            req.dry_run,
+        ))
     }
-    Ok(build_adopted_binary_outcome(
-        source,
-        manifest_name,
-        &target_str,
-        req.dry_run,
-    ))
+    #[cfg(not(feature = "provider-tarball"))]
+    {
+        let _ = (req, runner);
+        Err(BackendError::UnsupportedOp(
+            "`tarball` provider feature is disabled".to_owned(),
+        ))
+    }
 }
 
 #[cfg(feature = "provider-tarball")]
@@ -461,7 +461,7 @@ fn ensure_not_already_tracked(
         }
     }
     let tracked = collect_tracked_user_paths(store)?;
-    if tracked.contains(abs_target) || tracked.contains(canon_target) {
+    if tracked.contains(canon_target) {
         return Err(BackendError::UnsupportedOp(format!(
             "binary `{}` is already tracked in user state",
             abs_target.display()
@@ -484,4 +484,34 @@ fn resolve_binary_manifest_prefix(
     abs_target
         .parent()
         .map_or_else(String::new, |p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(all(test, unix, feature = "provider-tarball"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ADOPT_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn resolve_binary_manifest_prefix_matches_canonical_symlink_prefix() {
+        let seq = ADOPT_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("adopt-unit-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_prefix = root.join("real-local");
+        let bin_dir = real_prefix.join("bin");
+        let sym_prefix = root.join("sym-local");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let abs_target = bin_dir.join("tool");
+        std::fs::write(&abs_target, b"x").expect("write tool");
+        std::os::unix::fs::symlink(&real_prefix, &sym_prefix).expect("symlink prefix");
+        let canon_target = std::fs::canonicalize(&abs_target).expect("canon target");
+        assert_eq!(
+            resolve_binary_manifest_prefix(&abs_target, &canon_target, &sym_prefix),
+            sym_prefix.to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

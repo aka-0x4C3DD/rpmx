@@ -447,4 +447,39 @@ mod tests {
         assert!(!data_home.join("Trash/info/vanish.bin.trashinfo").exists());
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn trash_internal_io_and_stage_collision_guards() {
+        let root = trash_test_root("rpmx-trash-io");
+        let reg = root.join("notdir");
+        let files_dir = root.join("files");
+        fs::write(&reg, b"x").expect("write reg");
+        fs::create_dir_all(&files_dir).expect("mkdir files");
+        let meta = fs::symlink_metadata(&reg).expect("meta");
+        assert!(inspect_trash_source(&reg.join("c")).is_err());
+        assert!(
+            ensure_private_dir(&reg.join("c"), "l")
+                .unwrap_err()
+                .to_string()
+                .contains("failed inspecting")
+        );
+        assert!(is_trash_slot_free(&reg.join("c")).is_err());
+        assert!(try_reserve_info_file(&reg.join("c.trashinfo"), b"x").is_err());
+        assert!(
+            copy_stage_to_trash(&reg, &meta, &reg)
+                .unwrap_err()
+                .to_string()
+                .contains("failed creating Trash stage")
+        );
+
+        let next = TRASH_STAGE_SEQ.load(Ordering::Relaxed);
+        fs::write(
+            files_dir.join(format!(".rpmx-trash-tmp.{}.{next}", std::process::id())),
+            b"busy",
+        )
+        .expect("occupy slot");
+        let staged = copy_stage_to_trash(&reg, &meta, &files_dir).expect("stage advances");
+        assert!(staged.is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

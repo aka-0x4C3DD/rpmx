@@ -531,3 +531,21 @@ fn validate_snapper_target(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mark_staged_outcome_is_idempotent_on_summary() {
+        let once = mark_staged_outcome(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: "Remove bat".to_owned(),
+            changes: Vec::new(),
+        });
+        let twice = mark_staged_outcome(once.clone());
+        assert_eq!(once.summary, "Remove bat (staged; reboot required)");
+        assert_eq!(once, twice);
+    }
+}

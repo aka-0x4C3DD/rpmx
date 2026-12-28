@@ -185,7 +185,6 @@ pub fn parse_dnf_userinstalled(stdout: &str) -> Option<HashSet<String>> {
     for raw in stdout.lines() {
         let trimmed = raw.trim();
         if trimmed.is_empty()
-            || trimmed.starts_with("Last metadata")
             || trimmed.contains(char::is_whitespace)
             || validate_non_flag(trimmed, "package name").is_err()
         {

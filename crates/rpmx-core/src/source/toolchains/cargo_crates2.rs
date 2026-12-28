@@ -379,3 +379,25 @@ fn write_atomic_sibling(dest: &Path, bytes: &[u8]) -> Result<(), BackendError> {
         crates_io("failed replacing", dest, e)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlink_and_verify_helpers_handle_not_found_vs_not_dir_io_errors() {
+        let seq = CRATES2_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/rpmx-test-tmp")
+            .join(format!("crates2-unit-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let reg = dir.join("notdir");
+        fs::write(&reg, b"x").expect("write reg");
+        assert!(unlink_optional_regular_file(&dir.join("absent")).is_ok());
+        assert!(unlink_optional_regular_file(&reg.join("child")).is_err());
+        assert!(verify_optional_regular_file(&reg.join("child"), "lbl").is_err());
+        assert!(verify_bin_dir_canon(&reg.join("child")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

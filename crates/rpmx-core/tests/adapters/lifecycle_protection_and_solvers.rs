@@ -299,7 +299,7 @@ Removing unused dependencies:
             output: CommandOutput {
                 exit_code: 1,
                 stdout: orphan_table.to_owned(),
-                stderr: String::new(),
+                stderr: "Last metadata check\n".to_owned(),
             },
         },
         MockResponse {
@@ -309,7 +309,7 @@ Removing unused dependencies:
             output: CommandOutput {
                 exit_code: 1,
                 stdout: orphan_table.to_owned(),
-                stderr: String::new(),
+                stderr: "Last metadata check\n".to_owned(),
             },
         },
         MockResponse {
@@ -1195,6 +1195,7 @@ fn dnf_parallel_zero_and_stderr_preview_fallbacks_work() {
 #[test]
 fn zypper_solver_covers_fractions_self_closing_and_rpm_empty_sizes() {
     assert_eq!(format_bytes_iec(1536), "1.5 KiB");
+    assert_eq!(format_bytes_iec(1084), "1.1 KiB");
     let xml = r#"<stream><install-summary space-usage-diff="0"/><to-remove/><to-remove><solvable type="package" name="ok" edition="" size="2048"/><solvable name="-bad"/></to-remove></stream>"#;
     let plan = parse_zypper_remove_xml(xml);
     assert_eq!(plan.changes.len(), 1);
@@ -1206,10 +1207,10 @@ fn zypper_solver_covers_fractions_self_closing_and_rpm_empty_sizes() {
         None
     );
 
-    let table = "\nno pipe\ni+ |\ni+ | Name | package\ni+ | bad name | package\ni+ | -flag | package\ni+ | good.x86_64 | package\n";
+    let table = "\nno pipe\ni+\ni+ |\ni+ | Name | package\ni+ | bad name | package\ni+ | -flag | package\ni+ | good.x86_64 | package\ni+ | two_col\n";
     assert_eq!(
         parse_zypper_user_installed(table),
-        Some(HashSet::from(["good".to_owned()]))
+        Some(HashSet::from(["good".to_owned(), "two_col".to_owned()]))
     );
     let unneeded = parse_zypper_unneeded_xml(
         r#"<stream><solvable name="-bad"/><solvable name="ok" edition=""/></stream>"#,
@@ -1255,12 +1256,12 @@ fn transactional_update_covers_pending_notfound_missing_bin_and_nothing_to_do() 
             stdout: String::new(),
             stderr: "not found".to_owned(),
         }),
-        Ok(pending.clone()),
+        Ok(ok("number,default,active\n1,yes,yes\n")),
         Err(BackendError::NotFound(
             "mock backend binary not found".to_owned(),
         )),
         Ok(ok("Nothing to do.\n")),
-        Ok(pending),
+        Ok(ok("number,default,active\n1,yes,yes\n")),
         Err(BackendError::NotFound("executable not found".to_owned())),
         Ok(ok("Nothing to do. Please reboot.\n")),
     ]);
@@ -1310,17 +1311,19 @@ fn ostree_adapter_covers_exit77_inactive_overrides_and_rpm_edges() {
     assert!(!build_ostree_overrides_summary(&no_staged).staged_pending);
     let s_only = build_ostree_overrides_summary(&staged_status);
     assert!(s_only.staged_pending && s_only.rollback_available);
+    assert_eq!(s_only.base_removals, vec!["inactive-rm"]);
 
     let runner = ExactArgsRunner::new(vec![
         Ok(CommandOutput {
             exit_code: 77,
-            stdout: String::new(),
+            stdout: "Version: 41.2\n".to_owned(),
             stderr: String::new(),
         }),
+        Ok(ok("Version: 41.2\n")),
         Ok(ok(
             r#"{"deployments":[{"booted":true,"requested-packages":["htop"]}]}"#,
         )),
-        Ok(ok("basepkg\t1.0-1\t\n")),
+        Ok(ok("basepkg\t\tBase summary\n")),
         Ok(ok(
             r#"{"deployments":[{"booted":true,"requested-packages":["htop"]}]}"#,
         )),
@@ -1333,14 +1336,24 @@ fn ostree_adapter_covers_exit77_inactive_overrides_and_rpm_edges() {
         Ok(ok("no package requires htop\n-bad\n")),
         Ok(ok("firefox-1.0\n")),
         Ok(ok("no package requires firefox\n-bad\n")),
+        Ok(ok("dupdep-1.0\n")),
+        Ok(ok("dep-a\ndep-a\n")),
         Ok(ok(&staged_status.to_string())),
     ]);
     let adapter = RpmOstreeAdapter::new(&runner).with_offline(true);
     assert_eq!(adapter.list(ListFilter::Updates).expect("exit 77"), []);
+    assert_eq!(
+        adapter.list(ListFilter::Updates).expect("has update").len(),
+        1
+    );
     let listed = adapter.list(ListFilter::Installed).expect("base list");
     assert_eq!(
-        (listed[1].scope.as_deref(), listed[1].summary.as_ref()),
-        (Some("base"), None)
+        (
+            listed[1].scope.as_deref(),
+            listed[1].version.as_ref(),
+            listed[1].summary.as_deref()
+        ),
+        (Some("base"), None, Some("Base summary"))
     );
     assert_eq!(
         adapter
@@ -1361,6 +1374,14 @@ fn ostree_adapter_covers_exit77_inactive_overrides_and_rpm_edges() {
         .plan_ostree_override(&OstreeOverrideOp::Remove(vec!["firefox".into()]))
         .expect("ov rm");
     assert_eq!(ov_rm.changes[0].action, "override-remove");
+    assert_eq!(
+        ov_rm.summary,
+        "Override remove base package(s) firefox (staged; reboot required)"
+    );
+    let ov_dup = adapter
+        .plan_ostree_override(&OstreeOverrideOp::Remove(vec!["dupdep".into()]))
+        .expect("ov dup");
+    assert!(ov_dup.summary.contains("dep-a") && !ov_dup.summary.contains("dep-a, dep-a"));
     assert!(matches!(
         adapter.plan_ostree_override(&OstreeOverrideOp::Reset(vec!["inactive-rm".into()])),
         Err(BackendError::NotFound(_))

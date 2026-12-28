@@ -91,11 +91,7 @@ fn parse_desktop_exec_appimage(path: &Path) -> Option<PathBuf> {
 
 fn find_desktop_entry_exec_value(raw: &str) -> Option<&str> {
     let (mut in_entry, mut exec_val) = (false, None);
-    for line in raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-    {
+    for line in raw.lines().map(str::trim) {
         if line.starts_with('[') && line.ends_with(']') {
             if in_entry {
                 break;
@@ -121,20 +117,18 @@ fn consume_desktop_entry_line<'a>(line: &'a str, exec_val: &mut Option<&'a str>)
 
 fn extract_appimage_exec_path(raw: &str) -> Option<PathBuf> {
     let tokens = split_desktop_exec_args(raw);
-    let mut idx = usize::from(
+    let is_env = tokens
+        .first()
+        .is_some_and(|t| matches!(t.as_str(), "env" | "/usr/bin/env" | "/bin/env"));
+    let cmd = if is_env {
         tokens
-            .first()
-            .is_some_and(|t| matches!(t.as_str(), "env" | "/usr/bin/env" | "/bin/env")),
-    );
-    if idx > 0 {
-        while tokens
-            .get(idx)
-            .is_some_and(|t| !t.starts_with('/') && t.contains('='))
-        {
-            idx += 1;
-        }
-    }
-    let p = Path::new(tokens.get(idx)?);
+            .iter()
+            .skip(1)
+            .find(|t| t.starts_with('/') || !t.contains('='))?
+    } else {
+        tokens.first()?
+    };
+    let p = Path::new(cmd);
     let ok = p.is_absolute()
         && !p.components().any(|c| matches!(c, Component::ParentDir))
         && p.file_name()
@@ -205,7 +199,7 @@ mod tests {
         assert_eq!(MAX_DESKTOP_ENTRY_BYTES, 256 * 1024);
         let dir = temp_desktop_dir("parse");
         let exact = dir.join("exact.desktop");
-        let exact_head = b"[Desktop Entry]\n# comment\n\nType=Application\nExec=/usr/bin/env FOO=1 BAR=2 /opt/ext/App.AppImage --flag\n[Desktop Action Alt]\nExec=/opt/Other.AppImage\n";
+        let exact_head = b"[Desktop Entry]\n# comment\n# Type=Link\n\nType=Application\nName=[My App\nComment=Bracket]\nExec=/usr/bin/env FOO=1 BAR=2 /opt/ext/App.AppImage --flag\n[Desktop Action Alt]\nExec=/opt/Other.AppImage\n";
         let mut padded = exact_head.to_vec();
         padded.resize(
             usize::try_from(MAX_DESKTOP_ENTRY_BYTES).expect("fits usize"),
@@ -235,6 +229,14 @@ mod tests {
         );
         assert_eq!(extract_appimage_exec_path("/opt/../bad/My.AppImage"), None);
         assert_eq!(extract_appimage_exec_path("/opt/bin/notapp"), None);
+        assert_eq!(
+            extract_appimage_exec_path("env FOO=1 /opt/v=1/App.AppImage"),
+            Some(PathBuf::from("/opt/v=1/App.AppImage"))
+        );
+        assert_eq!(
+            extract_appimage_exec_path("FOO=1 /opt/ext/App.AppImage"),
+            None
+        );
         assert_eq!(
             split_desktop_exec_args("\"/opt/One.AppImage\" \"/opt/Two"),
             vec!["/opt/One.AppImage", "/opt/Two"]

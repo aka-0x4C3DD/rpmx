@@ -367,19 +367,11 @@ fn strip_numbered_prefix(line: &str) -> Option<&str> {
 }
 
 fn is_unused_header_or_prose(line: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "nothing unused",
-        "these runtimes",
-        "proceed with",
-        "error:",
-        "warning:",
-        "info:",
-        "id\t",
-    ];
     let lower = line.to_ascii_lowercase();
     line.ends_with([':', '?'])
-        || PREFIXES.iter().any(|p| lower.starts_with(p))
-        || (lower.starts_with("id ") && lower.contains("branch"))
+        || ["error:", "warning:", "info:"]
+            .iter()
+            .any(|p| lower.starts_with(p))
 }
 
 fn parse_numbered_unused_row(rest: &str) -> Option<(String, Option<String>)> {
@@ -1834,6 +1826,9 @@ mod tests {
 \n\
 Error: unrelated notice\n\
 Info: ignoring header\n\
+Warning:org.skip.Me\n\
+org.prompt.Header?\n\
+1.org.unnumbered.Ref\n\
 ID\tBranch\tOp\n\
 ID   Branch\n\
 These runtimes in installation 'user' are pinned:\n\
@@ -1848,6 +1843,7 @@ org.two words\n";
         assert_eq!(
             refs,
             vec![
+                ("1.org.unnumbered.Ref".to_owned(), None),
                 (
                     "org.kde.Platform/x86_64/6.7".to_owned(),
                     Some("6.7".to_owned())

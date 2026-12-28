@@ -124,11 +124,7 @@ pub fn parse_zypper_remove_xml(xml: &str) -> ZypperRemovePlan {
 }
 
 fn parse_zypper_user_installed_row(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || !trimmed.contains('|') {
-        return None;
-    }
-    let cols: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+    let cols: Vec<&str> = line.split('|').map(str::trim).collect();
     if cols.len() < 2 || cols[0] != "i+" {
         return None;
     }

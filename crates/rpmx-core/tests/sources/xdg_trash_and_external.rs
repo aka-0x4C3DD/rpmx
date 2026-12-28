@@ -418,6 +418,17 @@ fn external_appimage_discovers_read_only_and_guards_unadopted_remove() {
             other => panic!("expected UnsupportedOp guard, got {other:?}"),
         }
     }
+    assert!(matches!(
+        provider.plan(&MutatingOp::Remove {
+            pkg: "NoSuchPkg".to_owned(),
+            delete_data: false,
+        }),
+        Err(BackendError::NotFound(_))
+    ));
+    assert!(matches!(
+        provider.info("NoSuchPkg"),
+        Err(BackendError::NotFound(_))
+    ));
     let _ = fs::remove_dir_all(&fx.base);
 }
 
@@ -977,7 +988,8 @@ fn appimage_launchers_and_portable_sidecar_cleanup_work() {
 fn adopt_binary_naming_symlink_and_external_dir_edges_work() {
     let base = workspace_tmp("rpmx-adopt-more");
     let home = base.join("home");
-    let extra_ext = home.join("CustomExt");
+    let seq = EXT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let extra_ext = base.join(format!("CustomExt-{seq}"));
     let bin_dir = home.join("outside-prefix");
     for d in [&extra_ext, &bin_dir] {
         fs::create_dir_all(d).expect("mkdir");
@@ -990,14 +1002,15 @@ fn adopt_binary_naming_symlink_and_external_dir_edges_work() {
     };
     let runner = ShaRunner::new();
     let paths_no_home = AdoptPaths {
-        home_dir: None,
+        home_dir: Some(home.clone()),
         user_prefix: home.join(".local"),
         appimages_dir: home.join(".local/share/rpmx/appimages"),
         applications_dir: home.join(".local/share/applications"),
         state: state.clone(),
-        external_appimage_dirs: vec![extra_ext],
+        external_appimage_dirs: vec![extra_ext.clone()],
     };
     assert!(plan_adopt_target_with_paths(&paths_no_home, &ext_ai, None, None, &runner).is_ok());
+    let _ = fs::remove_dir_all(&extra_ext);
 
     let paths = AdoptPaths {
         home_dir: Some(home.clone()),
