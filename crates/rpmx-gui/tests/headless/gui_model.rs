@@ -5685,3 +5685,330 @@ fn installed_apps_chip_respects_nodisplay_and_summary_text_filter() {
     assert_eq!(model.installed_items()[0].name, "visapp");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn batch_remove_plan_args_preserve_exact_source_and_scope() {
+    let mixed_same_name = vec![
+        BatchSelectionTarget {
+            source: "cargo-binstall".to_owned(),
+            name: "ripgrep".to_owned(),
+            scope: None,
+        },
+        BatchSelectionTarget {
+            source: "native".to_owned(),
+            name: "ripgrep".to_owned(),
+            scope: None,
+        },
+    ];
+    assert_eq!(
+        rpmx_gui::model::build_batch_remove_plan_args(&mixed_same_name),
+        vec![
+            "remove",
+            "--target-spec",
+            "cargo-binstall=ripgrep",
+            "--target-spec",
+            "native=ripgrep",
+        ]
+    );
+
+    let mixed_scope_flatpak = vec![
+        BatchSelectionTarget {
+            source: "flatpak".to_owned(),
+            name: "org.example.UserApp".to_owned(),
+            scope: Some("user".to_owned()),
+        },
+        BatchSelectionTarget {
+            source: "flatpak".to_owned(),
+            name: "org.example.SysApp".to_owned(),
+            scope: Some("system".to_owned()),
+        },
+        BatchSelectionTarget {
+            source: "tarball".to_owned(),
+            name: "demo".to_owned(),
+            scope: Some("custom".to_owned()),
+        },
+    ];
+    assert_eq!(
+        rpmx_gui::model::build_batch_remove_plan_args(&mixed_scope_flatpak),
+        vec![
+            "remove",
+            "--target-spec",
+            "flatpak:user=org.example.UserApp",
+            "--target-spec",
+            "flatpak:system=org.example.SysApp",
+            "--target-spec",
+            "tarball=demo",
+        ]
+    );
+}
+
+fn sample_cleanup_plan(source: &str) -> ConfirmPlan {
+    ConfirmPlan {
+        action: "cleanup".to_owned(),
+        source: source.to_owned(),
+        requires_elevation: true,
+        reboot_required: false,
+        summary: "Clean Unused".to_owned(),
+        changes: vec![PlannedChange {
+            action: "remove".to_owned(),
+            name: "liborphan".to_owned(),
+            version: None,
+            source: "native".to_owned(),
+        }],
+    }
+}
+
+#[test]
+fn confirmation_draft_cleanup_ask_scope_for_mixed_and_native() {
+    let ask_with_fp = RpmxConfig {
+        enabled: vec!["native".to_owned(), "flatpak".to_owned()],
+        flatpak_scope_setting: ScopeSetting::Ask,
+        ..Default::default()
+    };
+    let ask_no_fp = RpmxConfig {
+        enabled: vec!["native".to_owned()],
+        flatpak_scope_setting: ScopeSetting::Ask,
+        ..Default::default()
+    };
+
+    for src in ["mixed", "native"] {
+        let mut draft =
+            ConfirmationDraft::from_plan(TaskId(50), sample_cleanup_plan(src), None, &ask_with_fp);
+        assert!(draft.allow_scope_choice);
+        assert_eq!(draft.selected_scope, Some(ScopeChoice::User));
+        assert!(draft.header_subtitle().contains("Administrator (Polkit)"));
+        let ov_user = draft.validate_before_confirm().expect("valid user");
+        assert_eq!(ov_user.scope, Some(ScopeChoice::User));
+        assert_eq!(ov_user.requires_elevation, Some(true));
+        assert_eq!(
+            ov_user.locks,
+            Some(vec![ResourceLock::NativeSystem, ResourceLock::FlatpakUser])
+        );
+
+        draft.set_selected_scope(Some(ScopeChoice::System));
+        let ov_sys = draft.validate_before_confirm().expect("valid sys");
+        assert_eq!(ov_sys.scope, Some(ScopeChoice::System));
+        assert_eq!(ov_sys.requires_elevation, Some(true));
+        assert_eq!(ov_sys.locks, Some(vec![ResourceLock::NativeSystem]));
+
+        let disabled_draft =
+            ConfirmationDraft::from_plan(TaskId(51), sample_cleanup_plan(src), None, &ask_no_fp);
+        assert!(!disabled_draft.allow_scope_choice);
+        assert_eq!(disabled_draft.selected_scope, None);
+    }
+}
+
+#[test]
+fn scheduler_cleanup_injects_flatpak_scope_without_global_user() {
+    let ask_with_fp = RpmxConfig {
+        enabled: vec!["native".to_owned(), "flatpak".to_owned()],
+        flatpak_scope_setting: ScopeSetting::Ask,
+        ..Default::default()
+    };
+    let seen = Arc::new(Mutex::new(Vec::<CommandInvocation>::new()));
+    let exec = Arc::new(CaptureCleanupExec(Arc::clone(&seen)));
+    let sched = ExecutionScheduler::new(exec, SchedulerConfig::default());
+    let rx = sched.subscribe();
+    let tid = sched.submit(TaskRequest::two_phase(
+        "Clean unused".to_owned(),
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".to_owned(),
+                "json".to_owned(),
+                "cleanup".to_owned(),
+            ],
+            env: Vec::new(),
+        },
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: vec![
+                "--output".to_owned(),
+                "json".to_owned(),
+                "--yes".to_owned(),
+                "cleanup".to_owned(),
+            ],
+            env: Vec::new(),
+        },
+        vec![ResourceLock::NativeSystem, ResourceLock::FlatpakUser],
+        false,
+    ));
+    let mut ready = false;
+    while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        if matches!(ev, SchedulerEvent::PlanReady { task_id, .. } if task_id == tid) {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "cleanup plan must reach PlanReady");
+    let draft = ConfirmationDraft::from_plan(
+        TaskId(tid.0),
+        sample_cleanup_plan("mixed"),
+        None,
+        &ask_with_fp,
+    );
+    let overrides = draft.validate_before_confirm().expect("overrides");
+    sched
+        .confirm_with_options(tid, &overrides, false)
+        .expect("confirm cleanup");
+    let mut finished = false;
+    while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        if matches!(ev, SchedulerEvent::Finished { task_id, .. } if task_id == tid) {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "cleanup apply must finish");
+    let calls = seen.lock().expect("calls");
+    let apply_call = calls.last().expect("apply invocation");
+    assert!(!apply_call.args.iter().any(|a| a == "--user"));
+    assert!(
+        apply_call
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--flatpak-scope" && w[1] == "user"),
+        "expected --flatpak-scope user in {:?}",
+        apply_call.args
+    );
+}
+
+#[test]
+fn confirmation_draft_scope_and_elevation_edge_cases() {
+    let user_fp_cfg = RpmxConfig {
+        enabled: vec!["native".to_owned(), "flatpak".to_owned()],
+        flatpak_scope_setting: ScopeSetting::User,
+        flatpak_scope: FlatpakScope::User,
+        ..Default::default()
+    };
+    let cleanup_no_ask =
+        ConfirmationDraft::from_plan(TaskId(60), sample_cleanup_plan("mixed"), None, &user_fp_cfg);
+    assert!(!cleanup_no_ask.allow_scope_choice);
+
+    let fp_elev = ConfirmPlan {
+        action: "remove".to_owned(),
+        source: "flatpak".to_owned(),
+        requires_elevation: true,
+        reboot_required: false,
+        summary: "Rm".to_owned(),
+        changes: Vec::new(),
+    };
+    let fp_draft_elev =
+        ConfirmationDraft::from_plan(TaskId(61), fp_elev.clone(), None, &user_fp_cfg);
+    assert_eq!(fp_draft_elev.configured_scope, ScopeSetting::System);
+
+    let fp_user = ConfirmPlan {
+        requires_elevation: false,
+        ..fp_elev.clone()
+    };
+    let fp_draft_user = ConfirmationDraft::from_plan(TaskId(62), fp_user, None, &user_fp_cfg);
+    assert_eq!(fp_draft_user.configured_scope, ScopeSetting::User);
+
+    let ask_fp_cfg = RpmxConfig {
+        enabled: vec!["native".to_owned(), "flatpak".to_owned()],
+        flatpak_scope_setting: ScopeSetting::Ask,
+        ..Default::default()
+    };
+    let mut rm_fp_ask = ConfirmationDraft::from_plan(TaskId(63), fp_elev, None, &ask_fp_cfg);
+    rm_fp_ask.set_selected_scope(Some(ScopeChoice::User));
+    assert!(
+        !rm_fp_ask
+            .header_subtitle()
+            .contains("Administrator (Polkit)")
+    );
+    assert_eq!(
+        rm_fp_ask
+            .validate_before_confirm()
+            .unwrap()
+            .requires_elevation,
+        Some(false)
+    );
+
+    let mut clean_user_only = sample_cleanup_plan("flatpak");
+    clean_user_only.requires_elevation = false;
+    let mut clean_draft =
+        ConfirmationDraft::from_plan(TaskId(64), clean_user_only, None, &ask_fp_cfg);
+    assert!(
+        !clean_draft
+            .header_subtitle()
+            .contains("Administrator (Polkit)")
+    );
+    assert_eq!(
+        clean_draft
+            .validate_before_confirm()
+            .unwrap()
+            .requires_elevation,
+        Some(false)
+    );
+    clean_draft.set_selected_scope(Some(ScopeChoice::System));
+    assert!(
+        clean_draft
+            .header_subtitle()
+            .contains("Administrator (Polkit)")
+    );
+    assert_eq!(
+        clean_draft
+            .validate_before_confirm()
+            .unwrap()
+            .requires_elevation,
+        Some(true)
+    );
+}
+
+struct CaptureCleanupExec(Arc<Mutex<Vec<CommandInvocation>>>);
+impl CommandExecutor for CaptureCleanupExec {
+    fn spawn(
+        &self,
+        invocation: &CommandInvocation,
+        mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+    ) -> Result<Box<dyn RunningCommand>, String> {
+        self.0.lock().expect("lock").push(invocation.clone());
+        let is_yes = invocation.args.iter().any(|a| a == "--yes");
+        let code = if is_yes {
+            on_event(EventEnvelope::now(Event::Done {
+                ok: true,
+                exit_code: 0,
+                staged: false,
+                reboot_required: false,
+                summary: Some("Cleaned".to_owned()),
+            }));
+            0
+        } else {
+            on_event(EventEnvelope::now(Event::ConfirmRequired {
+                action: "cleanup".to_owned(),
+                source: "mixed".to_owned(),
+                requires_elevation: true,
+                reboot_required: false,
+                summary: "Clean Unused".to_owned(),
+                changes: vec![PlannedChange {
+                    action: "remove".to_owned(),
+                    name: "liborphan".to_owned(),
+                    version: None,
+                    source: "native".to_owned(),
+                }],
+            }));
+            on_event(EventEnvelope::now(Event::Done {
+                ok: true,
+                exit_code: 10,
+                staged: false,
+                reboot_required: false,
+                summary: None,
+            }));
+            10
+        };
+        Ok(Box::new(ImmediateRunning(code)))
+    }
+}
+
+struct ImmediateRunning(i32);
+impl RunningCommand for ImmediateRunning {
+    fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+        Arc::new(NoopCancel)
+    }
+    fn wait(self: Box<Self>) -> Result<i32, String> {
+        Ok(self.0)
+    }
+}
+struct NoopCancel;
+impl CancelHandle for NoopCancel {
+    fn cancel(&self) {}
+}

@@ -47,12 +47,16 @@ pub(crate) fn dispatch_lifecycle_command(ctx: &DispatchCtx<'_>) -> ExitCode {
         Command::Remove {
             pkgs,
             from,
+            target_specs,
             delete_data,
-        } => run_batch_remove(ctx, pkgs, from.as_deref(), *delete_data),
+        } => run_batch_remove(ctx, pkgs, from.as_deref(), target_specs, *delete_data),
         Command::Adopt { path, name, github } => {
             run_adopt(ctx, path, name.as_deref(), github.as_deref())
         }
-        Command::Cleanup { from } => run_cleanup(ctx, from.as_deref()),
+        Command::Cleanup {
+            from,
+            flatpak_scope,
+        } => run_cleanup(ctx, from.as_deref(), *flatpak_scope),
         Command::OstreeOverride { action } => run_ostree_override(ctx, action),
         _ => unreachable!("non-lifecycle command routed to dispatch_lifecycle_command"),
     }

@@ -1053,3 +1053,230 @@ fn adopt_binary_naming_symlink_and_external_dir_edges_work() {
     ));
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-tarball")]
+fn record_test_tarball_manifest(
+    store: &StateStore,
+    scope: StateScope,
+    name: &str,
+    version: &str,
+    prefix: &Path,
+    files: &[rpmx_core::state::InstalledFileEntry],
+) {
+    store
+        .record_tarball(
+            &rpmx_core::state::InstalledTarball {
+                scope,
+                source: "tarball".to_owned(),
+                name: name.to_owned(),
+                version: version.to_owned(),
+                prefix: prefix.to_string_lossy().into_owned(),
+                sha256: None,
+                uri: None,
+                installed_at: 1,
+            },
+            files,
+        )
+        .expect("record manifest");
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn adopted_out_of_prefix_user_binary_round_trip_and_strict_prefix_guards() {
+    let base = workspace_tmp("rpmx-adopt-oop");
+    let home = base.join("home");
+    let oop_dir = home.join("bin");
+    fs::create_dir_all(&oop_dir).expect("mkdir ~/bin");
+    let paths = build_adopt_paths(&base, &home);
+    let runner = ShaRunner::new();
+
+    let tool = oop_dir.join("custom-tool");
+    fs::write(&tool, b"#!/bin/sh\necho oop\n").expect("write oop tool");
+    apply_adopt_target_with_paths(&paths, &tool, None, None, &runner).expect("adopt oop");
+
+    let tb_paths = TarballPaths {
+        prefix: paths.user_prefix.clone(),
+        state: paths.state.clone(),
+    };
+    let user_tb = TarballProvider::with_paths(StateScope::User, tb_paths.clone(), None, &runner)
+        .with_home_dir(home.clone());
+    assert!(
+        user_tb
+            .list(ListFilter::Installed)
+            .expect("list")
+            .iter()
+            .any(|p| p.name == "custom-tool")
+    );
+    let plan = user_tb
+        .plan(&MutatingOp::Remove {
+            pkg: "custom-tool".to_owned(),
+            delete_data: false,
+        })
+        .expect("plan remove oop");
+    assert!(plan.summary.contains("custom-tool"));
+    user_tb
+        .apply(&MutatingOp::Remove {
+            pkg: "custom-tool".to_owned(),
+            delete_data: false,
+        })
+        .expect("apply remove oop");
+    assert!(
+        !tool.exists(),
+        "out-of-prefix adopted binary must be deleted"
+    );
+    user_tb
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback oop");
+    assert!(tool.is_file(), "rollback must restore adopted binary");
+
+    let store = StateStore::with_paths(paths.state.user_db.clone(), paths.state.system_db.clone());
+    let non_adopted_bin = oop_dir.join("non-adopted");
+    fs::write(&non_adopted_bin, b"bin").expect("write non-adopted");
+    record_test_tarball_manifest(
+        &store,
+        StateScope::User,
+        "non-adopted",
+        "1.0.0",
+        &oop_dir,
+        &[rpmx_core::state::InstalledFileEntry {
+            path: non_adopted_bin.to_string_lossy().into_owned(),
+            sha256: "a".repeat(64),
+        }],
+    );
+    assert!(matches!(
+        user_tb.plan(&MutatingOp::Remove {
+            pkg: "non-adopted".to_owned(),
+            delete_data: false,
+        }),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+
+    let sys_tb = TarballProvider::with_paths(StateScope::System, tb_paths, None, &runner)
+        .with_home_dir(home);
+    record_test_tarball_manifest(
+        &store,
+        StateScope::System,
+        "sys-oop",
+        "adopted",
+        &oop_dir,
+        &[],
+    );
+    assert!(matches!(
+        sys_tb.plan(&MutatingOp::Remove {
+            pkg: "sys-oop".to_owned(),
+            delete_data: false,
+        }),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn adopted_appimage_retargeted_desktop_and_multi_launcher_and_missing_apps_dir_rollback() {
+    let base = workspace_tmp("rpmx-ai-m1-guards");
+    let home = base.join("home");
+    let paths = build_adopt_paths(&base, &home);
+    let runner = ShaRunner::new();
+    let old_ai = home.join("Apps/OldTool.AppImage");
+    let new_ai = home.join("Apps/NewTool.AppImage");
+    write_elf_appimage(&old_ai, "old");
+    write_elf_appimage(&new_ai, "new");
+    fs::create_dir_all(&paths.applications_dir).expect("mkdir apps");
+    let desktop_a = paths.applications_dir.join("oldtool.desktop");
+    fs::write(
+        &desktop_a,
+        format!(
+            "[Desktop Entry]\nType=Application\nExec={}\n",
+            old_ai.display()
+        ),
+    )
+    .expect("write desk a");
+
+    apply_adopt_target_with_paths(&paths, &old_ai, None, None, &runner).expect("adopt old");
+    // Retarget .desktop to NewTool.AppImage before removing OldTool
+    fs::write(
+        &desktop_a,
+        format!(
+            "[Desktop Entry]\nType=Application\nExec={}\n",
+            new_ai.display()
+        ),
+    )
+    .expect("retarget desk a");
+
+    let provider = AppImageProvider::with_paths(
+        AppImagePaths {
+            appimages_dir: paths.appimages_dir.clone(),
+            applications_dir: paths.applications_dir.clone(),
+            state: paths.state.clone(),
+        },
+        false,
+        &runner,
+    )
+    .with_home_dir(home.clone())
+    .with_xdg_dirs(Some(home.join(".local/share")), Some(home.join(".cache")));
+
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "OldTool".to_owned(),
+            delete_data: false,
+        })
+        .expect("remove OldTool");
+    assert!(!old_ai.exists());
+    assert!(
+        desktop_a.is_file(),
+        "retargeted .desktop must NOT be trashed when removing old AppImage"
+    );
+
+    // Multi-launcher backup/remove/rollback + missing applications_dir + outside applications_dir
+    let multi_ai = home.join("Apps/MultiTool.AppImage");
+    write_elf_appimage(&multi_ai, "multi");
+    let desk_1 = paths.applications_dir.join("multi-1.desktop");
+    let desk_2 = paths.applications_dir.join("multi-2.desktop");
+    let desktop_dir = home.join("Desktop");
+    fs::create_dir_all(&desktop_dir).expect("mkdir ~/Desktop");
+    let desk_out = desktop_dir.join("multi-out.desktop");
+    for d in [&desk_1, &desk_2, &desk_out] {
+        fs::write(
+            d,
+            format!(
+                "[Desktop Entry]\nType=Application\nExec={}\n",
+                multi_ai.display()
+            ),
+        )
+        .expect("write desk");
+    }
+    apply_adopt_target_with_paths(&paths, &multi_ai, None, None, &runner).expect("adopt multi");
+    // Record desk_out inside manifest as an extra adopted launcher outside applications_dir
+    let store = StateStore::with_paths(paths.state.user_db.clone(), paths.state.system_db.clone());
+    let (row, mut files) = store
+        .find_manifest_for_source(StateScope::User, "appimage", "MultiTool")
+        .expect("find")
+        .expect("manifest");
+    files.push(rpmx_core::state::InstalledFileEntry {
+        path: desk_out.to_string_lossy().into_owned(),
+        sha256: "a".repeat(64),
+    });
+    store
+        .record_tarball(&row, &files)
+        .expect("add extra launcher");
+
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "MultiTool".to_owned(),
+            delete_data: false,
+        })
+        .expect("remove multi");
+    assert!(!multi_ai.exists() && !desk_1.exists() && !desk_2.exists() && !desk_out.exists());
+
+    // Delete applications_dir completely before rollback to test missing applications_dir recovery
+    fs::remove_dir_all(&paths.applications_dir).expect("rm applications_dir");
+    provider
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback with missing applications_dir and multiple launchers");
+    assert!(multi_ai.is_file());
+    assert!(desk_1.is_file());
+    assert!(desk_2.is_file());
+    assert!(desk_out.is_file());
+    let _ = fs::remove_dir_all(&base);
+}

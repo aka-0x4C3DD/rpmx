@@ -383,6 +383,32 @@ pub fn clean_unused_locks(flatpak_scope: ScopeSetting) -> Vec<ResourceLock> {
     }
 }
 
+/// Formats one batch selection target as a CLI `--target-spec` `<SOURCE[:SCOPE]=PKG>` value.
+#[must_use]
+pub fn format_batch_target_spec(target: &BatchSelectionTarget) -> String {
+    match target.scope.as_deref().map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("user") => {
+            format!("{}:user={}", target.source, target.name)
+        }
+        Some(s) if s.eq_ignore_ascii_case("system") => {
+            format!("{}:system={}", target.source, target.name)
+        }
+        _ => format!("{}={}", target.source, target.name),
+    }
+}
+
+/// Builds `rpmx remove --target-spec ...` arguments preserving every row's exact source and scope.
+#[must_use]
+pub fn build_batch_remove_plan_args(targets: &[BatchSelectionTarget]) -> Vec<String> {
+    let mut plan_args = Vec::with_capacity(targets.len() * 2 + 1);
+    plan_args.push("remove".into());
+    for target in targets {
+        plan_args.push("--target-spec".into());
+        plan_args.push(format_batch_target_spec(target));
+    }
+    plan_args
+}
+
 /// Filters installed packages by chip, text query, and sort order.
 #[must_use]
 pub fn filter_installed_packages(

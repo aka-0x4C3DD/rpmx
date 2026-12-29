@@ -1643,38 +1643,8 @@ impl AppModel {
         locks
     }
 
-    fn homogeneous_target_source(targets: &[BatchSelectionTarget]) -> Option<&str> {
-        let first = targets.first()?.source.as_str();
-        targets.iter().all(|t| t.source == first).then_some(first)
-    }
-
-    fn homogeneous_target_scope(targets: &[BatchSelectionTarget]) -> Option<ScopeSetting> {
-        let first = Self::explicit_scope_for_str(targets.first()?.scope.as_deref())?;
-        targets
-            .iter()
-            .all(|t| Self::explicit_scope_for_str(t.scope.as_deref()) == Some(first))
-            .then_some(first)
-    }
-
     fn build_batch_plan_args(targets: &[BatchSelectionTarget]) -> Vec<String> {
-        let homogeneous_source = Self::homogeneous_target_source(targets);
-        let mut plan_args = Vec::with_capacity(targets.len() + 4);
-        if homogeneous_source.is_some()
-            && let Some(sc) = Self::homogeneous_target_scope(targets)
-        {
-            let flag = match sc {
-                ScopeSetting::User => "--user",
-                ScopeSetting::System => "--system",
-                ScopeSetting::Ask => unreachable!("explicit scope"),
-            };
-            plan_args.push(flag.into());
-        }
-        plan_args.push("remove".into());
-        if let Some(src) = homogeneous_source {
-            plan_args.extend(["--from".into(), src.into()]);
-        }
-        plan_args.extend(targets.iter().map(|t| t.name.clone()));
-        plan_args
+        crate::model::build_batch_remove_plan_args(targets)
     }
 
     fn handle_batch_remove_msg(&mut self) {

@@ -9,8 +9,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::adapter::{
-    ActionOutcome, BackendError, CommandRunner, HistoryRecord, ListFilter, MutatingOp,
-    PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
+    ActionOutcome, BackendError, CommandRunner, FIXED_SYSTEM_DIRS, HistoryRecord, ListFilter,
+    MutatingOp, PackageDetails, PackageSummary, RepoSource, op_action_and_changes, run_checked,
     validate_non_flag, validate_op, validate_query,
 };
 use crate::config::DownloadAccelerator;
@@ -18,11 +18,12 @@ use crate::distro::is_binary_available;
 use crate::events::{PlannedChange, unix_now_secs};
 use crate::source::staging::{ArchiveStage, regular_archive_metadata};
 use crate::source::{
-    SourceProvider, UserXdgDirs, cleanup_user_xdg_dirs, copy_regular_file_no_symlinks,
-    ensure_unprivileged_for_data_cleanup, is_http_url, metadata_uri, parse_rollback_id,
-    preflight_user_xdg_dirs, reserve_backup_dir, resolve_user_xdg_dirs, safe_single_component,
-    strip_version_and_arch_suffix, validate_sha256_hex, validate_tar_listing_text,
-    verified_backup_dir, xdg_candidates_for_name,
+    SourceProvider, UserXdgDirs, canonical_non_symlink_dir, cleanup_user_xdg_dirs,
+    copy_regular_file_no_symlinks, ensure_unprivileged_for_data_cleanup, is_clean_absolute_dir_var,
+    is_http_url, metadata_uri, parse_rollback_id, preflight_user_xdg_dirs, reserve_backup_dir,
+    resolve_user_xdg_dirs, safe_single_component, strip_version_and_arch_suffix,
+    validate_sha256_hex, validate_tar_listing_text, verified_backup_dir,
+    verify_no_symlink_under_root, xdg_candidates_for_name,
 };
 use crate::state::{
     InstalledFileEntry, InstalledTarball, NewJournalEntry, StatePaths, StateScope, StateStore,
@@ -126,6 +127,7 @@ pub struct TarballProvider<'r> {
     paths: TarballPaths,
     #[cfg(feature = "provider-github-releases")]
     allowed_alt_prefix: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
     xdg_dirs: UserXdgDirs,
     expected_sha256: Option<String>,
     accelerator: DownloadAccelerator,
@@ -148,12 +150,18 @@ impl<'r> TarballProvider<'r> {
         } else {
             UserXdgDirs::default()
         };
+        let home_dir = if scope == StateScope::User {
+            env::var_os("HOME").and_then(is_clean_absolute_dir_var)
+        } else {
+            None
+        };
         Self {
             scope,
             source_id: "tarball",
             paths: resolve_tarball_paths(scope),
             #[cfg(feature = "provider-github-releases")]
             allowed_alt_prefix: None,
+            home_dir,
             xdg_dirs,
             expected_sha256,
             accelerator: DownloadAccelerator::Auto,
@@ -178,6 +186,7 @@ impl<'r> TarballProvider<'r> {
             paths,
             #[cfg(feature = "provider-github-releases")]
             allowed_alt_prefix: None,
+            home_dir: None,
             xdg_dirs: UserXdgDirs {
                 data_home: None,
                 cache_home: None,
@@ -189,6 +198,13 @@ impl<'r> TarballProvider<'r> {
             max_backups: 5,
             runner,
         }
+    }
+
+    /// Overrides the `$HOME` root permitted for out-of-prefix adopted user binaries.
+    #[must_use]
+    pub fn with_home_dir(mut self, home: PathBuf) -> Self {
+        self.home_dir = Some(home);
+        self
     }
 
     /// Overrides the owning source identifier (used by `github-releases`).
@@ -274,6 +290,21 @@ impl<'r> TarballProvider<'r> {
             )));
         }
         Ok(prefix)
+    }
+
+    /// Accepts configured prefix or, for adopted user binaries, canonical `$HOME`-contained prefixes outside `FIXED_SYSTEM_DIRS`.
+    fn ensure_prefix_for_row(
+        &self,
+        recorded_prefix: &str,
+        is_adopted: bool,
+    ) -> Result<PathBuf, BackendError> {
+        if let Ok(prefix) = self.ensure_matching_scope_prefix(recorded_prefix) {
+            return Ok(prefix);
+        }
+        if self.scope == StateScope::User && is_adopted {
+            return validate_adopted_user_prefix(recorded_prefix, self.home_dir.as_deref());
+        }
+        self.ensure_matching_scope_prefix(recorded_prefix)
     }
 
     /// Rejects non-loopback `http://` tarball URLs unless an expected `SHA256` digest is provided.
@@ -438,7 +469,7 @@ impl<'r> TarballProvider<'r> {
         let (row, files) = self
             .resolve_installed_manifest(store, pkg)?
             .ok_or_else(|| BackendError::NotFound(pkg.to_owned()))?;
-        let prefix = self.ensure_matching_scope_prefix(&row.prefix)?;
+        let prefix = self.ensure_prefix_for_row(&row.prefix, row.version == "adopted")?;
         let mut paths = Vec::with_capacity(files.len());
         let mut present = Vec::with_capacity(files.len());
         for file in files {
@@ -1105,7 +1136,7 @@ impl TarballProvider<'_> {
         jid: i64,
     ) -> Result<(), BackendError> {
         let dir = reserve_backup_dir(store, self.scope, self.source_id, jid)?;
-        let prefix = self.ensure_matching_scope_prefix(&row.prefix)?;
+        let prefix = self.ensure_prefix_for_row(&row.prefix, row.version == "adopted")?;
         let meta = match self.snapshot_tarball_backup_files(&dir, &prefix, files) {
             Ok(backup_files) => TarballBackupMeta {
                 name: row.name.clone(),
@@ -1316,7 +1347,8 @@ impl TarballProvider<'_> {
             store.find_manifest_for_source(self.scope, self.source_id, &meta.name)?;
         preflight_rollback_destinations(restore_prefix, &meta.files, cur_manifest.as_ref())?;
         if let Some((cur_row, cur_files)) = cur_manifest {
-            let cur_prefix = self.ensure_matching_scope_prefix(&cur_row.prefix)?;
+            let cur_prefix =
+                self.ensure_prefix_for_row(&cur_row.prefix, cur_row.version == "adopted")?;
             remove_managed_files(&cur_prefix, &cur_files)?;
         }
         Ok(())
@@ -1325,7 +1357,7 @@ impl TarballProvider<'_> {
     /// Restores files and manifest metadata from a verified tarball backup transaction.
     fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
         let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
-        let restore_prefix = self.ensure_matching_scope_prefix(&meta.prefix)?;
+        let restore_prefix = self.ensure_prefix_for_row(&meta.prefix, meta.version == "adopted")?;
         let blob_paths = self.verify_backup_blobs(&dir, &meta.files)?;
         self.clear_existing_before_rollback(&store, &restore_prefix, &meta)?;
         self.commit_tarball_rollback(&store, &restore_prefix, &meta, &blob_paths)?;
@@ -1447,6 +1479,75 @@ pub(crate) fn remove_managed_files(
         }
     }
     Ok(())
+}
+
+fn resolve_verified_home(
+    recorded_prefix: &str,
+    home_override: Option<&Path>,
+) -> Result<(PathBuf, PathBuf), BackendError> {
+    let home = home_override
+        .map(Path::to_path_buf)
+        .or_else(|| env::var_os("HOME").and_then(is_clean_absolute_dir_var))
+        .ok_or_else(|| {
+            BackendError::UnsupportedOp(format!(
+                "cannot resolve `$HOME` to verify adopted prefix `{recorded_prefix}`"
+            ))
+        })?;
+    let canon_home = canonical_non_symlink_dir(&home).ok_or_else(|| {
+        BackendError::UnsupportedOp(format!("refusing invalid `$HOME` `{}`", home.display()))
+    })?;
+    Ok((home, canon_home))
+}
+
+fn ensure_non_traversal_abs_prefix(recorded_prefix: &str) -> Result<PathBuf, BackendError> {
+    let prefix = PathBuf::from(recorded_prefix);
+    if !prefix.is_absolute()
+        || prefix
+            .components()
+            .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing unsafe adopted prefix `{recorded_prefix}`"
+        )));
+    }
+    Ok(prefix)
+}
+
+/// Validates that an adopted user binary's recorded prefix is inside canonical `$HOME` and not in `FIXED_SYSTEM_DIRS`.
+fn validate_adopted_user_prefix(
+    recorded_prefix: &str,
+    home_override: Option<&Path>,
+) -> Result<PathBuf, BackendError> {
+    let prefix = ensure_non_traversal_abs_prefix(recorded_prefix)?;
+    let (home, canon_home) = resolve_verified_home(recorded_prefix, home_override)?;
+    let canon_prefix = canonical_non_symlink_dir(&prefix).ok_or_else(|| {
+        BackendError::UnsupportedOp(format!(
+            "refusing missing or symlinked adopted prefix `{recorded_prefix}`"
+        ))
+    })?;
+    if is_fixed_system_prefix(&prefix, &canon_prefix) || !canon_prefix.starts_with(&canon_home) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing adopted prefix `{recorded_prefix}` outside `$HOME` `{}`",
+            home.display()
+        )));
+    }
+    verify_no_symlink_under_root(&canon_home, &canon_prefix)?;
+    if prefix.starts_with(&home) {
+        verify_no_symlink_under_root(&home, &prefix)?;
+    }
+    Ok(prefix)
+}
+
+fn is_fixed_system_prefix(prefix: &Path, canon_prefix: &Path) -> bool {
+    if canon_prefix.parent().is_none() {
+        return true;
+    }
+    FIXED_SYSTEM_DIRS.iter().any(|dir| {
+        let sys = Path::new(dir);
+        prefix == sys
+            || canon_prefix == sys
+            || fs::canonicalize(sys).is_ok_and(|cs| canon_prefix == cs)
+    })
 }
 
 /// Ensures `rel` is non-empty and consists strictly of normal path components.
@@ -2334,5 +2435,26 @@ mod tests {
         assert!(verify_extracted_entry(&f, &mut entries, &mut bytes).is_err());
         let mut over = MAX_TARBALL_ENTRIES + 1;
         assert!(verify_extracted_entry(&f, &mut over, &mut 0).is_err());
+    }
+
+    #[test]
+    fn is_fixed_system_prefix_matches_raw_and_canonical_paths() {
+        assert!(is_fixed_system_prefix(
+            Path::new("/usr/bin"),
+            Path::new("/tmp/other")
+        ));
+        let non_canon = FIXED_SYSTEM_DIRS
+            .iter()
+            .find(|d| fs::canonicalize(d).ok().as_deref() != Some(Path::new(d)))
+            .copied()
+            .expect("host has at least one non-canonical system dir such as /bin");
+        assert!(is_fixed_system_prefix(
+            Path::new("/tmp/alias"),
+            Path::new(non_canon)
+        ));
+        assert!(!is_fixed_system_prefix(
+            Path::new("/tmp/safe-user-dir"),
+            Path::new("/tmp/safe-user-dir")
+        ));
     }
 }

@@ -24,6 +24,7 @@ pub struct TransactionalUpdateAdapter<'r> {
 }
 
 impl<'r> TransactionalUpdateAdapter<'r> {
+    /// Creates a new [`TransactionalUpdateAdapter`] for the given upgrade mode and command runner.
     #[must_use]
     pub const fn new(upgrade_mode: UpgradeMode, runner: &'r dyn CommandRunner) -> Self {
         Self {

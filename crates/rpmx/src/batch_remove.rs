@@ -12,7 +12,9 @@ use rpmx_core::adapter::{
 use rpmx_core::adapter::{CommandOutput, CommandRequest, CommandRunner, SystemRunner};
 #[cfg(feature = "provider-flatpak")]
 use rpmx_core::config::FlatpakScope;
-use rpmx_core::events::{ExitCode, PlannedChange};
+use rpmx_core::events::ExitCode;
+#[cfg(feature = "provider-tarball")]
+use rpmx_core::events::PlannedChange;
 #[cfg(feature = "provider-flatpak")]
 use rpmx_core::source::FlatpakProvider;
 use rpmx_core::source::SourceProvider;
@@ -21,6 +23,13 @@ use rpmx_core::source::TarballProvider;
 #[cfg(feature = "provider-tarball")]
 use rpmx_core::state::StateScope;
 
+use crate::batch_remove_scopes::{
+    ExplicitScope, group_target_specs, merge_outcomes, run_per_pkg_group,
+};
+#[cfg(feature = "provider-flatpak")]
+use crate::batch_remove_scopes::{exec_flatpak_batch, exec_flatpak_explicit_scope};
+#[cfg(feature = "provider-tarball")]
+use crate::batch_remove_scopes::{exec_tarball_batch_auto, exec_tarball_explicit_scope};
 use crate::lifecycle_cmds::{PlanPromptMeta, emit_apply_result, emit_plan_or_confirm};
 use crate::{
     Cli, DispatchCtx, exclude_homebrew_system_auto, fail_backend, filter_remove_scope_targets,
@@ -29,13 +38,17 @@ use crate::{
 #[cfg(feature = "provider-tarball")]
 use crate::{OutputFormat, build_elevated_worker_args_for, resolve_pkexec_worker_exe};
 
-/// Executes multi-package `rpmx remove <pkgs...>`, routing native/Flatpak batches and mixed sets.
+/// Executes multi-package `rpmx remove <pkgs...> [--target-spec ...]`.
 pub(crate) fn run_batch_remove(
     ctx: &DispatchCtx<'_>,
     raw_pkgs: &[String],
     from: Option<&str>,
+    target_specs: &[String],
     delete_data: bool,
 ) -> ExitCode {
+    if !target_specs.is_empty() {
+        return run_target_spec_remove(ctx, raw_pkgs, from, target_specs, delete_data);
+    }
     let output = ctx.cli.output;
     let pkgs = match dedup_batch_pkgs(raw_pkgs) {
         Ok(list) => list,
@@ -59,18 +72,97 @@ pub(crate) fn run_batch_remove(
         .map(|(p, list)| exec_remove_group(ctx, *p, list, delete_data, apply))
         .collect();
     ctx.stream_progress.store(false, Ordering::SeqCst);
-    finish_batch_remove(ctx, &groups, apply, res)
+    let source_ids: Vec<&'static str> = groups.iter().map(|(p, _)| p.id()).collect();
+    finish_batch_remove(ctx, &source_ids, apply, res)
+}
+
+fn run_target_spec_remove(
+    ctx: &DispatchCtx<'_>,
+    raw_pkgs: &[String],
+    from: Option<&str>,
+    target_specs: &[String],
+    delete_data: bool,
+) -> ExitCode {
+    if from.is_some() {
+        return fail_backend(
+            ctx.cli.output,
+            &BackendError::UnsupportedOp(
+                "`--from` cannot be combined with `--target-spec`".to_owned(),
+            ),
+        );
+    }
+    if !raw_pkgs.is_empty() {
+        return fail_backend(
+            ctx.cli.output,
+            &BackendError::UnsupportedOp(
+                "positional package names cannot be combined with `--target-spec`".to_owned(),
+            ),
+        );
+    }
+    let groups = match group_target_specs(ctx, target_specs, delete_data) {
+        Ok(g) => g,
+        Err(code) => return code,
+    };
+    let apply = !ctx.cli.dry_run && ctx.cli.yes;
+    if apply {
+        ctx.stream_progress.store(true, Ordering::SeqCst);
+    }
+    let res: Result<Vec<(ActionOutcome, bool)>, BackendError> = groups
+        .iter()
+        .map(|(p, scope, list)| exec_spec_group(ctx, (*p, *scope, list), delete_data, apply))
+        .collect();
+    ctx.stream_progress.store(false, Ordering::SeqCst);
+    let source_ids: Vec<&'static str> = groups.iter().map(|(p, _, _)| p.id()).collect();
+    finish_batch_remove(ctx, &source_ids, apply, res)
+}
+
+fn exec_spec_group(
+    ctx: &DispatchCtx<'_>,
+    (provider, scope, list): (&dyn SourceProvider, Option<ExplicitScope>, &Vec<String>),
+    delete_data: bool,
+    apply: bool,
+) -> Result<(ActionOutcome, bool), BackendError> {
+    match (provider.id(), scope) {
+        #[cfg(feature = "provider-flatpak")]
+        ("flatpak", Some(sc)) => {
+            let fp_scope = match sc {
+                ExplicitScope::User => FlatpakScope::User,
+                ExplicitScope::System => FlatpakScope::System,
+            };
+            exec_flatpak_explicit_scope(ctx, fp_scope, list, delete_data, apply)
+        }
+        #[cfg(feature = "provider-tarball")]
+        ("tarball", Some(sc)) => {
+            let tb_scope = match sc {
+                ExplicitScope::User => StateScope::User,
+                ExplicitScope::System => StateScope::System,
+            };
+            exec_tarball_explicit_scope(ctx, tb_scope, list, delete_data, apply)
+        }
+        _ => exec_remove_group(ctx, provider, list, delete_data, apply),
+    }
+}
+
+fn batch_source_label(source_ids: &[&'static str]) -> &'static str {
+    let Some(&first) = source_ids.first() else {
+        return "mixed";
+    };
+    if source_ids.iter().all(|id| *id == first) {
+        first
+    } else {
+        "mixed"
+    }
 }
 
 fn finish_batch_remove(
     ctx: &DispatchCtx<'_>,
-    groups: &[(&dyn SourceProvider, Vec<String>)],
+    source_ids: &[&'static str],
     apply: bool,
     res: Result<Vec<(ActionOutcome, bool)>, BackendError>,
 ) -> ExitCode {
     let output = ctx.cli.output;
     match res {
-        Ok(outs) if !apply => emit_batch_plan(ctx, groups, outs),
+        Ok(outs) if !apply => emit_batch_plan(ctx, source_ids, outs),
         Ok(outs) => {
             let combined = merge_outcomes(outs.into_iter().map(|(o, _)| o).collect());
             emit_apply_result(output, Ok(combined))
@@ -81,19 +173,14 @@ fn finish_batch_remove(
 
 fn emit_batch_plan(
     ctx: &DispatchCtx<'_>,
-    groups: &[(&dyn SourceProvider, Vec<String>)],
+    source_ids: &[&'static str],
     outs: Vec<(ActionOutcome, bool)>,
 ) -> ExitCode {
     let elev = !is_effective_root() && outs.iter().any(|(_, req_elev)| *req_elev);
     let combined = merge_outcomes(outs.into_iter().map(|(o, _)| o).collect());
-    let source = if groups.len() == 1 {
-        groups[0].0.id()
-    } else {
-        "mixed"
-    };
     let meta = PlanPromptMeta {
         action: "remove",
-        source,
+        source: batch_source_label(source_ids),
         requires_elevation: elev,
     };
     emit_plan_or_confirm(ctx.cli.output, ctx.cli.dry_run, &meta, combined)
@@ -209,6 +296,9 @@ fn validate_batch_groups(
     delete_data: bool,
 ) -> Result<(), ExitCode> {
     for (provider, list) in groups {
+        if !cli.user && !cli.system && matches!(provider.id(), "flatpak" | "tarball") {
+            continue;
+        }
         let sample = MutatingOp::Remove {
             pkg: list[0].clone(),
             delete_data,
@@ -216,64 +306,6 @@ fn validate_batch_groups(
         validate_delete_data_flag(cli, *provider, &sample)?;
     }
     Ok(())
-}
-
-fn merge_outcomes(outcomes: Vec<ActionOutcome>) -> ActionOutcome {
-    let mut staged = false;
-    let mut reboot_required = false;
-    let mut changes: Vec<PlannedChange> = Vec::new();
-    let mut summaries = Vec::new();
-    for out in outcomes {
-        staged |= out.staged;
-        reboot_required |= out.reboot_required;
-        changes.extend(out.changes);
-        if !out.summary.trim().is_empty() {
-            summaries.push(out.summary);
-        }
-    }
-    ActionOutcome {
-        staged,
-        reboot_required,
-        summary: summaries.join("; "),
-        changes,
-    }
-}
-
-fn apply_single_pkg_remove(
-    ctx: &DispatchCtx<'_>,
-    provider: &dyn SourceProvider,
-    op: &MutatingOp,
-) -> Result<ActionOutcome, BackendError> {
-    #[cfg(feature = "provider-tarball")]
-    if provider.id() == "tarball" && provider.requires_elevation_for(op) && !is_effective_root() {
-        return run_elevated_tarball_worker_step(ctx.cli, op, ctx.runner);
-    }
-    #[cfg(not(feature = "provider-tarball"))]
-    let _ = ctx;
-    provider.apply(op)
-}
-
-fn run_per_pkg_group(
-    ctx: &DispatchCtx<'_>,
-    provider: &dyn SourceProvider,
-    pkgs: &[String],
-    delete_data: bool,
-    apply: bool,
-) -> Result<ActionOutcome, BackendError> {
-    let mut outcomes = Vec::with_capacity(pkgs.len());
-    for pkg in pkgs {
-        let op = MutatingOp::Remove {
-            pkg: pkg.clone(),
-            delete_data,
-        };
-        let out = if apply {
-            apply_single_pkg_remove(ctx, provider, &op)?
-        } else {
-            provider.plan(&op)?
-        };
-        outcomes.push(out);
-    }
-    Ok(merge_outcomes(outcomes))
 }
 
 fn exec_native_batch(
@@ -298,7 +330,7 @@ fn exec_remove_group(
     match provider.id() {
         "native" => exec_native_batch(ctx, pkgs, apply).map(|o| (o, true)),
         #[cfg(feature = "provider-flatpak")]
-        "flatpak" if !delete_data => exec_flatpak_batch(ctx, pkgs, apply),
+        "flatpak" => exec_flatpak_batch(ctx, pkgs, delete_data, apply),
         #[cfg(feature = "provider-tarball")]
         "tarball" => exec_tarball_batch_auto(ctx, provider, pkgs, delete_data, apply),
         _ => {
@@ -309,157 +341,6 @@ fn exec_remove_group(
             run_per_pkg_group(ctx, provider, pkgs, delete_data, apply).map(|o| (o, elev))
         }
     }
-}
-
-#[cfg(any(feature = "provider-flatpak", feature = "provider-tarball"))]
-fn is_installed_match(list: &[rpmx_core::adapter::PackageSummary], needle: &str) -> bool {
-    list.iter()
-        .any(|p| p.installed && p.name.eq_ignore_ascii_case(needle))
-}
-
-#[cfg(any(feature = "provider-flatpak", feature = "provider-tarball"))]
-fn classify_pkg_scope(
-    pkg: &str,
-    in_user: bool,
-    in_sys: bool,
-    default_setting: rpmx_core::config::ScopeSetting,
-    source_label: &str,
-) -> Result<bool, BackendError> {
-    use rpmx_core::config::ScopeSetting;
-    match (in_user, in_sys, default_setting) {
-        (true, true, ScopeSetting::Ask) => Err(BackendError::UnsupportedOp(format!(
-            "{source_label} `{pkg}` is installed in both user and system scopes; pass --user or --system"
-        ))),
-        (true, true, ScopeSetting::System)
-        | (false, true, _)
-        | (false, false, ScopeSetting::System) => Ok(false),
-        _ => Ok(true),
-    }
-}
-
-#[cfg(any(feature = "provider-flatpak", feature = "provider-tarball"))]
-fn partition_by_scope_membership(
-    pkgs: &[String],
-    user_list: &[rpmx_core::adapter::PackageSummary],
-    sys_list: &[rpmx_core::adapter::PackageSummary],
-    default_setting: rpmx_core::config::ScopeSetting,
-    source_label: &str,
-) -> Result<(Vec<String>, Vec<String>), BackendError> {
-    let mut user_pkgs = Vec::new();
-    let mut sys_pkgs = Vec::new();
-    for pkg in pkgs {
-        let needle = pkg.trim();
-        let is_user = classify_pkg_scope(
-            pkg,
-            is_installed_match(user_list, needle),
-            is_installed_match(sys_list, needle),
-            default_setting,
-            source_label,
-        )?;
-        if is_user {
-            user_pkgs.push(pkg.clone());
-        } else {
-            sys_pkgs.push(pkg.clone());
-        }
-    }
-    Ok((user_pkgs, sys_pkgs))
-}
-
-#[cfg(feature = "provider-flatpak")]
-fn run_flatpak_batch_scope(
-    fp: &FlatpakProvider<'_>,
-    pkgs: &[String],
-    apply: bool,
-) -> Result<ActionOutcome, BackendError> {
-    if apply {
-        fp.apply_remove_many(pkgs)
-    } else {
-        fp.plan_remove_many(pkgs)
-    }
-}
-
-#[cfg(feature = "provider-flatpak")]
-fn exec_flatpak_batch(
-    ctx: &DispatchCtx<'_>,
-    pkgs: &[String],
-    apply: bool,
-) -> Result<(ActionOutcome, bool), BackendError> {
-    if let Some(scope) = ctx.cli.scope_override() {
-        let fp = FlatpakProvider::new(scope, ctx.runner).with_offline(ctx.config.offline);
-        let out = run_flatpak_batch_scope(&fp, pkgs, apply)?;
-        return Ok((out, scope == FlatpakScope::System));
-    }
-    let user_fp =
-        FlatpakProvider::new(FlatpakScope::User, ctx.runner).with_offline(ctx.config.offline);
-    let sys_fp =
-        FlatpakProvider::new(FlatpakScope::System, ctx.runner).with_offline(ctx.config.offline);
-    let user_list = user_fp.list(ListFilter::Installed).unwrap_or_default();
-    let sys_list = sys_fp.list(ListFilter::Installed).unwrap_or_default();
-    let (user_pkgs, sys_pkgs) = partition_by_scope_membership(
-        pkgs,
-        &user_list,
-        &sys_list,
-        ctx.config.flatpak_scope_setting,
-        "flatpak",
-    )?;
-    let has_sys = !sys_pkgs.is_empty();
-    let mut outs = Vec::new();
-    if !user_pkgs.is_empty() {
-        outs.push(run_flatpak_batch_scope(&user_fp, &user_pkgs, apply)?);
-    }
-    if has_sys {
-        outs.push(run_flatpak_batch_scope(&sys_fp, &sys_pkgs, apply)?);
-    }
-    Ok((merge_outcomes(outs), has_sys))
-}
-
-#[cfg(feature = "provider-tarball")]
-fn exec_tarball_batch_auto(
-    ctx: &DispatchCtx<'_>,
-    provider: &dyn SourceProvider,
-    pkgs: &[String],
-    delete_data: bool,
-    apply: bool,
-) -> Result<(ActionOutcome, bool), BackendError> {
-    if ctx.cli.user || ctx.cli.system {
-        let elev = provider.requires_elevation_for(&MutatingOp::Remove {
-            pkg: pkgs[0].clone(),
-            delete_data,
-        });
-        return run_per_pkg_group(ctx, provider, pkgs, delete_data, apply).map(|o| (o, elev));
-    }
-    let user_tb = TarballProvider::from_env(StateScope::User, None, ctx.runner);
-    let sys_tb = TarballProvider::from_env(StateScope::System, None, ctx.runner);
-    let user_list = user_tb.list(ListFilter::Installed).unwrap_or_default();
-    let sys_list = sys_tb.list(ListFilter::Installed).unwrap_or_default();
-    let (user_pkgs, sys_pkgs) = partition_by_scope_membership(
-        pkgs,
-        &user_list,
-        &sys_list,
-        ctx.config.tarball_scope_setting,
-        "tarball",
-    )?;
-    let has_sys = !sys_pkgs.is_empty();
-    let mut outs = Vec::new();
-    if !user_pkgs.is_empty() {
-        outs.push(run_per_pkg_group(
-            ctx,
-            &user_tb,
-            &user_pkgs,
-            delete_data,
-            apply,
-        )?);
-    }
-    if has_sys {
-        outs.push(run_per_pkg_group(
-            ctx,
-            &sys_tb,
-            &sys_pkgs,
-            delete_data,
-            apply,
-        )?);
-    }
-    Ok((merge_outcomes(outs), has_sys))
 }
 
 #[cfg(feature = "provider-tarball")]
@@ -516,7 +397,7 @@ fn parse_worker_step_output(
 }
 
 #[cfg(feature = "provider-tarball")]
-fn run_elevated_tarball_worker_step(
+pub(crate) fn run_elevated_tarball_worker_step(
     cli: &Cli,
     op: &MutatingOp,
     runner: &SystemRunner,
@@ -543,9 +424,10 @@ fn run_elevated_tarball_worker_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::batch_remove_scopes::parse_target_spec;
 
     #[test]
-    fn merge_outcomes_and_worker_output_parser_handle_edge_lines() {
+    fn merge_outcomes_and_spec_parser_handle_edge_cases() {
         let merged = merge_outcomes(vec![
             ActionOutcome {
                 staged: true,
@@ -566,32 +448,42 @@ mod tests {
                 changes: Vec::new(),
             },
         ]);
-        assert!(merged.staged);
-        assert!(merged.reboot_required);
+        assert!(merged.staged && merged.reboot_required);
         assert_eq!(merged.summary, "alpha; beta");
+        assert_eq!(batch_source_label(&["flatpak", "flatpak"]), "flatpak");
+        assert_eq!(batch_source_label(&["native", "flatpak"]), "mixed");
+        assert!(parse_target_spec("no-equals").is_err());
+        assert!(parse_target_spec("=pkg").is_err());
+        assert!(parse_target_spec("native:bad=pkg").is_err());
+        assert!(parse_target_spec("native=-flag").is_err());
+        let parsed = parse_target_spec("flatpak:system=org.example.App").expect("valid spec");
+        assert_eq!(parsed.source, "flatpak");
+        assert_eq!(parsed.scope, Some(ExplicitScope::System));
+        assert_eq!(parsed.pkg, "org.example.App");
+    }
 
-        #[cfg(feature = "provider-tarball")]
-        {
-            let ok_out = CommandOutput {
-                exit_code: 0,
-                stdout: concat!(
-                    "{\"type\":\"progress\",\"percent\":50}\n",
-                    "{\"type\":\"done\",\"staged\":true,\"reboot_required\":true,\"summary\":\"Removed foo ok\"}\n"
-                )
-                .to_owned(),
-                stderr: String::new(),
-            };
-            let parsed = parse_worker_step_output(&ok_out, "foo").expect("parse ok");
-            assert!(parsed.staged && parsed.reboot_required);
-            assert_eq!(parsed.summary, "Removed foo ok");
+    #[cfg(feature = "provider-tarball")]
+    #[test]
+    fn worker_output_parser_handles_done_and_error_lines() {
+        let ok_out = CommandOutput {
+            exit_code: 0,
+            stdout: concat!(
+                "{\"type\":\"progress\",\"percent\":50}\n",
+                "{\"type\":\"done\",\"staged\":true,\"reboot_required\":true,\"summary\":\"Removed foo ok\"}\n"
+            )
+            .to_owned(),
+            stderr: String::new(),
+        };
+        let parsed = parse_worker_step_output(&ok_out, "foo").expect("parse ok");
+        assert!(parsed.staged && parsed.reboot_required);
+        assert_eq!(parsed.summary, "Removed foo ok");
 
-            let ignored_err_json = CommandOutput {
-                exit_code: 1,
-                stdout: "{\"type\":\"info\",\"message\":\"not an error\"}\n".to_owned(),
-                stderr: "raw stderr fallback".to_owned(),
-            };
-            let err = parse_worker_step_output(&ignored_err_json, "foo").unwrap_err();
-            assert!(err.to_string().contains("raw stderr fallback"));
-        }
+        let ignored_err_json = CommandOutput {
+            exit_code: 1,
+            stdout: "{\"type\":\"info\",\"message\":\"not an error\"}\n".to_owned(),
+            stderr: "raw stderr fallback".to_owned(),
+        };
+        let err = parse_worker_step_output(&ignored_err_json, "foo").unwrap_err();
+        assert!(err.to_string().contains("raw stderr fallback"));
     }
 }

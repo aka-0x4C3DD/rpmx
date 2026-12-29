@@ -351,11 +351,13 @@ fn resolve_binary_identity(
     github_repo: Option<&str>,
 ) -> Result<(&'static str, String, String), BackendError> {
     if let Some(raw_repo) = github_repo {
+        if name_override.is_some() {
+            return Err(BackendError::UnsupportedOp(
+                "`--name` cannot be combined with `--github`".to_owned(),
+            ));
+        }
         #[cfg(feature = "provider-github-releases")]
         {
-            if let Some(ov) = name_override {
-                let _ = sanitize_binary_name(ov)?;
-            }
             let repo = normalize_github_repo(raw_repo)?;
             return Ok((
                 "github-releases",
@@ -513,5 +515,16 @@ mod tests {
             sym_prefix.to_string_lossy()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_binary_identity_rejects_name_override_with_github() {
+        let err = resolve_binary_identity(
+            Path::new("/home/user/bin/tool"),
+            Some("custom"),
+            Some("owner/repo"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, BackendError::UnsupportedOp(_)));
     }
 }

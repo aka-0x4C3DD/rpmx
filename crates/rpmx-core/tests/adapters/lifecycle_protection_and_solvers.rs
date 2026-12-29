@@ -1411,3 +1411,24 @@ fn ostree_override_replace_rejects_dir_and_empty_rpm_qp() {
     ));
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn zypper_unpriv_exit5_rpm_fallback_enforces_cascade_protection() {
+    let runner = ExactArgsRunner::new(vec![
+        Err(BackendError::CommandFailed {
+            program: "zypper".to_owned(),
+            exit_code: 5,
+            stderr: "Root privileges are required for this operation.".to_owned(),
+        }),
+        Ok(ok("demo-lib\t1.0-1.1\t4096\n")),
+        Ok(ok("bash\t5.2-1.1\t1048576\n")),
+    ]);
+    let adapter = ZypperAdapter::new(UpgradeMode::Dup, &runner);
+    let err = adapter
+        .plan_remove_many(&["demo-lib".to_owned()])
+        .expect_err("protected reverse dependent in rpm fallback must fail closed");
+    assert!(
+        matches!(&err, BackendError::UnsupportedOp(msg) if msg.contains("protected")),
+        "unexpected error: {err:?}"
+    );
+}

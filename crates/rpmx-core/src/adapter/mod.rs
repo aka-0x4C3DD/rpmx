@@ -1089,7 +1089,7 @@ const ELEVATED_BACKENDS: &[&str] = &[
     "flatpak",
 ];
 
-const FIXED_SYSTEM_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
+pub(crate) const FIXED_SYSTEM_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
 
 fn parse_percent_before(line: &str, pct_idx: usize) -> Option<f32> {
     let prefix = &line.as_bytes()[..pct_idx];

@@ -10,7 +10,7 @@ use rpmx_core::events::ExitCode;
 use rpmx_core::source::FlatpakProvider;
 
 use crate::lifecycle_cmds::{PlanPromptMeta, emit_apply_result, emit_plan_or_confirm};
-use crate::{DispatchCtx, check_ambiguous_scope, emit_failure, fail_backend};
+use crate::{CleanupFlatpakScope, DispatchCtx, check_ambiguous_scope, emit_failure, fail_backend};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CleanupTarget {
@@ -20,18 +20,25 @@ enum CleanupTarget {
     FlatpakOnly,
 }
 
-/// Runs `rpmx cleanup [--from <native|flatpak>]` in dry-run, confirm, or apply mode.
-pub(crate) fn run_cleanup(ctx: &DispatchCtx<'_>, from: Option<&str>) -> ExitCode {
+/// Runs `rpmx cleanup [--from <native|flatpak>] [--flatpak-scope <user|system>]`.
+pub(crate) fn run_cleanup(
+    ctx: &DispatchCtx<'_>,
+    from: Option<&str>,
+    flatpak_scope: Option<CleanupFlatpakScope>,
+) -> ExitCode {
     let target = match parse_cleanup_target(ctx, from) {
         Ok(t) => t,
         Err(code) => return code,
     };
-    let (use_native, use_flatpak) = resolve_cleanup_flags(ctx, target);
-    let apply = !ctx.cli.dry_run && ctx.cli.yes;
-    if let Err(code) = check_cleanup_apply_scope(ctx, use_flatpak, apply) {
+    if let Err(code) = check_flatpak_scope_conflicts(ctx, target, flatpak_scope) {
         return code;
     }
-    match execute_cleanup_backends(ctx, use_native, use_flatpak, apply) {
+    let (use_native, use_flatpak) = resolve_cleanup_flags(ctx, target);
+    let apply = !ctx.cli.dry_run && ctx.cli.yes;
+    if let Err(code) = check_cleanup_apply_scope(ctx, use_flatpak, flatpak_scope, apply) {
+        return code;
+    }
+    match execute_cleanup_backends(ctx, use_native, use_flatpak, flatpak_scope, apply) {
         Ok((outcome, _, _)) if apply => emit_apply_result(ctx.cli.output, Ok(outcome)),
         Ok((outcome, source, requires_elevation)) => {
             let meta = PlanPromptMeta {
@@ -43,6 +50,35 @@ pub(crate) fn run_cleanup(ctx: &DispatchCtx<'_>, from: Option<&str>) -> ExitCode
         }
         Err(err) => fail_backend(ctx.cli.output, &err),
     }
+}
+
+fn check_flatpak_scope_conflicts(
+    ctx: &DispatchCtx<'_>,
+    target: CleanupTarget,
+    flatpak_scope: Option<CleanupFlatpakScope>,
+) -> Result<(), ExitCode> {
+    let Some(fp_scope) = flatpak_scope else {
+        return Ok(());
+    };
+    if target == CleanupTarget::NativeOnly {
+        return Err(fail_backend(
+            ctx.cli.output,
+            &BackendError::UnsupportedOp(
+                "`--flatpak-scope` cannot be combined with `--from native`".to_owned(),
+            ),
+        ));
+    }
+    let conflict = (ctx.cli.user && fp_scope == CleanupFlatpakScope::System)
+        || (ctx.cli.system && fp_scope == CleanupFlatpakScope::User);
+    if conflict {
+        return Err(fail_backend(
+            ctx.cli.output,
+            &BackendError::UnsupportedOp(
+                "`--flatpak-scope` conflicts with `--user`/`--system`".to_owned(),
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_cleanup_target(
@@ -114,13 +150,14 @@ fn resolve_cleanup_flags(ctx: &DispatchCtx<'_>, target: CleanupTarget) -> (bool,
 
 fn cleanup_flatpak(
     ctx: &DispatchCtx<'_>,
+    flatpak_scope: Option<CleanupFlatpakScope>,
     apply: bool,
 ) -> (Result<ActionOutcome, BackendError>, bool) {
     #[cfg(feature = "provider-flatpak")]
     {
-        let scope = ctx
-            .cli
-            .scope_override()
+        let scope = flatpak_scope
+            .map(FlatpakScope::from)
+            .or_else(|| ctx.cli.scope_override())
             .unwrap_or(ctx.config.effective_flatpak_scope());
         let fp = FlatpakProvider::new(scope, ctx.runner).with_offline(ctx.config.offline);
         let res = if apply {
@@ -132,7 +169,7 @@ fn cleanup_flatpak(
     }
     #[cfg(not(feature = "provider-flatpak"))]
     {
-        let _ = (ctx, apply);
+        let _ = (ctx, flatpak_scope, apply);
         (
             Err(BackendError::UnsupportedOp(
                 "`flatpak` provider feature is disabled".to_owned(),
@@ -248,10 +285,12 @@ fn finish_cleanup_parts(
 fn check_cleanup_apply_scope(
     ctx: &DispatchCtx<'_>,
     use_flatpak: bool,
+    flatpak_scope: Option<CleanupFlatpakScope>,
     apply: bool,
 ) -> Result<(), ExitCode> {
     if apply
         && use_flatpak
+        && flatpak_scope.is_none()
         && let Some(code) = check_ambiguous_scope(ctx.cli, ctx.config, "flatpak")
     {
         return Err(code);
@@ -263,6 +302,7 @@ fn execute_cleanup_backends(
     ctx: &DispatchCtx<'_>,
     use_native: bool,
     use_flatpak: bool,
+    flatpak_scope: Option<CleanupFlatpakScope>,
     apply: bool,
 ) -> Result<(ActionOutcome, &'static str, bool), BackendError> {
     if apply {
@@ -280,7 +320,7 @@ fn execute_cleanup_backends(
         res = collect_cleanup_part(n_res, "native", true, &mut parts, &mut first_unsup);
     }
     if res.is_ok() && use_flatpak {
-        let (f_res, fp_sys) = cleanup_flatpak(ctx, apply);
+        let (f_res, fp_sys) = cleanup_flatpak(ctx, flatpak_scope, apply);
         res = collect_cleanup_part(f_res, "flatpak", fp_sys, &mut parts, &mut first_unsup);
     }
     ctx.stream_progress.store(false, Ordering::SeqCst);

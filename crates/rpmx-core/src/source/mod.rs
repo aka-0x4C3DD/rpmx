@@ -419,15 +419,29 @@ pub(crate) fn compute_sha256(
     Ok(digest.to_ascii_lowercase())
 }
 
+#[cfg(all(unix, any(feature = "provider-appimage", feature = "provider-tarball")))]
+fn ensure_single_hardlink(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+) -> Result<(), BackendError> {
+    if std::os::unix::fs::MetadataExt::nlink(meta) != 1 {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing hardlinked file `{}`",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Returns `Ok(true)` if `path` is a single-link regular file, `Ok(false)` if absent, or rejects symbolic and hard links.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn regular_file_exists(path: &std::path::Path) -> Result<bool, BackendError> {
     match std::fs::symlink_metadata(path) {
-        #[cfg(unix)]
-        Ok(meta) if meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) != 1 => Err(
-            BackendError::UnsupportedOp(format!("refusing hardlinked file `{}`", path.display())),
-        ),
-        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(meta) if meta.is_file() => {
+            #[cfg(unix)]
+            ensure_single_hardlink(path, &meta)?;
+            Ok(true)
+        }
         Ok(_) => Err(BackendError::UnsupportedOp(format!(
             "refusing symlink or non-regular file `{}`",
             path.display()
@@ -801,28 +815,62 @@ pub(crate) fn xdg_candidates_for_name(raw: &str, is_github_repo: bool) -> Vec<St
     out
 }
 
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+const FORBIDDEN_XDG_BASES: &[&str] = &[
+    "/",
+    "/home",
+    "/var/home",
+    "/root",
+    "/tmp",
+    "/var",
+    "/var/tmp",
+    "/usr",
+    "/usr/local",
+    "/var/usrlocal",
+    "/etc",
+    "/opt",
+    "/run",
+    "/srv",
+];
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn is_forbidden_xdg_dir(check: &std::path::Path, canon_tmp: Option<&std::path::Path>) -> bool {
+    check.parent().is_none()
+        || FORBIDDEN_XDG_BASES
+            .iter()
+            .any(|f| check == std::path::Path::new(f))
+        || canon_tmp == Some(check)
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn check_xdg_base_candidate(
+    base_dir: &std::path::Path,
+    check: &std::path::Path,
+    canon_tmp: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+    canon_home: Option<&std::path::Path>,
+) -> Result<(), BackendError> {
+    if is_forbidden_xdg_dir(check, canon_tmp) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing root or shared system directory as XDG base `{}`",
+            base_dir.display()
+        )));
+    }
+    if home == Some(check) || canon_home == Some(check) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing `$HOME` root as XDG base directory `{}`",
+            base_dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Rejects relative, root, system, temp, or `$HOME` paths as `XDG` cleanup base directories.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 pub(crate) fn validate_xdg_base_root(
     base_dir: &std::path::Path,
     canon_base: Option<&std::path::Path>,
 ) -> Result<(), BackendError> {
-    const FORBIDDEN_BASES: &[&str] = &[
-        "/",
-        "/home",
-        "/var/home",
-        "/root",
-        "/tmp",
-        "/var",
-        "/var/tmp",
-        "/usr",
-        "/usr/local",
-        "/var/usrlocal",
-        "/etc",
-        "/opt",
-        "/run",
-        "/srv",
-    ];
     if !base_dir.is_absolute()
         || base_dir
             .components()
@@ -833,31 +881,18 @@ pub(crate) fn validate_xdg_base_root(
             base_dir.display()
         )));
     }
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute());
+    let home = std::env::var_os("HOME").and_then(is_clean_absolute_dir_var);
     let canon_home = home.as_deref().and_then(|h| std::fs::canonicalize(h).ok());
     let canon_tmp = std::fs::canonicalize(std::env::temp_dir()).ok();
 
     for check in [Some(base_dir), canon_base].into_iter().flatten() {
-        if check.parent().is_none()
-            || FORBIDDEN_BASES
-                .iter()
-                .any(|f| check == std::path::Path::new(f))
-            || canon_tmp.as_deref() == Some(check)
-        {
-            return Err(BackendError::UnsupportedOp(format!(
-                "refusing root or shared system directory as XDG base `{}`",
-                base_dir.display()
-            )));
-        }
-        if home.as_deref() == Some(check) || canon_home.as_deref() == Some(check) {
-            return Err(BackendError::UnsupportedOp(format!(
-                "refusing `$HOME` root as XDG base directory `{}`",
-                base_dir.display()
-            )));
-        }
+        check_xdg_base_candidate(
+            base_dir,
+            check,
+            canon_tmp.as_deref(),
+            home.as_deref(),
+            canon_home.as_deref(),
+        )?;
     }
     Ok(())
 }

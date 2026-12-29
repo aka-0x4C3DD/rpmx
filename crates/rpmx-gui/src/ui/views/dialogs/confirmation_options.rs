@@ -65,30 +65,41 @@ fn build_delete_data_switch(
     Some(sw)
 }
 
-fn append_confirm_scope_combo(
-    opts_group: &adw::PreferencesGroup,
-    header: &adw::ActionRow,
-    draft: &ConfirmationDraft,
-    state: &Rc<RefCell<ConfirmationDraft>>,
-    delete_sw: Option<&adw::SwitchRow>,
-) {
-    if !draft.allow_scope_choice {
-        return;
-    }
-    let scope_labels = confirmation_scope_labels(&draft.plan.source);
+fn build_confirm_scope_combo(draft: &ConfirmationDraft) -> adw::ComboRow {
+    let is_cleanup = draft.plan.action.trim().eq_ignore_ascii_case("cleanup");
+    let scope_labels = if is_cleanup {
+        confirmation_scope_labels("flatpak")
+    } else {
+        confirmation_scope_labels(&draft.plan.source)
+    };
     let model = gtk::StringList::new(&scope_labels);
+    let title = if is_cleanup {
+        "Flatpak Scope"
+    } else {
+        "Transaction Scope"
+    };
     let combo = adw::ComboRow::builder()
-        .title("Transaction Scope")
+        .title(title)
         .subtitle("Configured to ask per transaction")
         .model(&model)
         .build();
     if draft.selected_scope == Some(ScopeChoice::System) {
         combo.set_selected(1);
     }
+    combo
+}
+
+fn connect_scope_combo_notify(
+    combo: &adw::ComboRow,
+    header: &adw::ActionRow,
+    state: &Rc<RefCell<ConfirmationDraft>>,
+    delete_sw: Option<&adw::SwitchRow>,
+    source: &str,
+) {
     let st_ref = Rc::clone(state);
     let sw_opt = delete_sw.cloned();
     let hdr_ref = header.clone();
-    let src_owned = draft.plan.source.clone();
+    let src_owned = source.to_owned();
     combo.connect_selected_notify(move |c| {
         let scope = if c.selected() == 1 {
             ScopeChoice::System
@@ -105,6 +116,20 @@ fn append_confirm_scope_combo(
             sync_delete_data_row_state(sw, can_del, &src_owned);
         }
     });
+}
+
+fn append_confirm_scope_combo(
+    opts_group: &adw::PreferencesGroup,
+    header: &adw::ActionRow,
+    draft: &ConfirmationDraft,
+    state: &Rc<RefCell<ConfirmationDraft>>,
+    delete_sw: Option<&adw::SwitchRow>,
+) {
+    if !draft.allow_scope_choice {
+        return;
+    }
+    let combo = build_confirm_scope_combo(draft);
+    connect_scope_combo_notify(&combo, header, state, delete_sw, &draft.plan.source);
     opts_group.add(&combo);
 }
 

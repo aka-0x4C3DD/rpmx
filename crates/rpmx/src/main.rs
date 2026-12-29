@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod batch_remove;
+mod batch_remove_scopes;
 mod cleanup_cmd;
 mod lifecycle_cmds;
 mod list_meta;
@@ -137,6 +138,22 @@ pub(crate) enum OutputFormat {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CleanupFlatpakScope {
+    User,
+    System,
+}
+
+#[cfg(feature = "provider-flatpak")]
+impl From<CleanupFlatpakScope> for FlatpakScope {
+    fn from(val: CleanupFlatpakScope) -> Self {
+        match val {
+            CleanupFlatpakScope::User => Self::User,
+            CleanupFlatpakScope::System => Self::System,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Detect host distribution and package management capabilities.
@@ -186,11 +203,14 @@ pub(crate) enum Command {
     /// Remove one or more installed packages.
     Remove {
         /// Package name(s).
-        #[arg(required = true, num_args = 1..)]
+        #[arg(required_unless_present = "target_specs", num_args = 1..)]
         pkgs: Vec<String>,
         /// Limit removal to a specific source.
         #[arg(long)]
         from: Option<String>,
+        /// Explicit `SOURCE[:SCOPE]=PKG` targets (repeatable; preserves exact source and scope).
+        #[arg(long = "target-spec", value_name = "SOURCE[:SCOPE]=PKG")]
+        target_specs: Vec<String>,
         /// Also delete per-app XDG data/cache, `AppImage` portable folders or Flatpak `~/.var/app` data.
         /// Custom `~/.<dotfolder>` paths stay untouched. Rollback cannot restore deleted data.
         #[arg(long, visible_alias = "purge-data")]
@@ -254,6 +274,9 @@ pub(crate) enum Command {
         /// Restrict cleanup to `native` or `flatpak`.
         #[arg(long)]
         from: Option<String>,
+        /// Explicit Flatpak scope (`user` or `system`) without altering native cleanup.
+        #[arg(long, value_enum)]
+        flatpak_scope: Option<CleanupFlatpakScope>,
     },
     /// Manage Fedora Atomic (`rpm-ostree`) base package overrides.
     OstreeOverride {
@@ -360,46 +383,60 @@ fn write_stdout_line(line: &str) -> bool {
     }
 }
 
-pub(crate) fn emit_event(format: OutputFormat, event: Event) -> bool {
-    match format {
-        OutputFormat::Json => {
-            if let Ok(line) = EventEnvelope::now(event).to_json_line() {
-                return write_stdout_line(&line);
+fn format_text_status_lines(event: &Event) -> Vec<String> {
+    match event {
+        Event::Progress {
+            stage,
+            message,
+            percent: Some(pct),
+            ..
+        } => vec![format!("[{stage} {pct:.0}%] {message}")],
+        Event::Progress { stage, message, .. } => vec![format!("[{stage}] {message}")],
+        Event::ConfirmRequired { summary, .. } => vec![
+            format!("Confirmation required: {summary}"),
+            "Re-run with --yes to apply.".to_owned(),
+        ],
+        Event::Done {
+            summary: Some(text),
+            ..
+        } => vec![text.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn emit_text_status_event(event: Event) -> bool {
+    match event {
+        Event::Warning { message, .. } => {
+            eprintln!("warning: {message}");
+            true
+        }
+        Event::Error { message, hint, .. } => {
+            eprintln!("error: {message}");
+            if let Some(h) = hint {
+                eprintln!("hint: {h}");
             }
             true
         }
-        OutputFormat::Text => match event {
-            Event::Item { kind, data } => print_text_item(&kind, &data),
-            Event::Progress {
-                stage,
-                message,
-                percent,
-                ..
-            } => percent.map_or_else(
-                || write_stdout_line(&format!("[{stage}] {message}")),
-                |pct| write_stdout_line(&format!("[{stage} {pct:.0}%] {message}")),
-            ),
-            Event::ConfirmRequired { summary, .. } => {
-                write_stdout_line(&format!("Confirmation required: {summary}"))
-                    && write_stdout_line("Re-run with --yes to apply.")
-            }
-            Event::Warning { message, .. } => {
-                eprintln!("warning: {message}");
-                true
-            }
-            Event::Error { message, hint, .. } => {
-                eprintln!("error: {message}");
-                if let Some(h) = hint {
-                    eprintln!("hint: {h}");
-                }
-                true
-            }
-            Event::Done {
-                summary: Some(text),
-                ..
-            } => write_stdout_line(&text),
-            _ => true,
+        other => format_text_status_lines(&other)
+            .into_iter()
+            .all(|line| write_stdout_line(&line)),
+    }
+}
+
+fn emit_text_event(event: Event) -> bool {
+    match event {
+        Event::Item { kind, data } => print_text_item(&kind, &data),
+        other => emit_text_status_event(other),
+    }
+}
+
+pub(crate) fn emit_event(format: OutputFormat, event: Event) -> bool {
+    match format {
+        OutputFormat::Json => match EventEnvelope::now(event).to_json_line() {
+            Ok(line) => write_stdout_line(&line),
+            Err(_) => true,
         },
+        OutputFormat::Text => emit_text_event(event),
     }
 }
 
@@ -1869,8 +1906,9 @@ fn command_to_routed_mutation(cmd: &Command) -> Option<(&'static str, Option<&st
         Command::Remove {
             pkgs,
             from,
+            target_specs,
             delete_data,
-        } if pkgs.len() == 1 => Some((
+        } if target_specs.is_empty() && pkgs.len() == 1 => Some((
             "remove",
             from.as_deref(),
             MutatingOp::Remove {
@@ -2031,8 +2069,12 @@ fn dispatch_worker_subcommand(
         Command::Remove {
             pkgs,
             from,
+            target_specs,
             delete_data,
         } => {
+            if !target_specs.is_empty() {
+                return Err("`--elevated-worker` does not support `--target-spec`.".to_owned());
+            }
             if pkgs.len() > 1 {
                 return Err(
                     "`--elevated-worker` does not support batch multi-package removal.".to_owned(),
@@ -2592,8 +2634,9 @@ mod tests {
             Command::Remove {
                 pkgs,
                 from: None,
+                target_specs,
                 delete_data: false
-            } if pkgs == ["DemoApp"]
+            } if pkgs == ["DemoApp"] && target_specs.is_empty()
         ));
 
         let optin_rm = Cli::try_parse_from(["rpmx", "remove", "--delete-data", "DemoApp"])
@@ -2603,8 +2646,9 @@ mod tests {
             Command::Remove {
                 pkgs,
                 from: None,
+                target_specs,
                 delete_data: true
-            } if pkgs == ["DemoApp"]
+            } if pkgs == ["DemoApp"] && target_specs.is_empty()
         ));
 
         assert!(
@@ -3601,15 +3645,32 @@ mod tests {
             .expect("parse multi remove");
         assert!(matches!(
             batch.command,
-            Command::Remove { pkgs, from: Some(src), delete_data: false }
-            if pkgs == ["ripgrep", "bat"] && src == "native"
+            Command::Remove { pkgs, from: Some(src), target_specs, delete_data: false }
+            if pkgs == ["ripgrep", "bat"] && src == "native" && target_specs.is_empty()
         ));
         assert!(Cli::try_parse_from(["rpmx", "remove"]).is_err());
+
+        let spec_rm = Cli::try_parse_from([
+            "rpmx",
+            "remove",
+            "--target-spec",
+            "cargo-binstall=ripgrep",
+            "--target-spec",
+            "native=ripgrep",
+        ])
+        .expect("parse --target-spec");
+        assert!(matches!(
+            spec_rm.command,
+            Command::Remove { pkgs, target_specs, .. }
+            if pkgs.is_empty()
+                && target_specs == ["cargo-binstall=ripgrep", "native=ripgrep"]
+        ));
 
         assert!(
             Cli::try_parse_from(["rpmx", "adopt", "/tmp/App.AppImage", "--name", "app"]).is_ok()
         );
         assert!(Cli::try_parse_from(["rpmx", "cleanup", "--from", "flatpak"]).is_ok());
+        assert!(Cli::try_parse_from(["rpmx", "cleanup", "--flatpak-scope", "user"]).is_ok());
         assert!(Cli::try_parse_from(["rpmx", "ostree-override", "remove", "nano", "vim"]).is_ok());
         assert!(Cli::try_parse_from(["rpmx", "ostree-override", "replace", "/tmp/a.rpm"]).is_ok());
         assert!(Cli::try_parse_from(["rpmx", "ostree-override", "reset", "nano"]).is_ok());
@@ -3706,5 +3767,43 @@ mod tests {
         assert!(command_to_routed_mutation(&single.command).is_some());
         let batch = Cli::try_parse_from(["rpmx", "remove", "ripgrep", "bat"]).expect("parse batch");
         assert!(command_to_routed_mutation(&batch.command).is_none());
+    }
+
+    #[test]
+    fn text_status_lines_format_progress_confirm_and_done() {
+        let with_pct = Event::Progress {
+            stage: "install".to_owned(),
+            message: "Downloading".to_owned(),
+            percent: Some(42.0),
+            cancellable: Some(true),
+        };
+        assert_eq!(
+            format_text_status_lines(&with_pct),
+            vec!["[install 42%] Downloading"]
+        );
+
+        let no_pct = Event::Progress {
+            stage: "cleanup".to_owned(),
+            message: "Working".to_owned(),
+            percent: None,
+            cancellable: Some(false),
+        };
+        assert_eq!(format_text_status_lines(&no_pct), vec!["[cleanup] Working"]);
+
+        let confirm = Event::ConfirmRequired {
+            action: "remove".to_owned(),
+            source: "native".to_owned(),
+            requires_elevation: true,
+            reboot_required: false,
+            summary: "Remove pkg".to_owned(),
+            changes: Vec::new(),
+        };
+        assert_eq!(
+            format_text_status_lines(&confirm),
+            vec![
+                "Confirmation required: Remove pkg",
+                "Re-run with --yes to apply.",
+            ]
+        );
     }
 }

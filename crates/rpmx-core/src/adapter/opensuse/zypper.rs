@@ -195,6 +195,7 @@ impl<'r> ZypperAdapter<'r> {
         if hit_unpriv_exit5
             && let Some(fallback_plan) = rpm_fallback_remove_plan(self.runner, pkgs)?
         {
+            ensure_cascade_unprotected(pkgs, &fallback_plan.changes)?;
             return Ok(ActionOutcome {
                 staged: false,
                 reboot_required: false,

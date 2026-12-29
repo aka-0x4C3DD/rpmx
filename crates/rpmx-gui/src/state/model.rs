@@ -27,8 +27,8 @@ use crate::catalog::AppStreamCatalog;
 mod installed_state;
 pub use installed_state::{
     BatchSelectionTarget, ExternalAppImageMeta, InstalledFilterChip, InstalledMeta,
-    InstalledRowRole, classify_installed_row, clean_unused_locks, is_batch_selectable,
-    parse_external_binary_from_summary,
+    InstalledRowRole, build_batch_remove_plan_args, classify_installed_row, clean_unused_locks,
+    is_batch_selectable, parse_external_binary_from_summary,
 };
 #[path = "row_format.rs"]
 mod row_format;
@@ -224,6 +224,39 @@ pub struct ConfirmationDraft {
     pub pending_reboot_warning: Option<String>,
 }
 
+fn allow_scope_for_plan(action: &str, src: &str, config: &RpmxConfig) -> bool {
+    let is_cleanup_fp_ask = action.eq_ignore_ascii_case("cleanup")
+        && config.flatpak_scope_setting == ScopeSetting::Ask
+        && config.is_enabled("flatpak");
+    is_cleanup_fp_ask
+        || (src == "flatpak" && config.flatpak_scope_setting == ScopeSetting::Ask)
+        || (src == "tarball" && config.tarball_scope_setting == ScopeSetting::Ask)
+}
+
+fn resolve_flatpak_configured_scope(requires_elevation: bool, config: &RpmxConfig) -> ScopeSetting {
+    if config.flatpak_scope_setting == ScopeSetting::Ask {
+        return ScopeSetting::Ask;
+    }
+    if config.flatpak_scope_setting == ScopeSetting::System
+        || config.flatpak_scope == FlatpakScope::System
+        || requires_elevation
+    {
+        ScopeSetting::System
+    } else {
+        ScopeSetting::User
+    }
+}
+
+fn resolve_tarball_configured_scope(requires_elevation: bool, config: &RpmxConfig) -> ScopeSetting {
+    if config.tarball_scope_setting == ScopeSetting::Ask {
+        ScopeSetting::Ask
+    } else if config.tarball_scope_setting == ScopeSetting::System || requires_elevation {
+        ScopeSetting::System
+    } else {
+        ScopeSetting::User
+    }
+}
+
 impl ConfirmationDraft {
     /// Builds a confirmation state matching `config` scope/security policy.
     #[must_use]
@@ -234,47 +267,18 @@ impl ConfirmationDraft {
         config: &RpmxConfig,
     ) -> Self {
         let src = plan.source.trim().to_ascii_lowercase();
-        let allow_scope_choice = (src == "flatpak"
-            && config.flatpak_scope_setting == ScopeSetting::Ask)
-            || (src == "tarball" && config.tarball_scope_setting == ScopeSetting::Ask);
-        let selected_scope = if allow_scope_choice {
-            Some(if plan.requires_elevation {
+        let action = plan.action.trim();
+        let allow_scope_choice = allow_scope_for_plan(action, &src, config);
+        let selected_scope =
+            allow_scope_choice.then_some(if src == "flatpak" && plan.requires_elevation {
                 ScopeChoice::System
             } else {
                 ScopeChoice::User
-            })
-        } else {
-            None
-        };
-        let configured_scope = match src.as_str() {
-            "flatpak" => {
-                if config.flatpak_scope_setting == ScopeSetting::Ask {
-                    ScopeSetting::Ask
-                } else if config.flatpak_scope_setting == ScopeSetting::System
-                    || config.flatpak_scope == FlatpakScope::System
-                    || plan.requires_elevation
-                {
-                    ScopeSetting::System
-                } else {
-                    ScopeSetting::User
-                }
-            }
-            "tarball" => {
-                if config.tarball_scope_setting == ScopeSetting::Ask {
-                    ScopeSetting::Ask
-                } else if config.tarball_scope_setting == ScopeSetting::System
-                    || plan.requires_elevation
-                {
-                    ScopeSetting::System
-                } else {
-                    ScopeSetting::User
-                }
-            }
-            _ if plan.requires_elevation => ScopeSetting::System,
-            _ => ScopeSetting::User,
-        };
+            });
+        let configured_scope =
+            Self::resolve_configured_scope(&src, plan.requires_elevation, config);
         let requires_sha256 = src == "tarball"
-            && plan.action.trim().eq_ignore_ascii_case("install")
+            && action.eq_ignore_ascii_case("install")
             && config.security.require_sha256;
 
         Self {
@@ -288,6 +292,19 @@ impl ConfirmationDraft {
             sha256_hex: String::new(),
             delete_data: false,
             pending_reboot_warning: None,
+        }
+    }
+
+    fn resolve_configured_scope(
+        src: &str,
+        requires_elevation: bool,
+        config: &RpmxConfig,
+    ) -> ScopeSetting {
+        match src {
+            "flatpak" => resolve_flatpak_configured_scope(requires_elevation, config),
+            "tarball" => resolve_tarball_configured_scope(requires_elevation, config),
+            _ if requires_elevation => ScopeSetting::System,
+            _ => ScopeSetting::User,
         }
     }
 
@@ -361,12 +378,20 @@ impl ConfirmationDraft {
         sub
     }
 
+    fn is_cleanup_ask_scope(&self) -> bool {
+        self.allow_scope_choice && self.plan.action.trim().eq_ignore_ascii_case("cleanup")
+    }
+
     /// Formats the active confirmation header subtitle reflecting any user-selected scope override.
     #[must_use]
     pub fn header_subtitle(&self) -> String {
-        let elev = self
-            .selected_scope
-            .map_or(self.plan.requires_elevation, |s| s == ScopeChoice::System);
+        let elev = match self.selected_scope {
+            Some(scope) if self.is_cleanup_ask_scope() => {
+                self.plan.requires_elevation || scope == ScopeChoice::System
+            }
+            Some(scope) => scope == ScopeChoice::System,
+            None => self.plan.requires_elevation,
+        };
         Self::header_subtitle_for(&self.plan.source, elev, self.plan.reboot_required)
     }
 
@@ -397,14 +422,20 @@ impl ConfirmationDraft {
                 ScopeChoice::User => ScopeSetting::User,
                 ScopeChoice::System => ScopeSetting::System,
             };
-            let target = self.plan.changes.first().map_or("", |c| c.name.as_str());
-            locks = Some(infer_locks_for_action(
-                &self.plan.source,
-                scope_setting,
-                scope_setting,
-                target,
-            ));
-            requires_elevation = Some(scope == ScopeChoice::System);
+            if self.is_cleanup_ask_scope() {
+                locks = Some(clean_unused_locks(scope_setting));
+                requires_elevation =
+                    Some(self.plan.requires_elevation || scope == ScopeChoice::System);
+            } else {
+                let target = self.plan.changes.first().map_or("", |c| c.name.as_str());
+                locks = Some(infer_locks_for_action(
+                    &self.plan.source,
+                    scope_setting,
+                    scope_setting,
+                    target,
+                ));
+                requires_elevation = Some(scope == ScopeChoice::System);
+            }
         }
 
         Ok(ConfirmOverrides {

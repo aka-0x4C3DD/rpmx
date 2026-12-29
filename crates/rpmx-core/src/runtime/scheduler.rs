@@ -112,7 +112,7 @@ fn rpmx_arg_start(args: &[String]) -> usize {
     0
 }
 
-fn remove_subcommand_pos(args: &[String]) -> Option<usize> {
+fn subcommand_pos(args: &[String], target: &str) -> Option<usize> {
     let mut idx = rpmx_arg_start(args);
     while idx < args.len() {
         let arg = args[idx].as_str();
@@ -131,15 +131,45 @@ fn remove_subcommand_pos(args: &[String]) -> Option<usize> {
         } else if arg.starts_with('-') {
             return None;
         } else {
-            return (arg == "remove").then_some(idx);
+            return (arg == target).then_some(idx);
         }
     }
     None
 }
 
+fn remove_subcommand_pos(args: &[String]) -> Option<usize> {
+    subcommand_pos(args, "remove")
+}
+
+fn apply_cleanup_flatpak_scope(args: &mut Vec<String>, pos: usize, scope: ScopeChoice) {
+    let after = args.split_off(pos + 1);
+    let split_idx = after.iter().position(|a| a == "--").unwrap_or(after.len());
+    let mut iter = after.into_iter();
+    let mut cleaned = Vec::new();
+    while let Some(arg) = iter.by_ref().take(split_idx).next() {
+        if arg == "--flatpak-scope" {
+            let _ = iter.next();
+        } else if !arg.starts_with("--flatpak-scope=") {
+            cleaned.push(arg);
+        }
+    }
+    let scope_val = match scope {
+        ScopeChoice::User => "user",
+        ScopeChoice::System => "system",
+    };
+    args.push("--flatpak-scope".to_owned());
+    args.push(scope_val.to_owned());
+    args.extend(cleaned);
+    args.extend(iter);
+}
+
 fn apply_scope_override(args: &mut Vec<String>, scope: ScopeChoice) {
     let rpmx_start = rpmx_arg_start(args);
     if args.first().map(String::as_str) == Some("--host") && rpmx_start == 0 {
+        return;
+    }
+    if let Some(pos) = subcommand_pos(args, "cleanup") {
+        apply_cleanup_flatpak_scope(args, pos, scope);
         return;
     }
     let tail_start = args[rpmx_start..]
@@ -2750,5 +2780,53 @@ mod tests {
         let delta = PlanDelta::diff(&plan("1.0"), &plan("2.0")).expect("version delta");
         assert!(delta.added.is_empty() && delta.removed.is_empty());
         assert_eq!(delta.version_changed, vec![(ch("1.0"), ch("2.0"))]);
+    }
+
+    #[test]
+    fn apply_scope_override_cleanup_replaces_existing_and_preserves_tail() {
+        let mut args_at_zero = vec![
+            "cleanup".to_owned(),
+            "--flatpak-scope".to_owned(),
+            "system".to_owned(),
+            "--flatpak-scope=system".to_owned(),
+            "--from".to_owned(),
+            "flatpak".to_owned(),
+            "--".to_owned(),
+            "--extra".to_owned(),
+        ];
+        apply_scope_override(&mut args_at_zero, ScopeChoice::User);
+        assert_eq!(
+            args_at_zero,
+            vec![
+                "cleanup",
+                "--flatpak-scope",
+                "user",
+                "--from",
+                "flatpak",
+                "--",
+                "--extra",
+            ]
+        );
+
+        let mut args_with_prefix = vec![
+            "--output".to_owned(),
+            "json".to_owned(),
+            "cleanup".to_owned(),
+            "--from".to_owned(),
+            "flatpak".to_owned(),
+        ];
+        apply_scope_override(&mut args_with_prefix, ScopeChoice::System);
+        assert_eq!(
+            args_with_prefix,
+            vec![
+                "--output",
+                "json",
+                "cleanup",
+                "--flatpak-scope",
+                "system",
+                "--from",
+                "flatpak",
+            ]
+        );
     }
 }

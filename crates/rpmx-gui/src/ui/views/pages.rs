@@ -910,34 +910,11 @@ fn build_updates_top_actions<C: PageCallbacks>(
     (update_all_btn, check_btn)
 }
 
-pub(super) fn build_installed_empty_view<C: PageCallbacks>(
+fn build_installed_empty_actions<C: PageCallbacks>(
     model: &GuiModel,
     cb: &C,
-) -> adw::StatusPage {
-    if model.installed_total_raw_items() > 0 && !model.installed_filter().trim().is_empty() {
-        let compact = model.layout() == LayoutMode::Compact;
-        let clear_btn = styled_button_compact("Clear Filter", compact);
-        clear_btn.set_halign(gtk::Align::Center);
-        set_button_a11y_label(&clear_btn, "Clear installed filter", None);
-        let c = cb.clone();
-        clear_btn.connect_clicked(move |_| c.on_installed_filter(String::new()));
-        return adw::StatusPage::builder()
-            .icon_name("edit-find-symbolic")
-            .title("No Matching Installed Packages")
-            .description(format!(
-                "No installed packages matched \"{}\".",
-                model.installed_filter().trim()
-            ))
-            .child(&clear_btn)
-            .build();
-    }
-    if let Some(err) = model.installed_error() {
-        let c = cb.clone();
-        return error_status_page("Could Not Load Installed Packages", err, move || {
-            c.on_refresh_installed();
-        });
-    }
-    let compact = model.layout() == LayoutMode::Compact;
+    compact: bool,
+) -> gtk::Box {
     let actions = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
@@ -962,6 +939,37 @@ pub(super) fn build_installed_empty_view<C: PageCallbacks>(
     }
     actions.append(&refresh_btn);
     actions.append(&browse_btn);
+    actions
+}
+
+pub(super) fn build_installed_empty_view<C: PageCallbacks>(
+    model: &GuiModel,
+    cb: &C,
+) -> adw::StatusPage {
+    let compact = model.layout() == LayoutMode::Compact;
+    if model.installed_total_raw_items() > 0 && !model.installed_filter().trim().is_empty() {
+        let clear_btn = styled_button_compact("Clear Filter", compact);
+        clear_btn.set_halign(gtk::Align::Center);
+        set_button_a11y_label(&clear_btn, "Clear installed filter", None);
+        let c = cb.clone();
+        clear_btn.connect_clicked(move |_| c.on_installed_filter(String::new()));
+        return adw::StatusPage::builder()
+            .icon_name("edit-find-symbolic")
+            .title("No Matching Installed Packages")
+            .description(format!(
+                "No installed packages matched \"{}\".",
+                model.installed_filter().trim()
+            ))
+            .child(&clear_btn)
+            .build();
+    }
+    if let Some(err) = model.installed_error() {
+        let c = cb.clone();
+        return error_status_page("Could Not Load Installed Packages", err, move || {
+            c.on_refresh_installed();
+        });
+    }
+    let actions = build_installed_empty_actions(model, cb, compact);
     adw::StatusPage::builder()
         .icon_name("application-x-executable-symbolic")
         .title("No Installed Packages Loaded")

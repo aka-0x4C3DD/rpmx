@@ -211,7 +211,7 @@ impl<'r> DnfAdapter<'r> {
     }
 
     fn parallel_prefix_opts(&self, op: &MutatingOp) -> Vec<String> {
-        if let Some(parallel) = self.max_parallel_downloads
+        if let Some(parallel) = self.max_parallel_downloads.filter(|n| *n > 0)
             && matches!(
                 op,
                 MutatingOp::Install { .. } | MutatingOp::Update { .. } | MutatingOp::Upgrade
@@ -1262,6 +1262,25 @@ mod tests {
             )
             .unwrap(),
             vec!["history", "rollback", "-y", "12"]
+        );
+        let mut zero_bypass = DnfAdapter::new(true, &runner);
+        zero_bypass.max_parallel_downloads = Some(0);
+        assert_eq!(
+            zero_bypass.parallel_prefix_opts(&MutatingOp::Install {
+                target: "fd".into()
+            }),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            zero_bypass
+                .build_mutating_args(
+                    &MutatingOp::Install {
+                        target: "fd".into()
+                    },
+                    false
+                )
+                .unwrap(),
+            vec!["install", "-y", "fd"]
         );
     }
 

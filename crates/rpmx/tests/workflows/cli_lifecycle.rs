@@ -1596,3 +1596,832 @@ fn batch_remove_covers_tarball_ask_guard_and_elevated_worker_failures() {
             .is_some_and(|s| s.contains("Removed sfail via tarball"))
     );
 }
+
+#[cfg(all(feature = "provider-cargo-binstall", feature = "provider-flatpak"))]
+fn setup_target_spec_mock() -> (MockEnv, PathBuf, PathBuf) {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let log_file = mock.dir.join("invocations.log");
+    let log_s = log_file.to_string_lossy().into_owned();
+    mock.write_script(
+        "dnf5",
+        &format!(
+            "printf 'dnf5:%s\\n' \"$*\" >> \"{log_s}\"\ncase \"$*\" in *\"info -q\"*) echo \"Name : ripgrep\"; echo \"Version : 14.1.1\" ;; esac\nexit 0\n"
+        ),
+    );
+    mock.write_script(
+        "cargo-binstall",
+        &format!("printf 'cargo:%s\\n' \"$*\" >> \"{log_s}\"\nexit 0\n"),
+    );
+    mock.write_script(
+        "cargo",
+        &format!(
+            "printf 'cargo:%s\\n' \"$*\" >> \"{log_s}\"\ncase \"$*\" in *\"install --list\"*) echo \"ripgrep v14.1.1:\" ;; esac\nexit 0\n"
+        ),
+    );
+    mock.write_script(
+        "flatpak",
+        &format!(
+            "printf 'flatpak:%s\\n' \"$*\" >> \"{log_s}\"\ncase \"$*\" in\n  *\"--user list\"*) printf 'org.example.App\\tApp\\t1.0\\tuser\\n' ;;\n  *\"--system list\"*) printf 'org.example.SysApp\\tSysApp\\t1.0\\tsystem\\n' ;;\nesac\nexit 0\n"
+        ),
+    );
+    mock.write_script(
+        "pkexec",
+        &format!("printf 'pkexec:%s\\n' \"$*\" >> \"{log_s}\"\nexit 0\n"),
+    );
+    let cfg = mock.dir.join("cfg.toml");
+    fs::write(
+        &cfg,
+        "[sources]\npriority = [\"native\", \"flatpak\", \"cargo-binstall\"]\nenabled = [\"native\", \"flatpak\", \"cargo-binstall\"]\n",
+    )
+    .unwrap();
+    (mock, cfg, log_file)
+}
+
+#[cfg(all(feature = "provider-cargo-binstall", feature = "provider-flatpak"))]
+#[test]
+fn remove_target_spec_routes_mixed_provider_same_name() {
+    let (mock, cfg, log_file) = setup_target_spec_mock();
+    let cfg_s = cfg.to_string_lossy().into_owned();
+    let env = [("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", cfg_s.as_str())];
+
+    let mixed_plan = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "remove",
+            "--target-spec",
+            "cargo-binstall=ripgrep",
+            "--target-spec",
+            "native=ripgrep",
+        ],
+    );
+    assert_eq!(mixed_plan.status.code(), Some(10));
+    let confirm = &parse_ndjson(&mixed_plan.stdout)[1];
+    assert_eq!(confirm["source"], "mixed");
+    assert_eq!(confirm["requires_elevation"], true);
+    let changes = confirm["changes"].as_array().unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c["source"] == "cargo-binstall" && c["name"] == "ripgrep")
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| c["source"] == "native" && c["name"] == "ripgrep")
+    );
+
+    let mixed_apply = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--target-spec",
+            "cargo-binstall=ripgrep",
+            "--target-spec",
+            "native=ripgrep",
+        ],
+    );
+    assert_eq!(mixed_apply.status.code(), Some(0));
+    let log_txt = fs::read_to_string(&log_file).unwrap();
+    assert!(log_txt.contains("cargo:uninstall ripgrep"), "{log_txt}");
+    assert!(
+        log_txt.contains("pkexec:") && log_txt.contains("dnf5 remove -y ripgrep"),
+        "{log_txt}"
+    );
+}
+
+#[cfg(all(feature = "provider-cargo-binstall", feature = "provider-flatpak"))]
+#[test]
+fn remove_target_spec_routes_mixed_scope_flatpak_and_rejects_worker() {
+    let (mock, cfg, log_file) = setup_target_spec_mock();
+    let cfg_s = cfg.to_string_lossy().into_owned();
+    let env = [("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", cfg_s.as_str())];
+
+    let fp_plan = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "remove",
+            "--target-spec",
+            "flatpak:user=org.example.App",
+            "--target-spec",
+            "flatpak:system=org.example.SysApp",
+        ],
+    );
+    assert_eq!(fp_plan.status.code(), Some(10));
+    let fp_confirm = &parse_ndjson(&fp_plan.stdout)[1];
+    assert_eq!(fp_confirm["source"], "flatpak");
+    assert_eq!(fp_confirm["requires_elevation"], true);
+
+    let fp_apply = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--target-spec",
+            "flatpak:user=org.example.App",
+            "--target-spec",
+            "flatpak:system=org.example.SysApp",
+        ],
+    );
+    assert_eq!(fp_apply.status.code(), Some(0));
+    let fp_log = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        fp_log.contains("flatpak:--user uninstall --noninteractive -y org.example.App"),
+        "{fp_log}"
+    );
+    assert!(
+        fp_log.contains("pkexec:")
+            && fp_log.contains("flatpak --system uninstall --noninteractive -y org.example.SysApp"),
+        "{fp_log}"
+    );
+
+    assert_eq!(
+        run_rpmx(
+            &mock.dir,
+            &env,
+            &[
+                "--output",
+                "json",
+                "--elevated-worker",
+                "--system",
+                "--yes",
+                "remove",
+                "--from",
+                "tarball",
+                "--target-spec",
+                "tarball:system=foo",
+            ],
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+    assert_ne!(
+        run_rpmx(
+            &mock.dir,
+            &env,
+            &[
+                "--output",
+                "json",
+                "remove",
+                "--from",
+                "native",
+                "--target-spec",
+                "native=ripgrep",
+            ],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn cleanup_flatpak_scope_preserves_native_targets_when_flatpak_scope_is_ask() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let log_file = mock.dir.join("cleanup.log");
+    let log_s = log_file.to_string_lossy().into_owned();
+    mock.write_script(
+        "dnf5",
+        &format!(
+            "printf 'dnf5:%s\\n' \"$*\" >> \"{log_s}\"\nif [ \"$1\" = \"autoremove\" ] && [ \"$2\" = \"--assumeno\" ]; then\n  echo \"Removing unused dependencies:\"\n  echo \" liborphan x86_64 1.0-1 fedora 1 M\"\n  exit 1\nfi\nexit 0\n"
+        ),
+    );
+    mock.write_script(
+        "flatpak",
+        &format!(
+            "printf 'flatpak:%s\\n' \"$*\" >> \"{log_s}\"\nif [ \"$2\" = \"uninstall\" ]; then echo \"1. org.kde.Platform 6.8 r\"; fi\nexit 0\n"
+        ),
+    );
+    mock.write_script(
+        "pkexec",
+        &format!("printf 'pkexec:%s\\n' \"$*\" >> \"{log_s}\"\nexit 0\n"),
+    );
+    let ask_cfg = mock.dir.join("ask.toml");
+    fs::write(
+        &ask_cfg,
+        "[sources]\nenabled = [\"native\", \"flatpak\"]\n[flatpak]\nscope = \"ask\"\n",
+    )
+    .unwrap();
+    let ask_s = ask_cfg.to_string_lossy().into_owned();
+    let env = [("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", ask_s.as_str())];
+
+    let ambig = run_rpmx(&mock.dir, &env, &["--output", "json", "--yes", "cleanup"]);
+    assert_eq!(ambig.status.code(), Some(2));
+
+    let user_res = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "cleanup",
+            "--flatpak-scope",
+            "user",
+        ],
+    );
+    assert_eq!(user_res.status.code(), Some(0));
+    let log_u = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log_u.contains("pkexec:") && log_u.contains("dnf5 autoremove -y"),
+        "{log_u}"
+    );
+    assert!(
+        log_u.contains("flatpak:--user uninstall --noninteractive -y --unused"),
+        "{log_u}"
+    );
+
+    fs::write(&log_file, "").unwrap();
+    let sys_res = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "cleanup",
+            "--flatpak-scope",
+            "system",
+        ],
+    );
+    assert_eq!(sys_res.status.code(), Some(0));
+    let log_s_out = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log_s_out.contains("pkexec:") && log_s_out.contains("dnf5 autoremove -y"),
+        "{log_s_out}"
+    );
+    assert!(
+        log_s_out.contains("pkexec:")
+            && log_s_out.contains("flatpak --system uninstall --noninteractive -y --unused"),
+        "{log_s_out}"
+    );
+}
+
+#[cfg(all(feature = "provider-flatpak", feature = "provider-tarball"))]
+#[test]
+fn batch_remove_flatpak_delete_data_partitions_scope() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let log_file = mock.dir.join("fp-del.log");
+    let log_s = log_file.to_string_lossy().into_owned();
+    let cfg = mock.dir.join("fp-tb.toml");
+    fs::write(&cfg, "[sources]\nenabled = [\"flatpak\", \"tarball\"]\n").unwrap();
+    let cfg_s = cfg.to_string_lossy().into_owned();
+
+    mock.write_script(
+        "flatpak",
+        &format!(
+            r#"
+printf 'fp:%s\n' "$*" >> "{log_s}"
+case "$*" in
+  *"--user list"*) printf 'org.example.UserApp\tUserApp\t1.0\tuser\norg.example.UserApp2\tUserApp2\t1.0\tuser\n' ;;
+  *"--system list"*) printf 'org.example.SysApp\tSysApp\t1.0\tsystem\n' ;;
+esac
+exit 0
+"#
+        ),
+    );
+    let env = [("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", cfg_s.as_str())];
+
+    let dual_del = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--from",
+            "flatpak",
+            "--delete-data",
+            "org.example.UserApp",
+            "org.example.SysApp",
+        ],
+    );
+    assert_ne!(dual_del.status.code(), Some(0));
+    let log_after_fail = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        !log_after_fail.contains("--delete-data"),
+        "{log_after_fail}"
+    );
+
+    let user_del = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--from",
+            "flatpak",
+            "--delete-data",
+            "org.example.UserApp",
+            "org.example.UserApp2",
+        ],
+    );
+    assert_eq!(user_del.status.code(), Some(0));
+    let log_ok = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log_ok
+            .contains("fp:--user uninstall --noninteractive -y --delete-data org.example.UserApp"),
+        "{log_ok}"
+    );
+    assert!(
+        log_ok
+            .contains("fp:--user uninstall --noninteractive -y --delete-data org.example.UserApp2"),
+        "{log_ok}"
+    );
+}
+
+#[cfg(all(feature = "provider-flatpak", feature = "provider-tarball"))]
+#[test]
+fn batch_remove_propagates_flatpak_and_tarball_list_errors() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    let cfg = mock.dir.join("fp-tb.toml");
+    fs::write(&cfg, "[sources]\nenabled = [\"flatpak\", \"tarball\"]\n").unwrap();
+    let cfg_s = cfg.to_string_lossy().into_owned();
+
+    mock.write_script(
+        "flatpak",
+        r#"
+case "$*" in
+  *"--user list"*) printf 'org.example.UserApp\tUserApp\t1.0\tuser\n' ;;
+  *"--system list"*) echo "system dbus down" >&2; exit 1 ;;
+esac
+exit 0
+"#,
+    );
+    let fp_list_err = run_rpmx(
+        &mock.dir,
+        &[("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", cfg_s.as_str())],
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "remove",
+            "--from",
+            "flatpak",
+            "org.example.UserApp",
+            "org.example.SysApp",
+        ],
+    );
+    assert_eq!(fp_list_err.status.code(), Some(13));
+
+    let bad_sys_db = mock.dir.join("corrupt-sys.db");
+    fs::write(&bad_sys_db, b"not-a-sqlite-db").unwrap();
+    let bad_db_s = bad_sys_db.to_string_lossy().into_owned();
+    let tb_err = run_rpmx(
+        &mock.dir,
+        &[
+            ("RPMX_OSTREE_BOOTED", "0"),
+            ("RPMX_CONFIG", cfg_s.as_str()),
+            ("RPMX_SYSTEM_STATE_DB", bad_db_s.as_str()),
+        ],
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "remove",
+            "--from",
+            "tarball",
+            "a",
+            "b",
+        ],
+    );
+    assert_ne!(tb_err.status.code(), Some(0));
+}
+
+#[cfg(all(
+    feature = "provider-flatpak",
+    feature = "provider-homebrew",
+    feature = "provider-appimage"
+))]
+fn setup_all_sources_target_spec_env() -> (MockEnv, String, PathBuf) {
+    let (mock, _, log_file) = setup_target_spec_mock();
+    let cfg = mock.dir.join("all-src.toml");
+    fs::write(
+        &cfg,
+        "[sources]\npriority = [\"native\", \"flatpak\", \"homebrew\", \"appimage\"]\nenabled = [\"native\", \"flatpak\", \"homebrew\", \"appimage\"]\n[flatpak]\nscope = \"ask\"\n",
+    )
+    .unwrap();
+    mock.write_script("brew", "echo 'bat 0.24.0'\nexit 0\n");
+    let log_s = log_file.to_string_lossy().into_owned();
+    mock.write_script(
+        "flatpak",
+        &format!(
+            "printf 'flatpak:%s\\n' \"$*\" >> \"{log_s}\"\ncase \"$*\" in\n  *\"--user list\"*) printf 'org.example.App\\tApp\\t1.0\\tuser\\norg.example.Shared\\tShared\\t1.0\\tuser\\n' ;;\n  *\"--system list\"*) printf 'org.example.SysApp\\tSysApp\\t1.0\\tsystem\\norg.example.Shared\\tShared\\t1.0\\tsystem\\n' ;;\nesac\nexit 0\n"
+        ),
+    );
+    let cfg_s = cfg.to_string_lossy().into_owned();
+    (mock, cfg_s, log_file)
+}
+
+#[cfg(all(
+    feature = "provider-flatpak",
+    feature = "provider-homebrew",
+    feature = "provider-appimage"
+))]
+#[test]
+fn remove_target_spec_scope_conflicts() {
+    let (mock, cfg_s, log_file) = setup_all_sources_target_spec_env();
+    let env = [("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", cfg_s.as_str())];
+    for bad_args in [
+        &[
+            "--output",
+            "json",
+            "--user",
+            "remove",
+            "--target-spec",
+            "flatpak:system=a",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--system",
+            "remove",
+            "--target-spec",
+            "flatpak:user=a",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "remove",
+            "--target-spec",
+            "homebrew:system=bat",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--system",
+            "remove",
+            "--target-spec",
+            "homebrew=bat",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "remove",
+            "--target-spec",
+            "native:user=ripgrep",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "remove",
+            "--target-spec",
+            "appimage:system=Demo",
+        ][..],
+    ] {
+        let res = run_rpmx(&mock.dir, &env, bad_args);
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "expected conflict for {bad_args:?}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    let _ = fs::remove_file(log_file);
+}
+
+#[cfg(all(
+    feature = "provider-flatpak",
+    feature = "provider-homebrew",
+    feature = "provider-appimage"
+))]
+#[test]
+fn remove_target_spec_explicit_flatpak_bypass_and_text_output() {
+    let (mock, cfg_s, log_file) = setup_all_sources_target_spec_env();
+    let env = [("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", cfg_s.as_str())];
+    for ok_args in [
+        &[
+            "--output",
+            "json",
+            "--user",
+            "--dry-run",
+            "remove",
+            "--target-spec",
+            "flatpak:user=org.example.App",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--system",
+            "--dry-run",
+            "remove",
+            "--target-spec",
+            "flatpak:system=org.example.SysApp",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "remove",
+            "--target-spec",
+            "native:system=ripgrep",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "remove",
+            "--target-spec",
+            "flatpak:user=org.example.Shared",
+            "--target-spec",
+            "flatpak:system=org.example.Shared",
+        ][..],
+    ] {
+        let res = run_rpmx(&mock.dir, &env, ok_args);
+        assert_eq!(
+            res.status.code(),
+            Some(0),
+            "expected ok for {ok_args:?}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    let text_plan = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output",
+            "text",
+            "remove",
+            "--target-spec",
+            "native:system=ripgrep",
+        ],
+    );
+    assert_eq!(text_plan.status.code(), Some(10));
+    let text_stdout = String::from_utf8_lossy(&text_plan.stdout);
+    assert!(
+        text_stdout.contains("Confirmation required:"),
+        "{text_stdout}"
+    );
+    let _ = fs::remove_file(log_file);
+}
+
+#[cfg(all(feature = "provider-flatpak", feature = "provider-tarball"))]
+fn setup_tb_fp_target_spec_ctx() -> TarballBatchCtx {
+    let ctx = TarballBatchCtx::new(
+        "[sources]\nenabled = [\"native\", \"flatpak\", \"tarball\"]\n",
+        "tb-fp.toml",
+    );
+    ctx.mock.write_script(
+        "dnf5",
+        "case \"$*\" in *\"remove\"*) echo \"Removed 1\" ;; *) echo \"ripgrep 14.1.1\" ;; esac\nexit 0\n",
+    );
+    ctx.mock.write_script(
+        "flatpak",
+        "case \"$*\" in\n  *\"--user list\"*) printf 'org.example.App\\tApp\\t1.0\\tuser\\n' ;;\n  *\"--system list\"*) printf 'org.example.SysApp\\tSysApp\\t1.0\\tsystem\\n' ;;\nesac\nexit 0\n",
+    );
+    let env = ctx.env_with(ctx.cfg_s.as_str());
+    seed_tarball_install(&ctx.mock, &env, "utool", "--user");
+    seed_tarball_install(&ctx.mock, &env, "stool", "--system");
+    ctx
+}
+
+#[cfg(all(feature = "provider-flatpak", feature = "provider-tarball"))]
+#[test]
+fn remove_target_spec_tarball_explicit_scopes() {
+    let ctx = setup_tb_fp_target_spec_ctx();
+    let env = ctx.env_with(ctx.cfg_s.as_str());
+    let tb_user = run_rpmx(
+        &ctx.mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "remove",
+            "--target-spec",
+            "tarball:user=utool",
+        ],
+    );
+    assert_eq!(tb_user.status.code(), Some(10));
+    assert_eq!(
+        parse_ndjson(&tb_user.stdout)[1]["requires_elevation"],
+        false
+    );
+
+    let tb_sys = run_rpmx(
+        &ctx.mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "remove",
+            "--target-spec",
+            "tarball:system=stool",
+        ],
+    );
+    assert_eq!(tb_sys.status.code(), Some(10));
+    assert_eq!(parse_ndjson(&tb_sys.stdout)[1]["requires_elevation"], true);
+}
+
+#[cfg(all(feature = "provider-flatpak", feature = "provider-tarball"))]
+#[test]
+fn remove_target_spec_delete_data_guards() {
+    let ctx = setup_tb_fp_target_spec_ctx();
+    let env = ctx.env_with(ctx.cfg_s.as_str());
+    for bad_del in [
+        &[
+            "--output",
+            "json",
+            "remove",
+            "--delete-data",
+            "--target-spec",
+            "flatpak:system=org.example.SysApp",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--system",
+            "remove",
+            "--delete-data",
+            "--target-spec",
+            "flatpak=org.example.SysApp",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "remove",
+            "--delete-data",
+            "--target-spec",
+            "native=ripgrep",
+        ][..],
+    ] {
+        let res = run_rpmx(&ctx.mock.dir, &env, bad_del);
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "expected delete-data reject for {bad_del:?}"
+        );
+    }
+    let ok_fp_del = run_rpmx(
+        &ctx.mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "remove",
+            "--delete-data",
+            "--target-spec",
+            "flatpak:user=org.example.App",
+        ],
+    );
+    assert_eq!(ok_fp_del.status.code(), Some(0));
+    let ok_tb_del = run_rpmx(
+        &ctx.mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "remove",
+            "--delete-data",
+            "--target-spec",
+            "tarball:user=utool",
+        ],
+    );
+    assert_eq!(ok_tb_del.status.code(), Some(0));
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn batch_remove_validate_groups_enforces_system_delete_data_and_auto_user_override() {
+    let (mock, _, _) = setup_target_spec_mock();
+    mock.write_script(
+        "flatpak",
+        "case \"$*\" in\n  *\"--user list\"*) printf 'org.example.App\\tApp\\t1.0\\tuser\\norg.example.App2\\tApp2\\t1.0\\tuser\\n' ;;\n  *\"--system list\"*) printf 'org.example.SysApp\\tSysApp\\t1.0\\tsystem\\norg.example.SysApp2\\tSysApp2\\t1.0\\tsystem\\n' ;;\nesac\nexit 0\n",
+    );
+    let cfg = mock.dir.join("fp-sys-cfg.toml");
+    fs::write(
+        &cfg,
+        "[sources]\nenabled = [\"flatpak\"]\n[flatpak]\nscope = \"system\"\n",
+    )
+    .unwrap();
+    let cfg_s = cfg.to_string_lossy().into_owned();
+    let env = [("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", cfg_s.as_str())];
+
+    let sys_reject = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "--system",
+            "--dry-run",
+            "remove",
+            "--from",
+            "flatpak",
+            "--delete-data",
+            "org.example.SysApp",
+            "org.example.SysApp2",
+        ],
+    );
+    assert_eq!(sys_reject.status.code(), Some(1));
+
+    let auto_user_ok = run_rpmx(
+        &mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "remove",
+            "--from",
+            "flatpak",
+            "--delete-data",
+            "org.example.App",
+            "org.example.App2",
+        ],
+    );
+    assert_eq!(
+        auto_user_ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&auto_user_ok.stderr)
+    );
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn cleanup_flatpak_scope_conflict_matrix() {
+    let (mock, cfg, _) = setup_target_spec_mock();
+    let cfg_s = cfg.to_string_lossy().into_owned();
+    let env = [("RPMX_OSTREE_BOOTED", "0"), ("RPMX_CONFIG", cfg_s.as_str())];
+
+    for bad in [
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "cleanup",
+            "--from",
+            "native",
+            "--flatpak-scope",
+            "user",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--user",
+            "--dry-run",
+            "cleanup",
+            "--flatpak-scope",
+            "system",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--system",
+            "--dry-run",
+            "cleanup",
+            "--flatpak-scope",
+            "user",
+        ][..],
+    ] {
+        let res = run_rpmx(&mock.dir, &env, bad);
+        assert_eq!(res.status.code(), Some(1), "expected conflict for {bad:?}");
+    }
+    for ok in [
+        vec![
+            "--output",
+            "json",
+            "--user",
+            "--dry-run",
+            "cleanup",
+            "--flatpak-scope",
+            "user",
+        ],
+        vec![
+            "--output",
+            "json",
+            "--system",
+            "--dry-run",
+            "cleanup",
+            "--flatpak-scope",
+            "system",
+        ],
+    ] {
+        let res = run_rpmx(&mock.dir, &env, &ok);
+        assert_eq!(
+            res.status.code(),
+            Some(0),
+            "expected ok for {ok:?}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+}

@@ -15,7 +15,7 @@ Every line on stdout shares this top-level envelope:
 ```
 
 | Field | Type | Description |
-|---|---|---|
+| --- | --- | --- |
 | `event` | string | Schema version. Frozen at `"v1"` for all v1 events. |
 | `ts` | string | UTC RFC 3339 timestamp of when the event was emitted. |
 | `type` | string | Discriminator (`start`, `item`, `progress`, `confirm-required`, `warning`, `error`, `done`). |
@@ -190,11 +190,11 @@ For immutable/atomic backends (`rpm-ostree`, `transactional-update`), successful
 ### `confirm-required` Action Values
 
 | `action` | Triggering CLI Command | `source` | Elevation / Reboot Notes | `changes` Payload Notes |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `"install"`, `"update"`, `"upgrade"`, `"rollback"`, `"sources-add"`, `"sources-disable"`, `"sources-remove"` | Standard lifecycle & source mutations | Resolved provider ID | `requires_elevation` per scope/backend | `PlannedChange` target(s) |
-| `"remove"` | `rpmx remove <pkgs...>` (single or batch) | Provider ID or `"mixed"` | `requires_elevation` if any group requires elevation | Target packages plus solver reverse-dependency / unused cascades (`dnf`/`zypper`) or exact binary + `.desktop` paths (`appimage`) |
+| `"remove"` | `rpmx remove <pkgs...> [--target-spec <SOURCE[:SCOPE]=PKG>]` (single or batch) | Provider ID or `"mixed"` | `requires_elevation` if any group requires elevation | Target packages plus solver reverse-dependency / unused cascades (`dnf`/`zypper`) or exact binary + `.desktop` paths (`appimage`) |
 | `"adopt"` | `rpmx adopt <path> [--name <id>] [--github <owner/repo>]` | `"appimage"`, `"tarball"`, or `"github-releases"` | `requires_elevation: false`, `reboot_required: false` | `action: "adopt"`, `version: "adopted"`, `name` set to each verified binary/launcher path (`appimage`) or manifest name (`tarball`/`github-releases`) |
-| `"cleanup"` | `rpmx cleanup [--from <native\|flatpak>]` | `"native"`, `"flatpak"`, or `"mixed"` | `requires_elevation: true` if native changes or `flatpak --system` changes are non-empty | Unused native orphans and/or Flatpak runtime refs (`action: "remove"`); on `rpm-ostree` without `--from`, `native` is skipped gracefully |
+| `"cleanup"` | `rpmx cleanup [--from <native\|flatpak>] [--flatpak-scope <user\|system>]` | `"native"`, `"flatpak"`, or `"mixed"` | `requires_elevation: true` if native changes or `flatpak --system` changes are non-empty | Unused native orphans and/or Flatpak runtime refs (`action: "remove"`); on `rpm-ostree` without `--from`, `native` is skipped gracefully |
 | `"ostree-override-remove"` | `rpmx ostree-override remove <pkgs...>` | `"native"` | `requires_elevation: true` (unless root), `reboot_required: true` | `action: "override-remove"`, `source: "native"`, one entry per base package |
 | `"ostree-override-replace"` | `rpmx ostree-override replace <rpm_path>` | `"native"` | `requires_elevation: true` (unless root), `reboot_required: true` | `action: "override-replace"`, `source: "native"`, `name: "<rpm_path>"` |
 | `"ostree-override-reset"` | `rpmx ostree-override reset <pkgs...>` | `"native"` | `requires_elevation: true` (unless root), `reboot_required: true` | `action: "override-reset"`, `source: "native"`, one entry per override target |
@@ -204,7 +204,7 @@ For immutable/atomic backends (`rpm-ostree`, `transactional-update`), successful
 ## 3. Exit Code Table
 
 | Code | Name | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `0` | `OK` | Command completed successfully. |
 | `1` | `GENERAL_ERROR` | Unclassified runtime error. |
 | `2` | `CLI_USAGE` | Invalid CLI arguments or flags (`clap` parse error). |

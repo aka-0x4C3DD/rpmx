@@ -51,7 +51,7 @@ pub(super) fn scan_applications_for_external(
     }
 }
 
-fn desktop_targets_canon_bin(path: &Path, canon_bin: &Path) -> bool {
+pub(super) fn desktop_targets_canon_bin(path: &Path, canon_bin: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
         && regular_file_exists(path) == Ok(true)
