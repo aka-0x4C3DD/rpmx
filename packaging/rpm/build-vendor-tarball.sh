@@ -18,6 +18,15 @@ if [ -z "$VERSION" ]; then
   exit 1
 fi
 
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+  if command -v git >/dev/null 2>&1 && [ -e "$ROOT_DIR/.git" ]; then
+    SOURCE_DATE_EPOCH="$(git -C "$ROOT_DIR" log -1 --format=%ct 2>/dev/null || printf '0')"
+  else
+    SOURCE_DATE_EPOCH=0
+  fi
+fi
+export SOURCE_DATE_EPOCH
+
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rpmx-vendor-stage.XXXXXX")"
 cleanup() {
   rm -rf "$WORK_DIR"
@@ -31,6 +40,12 @@ mkdir -p "$SRC_STAGE"
 
 tar -C "$ROOT_DIR" \
   --exclude=".git" \
+  --exclude=".agents" \
+  --exclude=".env" \
+  --exclude=".env.*" \
+  --exclude=".qlty" \
+  --exclude="graphify-out" \
+  --exclude="mutants.out*" \
   --exclude="target" \
   --exclude="packaging/rpm/out" \
   --exclude="packaging/flatpak/.flatpak-builder" \
@@ -38,20 +53,31 @@ tar -C "$ROOT_DIR" \
 tar -C "$SRC_STAGE" -xf "$WORK_DIR/src.tar"
 rm -f "$WORK_DIR/src.tar"
 
-tar -C "$WORK_DIR" -czf "$OUT_DIR/rpmx-${VERSION}.tar.gz" "rpmx-${VERSION}"
+if tar --help 2>/dev/null | grep -q -- '--sort='; then
+  tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+    -C "$WORK_DIR" -czf "$OUT_DIR/rpmx-${VERSION}.tar.gz" "rpmx-${VERSION}"
+else
+  tar -C "$WORK_DIR" -czf "$OUT_DIR/rpmx-${VERSION}.tar.gz" "rpmx-${VERSION}"
+fi
 
 (
   cd "$SRC_STAGE"
   cargo vendor --locked "$WORK_DIR/vendor" >/dev/null
 )
-tar -C "$WORK_DIR" -cJf "$OUT_DIR/rpmx-${VERSION}-vendor.tar.xz" vendor
+if tar --help 2>/dev/null | grep -q -- '--sort='; then
+  tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+    -C "$WORK_DIR" -cJf "$OUT_DIR/rpmx-${VERSION}-vendor.tar.xz" vendor
+else
+  tar -C "$WORK_DIR" -cJf "$OUT_DIR/rpmx-${VERSION}-vendor.tar.xz" vendor
+fi
 
 cp "$ROOT_DIR/packaging/rpm/rpmx.spec" "$OUT_DIR/rpmx.spec"
 
 (
   cd "$OUT_DIR"
-  sha256sum "rpmx-${VERSION}.tar.gz" "rpmx-${VERSION}-vendor.tar.xz" > "rpmx-${VERSION}-SOURCES.sha256"
+  LC_ALL=C sha256sum "rpmx-${VERSION}.tar.gz" "rpmx-${VERSION}-vendor.tar.xz" > "rpmx-${VERSION}-SOURCES.sha256"
+  sha256sum -c "rpmx-${VERSION}-SOURCES.sha256"
 )
 
-echo "Built packaging artifacts in $OUT_DIR:"
+echo "Built packaging artifacts in $OUT_DIR (SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH):"
 ls -lh "$OUT_DIR/rpmx-${VERSION}.tar.gz" "$OUT_DIR/rpmx-${VERSION}-vendor.tar.xz" "$OUT_DIR/rpmx.spec"

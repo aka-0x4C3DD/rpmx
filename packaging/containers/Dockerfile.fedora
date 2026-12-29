@@ -1,0 +1,106 @@
+# syntax=docker/dockerfile:1
+# Multi-stage Fedora 43 development and QA container for YAPA / rpmx.
+# Non-root user `rpmx` (UID 1000) is enforced by default across dev and qa targets.
+# Keep privileged package-manager (dnf/pkexec/rpm) checks strictly inside
+# disposable `--rm` QA container runs, never persistent dev containers.
+
+FROM registry.fedoraproject.org/fedora:43@sha256:540a478fc25d266a6c63f13050b6dfd6232e9937c8af9025e7eb3c4e6e7d8a51 AS base
+
+ARG UID=1000
+ARG GID=1000
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    TMPDIR=/tmp \
+    PATH="/usr/local/cargo/bin:/usr/local/bin:${PATH}"
+
+RUN dnf install -y --setopt=install_weak_deps=False \
+        ca-certificates \
+        findutils \
+        gcc \
+        git \
+        gtk4-devel \
+        gzip \
+        libadwaita-devel \
+        pkgconf-pkg-config \
+        python3 \
+        shadow-utils \
+        tar \
+        xz \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf /var/cache/libdnf5
+
+COPY packaging/containers/install-tooling.sh /usr/local/share/rpmx-install-tooling.sh
+RUN chmod +x /usr/local/share/rpmx-install-tooling.sh \
+    && /usr/local/share/rpmx-install-tooling.sh rust \
+    && groupadd -g "${GID}" rpmx \
+    && useradd -u "${UID}" -g "${GID}" -m -d /home/rpmx -s /bin/bash rpmx \
+    && mkdir -p /home/rpmx /cargo /target /workspace \
+    && chown -R "${UID}:${GID}" /home/rpmx /cargo /target /workspace
+
+FROM base AS dev
+
+LABEL org.opencontainers.image.source="https://github.com/aka-0x4C3DD/rpmx" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.description="YAPA / rpmx Fedora 43 non-root development container"
+
+RUN dnf install -y --setopt=install_weak_deps=False \
+        ShellCheck \
+        gitleaks \
+        jq \
+        just \
+        make \
+        nodejs \
+        npm \
+        openssl-devel \
+        trivy \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf /var/cache/libdnf5 \
+    && /usr/local/share/rpmx-install-tooling.sh tools \
+    && npm install -g --no-audit --no-fund markdownlint-cli2@0.25.0 \
+    && npm cache clean --force \
+    && rm -f /usr/local/share/rpmx-install-tooling.sh
+
+ENV CARGO_HOME=/cargo \
+    CARGO_TARGET_DIR=/target \
+    TMPDIR=/tmp \
+    PATH="/cargo/bin:/usr/local/cargo/bin:/usr/local/bin:${PATH}"
+
+USER rpmx
+WORKDIR /workspace
+
+CMD ["/bin/bash"]
+
+FROM dev AS qa
+
+LABEL org.opencontainers.image.source="https://github.com/aka-0x4C3DD/rpmx" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.description="YAPA / rpmx Fedora 43 non-root QA & headless compositor container"
+
+USER root
+
+RUN dnf install -y --setopt=install_weak_deps=False \
+        ImageMagick \
+        adwaita-icon-theme \
+        appstream \
+        cage \
+        dbus-x11 \
+        dejavu-sans-fonts \
+        desktop-file-utils \
+        flatpak \
+        kwin \
+        mesa-dri-drivers \
+        mesa-vulkan-drivers \
+        mutter \
+        ostree \
+        python3-gobject \
+        rpm-build \
+        weston \
+        xorg-x11-server-Xvfb \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf /var/cache/libdnf5
+
+USER rpmx
+WORKDIR /workspace
+
+CMD ["/bin/bash"]

@@ -401,4 +401,17 @@ if [ "${RPMX_REAL_FLATPAK_SYSTEMD_TEST:-}" = "1" ] && [ -n "$STAGE" ] && [ -x "$
     real_systemd_user_timer_and_dbus_integration --nocapture
 fi
 
+if [ "$MODE" = "bundle" ]; then
+  flatpak --user install -y --reinstall --bundle "$BUNDLE"
+  flatpak run "$APP_ID" --version
+fi
+
+flatpak --user uninstall -y "$APP_ID"
+INSTALLED_APP=0
+remaining_apps="$(flatpak --user list --app --columns=application)"
+if printf '%s\n' "$remaining_apps" | grep -Fxq "$APP_ID"; then
+  echo "Flatpak uninstall verification failed: $APP_ID still present" >&2
+  exit 1
+fi
+
 echo "FLATPAK_INTEGRATION_OK"

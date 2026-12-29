@@ -941,6 +941,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",  # v8.0.2
             "actions/cache": "55cc8345863c7cc4c66a329aec7e433d2d1c52a9",  # v6.1.0
             "actions/dependency-review-action": "bbc44d14a204704ccc493733616cd1e93a0321ec",  # v5.0.1
+            "actions/attest-build-provenance": "4d101475d8b20a2381f78447822ac1eab6504dd8",  # v4.2.2
         }
         uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
         sha_re = re.compile(r"^[0-9a-f]{40}$")
@@ -981,6 +982,8 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
         expected_workflows = {
             "ci.yml",
             "gui-ci.yml",
+            "nightly.yml",
+            "containers.yml",
             "vm-immutable.yml",
             "release.yml",
             "coverage.yml",
