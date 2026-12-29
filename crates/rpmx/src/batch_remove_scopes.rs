@@ -432,6 +432,22 @@ pub(crate) fn exec_flatpak_batch(
 }
 
 #[cfg(feature = "provider-tarball")]
+fn configured_tarball_provider<'a>(
+    ctx: &DispatchCtx<'a>,
+    scope: StateScope,
+) -> TarballProvider<'a> {
+    TarballProvider::from_env(scope, None, ctx.runner)
+        .with_accelerator(
+            ctx.config.downloads.accelerator,
+            ctx.config.downloads.parallel,
+        )
+        .with_backup_policy(
+            ctx.config.rollback.backup_on_overwrite,
+            usize::try_from(ctx.config.rollback.max_backups).unwrap_or(usize::MAX),
+        )
+}
+
+#[cfg(feature = "provider-tarball")]
 pub(crate) fn exec_tarball_explicit_scope(
     ctx: &DispatchCtx<'_>,
     scope: StateScope,
@@ -439,7 +455,7 @@ pub(crate) fn exec_tarball_explicit_scope(
     delete_data: bool,
     apply: bool,
 ) -> Result<(ActionOutcome, bool), BackendError> {
-    let tb = TarballProvider::from_env(scope, None, ctx.runner);
+    let tb = configured_tarball_provider(ctx, scope);
     let elev = scope == StateScope::System;
     run_per_pkg_group(ctx, &tb, pkgs, delete_data, apply).map(|o| (o, elev))
 }
@@ -459,8 +475,8 @@ pub(crate) fn exec_tarball_batch_auto(
         });
         return run_per_pkg_group(ctx, provider, pkgs, delete_data, apply).map(|o| (o, elev));
     }
-    let user_tb = TarballProvider::from_env(StateScope::User, None, ctx.runner);
-    let sys_tb = TarballProvider::from_env(StateScope::System, None, ctx.runner);
+    let user_tb = configured_tarball_provider(ctx, StateScope::User);
+    let sys_tb = configured_tarball_provider(ctx, StateScope::System);
     let user_list = user_tb.list(ListFilter::Installed)?;
     let sys_list = sys_tb.list(ListFilter::Installed)?;
     let (user_pkgs, sys_pkgs) = partition_by_scope_membership(

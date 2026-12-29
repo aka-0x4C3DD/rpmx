@@ -193,7 +193,7 @@ impl CommandRunner for SystemRunner {
             via_pkexec,
             opts.stdin_bytes.is_some(),
         )?;
-        let stdin_writer = write_child_stdin(
+        let stdin_rx = write_child_stdin(
             &mut child,
             opts.stdin_bytes.as_deref(),
             self.log_sink.as_ref(),
@@ -204,11 +204,8 @@ impl CommandRunner for SystemRunner {
             via_pkexec,
             self,
             opts.allow_long_stdout_lines,
-        );
-        if let Some(handle) = stdin_writer {
-            let _ = handle.join();
-        }
-        let out = out?;
+        )?;
+        finish_child_stdin_writer(stdin_rx)?;
         log_child_completion(self.log_sink.as_ref(), &req.program, &out);
         Ok(out)
     }
@@ -323,26 +320,54 @@ impl SystemRunner {
     }
 }
 
+fn write_stdin_bytes<W: std::io::Write>(
+    mut writer: W,
+    bytes: &[u8],
+    sink: Option<&LogSink>,
+) -> Result<(), String> {
+    match writer.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => {
+            let msg = format!("child stdin write error: {err}");
+            eprintln!("[rpmx] {msg}");
+            if let Some(log) = sink {
+                log("WARN", &msg);
+            }
+            Err(msg)
+        }
+    }
+}
+
 fn write_child_stdin(
     child: &mut std::process::Child,
     stdin_bytes: Option<&[u8]>,
     log_sink: Option<&LogSink>,
-) -> Option<thread::JoinHandle<()>> {
-    use std::io::Write as _;
+) -> Option<std::sync::mpsc::Receiver<Result<(), String>>> {
     let bytes = stdin_bytes?.to_vec();
-    let mut stdin = child.stdin.take()?;
+    let stdin = child.stdin.take()?;
     let sink = log_sink.cloned();
-    Some(thread::spawn(move || {
-        if let Err(err) = stdin.write_all(&bytes)
-            && err.kind() != ErrorKind::BrokenPipe
-        {
-            let msg = format!("child stdin write error: {err}");
-            eprintln!("[rpmx] {msg}");
-            if let Some(ref log) = sink {
-                log("WARN", &msg);
-            }
-        }
-    }))
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let res = write_stdin_bytes(stdin, &bytes, sink.as_ref());
+        let _ = tx.send(res);
+    });
+    Some(rx)
+}
+
+fn finish_child_stdin_writer(
+    rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+) -> Result<(), BackendError> {
+    let Some(rx) = rx else {
+        return Ok(());
+    };
+    match rx.recv_timeout(Duration::from_millis(250)) {
+        Ok(Ok(())) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
+        Ok(Err(msg)) => Err(BackendError::Io(msg)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(BackendError::Io(
+            "child stdin writer thread failed".to_owned(),
+        )),
+    }
 }
 
 /// Spawns `command` with closed/piped `stdin` and piped `stdout`/`stderr`, mapping `NotFound` or `I/O` errors to [`BackendError`].
@@ -2781,6 +2806,76 @@ mod tests {
                 .expect("logs")
                 .iter()
                 .any(|m| m.contains("child stdin write error"))
+        );
+    }
+
+    #[test]
+    fn finish_child_stdin_writer_handles_errors_disconnect_and_grandchild_timeout() {
+        assert!(finish_child_stdin_writer(None).is_ok());
+        let (tx_ok, rx_ok) = std::sync::mpsc::sync_channel(1);
+        tx_ok.send(Ok(())).unwrap();
+        assert!(finish_child_stdin_writer(Some(rx_ok)).is_ok());
+        let (tx_err, rx_err) = std::sync::mpsc::sync_channel(1);
+        tx_err.send(Err("write failed".to_owned())).unwrap();
+        assert!(matches!(
+            finish_child_stdin_writer(Some(rx_err)),
+            Err(BackendError::Io(m)) if m == "write failed"
+        ));
+        let (tx_drop, rx_drop) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        drop(tx_drop);
+        assert!(matches!(
+            finish_child_stdin_writer(Some(rx_drop)),
+            Err(BackendError::Io(m)) if m.contains("writer thread failed")
+        ));
+        let runner = SystemRunner {
+            timeout: Some(Duration::from_secs(3)),
+            ..SystemRunner::default()
+        };
+        let big_stdin = vec![b'z'; 256 * 1024];
+        let started = Instant::now();
+        let out = runner
+            .run_with_stdin(
+                &CommandRequest {
+                    program: "sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "sleep 1 </dev/stdin >/dev/null 2>&1 &".to_owned(),
+                    ],
+                    elevate: false,
+                },
+                &big_stdin,
+            )
+            .expect("grandchild holding stdin must not hang");
+        assert_eq!(out.exit_code, 0);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn write_stdin_bytes_distinguishes_broken_pipe_from_io_error() {
+        struct FailWriter(ErrorKind);
+        impl std::io::Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "boom"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink_logs = Arc::clone(&logs);
+        let sink: LogSink = Arc::new(move |_lvl, msg| {
+            sink_logs.lock().expect("logs").push(msg.to_owned());
+        });
+        assert!(write_stdin_bytes(FailWriter(ErrorKind::BrokenPipe), b"x", Some(&sink)).is_ok());
+        assert_eq!(logs.lock().expect("logs").len(), 0);
+        let err = write_stdin_bytes(FailWriter(ErrorKind::Other), b"x", Some(&sink))
+            .expect_err("non-broken-pipe error must propagate");
+        assert!(err.contains("child stdin write error"));
+        assert!(
+            logs.lock()
+                .expect("logs")
+                .iter()
+                .any(|m| m.contains("boom"))
         );
     }
 }

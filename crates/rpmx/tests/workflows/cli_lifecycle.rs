@@ -2542,3 +2542,95 @@ fn cleanup_flatpak_scope_conflict_matrix() {
         );
     }
 }
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn batch_remove_tarball_scopes_honor_rollback_backup_policy() {
+    let ctx_no_bkp = TarballBatchCtx::new(
+        "[sources]\nenabled = [\"tarball\"]\n[tarball]\nscope = \"user\"\n[rollback]\nbackup_on_overwrite = false\n",
+        "tb-no-bkp.toml",
+    );
+    let env_no = ctx_no_bkp.env_with(ctx_no_bkp.cfg_s.as_str());
+    for pkg in ["nb1", "nb2", "nb3"] {
+        seed_tarball_install(&ctx_no_bkp.mock, &env_no, pkg, "--user");
+    }
+    let rm_spec = run_rpmx(
+        &ctx_no_bkp.mock.dir,
+        &env_no,
+        &[
+            "--output",
+            "json",
+            "--yes",
+            "remove",
+            "--target-spec",
+            "tarball:user=nb1",
+        ],
+    );
+    assert_eq!(rm_spec.status.code(), Some(0));
+    let rm_auto = run_rpmx(
+        &ctx_no_bkp.mock.dir,
+        &env_no,
+        &["--output", "json", "--yes", "remove", "nb2", "nb3"],
+    );
+    assert_eq!(rm_auto.status.code(), Some(0));
+    let store_no = rpmx_core::state::StateStore::with_paths(
+        PathBuf::from(&ctx_no_bkp.udb_s),
+        PathBuf::from(&ctx_no_bkp.sdb_s),
+    );
+    assert_eq!(
+        store_no
+            .list_journal(Some(rpmx_core::state::StateScope::User), Some("tarball"))
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let ctx_cap = TarballBatchCtx::new(
+        "[sources]\nenabled = [\"tarball\"]\n[tarball]\nscope = \"user\"\n[rollback]\nbackup_on_overwrite = true\nmax_backups = 1\n",
+        "tb-cap.toml",
+    );
+    let env_cap = ctx_cap.env_with(ctx_cap.cfg_s.as_str());
+    for pkg in ["cp1", "cp2", "cp3", "cp4"] {
+        seed_tarball_install(&ctx_cap.mock, &env_cap, pkg, "--user");
+    }
+    assert_eq!(
+        run_rpmx(
+            &ctx_cap.mock.dir,
+            &env_cap,
+            &[
+                "--output",
+                "json",
+                "--yes",
+                "remove",
+                "--target-spec",
+                "tarball:user=cp1",
+                "--target-spec",
+                "tarball:user=cp2",
+            ],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_rpmx(
+            &ctx_cap.mock.dir,
+            &env_cap,
+            &["--output", "json", "--yes", "remove", "cp3", "cp4"],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let store_cap = rpmx_core::state::StateStore::with_paths(
+        PathBuf::from(&ctx_cap.udb_s),
+        PathBuf::from(&ctx_cap.sdb_s),
+    );
+    let active: Vec<_> = store_cap
+        .list_journal(Some(rpmx_core::state::StateScope::User), Some("tarball"))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.backup_dir.is_some())
+        .collect();
+    assert_eq!(active.len(), 1);
+}
