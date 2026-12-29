@@ -64,6 +64,27 @@ impl AdoptPaths {
             external_appimage_dirs: resolve_default_external_appimage_dirs_with(get_var),
         }
     }
+
+    /// Applies `config.appimage.dir` when `$RPMX_APPIMAGE_DIR` is unset or empty.
+    #[must_use]
+    pub fn with_appimage_dir_config(self, dir: Option<&str>) -> Self {
+        self.with_appimage_dir_config_with(dir, |k| env::var_os(k))
+    }
+
+    fn with_appimage_dir_config_with(
+        mut self,
+        dir: Option<&str>,
+        get_var: impl FnOnce(&str) -> Option<std::ffi::OsString>,
+    ) -> Self {
+        if get_var("RPMX_APPIMAGE_DIR")
+            .as_deref()
+            .is_none_or(std::ffi::OsStr::is_empty)
+            && let Some(custom) = dir.map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.appimages_dir = crate::source::expand_tilde_path(custom);
+        }
+        self
+    }
 }
 
 fn resolve_default_external_appimage_dirs_with(
@@ -507,48 +528,30 @@ fn resolve_binary_manifest_prefix(
         .map_or_else(String::new, |p| p.to_string_lossy().into_owned())
 }
 
-#[cfg(all(test, unix, feature = "provider-tarball"))]
+#[cfg(all(test, feature = "provider-appimage"))]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static ADOPT_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[test]
-    fn resolve_binary_manifest_prefix_matches_canonical_symlink_prefix() {
-        let seq = ADOPT_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../target/rpmx-test-tmp/adopt-unit-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let (real_p, sym_p) = (root.join("real"), root.join("sym"));
-        let abs = real_p.join("bin/tool");
-        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
-        std::fs::write(&abs, b"x").unwrap();
-        std::os::unix::fs::symlink(&real_p, &sym_p).unwrap();
-        let canon = std::fs::canonicalize(&abs).unwrap();
+    fn adopt_paths_env_and_appimage_dir_config_precedence() {
+        let p = AdoptPaths::from_env_with(|k| {
+            (k == "RPMX_EXTERNAL_APPIMAGE_DIRS").then(|| "/tmp/e".into())
+        });
+        assert_eq!(p.external_appimage_dirs, vec![PathBuf::from("/tmp/e")]);
         assert_eq!(
-            resolve_binary_manifest_prefix(&abs, &canon, &sym_p),
-            sym_p.to_string_lossy()
+            AdoptPaths::from_env_with(|_| None).external_appimage_dirs,
+            Vec::<PathBuf>::new()
         );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn adopt_identity_and_env_external_dirs_guards() {
-        let err = resolve_binary_identity(Path::new("/home/u/tool"), Some("c"), Some("o/r"));
-        assert!(matches!(err, Err(BackendError::UnsupportedOp(_))));
-        #[cfg(feature = "provider-appimage")]
-        {
-            let p = AdoptPaths::from_env_with(|k| {
-                (k == "RPMX_EXTERNAL_APPIMAGE_DIRS").then(|| std::ffi::OsString::from("/tmp/e"))
-            });
-            assert_eq!(p.external_appimage_dirs, vec![PathBuf::from("/tmp/e")]);
-            assert_eq!(
-                AdoptPaths::from_env_with(|_| None).external_appimage_dirs,
-                Vec::<PathBuf>::new()
-            );
+        for (cfg, env_val, expect) in [
+            (Some("/cfg/ai"), None, PathBuf::from("/cfg/ai")),
+            (Some(" /cfg/ai "), Some(""), PathBuf::from("/cfg/ai")),
+            (Some("/cfg/ai"), Some("/env/ai"), p.appimages_dir.clone()),
+            (Some("   "), None, p.appimages_dir.clone()),
+        ] {
+            let got = p
+                .clone()
+                .with_appimage_dir_config_with(cfg, |_| env_val.map(Into::into));
+            assert_eq!(got.appimages_dir, expect);
         }
     }
 }

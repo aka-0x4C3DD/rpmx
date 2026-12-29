@@ -7,7 +7,7 @@ use clap::Subcommand;
 use rpmx_core::adapter::{ActionOutcome, BackendError, OstreeOverrideOp, is_effective_root};
 use rpmx_core::events::{Event, ExitCode};
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
-use rpmx_core::source::{apply_adopt_target, plan_adopt_target};
+use rpmx_core::source::{AdoptPaths, apply_adopt_target_with_paths, plan_adopt_target_with_paths};
 
 use crate::batch_remove::run_batch_remove;
 use crate::cleanup_cmd::run_cleanup;
@@ -130,11 +130,14 @@ fn run_adopt(
     }
     #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
     {
+        let adopt_paths =
+            AdoptPaths::from_env().with_appimage_dir_config(ctx.config.appimage.dir.as_deref());
         if ctx.cli.dry_run || !ctx.cli.yes {
-            let outcome = match plan_adopt_target(path, name, github, ctx.runner) {
-                Ok(out) => out,
-                Err(err) => return fail_backend(output, &err),
-            };
+            let outcome =
+                match plan_adopt_target_with_paths(&adopt_paths, path, name, github, ctx.runner) {
+                    Ok(out) => out,
+                    Err(err) => return fail_backend(output, &err),
+                };
             let source = outcome
                 .changes
                 .first()
@@ -147,7 +150,10 @@ fn run_adopt(
             };
             return emit_plan_or_confirm(output, ctx.cli.dry_run, &meta, outcome);
         }
-        emit_apply_result(output, apply_adopt_target(path, name, github, ctx.runner))
+        emit_apply_result(
+            output,
+            apply_adopt_target_with_paths(&adopt_paths, path, name, github, ctx.runner),
+        )
     }
     #[cfg(not(any(feature = "provider-appimage", feature = "provider-tarball")))]
     {

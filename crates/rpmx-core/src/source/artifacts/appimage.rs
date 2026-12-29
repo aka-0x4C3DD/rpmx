@@ -173,7 +173,7 @@ impl<'r> AppImageProvider<'r> {
             .is_none_or(std::ffi::OsStr::is_empty)
             && let Some(custom) = dir.map(str::trim).filter(|s| !s.is_empty())
         {
-            self.paths.appimages_dir = expand_tilde_path(custom);
+            self.paths.appimages_dir = crate::source::expand_tilde_path(custom);
         }
         self.desktop_entry = desktop_entry;
         self
@@ -1830,16 +1830,6 @@ fn read_desktop_origin(path: &Path) -> Option<String> {
     })
 }
 
-/// Expands a leading `~/` prefix using `$HOME` when present and non-empty.
-fn expand_tilde_path(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty())
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(raw)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1942,10 +1932,10 @@ mod tests {
     fn expand_tilde_and_payload_validation_reject_missing_and_empty() {
         let root = appimage_test_dir("payload");
         assert_eq!(
-            expand_tilde_path("/opt/A.AppImage"),
+            crate::source::expand_tilde_path("/opt/A.AppImage"),
             PathBuf::from("/opt/A.AppImage")
         );
-        let tilde = expand_tilde_path("~/A.AppImage");
+        let tilde = crate::source::expand_tilde_path("~/A.AppImage");
         if env::var_os("HOME").is_some_and(|h| !h.is_empty()) {
             assert_ne!(tilde, PathBuf::from("~/A.AppImage"));
         }

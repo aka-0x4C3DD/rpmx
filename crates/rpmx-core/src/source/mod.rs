@@ -833,6 +833,17 @@ const FORBIDDEN_XDG_BASES: &[&str] = &[
     "/srv",
 ];
 
+/// Expands a leading `~/` prefix using `$HOME` when present and non-empty.
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(super) fn expand_tilde_path(raw: &str) -> std::path::PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return std::path::PathBuf::from(home).join(rest);
+    }
+    std::path::PathBuf::from(raw)
+}
+
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 fn is_forbidden_xdg_dir(check: &std::path::Path, canon_tmp: Option<&std::path::Path>) -> bool {
     check.parent().is_none()

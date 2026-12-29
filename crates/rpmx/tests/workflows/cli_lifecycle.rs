@@ -684,6 +684,74 @@ fn adopt_subcommand_adopts_external_appimage_then_trashes_on_remove() {
     assert!(home.join(".local/share/Trash/files").is_dir());
 }
 
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn adopt_subcommand_honors_config_appimage_dir_and_env_precedence() {
+    let mock = MockEnv::new("fedora-41-workstation");
+    mock.write_script("dnf5", "exit 0");
+    write_passthrough_sha256sum(&mock);
+    let home = mock.dir.join("home");
+    let custom_dir = mock.dir.join("cfg-appimages");
+    let env_dir = mock.dir.join("env-appimages");
+    let launchers_dir = home.join(".local/share/applications");
+    let db_path = mock.dir.join("user-state.db");
+    let cfg_path = mock.dir.join("config.toml");
+    fs::create_dir_all(&custom_dir).unwrap();
+    fs::create_dir_all(&env_dir).unwrap();
+    fs::create_dir_all(&launchers_dir).unwrap();
+    write_fake_elf_appimage(&custom_dir.join("CfgDup.AppImage"), "managed");
+    let ext_bin = home.join("Apps/CfgDup.AppImage");
+    write_fake_elf_appimage(&ext_bin, "external");
+    fs::write(
+        &cfg_path,
+        format!("[appimage]\ndir = \"{}\"\n", custom_dir.display()),
+    )
+    .unwrap();
+
+    let (home_s, xdg_s, cfg_s, launch_s, db_s, ext_s, env_s) = (
+        home.to_string_lossy().into_owned(),
+        home.join(".local/share").to_string_lossy().into_owned(),
+        cfg_path.to_string_lossy().into_owned(),
+        launchers_dir.to_string_lossy().into_owned(),
+        db_path.to_string_lossy().into_owned(),
+        ext_bin.to_string_lossy().into_owned(),
+        env_dir.to_string_lossy().into_owned(),
+    );
+    let base_env = [
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("HOME", home_s.as_str()),
+        ("XDG_DATA_HOME", xdg_s.as_str()),
+        ("RPMX_CONFIG", cfg_s.as_str()),
+        ("RPMX_APPLICATIONS_DIR", launch_s.as_str()),
+        ("RPMX_USER_STATE_DB", db_s.as_str()),
+        ("RPMX_APPIMAGE_DIR", ""),
+    ];
+    let blocked = run_rpmx(&mock.dir, &base_env, &["--output", "json", "adopt", &ext_s]);
+    assert_ne!(blocked.status.code(), Some(0));
+    let b_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&blocked.stdout),
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    assert!(b_err.contains("already managed"), "err: {b_err}");
+
+    let env_override = [
+        ("RPMX_OSTREE_BOOTED", "0"),
+        ("HOME", home_s.as_str()),
+        ("XDG_DATA_HOME", xdg_s.as_str()),
+        ("RPMX_CONFIG", cfg_s.as_str()),
+        ("RPMX_APPLICATIONS_DIR", launch_s.as_str()),
+        ("RPMX_USER_STATE_DB", db_s.as_str()),
+        ("RPMX_APPIMAGE_DIR", env_s.as_str()),
+    ];
+    let ok = run_rpmx(
+        &mock.dir,
+        &env_override,
+        &["--output", "json", "--yes", "adopt", &ext_s],
+    );
+    assert_eq!(ok.status.code(), Some(0));
+}
+
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 #[test]
 fn adopt_subcommand_handles_github_binary_and_rejects_system_or_worker() {

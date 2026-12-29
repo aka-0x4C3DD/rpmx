@@ -1152,7 +1152,7 @@ fn adopted_out_of_prefix_user_binary_round_trip_and_strict_prefix_guards() {
     ));
 
     let sys_tb = TarballProvider::with_paths(StateScope::System, tb_paths, None, &runner)
-        .with_home_dir(home);
+        .with_home_dir(home.clone());
     record_test_tarball_manifest(
         &store,
         StateScope::System,
@@ -1168,6 +1168,23 @@ fn adopted_out_of_prefix_user_binary_round_trip_and_strict_prefix_guards() {
         }),
         Err(BackendError::UnsupportedOp(_))
     ));
+    let gh_name_err = plan_adopt_target_with_paths(&paths, &tool, Some("c"), Some("o/r"), &runner);
+    assert!(matches!(gh_name_err, Err(BackendError::UnsupportedOp(_))));
+    let real_pfx = home.join("real-pfx");
+    let sym_pfx = home.join("sym-pfx");
+    fs::create_dir_all(real_pfx.join("bin")).expect("mkdir real pfx");
+    let sym_tool = real_pfx.join("bin/symtool");
+    fs::write(&sym_tool, b"#!/bin/sh\necho sym\n").expect("write symtool");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_pfx, &sym_pfx).expect("symlink prefix");
+    let mut sym_paths = build_adopt_paths(&base, &home);
+    sym_paths.user_prefix = sym_pfx.clone();
+    apply_adopt_target_with_paths(&sym_paths, &sym_tool, None, None, &runner).expect("sym prefix");
+    let (sym_row, _) = store
+        .find_manifest_for_source(StateScope::User, "tarball", "symtool")
+        .expect("find symtool")
+        .expect("symtool manifest");
+    assert_eq!(sym_row.prefix, sym_pfx.to_string_lossy());
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -1445,5 +1462,31 @@ fn adopted_appimage_rollback_rejects_id_collision_with_managed_install() {
     assert!(!ext_ai.exists());
     let installed = provider.list(ListFilter::Installed).expect("list");
     assert_eq!(installed.len(), 1);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn adopt_paths_with_appimage_dir_config_detects_custom_managed_collision() {
+    let base = workspace_tmp("rpmx-adopt-custom-dir");
+    let home = base.join("home");
+    let custom_dir = base.join("custom-managed-appimages");
+    fs::create_dir_all(&custom_dir).expect("mkdir custom managed dir");
+    write_elf_appimage(&custom_dir.join("Foo.AppImage"), "managed");
+    let ext_ai = home.join("Apps/Foo.AppImage");
+    write_elf_appimage(&ext_ai, "external");
+
+    let runner = ShaRunner::new();
+    let paths = build_adopt_paths(&base, &home)
+        .with_appimage_dir_config(Some(&custom_dir.to_string_lossy()));
+    if std::env::var_os("RPMX_APPIMAGE_DIR").is_none_or(|v| v.is_empty()) {
+        assert_eq!(paths.appimages_dir, custom_dir);
+        let plan_err = plan_adopt_target_with_paths(&paths, &ext_ai, None, None, &runner)
+            .expect_err("plan must reject collision in config.appimage.dir");
+        assert!(matches!(plan_err, BackendError::UnsupportedOp(_)));
+        let apply_err = apply_adopt_target_with_paths(&paths, &ext_ai, None, None, &runner)
+            .expect_err("apply must reject collision in config.appimage.dir");
+        assert!(matches!(apply_err, BackendError::UnsupportedOp(_)));
+    }
     let _ = fs::remove_dir_all(&base);
 }
