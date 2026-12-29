@@ -219,6 +219,7 @@ jobs:
             TIER="per-commit"
           fi
           OUT_DIR="$GITHUB_WORKSPACE/target/visual-artifacts/$TIER"
+          rm -rf "$OUT_DIR"
           mkdir -p "$OUT_DIR"
           chmod 777 "$OUT_DIR"
 

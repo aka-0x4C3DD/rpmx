@@ -37,6 +37,7 @@ jobs:
           set -euo pipefail
           OUT_SUSE="$GITHUB_WORKSPACE/target/visual-artifacts/nightly-opensuse"
           OUT_FED="$GITHUB_WORKSPACE/target/visual-artifacts/nightly-fedora"
+          rm -rf "$OUT_SUSE" "$OUT_FED"
           mkdir -p "$OUT_SUSE" "$OUT_FED"
           chmod 777 "$OUT_SUSE" "$OUT_FED"
 
