@@ -2139,6 +2139,14 @@ fn remove_target_spec_explicit_flatpak_bypass_and_text_output() {
             "--dry-run",
             "remove",
             "--target-spec",
+            "homebrew=bat",
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "remove",
+            "--target-spec",
             "flatpak:user=org.example.Shared",
             "--target-spec",
             "flatpak:system=org.example.Shared",
@@ -2175,7 +2183,7 @@ fn remove_target_spec_explicit_flatpak_bypass_and_text_output() {
 #[cfg(all(feature = "provider-flatpak", feature = "provider-tarball"))]
 fn setup_tb_fp_target_spec_ctx() -> TarballBatchCtx {
     let ctx = TarballBatchCtx::new(
-        "[sources]\nenabled = [\"native\", \"flatpak\", \"tarball\"]\n",
+        "[sources]\nenabled = [\"native\", \"flatpak\", \"tarball\"]\n[tarball]\nscope = \"ask\"\n",
         "tb-fp.toml",
     );
     ctx.mock.write_script(
@@ -2189,6 +2197,8 @@ fn setup_tb_fp_target_spec_ctx() -> TarballBatchCtx {
     let env = ctx.env_with(ctx.cfg_s.as_str());
     seed_tarball_install(&ctx.mock, &env, "utool", "--user");
     seed_tarball_install(&ctx.mock, &env, "stool", "--system");
+    seed_tarball_install(&ctx.mock, &env, "bothpkg", "--user");
+    seed_tarball_install(&ctx.mock, &env, "bothpkg", "--system");
     ctx
 }
 
@@ -2227,6 +2237,27 @@ fn remove_target_spec_tarball_explicit_scopes() {
     );
     assert_eq!(tb_sys.status.code(), Some(10));
     assert_eq!(parse_ndjson(&tb_sys.stdout)[1]["requires_elevation"], true);
+
+    let tb_both = run_rpmx(
+        &ctx.mock.dir,
+        &env,
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "remove",
+            "--target-spec",
+            "tarball:user=bothpkg",
+            "--target-spec",
+            "tarball:system=bothpkg",
+        ],
+    );
+    assert_eq!(
+        tb_both.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&tb_both.stderr)
+    );
 }
 
 #[cfg(all(feature = "provider-flatpak", feature = "provider-tarball"))]
@@ -2234,7 +2265,9 @@ fn remove_target_spec_tarball_explicit_scopes() {
 fn remove_target_spec_delete_data_guards() {
     let ctx = setup_tb_fp_target_spec_ctx();
     let env = ctx.env_with(ctx.cfg_s.as_str());
-    for bad_del in [
+    let fp_sys_del = run_rpmx(
+        &ctx.mock.dir,
+        &env,
         &[
             "--output",
             "json",
@@ -2242,7 +2275,14 @@ fn remove_target_spec_delete_data_guards() {
             "--delete-data",
             "--target-spec",
             "flatpak:system=org.example.SysApp",
-        ][..],
+        ],
+    );
+    assert_eq!(fp_sys_del.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&fp_sys_del.stdout)
+            .contains("`flatpak` `--delete-data` is only supported for `--user` installations")
+    );
+    for bad_del in [
         &[
             "--output",
             "json",
@@ -2268,9 +2308,7 @@ fn remove_target_spec_delete_data_guards() {
             "expected delete-data reject for {bad_del:?}"
         );
     }
-    let ok_fp_del = run_rpmx(
-        &ctx.mock.dir,
-        &env,
+    for ok_del in [
         &[
             "--output",
             "json",
@@ -2279,12 +2317,16 @@ fn remove_target_spec_delete_data_guards() {
             "--delete-data",
             "--target-spec",
             "flatpak:user=org.example.App",
-        ],
-    );
-    assert_eq!(ok_fp_del.status.code(), Some(0));
-    let ok_tb_del = run_rpmx(
-        &ctx.mock.dir,
-        &env,
+        ][..],
+        &[
+            "--output",
+            "json",
+            "--dry-run",
+            "remove",
+            "--delete-data",
+            "--target-spec",
+            "flatpak=org.example.App",
+        ][..],
         &[
             "--output",
             "json",
@@ -2293,9 +2335,16 @@ fn remove_target_spec_delete_data_guards() {
             "--delete-data",
             "--target-spec",
             "tarball:user=utool",
-        ],
-    );
-    assert_eq!(ok_tb_del.status.code(), Some(0));
+        ][..],
+    ] {
+        let res = run_rpmx(&ctx.mock.dir, &env, ok_del);
+        assert_eq!(
+            res.status.code(),
+            Some(0),
+            "expected ok for {ok_del:?}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
 }
 
 #[cfg(feature = "provider-flatpak")]

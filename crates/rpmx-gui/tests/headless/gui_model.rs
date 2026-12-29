@@ -5954,6 +5954,48 @@ fn confirmation_draft_scope_and_elevation_edge_cases() {
     );
 }
 
+#[test]
+fn confirmation_draft_tarball_non_ask_and_native_configured_scope() {
+    let tb_user_cfg = RpmxConfig {
+        tarball_scope_setting: ScopeSetting::User,
+        ..Default::default()
+    };
+    let tb_plan = ConfirmPlan {
+        action: "remove".to_owned(),
+        source: "tarball".to_owned(),
+        requires_elevation: false,
+        reboot_required: false,
+        summary: "Rm tb".to_owned(),
+        changes: Vec::new(),
+    };
+    assert!(
+        !ConfirmationDraft::from_plan(TaskId(65), tb_plan, None, &tb_user_cfg).allow_scope_choice
+    );
+
+    let native_elev = ConfirmPlan {
+        action: "remove".to_owned(),
+        source: "native".to_owned(),
+        requires_elevation: true,
+        reboot_required: false,
+        summary: "Rm nat".to_owned(),
+        changes: Vec::new(),
+    };
+    assert_eq!(
+        ConfirmationDraft::from_plan(TaskId(66), native_elev.clone(), None, &tb_user_cfg)
+            .configured_scope,
+        ScopeSetting::System
+    );
+    let native_no_elev = ConfirmPlan {
+        requires_elevation: false,
+        ..native_elev
+    };
+    assert_eq!(
+        ConfirmationDraft::from_plan(TaskId(67), native_no_elev, None, &tb_user_cfg)
+            .configured_scope,
+        ScopeSetting::User
+    );
+}
+
 struct CaptureCleanupExec(Arc<Mutex<Vec<CommandInvocation>>>);
 impl CommandExecutor for CaptureCleanupExec {
     fn spawn(

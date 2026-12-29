@@ -2457,4 +2457,84 @@ mod tests {
             Path::new("/tmp/safe-user-dir")
         ));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_env_and_adopted_prefix_validators_kill_boundary_mutants() {
+        assert_eq!(
+            TarballProvider::from_env(StateScope::User, None, &NoopRunner)
+                .home_dir
+                .is_some(),
+            env::var_os("HOME").is_some()
+        );
+        assert!(
+            TarballProvider::from_env(StateScope::System, None, &NoopRunner)
+                .home_dir
+                .is_none()
+        );
+
+        let stage = ArchiveStage::new(StateScope::User).expect("stage");
+        let home = stage.path.join("home");
+        fs::create_dir_all(&home).expect("mkdir home");
+        let canon_home = fs::canonicalize(&home).expect("canon home");
+        assert_eq!(
+            resolve_verified_home("/tmp/p", Some(&home)).expect("home"),
+            (home, canon_home)
+        );
+        assert!(ensure_non_traversal_abs_prefix("rel/bin").is_err());
+        assert!(ensure_non_traversal_abs_prefix("/tmp/../etc").is_err());
+        assert!(ensure_non_traversal_abs_prefix("/tmp/good").is_ok());
+        assert!(validate_adopted_user_prefix("/usr/bin", Some(Path::new("/"))).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_existing_before_rollback_checks_adopted_version_flag() {
+        let stage = ArchiveStage::new(StateScope::User).expect("stage");
+        let home = stage.path.join("home");
+        let custom = home.join("custom-bin");
+        let root_prefix = stage.path.join("managed");
+        fs::create_dir_all(&custom).expect("mkdir custom");
+        fs::create_dir_all(&root_prefix).expect("mkdir managed");
+        let store = StateStore::with_paths(stage.path.join("u.db"), stage.path.join("s.db"));
+        let runner = NoopRunner;
+        let tb = TarballProvider::with_paths(
+            StateScope::User,
+            tb_paths(&root_prefix, &root_prefix),
+            None,
+            &runner,
+        )
+        .with_home_dir(home);
+        let meta = TarballBackupMeta {
+            name: "demo".to_owned(),
+            version: "0.9".to_owned(),
+            prefix: root_prefix.to_string_lossy().into_owned(),
+            sha256: None,
+            uri: None,
+            installed_at: 1,
+            files: Vec::new(),
+        };
+        let mut row = InstalledTarball {
+            scope: StateScope::User,
+            source: "tarball".to_owned(),
+            name: "demo".to_owned(),
+            version: "adopted".to_owned(),
+            prefix: custom.to_string_lossy().into_owned(),
+            sha256: None,
+            uri: None,
+            installed_at: 1,
+        };
+        store.record_tarball(&row, &[]).expect("record adopted");
+        assert!(
+            tb.clear_existing_before_rollback(&store, &root_prefix, &meta)
+                .is_ok()
+        );
+
+        row.version = "1.0".to_owned();
+        store.record_tarball(&row, &[]).expect("record non-adopted");
+        assert!(
+            tb.clear_existing_before_rollback(&store, &root_prefix, &meta)
+                .is_err()
+        );
+    }
 }

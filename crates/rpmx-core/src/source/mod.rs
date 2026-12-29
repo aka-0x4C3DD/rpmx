@@ -1335,4 +1335,39 @@ mod tests {
             ));
         });
     }
+
+    #[cfg(all(unix, any(feature = "provider-appimage", feature = "provider-tarball")))]
+    #[test]
+    fn check_xdg_base_candidate_rejects_symlink_home_and_canonical_home() {
+        with_srcmod_dir("srcmod-xdg-symhome", |dir, _| {
+            let real_home = dir.join("real-home");
+            let sym_home = dir.join("sym-home");
+            std::fs::create_dir_all(&real_home).expect("mkdir real home");
+            std::os::unix::fs::symlink(&real_home, &sym_home).expect("symlink home");
+            assert!(
+                check_xdg_base_candidate(
+                    &sym_home,
+                    &sym_home,
+                    None,
+                    Some(&sym_home),
+                    Some(&real_home),
+                )
+                .is_err()
+            );
+            assert!(
+                check_xdg_base_candidate(
+                    &real_home,
+                    &real_home,
+                    None,
+                    Some(&sym_home),
+                    Some(&real_home),
+                )
+                .is_err()
+            );
+            assert!(
+                check_xdg_base_candidate(dir, dir, None, Some(&sym_home), Some(&real_home),)
+                    .is_ok()
+            );
+        });
+    }
 }

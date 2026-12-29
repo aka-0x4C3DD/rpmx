@@ -2251,4 +2251,52 @@ mod tests {
         assert!(is_missing_apps_dir_restore_target(&valid_missing, &valid_missing).expect("ok"));
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn save_backup_desktop_fallback_respects_adopted_and_explicit_launchers() {
+        let root = appimage_test_dir("save-backup-launchers");
+        let paths = test_appimage_paths(&root, "appimages");
+        fs::create_dir_all(&paths.appimages_dir).expect("mkdir appimages");
+        fs::create_dir_all(&paths.applications_dir).expect("mkdir apps");
+        fs::create_dir_all(paths.state.user_db.parent().unwrap()).expect("mkdir state");
+        let managed_bin = paths.appimages_dir.join("Tool.AppImage");
+        let adopted_bin = root.join("ext/Ext.AppImage");
+        fs::create_dir_all(adopted_bin.parent().unwrap()).expect("mkdir ext");
+        fs::write(&managed_bin, b"\x7fELF\x02\x01\x01m").expect("write managed");
+        fs::write(&adopted_bin, b"\x7fELF\x02\x01\x01a").expect("write adopted");
+        let default_tool_desk = paths.applications_dir.join("rpmx-appimage-Tool.desktop");
+        let default_ext_desk = paths.applications_dir.join("rpmx-appimage-Ext.desktop");
+        let custom_desk = paths.applications_dir.join("custom-tool.desktop");
+        for d in [&default_tool_desk, &default_ext_desk, &custom_desk] {
+            fs::write(d, b"[Desktop Entry]\n").expect("write desktop");
+        }
+        let runner = ShaOkTestRunner;
+        let prov = AppImageProvider::with_paths(paths, false, &runner);
+
+        prov.save_backup("Tool", &managed_bin, &[], "remove", None)
+            .expect("managed default fallback");
+        prov.save_backup("Ext", &adopted_bin, &[], "remove", None)
+            .expect("adopted no default fallback");
+        prov.save_backup(
+            "Tool",
+            &managed_bin,
+            std::slice::from_ref(&custom_desk),
+            "remove",
+            None,
+        )
+        .expect("managed explicit launcher");
+
+        let metas: Vec<AppImageBackupMeta> = prov
+            .state_store()
+            .list_journal(Some(StateScope::User), Some("appimage"))
+            .expect("journal")
+            .into_iter()
+            .map(|e| serde_json::from_str(e.metadata_json.as_deref().unwrap()).unwrap())
+            .collect();
+        assert!(metas[2].desktop_sha256.is_some());
+        assert_eq!(metas[1].desktop_sha256, None);
+        assert_eq!(metas[0].dest_desktop_path, None);
+        assert!(metas[0].desktop_sha256.is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
 }
