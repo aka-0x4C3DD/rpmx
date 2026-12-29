@@ -431,6 +431,15 @@ fn plan_override_replace(
     Ok((outcome, canon_s))
 }
 
+const OVERRIDE_KEYS: [&str; 6] = [
+    "base-removals",
+    "base-local-replacements",
+    "base-remote-replacements",
+    "requested-base-removals",
+    "requested-base-local-replacements",
+    "requested-base-remote-replacements",
+];
+
 fn collect_active_override_entries(status: &Value) -> Vec<String> {
     let mut entries = Vec::new();
     let Some(deployments) = status["deployments"].as_array() else {
@@ -438,11 +447,7 @@ fn collect_active_override_entries(status: &Value) -> Vec<String> {
     };
     for dep in deployments {
         if dep["booted"].as_bool() == Some(true) || dep["staged"].as_bool() == Some(true) {
-            for key in [
-                "base-removals",
-                "base-local-replacements",
-                "base-remote-replacements",
-            ] {
+            for key in OVERRIDE_KEYS {
                 entries.extend(extract_str_list(dep, key));
             }
         }
@@ -528,4 +533,55 @@ pub(crate) fn apply_override(
     };
     let _ = run_checked(runner, "rpm-ostree", &args, true)?;
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::{CommandOutput, CommandRequest};
+    use serde_json::json;
+
+    struct NoopRunner;
+    impl CommandRunner for NoopRunner {
+        fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn plan_override_reset_allows_inactive_requested_overrides_and_rejects_unknown() {
+        let status = json!({
+            "deployments": [{
+                "booted": true,
+                "staged": false,
+                "base-removals": [],
+                "base-local-replacements": [],
+                "base-remote-replacements": [],
+                "requested-base-local-replacements": ["foo-1.2-1.fc41.x86_64"],
+                "requested-base-remote-replacements": ["bar"],
+                "requested-base-removals": ["baz"]
+            }]
+        });
+        for pkg in ["foo", "bar", "baz"] {
+            let out = plan_override(
+                &NoopRunner,
+                &status,
+                &OstreeOverrideOp::Reset(vec![pkg.into()]),
+            )
+            .expect("inactive requested override should be resettable");
+            assert_eq!(out.changes[0].action, "override-reset");
+            assert_eq!(out.changes[0].name, pkg);
+        }
+        let err = plan_override(
+            &NoopRunner,
+            &status,
+            &OstreeOverrideOp::Reset(vec!["missing-pkg".into()]),
+        )
+        .expect_err("unknown package must still fail");
+        assert!(matches!(err, BackendError::NotFound(_)));
+    }
 }

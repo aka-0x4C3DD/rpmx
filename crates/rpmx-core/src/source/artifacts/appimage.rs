@@ -949,7 +949,8 @@ impl AppImageProvider<'_> {
     ) -> AppImageBackupMeta {
         let (mode, bin_sha256) = bin_meta;
         let (desktop_blob, desktop_sha256) = primary;
-        let dest_desktop_path = (target.is_adopted && desktop_blob.is_some())
+        let dest_desktop_path = desktop_blob
+            .is_some()
             .then(|| primary_desk.map(|p| p.to_string_lossy().into_owned()))
             .flatten();
         AppImageBackupMeta {
@@ -2256,7 +2257,11 @@ mod tests {
         let meta = prov
             .snapshot_appimage_backup(&target, &bdir)
             .expect("backup");
-        assert_eq!(meta.dest_desktop_path, None);
+        assert_eq!(meta.dest_bin_path, None);
+        assert_eq!(
+            meta.dest_desktop_path.as_deref(),
+            Some(desk_slice[0].to_string_lossy().as_ref())
+        );
         assert!(open_optional_appimages_dir(&reg_file).is_err());
         let gh_set = HashSet::from([gh_ai]);
         for entry in fs::read_dir(&paths.appimages_dir)
@@ -2389,7 +2394,11 @@ mod tests {
             .collect();
         assert!(metas[2].desktop_sha256.is_some());
         assert_eq!(metas[1].desktop_sha256, None);
-        assert_eq!(metas[0].dest_desktop_path, None);
+        assert_eq!(metas[0].dest_bin_path, None);
+        assert_eq!(
+            metas[0].dest_desktop_path.as_deref(),
+            Some(custom_desk.to_string_lossy().as_ref())
+        );
         assert!(metas[0].desktop_sha256.is_some());
         let _ = fs::remove_dir_all(&root);
     }

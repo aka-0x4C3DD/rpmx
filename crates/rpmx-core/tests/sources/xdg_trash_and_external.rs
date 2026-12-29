@@ -1354,3 +1354,52 @@ fn adopted_appimage_multi_launcher_and_missing_apps_dir_rollback() {
     assert!(!multi_ai.exists() && !desk_out.exists());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn managed_appimage_custom_launcher_rollback_preserves_custom_path() {
+    let base = workspace_tmp("rpmx-ai-managed-custom-desk");
+    let home = base.join("home");
+    let paths = build_adopt_paths(&base, &home);
+    let runner = ShaRunner::new();
+    let provider = test_adopted_appimage_provider(&paths, &home, &runner).with_desktop_entry(false);
+    let staged_ai = base.join("download/CustomDesk.AppImage");
+    write_elf_appimage(&staged_ai, "custom-desk");
+    provider
+        .apply(&MutatingOp::Install {
+            target: staged_ai.to_string_lossy().into_owned(),
+        })
+        .expect("install managed appimage without default desktop");
+
+    let managed_bin = paths.appimages_dir.join("CustomDesk.AppImage");
+    let default_desk = paths
+        .applications_dir
+        .join("rpmx-appimage-CustomDesk.desktop");
+    let custom_desk = paths.applications_dir.join("custom-foo.desktop");
+    assert!(managed_bin.is_file() && !default_desk.exists());
+    fs::create_dir_all(&paths.applications_dir).expect("mkdir apps");
+    fs::write(
+        &custom_desk,
+        format!(
+            "[Desktop Entry]\nType=Application\nExec={}\n",
+            managed_bin.display()
+        ),
+    )
+    .expect("write custom launcher");
+
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "CustomDesk".to_owned(),
+            delete_data: false,
+        })
+        .expect("remove managed appimage");
+    assert!(!managed_bin.exists() && !custom_desk.exists());
+
+    provider
+        .apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback managed appimage");
+    assert!(managed_bin.is_file());
+    assert!(custom_desk.is_file());
+    assert!(!default_desk.exists());
+    let _ = fs::remove_dir_all(&base);
+}
