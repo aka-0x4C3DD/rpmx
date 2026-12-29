@@ -3955,6 +3955,41 @@ fn feedback_export_bundle_uses_local_cache_root_instead_of_tmp_when_xdg_cache_un
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let path = dir.join(name);
+    let tmp = dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp, body).expect("write mock script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).expect("chmod mock script");
+    }
+    fs::rename(&tmp, &path).expect("rename mock script");
+    path
+}
+
+fn retry_etxtbsy<T>(mut op: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    for attempt in 0..5 {
+        match op() {
+            Err(err)
+                if attempt < 4
+                    && (err.contains("Text file busy") || err.contains("os error 26")) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            res => return res,
+        }
+    }
+    unreachable!("loop always returns on final attempt")
+}
+
 #[test]
 fn host_diagnostics_bridge_parses_ndjson_merges_activity_logs_and_falls_back_on_error() {
     let sample_report = DiagnosticReport {
@@ -4022,29 +4057,26 @@ fn host_diagnostics_bridge_parses_ndjson_merges_activity_logs_and_falls_back_on_
     let ndjson_file = dir.join("diag.ndjson");
     fs::write(&ndjson_file, &ndjson).expect("write ndjson");
 
-    let ok_script = dir.join("mock-rpmx-ok");
-    fs::write(
-        &ok_script,
-        format!(
+    let ok_script = write_executable_script(
+        &dir,
+        "mock-rpmx-ok",
+        &format!(
             "#!/bin/sh\necho \"$@\" > \"{}\"\ncat \"{}\"\n",
             args_log.display(),
             ndjson_file.display()
         ),
-    )
-    .expect("write ok script");
-    let fail_script = dir.join("mock-rpmx-fail");
-    fs::write(&fail_script, "#!/bin/sh\necho boom >&2\nexit 15\n").expect("write fail script");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).expect("chmod ok");
-        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o755)).expect("chmod fail");
-    }
+    );
+    let fail_script = write_executable_script(
+        &dir,
+        "mock-rpmx-fail",
+        "#!/bin/sh\necho boom >&2\nexit 15\n",
+    );
 
     let ok_bridge = CliBridge::Direct {
         program: ok_script.to_string_lossy().into_owned(),
     };
-    let mut fetched = fetch_host_diagnostics_via_bridge(&ok_bridge, 80).expect("bridge fetch");
+    let mut fetched =
+        retry_etxtbsy(|| fetch_host_diagnostics_via_bridge(&ok_bridge, 80)).expect("bridge fetch");
     let recorded_args = fs::read_to_string(&args_log).expect("read recorded args");
     assert_eq!(recorded_args.trim(), "--output json diagnostics --tail 80");
 
@@ -4063,7 +4095,7 @@ fn host_diagnostics_bridge_parses_ndjson_merges_activity_logs_and_falls_back_on_
     let fail_bridge = CliBridge::Direct {
         program: fail_script.to_string_lossy().into_owned(),
     };
-    assert!(fetch_host_diagnostics_via_bridge(&fail_bridge, 80).is_err());
+    assert!(retry_etxtbsy(|| fetch_host_diagnostics_via_bridge(&fail_bridge, 80)).is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -906,7 +906,7 @@ impl TarballProvider<'_> {
         let previous = store.find_manifest_for_source(self.scope, self.source_id, logical_name)?;
         let prev_cleanup = match &previous {
             Some((prev_row, prev_files)) => Some((
-                self.ensure_matching_scope_prefix(&prev_row.prefix)?,
+                self.ensure_prefix_for_row(&prev_row.prefix, prev_row.version == "adopted")?,
                 prev_files.clone(),
             )),
             None => None,

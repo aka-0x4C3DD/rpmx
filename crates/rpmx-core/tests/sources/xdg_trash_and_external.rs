@@ -10,13 +10,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "provider-appimage")]
 use rpmx_core::adapter::ListFilter;
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
-use rpmx_core::adapter::{BackendError, CommandOutput, CommandRequest, CommandRunner, MutatingOp};
+use rpmx_core::adapter::{
+    BackendError, CommandOutput, CommandRequest, CommandRunner, MutatingOp, SystemRunner,
+};
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
 use rpmx_core::source::{
     AdoptPaths, SourceProvider as _, apply_adopt_target_with_paths, plan_adopt_target_with_paths,
 };
 #[cfg(feature = "provider-appimage")]
 use rpmx_core::source::{AppImagePaths, AppImageProvider, move_to_xdg_trash};
+#[cfg(all(feature = "provider-tarball", feature = "provider-github-releases"))]
+use rpmx_core::source::{GithubReleasePaths, GithubReleasesProvider};
 #[cfg(feature = "provider-tarball")]
 use rpmx_core::source::{TarballPaths, TarballProvider};
 #[cfg(feature = "provider-appimage")]
@@ -1468,6 +1472,35 @@ fn adopted_appimage_rollback_rejects_id_collision_with_managed_install() {
 #[cfg(feature = "provider-appimage")]
 #[test]
 fn adopt_paths_with_appimage_dir_config_detects_custom_managed_collision() {
+    let p_env = AdoptPaths::from_env_with(|k| {
+        (k == "RPMX_EXTERNAL_APPIMAGE_DIRS").then(|| "/tmp/e".into())
+    });
+    assert_eq!(p_env.external_appimage_dirs, vec![PathBuf::from("/tmp/e")]);
+    assert_eq!(
+        AdoptPaths::from_env_with(|_| None)
+            .external_appimage_dirs
+            .len(),
+        0
+    );
+    for (cfg, ev, exp) in [
+        (Some("/cfg/ai"), None, PathBuf::from("/cfg/ai")),
+        (Some(" /cfg/ai "), Some(""), PathBuf::from("/cfg/ai")),
+        (
+            Some("/cfg/ai"),
+            Some("/env/ai"),
+            p_env.appimages_dir.clone(),
+        ),
+        (Some("   "), None, p_env.appimages_dir.clone()),
+    ] {
+        assert_eq!(
+            p_env
+                .clone()
+                .with_appimage_dir_config_with(cfg, |_| ev.map(Into::into))
+                .appimages_dir,
+            exp
+        );
+    }
+
     let base = workspace_tmp("rpmx-adopt-custom-dir");
     let home = base.join("home");
     let custom_dir = base.join("custom-managed-appimages");
@@ -1478,15 +1511,199 @@ fn adopt_paths_with_appimage_dir_config_detects_custom_managed_collision() {
 
     let runner = ShaRunner::new();
     let paths = build_adopt_paths(&base, &home)
-        .with_appimage_dir_config(Some(&custom_dir.to_string_lossy()));
-    if std::env::var_os("RPMX_APPIMAGE_DIR").is_none_or(|v| v.is_empty()) {
-        assert_eq!(paths.appimages_dir, custom_dir);
-        let plan_err = plan_adopt_target_with_paths(&paths, &ext_ai, None, None, &runner)
-            .expect_err("plan must reject collision in config.appimage.dir");
-        assert!(matches!(plan_err, BackendError::UnsupportedOp(_)));
-        let apply_err = apply_adopt_target_with_paths(&paths, &ext_ai, None, None, &runner)
-            .expect_err("apply must reject collision in config.appimage.dir");
-        assert!(matches!(apply_err, BackendError::UnsupportedOp(_)));
+        .with_appimage_dir_config_with(Some(&custom_dir.to_string_lossy()), |_| None);
+    assert_eq!(paths.appimages_dir, custom_dir);
+    let plan_err = plan_adopt_target_with_paths(&paths, &ext_ai, None, None, &runner)
+        .expect_err("plan must reject collision in config.appimage.dir");
+    assert!(matches!(plan_err, BackendError::UnsupportedOp(_)));
+    let apply_err = apply_adopt_target_with_paths(&paths, &ext_ai, None, None, &runner)
+        .expect_err("apply must reject collision in config.appimage.dir");
+    assert!(matches!(apply_err, BackendError::UnsupportedOp(_)));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-tarball")]
+fn build_tarball_upgrade_archive(
+    stage_parent: &Path,
+    dir_name: &str,
+    bin_name: &str,
+    archive_path: &Path,
+) -> String {
+    let bin_path = stage_parent.join(dir_name).join("bin").join(bin_name);
+    fs::create_dir_all(bin_path.parent().unwrap()).expect("mkdir bin");
+    fs::write(&bin_path, b"#!/bin/sh\necho upgraded\n").expect("write bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).expect("chmod");
     }
+    let sys = SystemRunner::default();
+    let tar_out = sys
+        .run(&CommandRequest {
+            program: "tar".to_owned(),
+            args: vec![
+                "-czf".to_owned(),
+                archive_path.to_string_lossy().into_owned(),
+                "-C".to_owned(),
+                stage_parent.to_string_lossy().into_owned(),
+                dir_name.to_owned(),
+            ],
+            elevate: false,
+        })
+        .expect("tar -czf");
+    assert_eq!(tar_out.exit_code, 0, "{}", tar_out.stderr);
+    let sha_out = sys
+        .run(&CommandRequest {
+            program: "sha256sum".to_owned(),
+            args: vec![archive_path.to_string_lossy().into_owned()],
+            elevate: false,
+        })
+        .expect("sha256sum");
+    assert_eq!(sha_out.exit_code, 0);
+    sha_out
+        .stdout
+        .split_whitespace()
+        .next()
+        .expect("sha")
+        .to_owned()
+}
+
+#[cfg(feature = "provider-tarball")]
+#[test]
+fn adopted_out_of_prefix_tarball_upgrade_migrates_and_preserves_mismatch_guard() {
+    let base = workspace_tmp("rpmx-adopt-tb-upgrade");
+    let home = base.join("home");
+    let oop_bin_dir = home.join("bin");
+    fs::create_dir_all(&oop_bin_dir).expect("mkdir ~/bin");
+    let paths = build_adopt_paths(&base, &home);
+    let sys = SystemRunner::default();
+
+    let local_old = oop_bin_dir.join("localrg");
+    fs::write(&local_old, b"#!/bin/sh\necho old-local\n").expect("write old local");
+    apply_adopt_target_with_paths(&paths, &local_old, None, None, &sys).expect("adopt localrg");
+    let tar_tb = base.join("localrg.tar.gz");
+    let _ = build_tarball_upgrade_archive(&base.join("st-tb"), "localrg-2.0", "localrg", &tar_tb);
+    let tb_paths = TarballPaths {
+        prefix: paths.user_prefix.clone(),
+        state: paths.state.clone(),
+    };
+    let tb =
+        TarballProvider::with_paths(StateScope::User, tb_paths, None, &sys).with_home_dir(home);
+    tb.apply(&MutatingOp::Install {
+        target: tar_tb.to_string_lossy().into_owned(),
+    })
+    .expect("upgrade out-of-prefix adopted tarball");
+    assert!(!local_old.exists());
+    assert!(paths.user_prefix.join("bin/localrg").is_file());
+
+    let store = StateStore::with_paths(paths.state.user_db.clone(), paths.state.system_db.clone());
+    record_test_tarball_manifest(
+        &store,
+        StateScope::User,
+        "mismatchpkg",
+        "1.0.0",
+        &oop_bin_dir,
+        &[],
+    );
+    let tar_mm = base.join("mismatchpkg.tar.gz");
+    let _ = build_tarball_upgrade_archive(&base.join("st-mm"), "mismatchpkg-2.0", "mmbin", &tar_mm);
+    assert!(matches!(
+        tb.apply(&MutatingOp::Install {
+            target: tar_mm.to_string_lossy().into_owned(),
+        }),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(all(feature = "provider-tarball", feature = "provider-github-releases"))]
+struct GhUpgradeRunner {
+    archive: PathBuf,
+    release_json: String,
+    sys: SystemRunner,
+}
+
+#[cfg(all(feature = "provider-tarball", feature = "provider-github-releases"))]
+impl CommandRunner for GhUpgradeRunner {
+    fn run(&self, req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+        if req.program == "curl" {
+            if let Some(pos) = req.args.iter().position(|a| a == "-o")
+                && let Some(dest) = req.args.get(pos + 1)
+            {
+                fs::copy(&self.archive, dest).expect("copy archive");
+            }
+            return Ok(CommandOutput {
+                exit_code: 0,
+                stdout: self.release_json.clone(),
+                stderr: String::new(),
+            });
+        }
+        self.sys.run(req)
+    }
+}
+
+#[cfg(all(feature = "provider-tarball", feature = "provider-github-releases"))]
+#[test]
+fn adopted_out_of_prefix_github_binary_upgrades_and_rolls_back() {
+    let seq = EXT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "rpmx-adopt-gh-upgrade-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).expect("mkdir tmp base");
+    let home = base.join("home");
+    let oop_bin_dir = home.join("bin");
+    fs::create_dir_all(&oop_bin_dir).expect("mkdir ~/bin");
+    let paths = build_adopt_paths(&base, &home);
+    let sys = SystemRunner::default();
+    let gh_old = oop_bin_dir.join("rg");
+    fs::write(&gh_old, b"#!/bin/sh\necho old-gh\n").expect("write old gh");
+    apply_adopt_target_with_paths(&paths, &gh_old, None, Some("owner/rg"), &sys)
+        .expect("adopt out-of-prefix github binary");
+
+    let arch_tag = match std::env::consts::ARCH {
+        "aarch64" => "aarch64-unknown-linux-gnu",
+        _ => "x86_64-unknown-linux-gnu",
+    };
+    let gh_tar = base.join(format!("rg-14.2-{arch_tag}.tar.gz"));
+    let gh_sha = build_tarball_upgrade_archive(&base.join("st-gh"), "rg-14.2", "rg", &gh_tar);
+    let rel_json = format!(
+        r#"{{"tag_name":"v14.2.0","assets":[{{"name":"rg-14.2-{arch_tag}.tar.gz","browser_download_url":"https://github.com/owner/rg/releases/download/v14.2.0/rg-14.2-{arch_tag}.tar.gz"}}]}}"#
+    );
+    let gh_runner = GhUpgradeRunner {
+        archive: gh_tar,
+        release_json: rel_json,
+        sys: SystemRunner::default(),
+    };
+    let gh_paths = GithubReleasePaths {
+        tarball: TarballPaths {
+            prefix: paths.user_prefix.clone(),
+            state: paths.state.clone(),
+        },
+        appimages_dir: paths.appimages_dir.clone(),
+        applications_dir: paths.applications_dir.clone(),
+    };
+    let gh =
+        GithubReleasesProvider::with_paths(gh_paths, Some(gh_sha), &gh_runner).with_home_dir(home);
+    gh.apply(&MutatingOp::Install {
+        target: "owner/rg".to_owned(),
+    })
+    .expect("upgrade adopted out-of-prefix github release");
+    assert!(!gh_old.exists() && paths.user_prefix.join("bin/rg").is_file());
+    let store = StateStore::with_paths(paths.state.user_db.clone(), paths.state.system_db.clone());
+    let (row, files) = store
+        .find_manifest_for_source(StateScope::User, "github-releases", "owner/rg")
+        .expect("find updated gh")
+        .expect("gh manifest");
+    assert_eq!(row.version, "v14.2.0");
+    assert!(
+        files
+            .iter()
+            .any(|f| Path::new(&f.path) == paths.user_prefix.join("bin/rg"))
+    );
+    gh.apply(&MutatingOp::Rollback { tx_id: None })
+        .expect("rollback migrated github release");
+    assert!(gh_old.is_file() && !paths.user_prefix.join("bin/rg").exists());
     let _ = fs::remove_dir_all(&base);
 }

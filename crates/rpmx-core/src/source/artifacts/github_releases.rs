@@ -157,6 +157,13 @@ impl<'r> GithubReleasesProvider<'r> {
         self
     }
 
+    /// Overrides the `$HOME` root forwarded to delegated archive installs.
+    #[must_use]
+    pub fn with_home_dir(mut self, home: PathBuf) -> Self {
+        self.home_dir = Some(home);
+        self
+    }
+
     /// Applies `config.appimage` directory (unless `$RPMX_APPIMAGE_DIR` overrides it) and `.desktop` policy.
     #[must_use]
     pub fn with_appimage_config(mut self, dir: Option<&str>, desktop_entry: bool) -> Self {
