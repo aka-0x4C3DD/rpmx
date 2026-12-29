@@ -21,9 +21,11 @@ RUN zypper --non-interactive refresh \
         findutils \
         gcc \
         git \
+        glycin-loaders \
         gtk4-devel \
         gzip \
         libadwaita-devel \
+        librsvg-2-2 \
         pkgconf \
         python3 \
         shadow \

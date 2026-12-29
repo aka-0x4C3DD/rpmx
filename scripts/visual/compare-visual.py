@@ -15,14 +15,17 @@ Enforces:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import json
 import os
+import re
 import shutil
 import subprocess  # nosec B404
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_SCENARIO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 DEFAULT_CAIRO_MAX_RATIO = 0.0035
 DEFAULT_GPU_MAX_RATIO = 0.01
@@ -389,6 +392,29 @@ def _parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     return parser, parser.parse_args()
 
 
+def _validate_scenario_name(name: str) -> str:
+    """Validate that a scenario or report filename contains no path separators or traversal."""
+    if not name or name in {".", ".."} or not _SCENARIO_RE.fullmatch(name):
+        raise ValueError(f"Invalid scenario or filename: {name!r}")
+    return name
+
+
+def _safe_child_path(base_dir: Path, filename: str) -> Path:
+    """Resolve `filename` inside canonical `base_dir` and enforce containment."""
+    base_real = Path(os.path.realpath(str(base_dir)))
+    candidate = Path(os.path.realpath(str(base_real / filename)))
+    if not candidate.is_relative_to(base_real):
+        raise ValueError(f"Refusing path outside {base_real}: {filename!r}")
+    return candidate
+
+
+def _png_stems(directory: Path) -> set[str]:
+    """Return sorted stems of `.png` files directly inside `directory`."""
+    if not directory.is_dir():
+        return set()
+    return {p.stem for p in directory.glob("*.png")}
+
+
 def _discover_scenario_names(
     bdir: Path,
     adir: Path,
@@ -396,42 +422,38 @@ def _discover_scenario_names(
     scenario_filter: str | None,
 ) -> list[str]:
     """Discover scenario names from CLI filter, explicit list, or directory PNGs."""
-    if expected_scenarios:
-        names = list(expected_scenarios)
-    else:
-        b_stems = {p.stem for p in bdir.glob("*.png")} if bdir.is_dir() else set()
-        a_stems = {p.stem for p in adir.glob("*.png")} if adir.is_dir() else set()
-        names = sorted(b_stems | a_stems)
+    names = list(expected_scenarios) if expected_scenarios else sorted(_png_stems(bdir) | _png_stems(adir))
     if scenario_filter:
-        return [n for n in names if n == scenario_filter]
-    return names
+        names = [n for n in names if n == scenario_filter]
+    return [_validate_scenario_name(n) for n in names]
 
 
-def _collect_jobs(parser: argparse.ArgumentParser, args: argparse.Namespace) -> list[CompareJob]:
+def _make_job(scenario: str, baseline: Path, actual: Path, diffs_dir: Path) -> CompareJob:
+    """Create a validated `CompareJob` with contained diff output paths."""
+    sc = _validate_scenario_name(scenario)
+    return CompareJob(
+        scenario=sc,
+        baseline=baseline,
+        actual=actual,
+        diff_png=_safe_child_path(diffs_dir, f"{sc}-diff.png"),
+        side_png=_safe_child_path(diffs_dir, f"{sc}-side-by-side.png"),
+    )
+
+
+def _collect_jobs(parser: argparse.ArgumentParser, args: argparse.Namespace, diffs_dir: Path) -> list[CompareJob]:
     """Resolve list of `CompareJob` items from CLI flags."""
-    diffs_dir = args.out_dir / "diffs"
     if args.baseline and args.actual:
-        sc = args.scenario or args.baseline.stem
-        return [
-            CompareJob(
-                scenario=sc,
-                baseline=args.baseline,
-                actual=args.actual,
-                diff_png=diffs_dir / f"{sc}-diff.png",
-                side_png=diffs_dir / f"{sc}-side-by-side.png",
-            )
-        ]
+        sc = _validate_scenario_name(args.scenario or args.baseline.stem)
+        base_file = Path(os.path.realpath(str(args.baseline)))
+        act_file = Path(os.path.realpath(str(args.actual)))
+        return [_make_job(sc, base_file, act_file, diffs_dir)]
     if not (args.baseline_dir and args.actual_dir):
         parser.error("Provide either (--baseline and --actual) or (--baseline-dir and --actual-dir)")
-    names = _discover_scenario_names(args.baseline_dir, args.actual_dir, args.expected_scenarios, args.scenario)
+    bdir = Path(os.path.realpath(str(args.baseline_dir)))
+    adir = Path(os.path.realpath(str(args.actual_dir)))
+    names = _discover_scenario_names(bdir, adir, args.expected_scenarios, args.scenario)
     return [
-        CompareJob(
-            scenario=name,
-            baseline=args.baseline_dir / f"{name}.png",
-            actual=args.actual_dir / f"{name}.png",
-            diff_png=diffs_dir / f"{name}-diff.png",
-            side_png=diffs_dir / f"{name}-side-by-side.png",
-        )
+        _make_job(name, _safe_child_path(bdir, f"{name}.png"), _safe_child_path(adir, f"{name}.png"), diffs_dir)
         for name in names
     ]
 
@@ -460,18 +482,37 @@ def _format_report(
     return json.dumps(report, indent=2) + "\n", (0 if failed_cnt == 0 else 1)
 
 
+def _resolve_report_target(out_dir: Path, report_json: Path | None) -> Path:
+    """Resolve and strictly contain `--report-json` inside `out_dir`."""
+    if report_json is None:
+        return _safe_child_path(out_dir, "visual-report.json")
+    if ".." in report_json.parts:
+        raise ValueError(f"Refusing parent-traversal report path: {report_json!r}")
+    _validate_scenario_name(report_json.name)
+    if report_json.is_absolute():
+        candidate = Path(os.path.realpath(str(report_json)))
+        if not candidate.is_relative_to(out_dir) or candidate == out_dir:
+            raise ValueError(f"Refusing report path outside {out_dir}: {report_json!r}")
+        return candidate
+    for part in report_json.parts:
+        _validate_scenario_name(part)
+    return _safe_child_path(out_dir, str(report_json))
+
+
 def main() -> int:
     """CLI entrypoint for visual regression diffing."""
     parser, args = _parse_args()
-    jobs = _collect_jobs(parser, args)
+    out_dir = Path(os.path.realpath(str(args.out_dir)))
+    report_path = _resolve_report_target(out_dir, args.report_json)
+    diffs_dir = _safe_child_path(out_dir, "diffs")
+    jobs = _collect_jobs(parser, args, diffs_dir)
     if not jobs:
         print("error: no PNG scenarios found to compare", file=sys.stderr)
         return 2
 
     max_ratio = args.max_ratio if args.max_ratio is not None else default_max_ratio_for_renderer(args.renderer)
     opts = CompareOptions(channel_fuzz=args.channel_fuzz, max_ratio=max_ratio, always_diff=args.always_diff)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    report_path = args.report_json or (args.out_dir / "visual-report.json")
+    out_dir.mkdir(parents=True, exist_ok=True)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     results = [compare_pair(job, opts) for job in jobs]
     payload, rc = _format_report(args, max_ratio, results)
