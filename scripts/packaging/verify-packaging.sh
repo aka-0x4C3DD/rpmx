@@ -619,6 +619,19 @@ run_sbom_stage() {
     --prefix "yapa-${TAG}" \
     --source-date-epoch "$SOURCE_DATE_EPOCH"
 
+  python3 - "$stage_dir/yapa-${TAG}.cdx.json" <<'PY'
+import json, sys
+from pathlib import Path
+
+cdx = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+bom_refs = [cdx["metadata"]["component"]["bom-ref"], *(c["bom-ref"] for c in cdx["components"])]
+assert len(bom_refs) == len(set(bom_refs)), "Duplicate bom-ref in CycloneDX SBOM"
+known = set(bom_refs)
+for dep in cdx["dependencies"]:
+    assert dep["ref"] in known and set(dep["dependsOn"]).issubset(known), f"Unresolved dependency {dep['ref']}"
+print(f"CDX_UNIQUE_OK bom_refs={len(bom_refs)}")
+PY
+
   (
     cd "$stage_dir"
     rm -f SHA256SUMS SHA256SUMS.txt

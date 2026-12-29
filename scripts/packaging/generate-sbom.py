@@ -213,7 +213,7 @@ def build_cyclonedx(
                 "properties": [{"name": "rpmx:release-tag", "value": ctx.tag}],
             },
         },
-        "components": [_build_cdx_component(pkg) for pkg in packages],
+        "components": [_build_cdx_component(pkg) for pkg in packages if pkg["purl"] != root_purl],
         "dependencies": [
             {"ref": purl, "dependsOn": deps_map[purl]}
             for purl in sorted(deps_map.keys())
@@ -399,8 +399,17 @@ def main() -> int:
     packages, deps_map = _load_lock_packages(lock_path, ws_members, ws_license, licenses_map)
     subjects = _collect_subjects(artifacts_dir)
 
+    cdx = build_cyclonedx(ctx, packages, deps_map)
+    bom_refs = [cdx["metadata"]["component"]["bom-ref"], *(c["bom-ref"] for c in cdx["components"])]
+    if len(bom_refs) != len(set(bom_refs)):
+        raise ValueError("Duplicate CycloneDX bom-ref detected")
+    known_refs = set(bom_refs)
+    for dep in cdx["dependencies"]:
+        if dep["ref"] not in known_refs or not set(dep["dependsOn"]).issubset(known_refs):
+            raise ValueError(f"Unresolved CycloneDX dependency ref: {dep['ref']}")
+
     (out_dir / f"{prefix}.cdx.json").write_text(
-        json.dumps(build_cyclonedx(ctx, packages, deps_map), indent=2) + "\n", encoding="utf-8"
+        json.dumps(cdx, indent=2) + "\n", encoding="utf-8"
     )
     (out_dir / f"{prefix}.spdx.json").write_text(
         json.dumps(build_spdx(ctx, packages, deps_map), indent=2) + "\n", encoding="utf-8"
