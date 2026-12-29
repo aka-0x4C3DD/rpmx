@@ -1512,3 +1512,67 @@ fn ostree_override_reset_allows_inactive_requested_overrides_and_rejects_unknown
         .expect_err("unknown package must still fail");
     assert!(matches!(err, BackendError::NotFound(_)));
 }
+
+#[test]
+fn ostree_overrides_decode_real_gvariant_av_avv_and_asv_shapes() {
+    let status = serde_json::json!({
+        "deployments": [{
+            "booted": true,
+            "staged": false,
+            "version": "43.20261229.0",
+            "requested-packages": ["htop"],
+            "base-removals": [
+                ["firefox-133.0-1.fc43.x86_64", "firefox", "133.0-1.fc43", "x86_64"],
+                {"name": "toolbox"}
+            ],
+            "base-local-replacements": [
+                [
+                    ["mesa-libGL-compat-24.3-1.fc43.x86_64", "mesa-libGL-compat", "24.3-1.fc43", "x86_64"],
+                    ["mesa-libGL-24.2-1.fc43.x86_64", "mesa-libGL", "24.2-1.fc43", "x86_64"]
+                ]
+            ],
+            "base-remote-replacements": {
+                "updates-testing": [
+                    [
+                        {"nevra": "nano-8.2-1.fc43.x86_64"},
+                        {"nevra": "nano-8.1-1.fc43.x86_64"}
+                    ]
+                ],
+                "fedora": [
+                    "vim-minimal-9.1-1.fc43.x86_64"
+                ]
+            }
+        }]
+    });
+
+    let summary = build_ostree_overrides_summary(&status);
+    assert_eq!(
+        summary.base_removals,
+        vec!["firefox-133.0-1.fc43.x86_64", "toolbox"]
+    );
+    assert_eq!(
+        summary.base_local_replacements,
+        vec!["mesa-libGL-compat-24.3-1.fc43.x86_64"]
+    );
+    assert_eq!(
+        summary.base_remote_replacements,
+        vec!["vim-minimal-9.1-1.fc43.x86_64", "nano-8.2-1.fc43.x86_64"]
+    );
+
+    let status_s = status.to_string();
+    let runner = ExactArgsRunner::new(vec![
+        Ok(ok(&status_s)),
+        Ok(ok(&status_s)),
+        Ok(ok(&status_s)),
+        Ok(ok(&status_s)),
+        Ok(ok(&status_s)),
+    ]);
+    let adapter = RpmOstreeAdapter::new(&runner);
+    for pkg in ["firefox", "toolbox", "mesa-libGL", "nano", "vim-minimal"] {
+        let out = adapter
+            .plan_ostree_override(&OstreeOverrideOp::Reset(vec![pkg.into()]))
+            .expect("real GVariant override entry should match reset");
+        assert_eq!(out.changes[0].action, "override-reset");
+        assert_eq!(out.changes[0].name, pkg);
+    }
+}

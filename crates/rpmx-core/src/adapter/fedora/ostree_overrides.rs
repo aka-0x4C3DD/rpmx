@@ -6,12 +6,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::adapter::ostree_query::extract_ostree_str_list;
 use crate::adapter::protection::{
     ensure_not_protected_package, is_protected_system_package, normalize_rpm_package_name,
 };
 use crate::adapter::{
-    ActionOutcome, BackendError, CommandRequest, CommandRunner, PackageSummary, first_non_empty,
-    run_checked, strip_rpm_arch, validate_non_flag,
+    ActionOutcome, BackendError, CommandRequest, CommandRunner, first_non_empty, run_checked,
+    strip_rpm_arch, validate_non_flag,
 };
 use crate::events::PlannedChange;
 
@@ -51,22 +52,6 @@ pub enum OstreeOverrideOp {
     Reset(Vec<String>),
 }
 
-fn extract_str_list(deployment: &Value, key: &str) -> Vec<String> {
-    let Some(arr) = deployment[key].as_array() else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|v| {
-            v.as_str()
-                .or_else(|| v["nevra"].as_str())
-                .or_else(|| v["name"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .collect()
-}
-
 fn primary_deployment(deployments: &[Value]) -> Option<&Value> {
     deployments
         .iter()
@@ -92,7 +77,7 @@ pub fn build_ostree_overrides_summary(status: &Value) -> OstreeOverridesSummary 
     let mut layered_packages = Vec::new();
     let mut seen_layered = HashSet::new();
     for key in REQUESTED_KEYS {
-        for item in extract_str_list(primary, key) {
+        for item in extract_ostree_str_list(primary, key, false) {
             if seen_layered.insert(item.clone()) {
                 layered_packages.push(item);
             }
@@ -112,29 +97,17 @@ pub fn build_ostree_overrides_summary(status: &Value) -> OstreeOverridesSummary 
 
     OstreeOverridesSummary {
         layered_packages,
-        base_removals: extract_str_list(primary, "base-removals"),
-        base_local_replacements: extract_str_list(primary, "base-local-replacements"),
-        base_remote_replacements: extract_str_list(primary, "base-remote-replacements"),
+        base_removals: extract_ostree_str_list(primary, "base-removals", false),
+        base_local_replacements: extract_ostree_str_list(primary, "base-local-replacements", false),
+        base_remote_replacements: extract_ostree_str_list(
+            primary,
+            "base-remote-replacements",
+            false,
+        ),
         staged_pending: staged_dep.is_some(),
         staged_summary,
         rollback_available,
     }
-}
-
-fn parse_rpm_qa_entry(line: &str) -> Option<(String, Option<String>, Option<String>)> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut cols = trimmed.splitn(3, '\t');
-    let raw_name = cols.next().map(str::trim).filter(|s| !s.is_empty())?;
-    let name = strip_rpm_arch(raw_name);
-    let col_val = |opt: Option<&str>| {
-        opt.map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    Some((name, col_val(cols.next()), col_val(cols.next())))
 }
 
 fn run_rpm_unpriv(
@@ -160,50 +133,6 @@ fn override_changes(action: &str, names: &[String]) -> Vec<PlannedChange> {
             source: "native".to_owned(),
         })
         .collect()
-}
-
-/// Appends non-layered base RPM packages with `scope: Some("base")` when `rpm -qa` succeeds.
-pub(crate) fn append_rpm_base_packages(runner: &dyn CommandRunner, pkgs: &mut Vec<PackageSummary>) {
-    let Some(out) = run_rpm_unpriv(
-        runner,
-        &[
-            "-qa",
-            "--qf",
-            "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SUMMARY}\n",
-        ],
-    ) else {
-        return;
-    };
-    if out.exit_code != 0 || out.stdout.trim().is_empty() {
-        return;
-    }
-
-    let mut seen: HashSet<String> = pkgs
-        .iter()
-        .flat_map(|p| {
-            [
-                p.name.to_ascii_lowercase(),
-                normalize_rpm_package_name(&p.name),
-            ]
-        })
-        .collect();
-    for line in out.stdout.lines() {
-        let Some((name, version, summary)) = parse_rpm_qa_entry(line) else {
-            continue;
-        };
-        if !seen.insert(name.to_ascii_lowercase()) {
-            continue;
-        }
-        pkgs.push(PackageSummary {
-            name,
-            version,
-            source: "native".to_owned(),
-            installed: true,
-            summary,
-            verified: None,
-            scope: Some("base".to_owned()),
-        });
-    }
 }
 
 fn query_rpm_dependents(runner: &dyn CommandRunner, pkg: &str) -> Option<Vec<String>> {
@@ -448,7 +377,9 @@ fn collect_active_override_entries(status: &Value) -> Vec<String> {
     for dep in deployments {
         if dep["booted"].as_bool() == Some(true) || dep["staged"].as_bool() == Some(true) {
             for key in OVERRIDE_KEYS {
-                entries.extend(extract_str_list(dep, key));
+                let include_orig =
+                    matches!(key, "base-local-replacements" | "base-remote-replacements");
+                entries.extend(extract_ostree_str_list(dep, key, include_orig));
             }
         }
     }

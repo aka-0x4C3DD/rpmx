@@ -3,13 +3,14 @@
 use serde_json::Value;
 
 use crate::adapter::ostree_overrides::{
-    OstreeOverrideOp, OstreeOverridesSummary, append_rpm_base_packages, apply_override,
-    build_ostree_overrides_summary, check_layered_reverse_deps, plan_override,
+    OstreeOverrideOp, OstreeOverridesSummary, apply_override, build_ostree_overrides_summary,
+    check_layered_reverse_deps, plan_override,
 };
 use crate::adapter::ostree_query::{
-    collect_deployment_packages, deployment_chain_has_pkg, deployment_package_details,
-    find_requested_pkg, is_ostree_upgrade_op, query_rpm_base_info, staged_ostree_outcome,
-    staged_ostree_remove_outcome, validate_ostree_remove_targets, validate_rollback_target,
+    append_rpm_base_packages, collect_deployment_packages, deployment_chain_has_pkg,
+    deployment_package_details, find_requested_pkg, is_ostree_upgrade_op, query_rpm_base_info,
+    staged_ostree_outcome, staged_ostree_remove_outcome, validate_ostree_remove_targets,
+    validate_rollback_target,
 };
 use crate::adapter::{
     ActionOutcome, BackendError, CommandRequest, CommandRunner, DistroAdapter, HistoryRecord,

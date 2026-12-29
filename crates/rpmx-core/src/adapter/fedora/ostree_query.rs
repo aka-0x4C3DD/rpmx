@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::adapter::protection::ensure_all_unprotected;
+use crate::adapter::protection::{ensure_all_unprotected, normalize_rpm_package_name};
 use crate::adapter::{
     BackendError, CommandRequest, CommandRunner, MutatingOp, PackageDetails, PackageSummary,
     op_action_and_changes, strip_rpm_arch, validate_non_flag,
@@ -275,4 +275,140 @@ pub(super) fn query_rpm_base_info(runner: &dyn CommandRunner, pkg: &str) -> Opti
         return None;
     }
     parse_rpm_base_info_stdout(&out.stdout)
+}
+
+fn decode_pkg_object(map: &serde_json::Map<String, Value>) -> Option<String> {
+    map.get("nevra")
+        .or_else(|| map.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn decode_pkg_variant(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Object(map) => decode_pkg_object(map),
+        Value::Array(arr) => arr.first().and_then(decode_pkg_variant),
+        _ => None,
+    }
+}
+
+fn push_unique_label(label: Option<String>, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    if let Some(s) = label
+        && seen.insert(s.clone())
+    {
+        out.push(s);
+    }
+}
+
+fn decode_override_item(
+    item: &Value,
+    include_pair_orig: bool,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    push_unique_label(decode_pkg_variant(item), out, seen);
+    if include_pair_orig
+        && let Value::Array(pair) = item
+        && pair.len() == 2
+    {
+        push_unique_label(decode_pkg_variant(&pair[1]), out, seen);
+    }
+}
+
+fn decode_override_value(
+    val: &Value,
+    include_pair_orig: bool,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                decode_override_item(item, include_pair_orig, out, seen);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(label) = decode_pkg_object(map) {
+                push_unique_label(Some(label), out, seen);
+                return;
+            }
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for key in keys {
+                decode_override_value(&map[key], include_pair_orig, out, seen);
+            }
+        }
+        _ => push_unique_label(decode_pkg_variant(val), out, seen),
+    }
+}
+
+pub(super) fn extract_ostree_str_list(
+    deployment: &Value,
+    key: &str,
+    include_pair_orig: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    decode_override_value(&deployment[key], include_pair_orig, &mut out, &mut seen);
+    out
+}
+
+fn parse_rpm_qa_entry(line: &str) -> Option<(String, Option<String>, Option<String>)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut cols = trimmed.splitn(3, '\t');
+    let raw_name = cols.next().map(str::trim).filter(|s| !s.is_empty())?;
+    let name = strip_rpm_arch(raw_name);
+    Some((name, non_empty_col(&mut cols), non_empty_col(&mut cols)))
+}
+
+pub(super) fn append_rpm_base_packages(runner: &dyn CommandRunner, pkgs: &mut Vec<PackageSummary>) {
+    let Ok(out) = runner.run(&CommandRequest {
+        program: "rpm".to_owned(),
+        args: vec![
+            "-qa".to_owned(),
+            "--qf".to_owned(),
+            "%{NAME}\t%{VERSION}-%{RELEASE}\t%{SUMMARY}\n".to_owned(),
+        ],
+        elevate: false,
+    }) else {
+        return;
+    };
+    if out.exit_code != 0 || out.stdout.trim().is_empty() {
+        return;
+    }
+    let mut seen: HashSet<String> = pkgs
+        .iter()
+        .flat_map(|p| {
+            [
+                p.name.to_ascii_lowercase(),
+                normalize_rpm_package_name(&p.name),
+            ]
+        })
+        .collect();
+    for line in out.stdout.lines() {
+        let Some((name, version, summary)) = parse_rpm_qa_entry(line) else {
+            continue;
+        };
+        if !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        pkgs.push(PackageSummary {
+            name,
+            version,
+            source: "native".to_owned(),
+            installed: true,
+            summary,
+            verified: None,
+            scope: Some("base".to_owned()),
+        });
+    }
 }

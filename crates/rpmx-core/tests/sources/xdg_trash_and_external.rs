@@ -1707,3 +1707,78 @@ fn adopted_out_of_prefix_github_binary_upgrades_and_rolls_back() {
     assert!(gh_old.is_file() && !paths.user_prefix.join("bin/rg").exists());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn tarball_owned_appimage_is_excluded_from_external_discovery_and_adoption() {
+    let seq = EXT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base =
+        std::env::temp_dir().join(format!("rpmx-tarball-excl-ai-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let local_bin = home.join(".local/bin");
+    let scan_dir = home.join("AppImages");
+    fs::create_dir_all(&local_bin).expect("mkdir local/bin");
+    fs::create_dir_all(&scan_dir).expect("mkdir scan_dir");
+
+    let tb_local = local_bin.join("TarOwned.AppImage");
+    let tb_scan = scan_dir.join("TarScan.AppImage");
+    let other_ext = scan_dir.join("FreeExt.AppImage");
+    for (idx, f) in [&tb_local, &tb_scan, &other_ext].iter().enumerate() {
+        write_elf_appimage(f, &format!("tb-{idx}"));
+    }
+
+    let paths = build_adopt_paths(&base, &home);
+    let store = StateStore::with_paths(paths.state.user_db.clone(), paths.state.system_db.clone());
+    store
+        .record_tarball(
+            &InstalledTarball {
+                scope: StateScope::User,
+                source: "tarball".to_owned(),
+                name: "tar-app".to_owned(),
+                version: "1.0.0".to_owned(),
+                prefix: home.join(".local").to_string_lossy().into_owned(),
+                sha256: Some("a".repeat(64)),
+                uri: None,
+                installed_at: 1,
+            },
+            &[
+                InstalledFileEntry {
+                    path: tb_local.to_string_lossy().into_owned(),
+                    sha256: "a".repeat(64),
+                },
+                InstalledFileEntry {
+                    path: tb_scan.to_string_lossy().into_owned(),
+                    sha256: "b".repeat(64),
+                },
+            ],
+        )
+        .expect("record tarball manifest");
+
+    let sys = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(
+        AppImagePaths {
+            appimages_dir: paths.appimages_dir.clone(),
+            applications_dir: paths.applications_dir.clone(),
+            state: paths.state.clone(),
+        },
+        false,
+        &sys,
+    )
+    .with_home_dir(home);
+    let discovered = provider
+        .discover_external_appimages()
+        .expect("discover external appimages");
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].id, "FreeExt");
+
+    for owned in [&tb_local, &tb_scan] {
+        let plan_err = plan_adopt_target_with_paths(&paths, owned, None, None, &sys)
+            .expect_err("plan adopt must reject tarball-owned AppImage");
+        assert!(matches!(plan_err, BackendError::UnsupportedOp(_)));
+        let apply_err = apply_adopt_target_with_paths(&paths, owned, None, None, &sys)
+            .expect_err("apply adopt must reject tarball-owned AppImage");
+        assert!(matches!(apply_err, BackendError::UnsupportedOp(_)));
+    }
+    let _ = fs::remove_dir_all(&base);
+}

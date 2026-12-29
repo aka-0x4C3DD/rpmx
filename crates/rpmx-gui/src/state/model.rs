@@ -269,12 +269,13 @@ impl ConfirmationDraft {
         let src = plan.source.trim().to_ascii_lowercase();
         let action = plan.action.trim();
         let allow_scope_choice = allow_scope_for_plan(action, &src, config);
-        let selected_scope =
-            allow_scope_choice.then_some(if src == "flatpak" && plan.requires_elevation {
+        let selected_scope = allow_scope_choice.then_some(
+            if (src == "flatpak" || src == "tarball") && plan.requires_elevation {
                 ScopeChoice::System
             } else {
                 ScopeChoice::User
-            });
+            },
+        );
         let configured_scope =
             Self::resolve_configured_scope(&src, plan.requires_elevation, config);
         let requires_sha256 = src == "tarball"

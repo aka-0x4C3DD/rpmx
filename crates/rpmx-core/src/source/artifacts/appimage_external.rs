@@ -230,6 +230,23 @@ impl AppImageProvider<'_> {
         Vec::new()
     }
 
+    fn tarball_owned_paths(&self) -> Result<HashSet<PathBuf>, BackendError> {
+        let mut owned = HashSet::new();
+        let store = self.state_store();
+        let rows = store.list_manifests_for_source(None, "tarball")?;
+        for row in rows {
+            let Some((_, files)) =
+                store.find_manifest_for_source(row.scope, "tarball", &row.name)?
+            else {
+                continue;
+            };
+            for file in files {
+                owned.insert(PathBuf::from(file.path));
+            }
+        }
+        Ok(owned)
+    }
+
     fn build_external_exclusions(&self) -> Result<ExternalExclusions, BackendError> {
         let mut owned_paths = HashSet::new();
         for gh_path in self.github_owned_appimage_paths()? {
@@ -237,6 +254,9 @@ impl AppImageProvider<'_> {
         }
         for (_, adopted_bin, _) in self.adopted_external_records()? {
             insert_path_variants(&mut owned_paths, &adopted_bin);
+        }
+        for tb_path in self.tarball_owned_paths()? {
+            insert_path_variants(&mut owned_paths, &tb_path);
         }
         Ok(ExternalExclusions {
             managed_dir: self.paths.appimages_dir.clone(),

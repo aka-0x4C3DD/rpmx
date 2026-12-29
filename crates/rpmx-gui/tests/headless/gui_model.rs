@@ -6095,6 +6095,56 @@ fn explicit_scope_batch_suppresses_confirmation_scope_override_under_flatpak_ask
     assert!(reused_draft.allow_scope_choice);
 }
 
+#[test]
+fn confirmation_draft_tarball_ask_preserves_system_scope_when_elevated() {
+    let ask_cfg = RpmxConfig {
+        enabled: vec![
+            "native".to_owned(),
+            "flatpak".to_owned(),
+            "tarball".to_owned(),
+        ],
+        flatpak_scope_setting: ScopeSetting::Ask,
+        tarball_scope_setting: ScopeSetting::Ask,
+        ..Default::default()
+    };
+    let sys_tb_plan = ConfirmPlan {
+        action: "remove".to_owned(),
+        source: "tarball".to_owned(),
+        requires_elevation: true,
+        reboot_required: false,
+        summary: "Remove system tarball".to_owned(),
+        changes: Vec::new(),
+    };
+    let sys_draft = ConfirmationDraft::from_plan(TaskId(91), sys_tb_plan.clone(), None, &ask_cfg);
+    assert!(sys_draft.allow_scope_choice);
+    assert_eq!(sys_draft.selected_scope, Some(ScopeChoice::System));
+    let sys_ov = sys_draft
+        .validate_before_confirm()
+        .expect("valid sys draft");
+    assert_eq!(sys_ov.scope, Some(ScopeChoice::System));
+    assert_eq!(sys_ov.requires_elevation, Some(true));
+
+    let user_tb_plan = ConfirmPlan {
+        requires_elevation: false,
+        ..sys_tb_plan
+    };
+    let user_draft = ConfirmationDraft::from_plan(TaskId(92), user_tb_plan, None, &ask_cfg);
+    assert!(user_draft.allow_scope_choice);
+    assert_eq!(user_draft.selected_scope, Some(ScopeChoice::User));
+
+    let cleanup_plan = ConfirmPlan {
+        action: "cleanup".to_owned(),
+        source: "mixed".to_owned(),
+        requires_elevation: true,
+        reboot_required: false,
+        summary: "Cleanup mixed".to_owned(),
+        changes: Vec::new(),
+    };
+    let cleanup_draft = ConfirmationDraft::from_plan(TaskId(93), cleanup_plan, None, &ask_cfg);
+    assert!(cleanup_draft.allow_scope_choice);
+    assert_eq!(cleanup_draft.selected_scope, Some(ScopeChoice::User));
+}
+
 struct CaptureCleanupExec(Arc<Mutex<Vec<CommandInvocation>>>);
 impl CommandExecutor for CaptureCleanupExec {
     fn spawn(
