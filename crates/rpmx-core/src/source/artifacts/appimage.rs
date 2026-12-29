@@ -821,6 +821,7 @@ impl AppImageProvider<'_> {
         safe_single_component(&meta.id, "AppImage ID")?;
         let (dest_bin, dest_desktop, extra_desktops) = self.resolve_rollback_destinations(&meta)?;
         self.ensure_not_github_owned(&dest_bin)?;
+        self.ensure_rollback_no_id_collision(&meta.id, &dest_bin)?;
         self.verify_backup(&dir, &meta)?;
         regular_file_exists(&dest_bin)?;
         if meta.desktop_blob.is_some() {
@@ -830,6 +831,22 @@ impl AppImageProvider<'_> {
             regular_file_exists(extra_dest)?;
         }
         Ok((store, entry, meta, dir))
+    }
+
+    fn ensure_rollback_no_id_collision(
+        &self,
+        id: &str,
+        dest_bin: &Path,
+    ) -> Result<(), BackendError> {
+        for (existing_id, existing_path) in self.installed_images()? {
+            if existing_id.eq_ignore_ascii_case(id) && existing_path != dest_bin {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "cannot roll back `{id}`: another AppImage `{existing_id}` is already installed at `{}`",
+                    existing_path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn validate_rollback_launcher_path(&self, raw_desk: &str) -> Result<PathBuf, BackendError> {

@@ -1403,3 +1403,47 @@ fn managed_appimage_custom_launcher_rollback_preserves_custom_path() {
     assert!(!default_desk.exists());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn adopted_appimage_rollback_rejects_id_collision_with_managed_install() {
+    let base = workspace_tmp("rpmx-ai-rollback-id-collision");
+    let home = base.join("home");
+    let paths = build_adopt_paths(&base, &home);
+    let runner = ShaRunner::new();
+    let ext_ai = home.join("Apps/DupTool.AppImage");
+    let staged_ai = base.join("download/DupTool.AppImage");
+    write_elf_appimage(&ext_ai, "adopted-v1");
+    write_elf_appimage(&staged_ai, "managed-v2");
+    fs::create_dir_all(&paths.applications_dir).expect("mkdir apps");
+    apply_adopt_target_with_paths(&paths, &ext_ai, None, None, &runner).expect("adopt DupTool");
+
+    let provider = test_adopted_appimage_provider(&paths, &home, &runner);
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "DupTool".to_owned(),
+            delete_data: false,
+        })
+        .expect("remove adopted DupTool");
+    assert!(!ext_ai.exists());
+
+    provider
+        .apply(&MutatingOp::Install {
+            target: staged_ai.to_string_lossy().into_owned(),
+        })
+        .expect("install managed DupTool after removal");
+
+    let rollback = MutatingOp::Rollback { tx_id: None };
+    assert!(matches!(
+        provider.plan(&rollback),
+        Err(BackendError::UnsupportedOp(msg)) if msg.contains("cannot roll back `DupTool`")
+    ));
+    assert!(matches!(
+        provider.apply(&rollback),
+        Err(BackendError::UnsupportedOp(msg)) if msg.contains("cannot roll back `DupTool`")
+    ));
+    assert!(!ext_ai.exists());
+    let installed = provider.list(ListFilter::Installed).expect("list");
+    assert_eq!(installed.len(), 1);
+    let _ = fs::remove_dir_all(&base);
+}

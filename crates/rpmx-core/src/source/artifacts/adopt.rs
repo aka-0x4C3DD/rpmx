@@ -517,48 +517,38 @@ mod tests {
     #[test]
     fn resolve_binary_manifest_prefix_matches_canonical_symlink_prefix() {
         let seq = ADOPT_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/rpmx-test-tmp")
-            .join(format!("adopt-unit-{}-{seq}", std::process::id()));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/rpmx-test-tmp/adopt-unit-{}-{seq}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
-        let real_prefix = root.join("real-local");
-        let bin_dir = real_prefix.join("bin");
-        let sym_prefix = root.join("sym-local");
-        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
-        let abs_target = bin_dir.join("tool");
-        std::fs::write(&abs_target, b"x").expect("write tool");
-        std::os::unix::fs::symlink(&real_prefix, &sym_prefix).expect("symlink prefix");
-        let canon_target = std::fs::canonicalize(&abs_target).expect("canon target");
+        let (real_p, sym_p) = (root.join("real"), root.join("sym"));
+        let abs = real_p.join("bin/tool");
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(&abs, b"x").unwrap();
+        std::os::unix::fs::symlink(&real_p, &sym_p).unwrap();
+        let canon = std::fs::canonicalize(&abs).unwrap();
         assert_eq!(
-            resolve_binary_manifest_prefix(&abs_target, &canon_target, &sym_prefix),
-            sym_prefix.to_string_lossy()
+            resolve_binary_manifest_prefix(&abs, &canon, &sym_p),
+            sym_p.to_string_lossy()
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn resolve_binary_identity_rejects_name_override_with_github() {
-        let err = resolve_binary_identity(
-            Path::new("/home/user/bin/tool"),
-            Some("custom"),
-            Some("owner/repo"),
-        )
-        .unwrap_err();
-        assert!(matches!(err, BackendError::UnsupportedOp(_)));
-    }
-
-    #[cfg(feature = "provider-appimage")]
-    #[test]
-    fn adopt_paths_from_env_loads_external_appimage_dirs() {
-        let ext = "/tmp/rpmx-adopt-ext-root";
-        let paths = AdoptPaths::from_env_with(|k| match k {
-            "RPMX_EXTERNAL_APPIMAGE_DIRS" => Some(std::ffi::OsString::from(ext)),
-            _ => None,
-        });
-        assert_eq!(paths.external_appimage_dirs, vec![PathBuf::from(ext)]);
-        assert_eq!(
-            AdoptPaths::from_env_with(|_| None).external_appimage_dirs,
-            Vec::<PathBuf>::new()
-        );
+    fn adopt_identity_and_env_external_dirs_guards() {
+        let err = resolve_binary_identity(Path::new("/home/u/tool"), Some("c"), Some("o/r"));
+        assert!(matches!(err, Err(BackendError::UnsupportedOp(_))));
+        #[cfg(feature = "provider-appimage")]
+        {
+            let p = AdoptPaths::from_env_with(|k| {
+                (k == "RPMX_EXTERNAL_APPIMAGE_DIRS").then(|| std::ffi::OsString::from("/tmp/e"))
+            });
+            assert_eq!(p.external_appimage_dirs, vec![PathBuf::from("/tmp/e")]);
+            assert_eq!(
+                AdoptPaths::from_env_with(|_| None).external_appimage_dirs,
+                Vec::<PathBuf>::new()
+            );
+        }
     }
 }

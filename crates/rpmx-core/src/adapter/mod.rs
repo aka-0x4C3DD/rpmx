@@ -193,14 +193,22 @@ impl CommandRunner for SystemRunner {
             via_pkexec,
             opts.stdin_bytes.is_some(),
         )?;
-        write_child_stdin(&mut child, opts.stdin_bytes.as_deref());
+        let stdin_writer = write_child_stdin(
+            &mut child,
+            opts.stdin_bytes.as_deref(),
+            self.log_sink.as_ref(),
+        );
         let out = collect_child_output(
             child,
             &req.program,
             via_pkexec,
             self,
             opts.allow_long_stdout_lines,
-        )?;
+        );
+        if let Some(handle) = stdin_writer {
+            let _ = handle.join();
+        }
+        let out = out?;
         log_child_completion(self.log_sink.as_ref(), &req.program, &out);
         Ok(out)
     }
@@ -315,14 +323,26 @@ impl SystemRunner {
     }
 }
 
-fn write_child_stdin(child: &mut std::process::Child, stdin_bytes: Option<&[u8]>) {
+fn write_child_stdin(
+    child: &mut std::process::Child,
+    stdin_bytes: Option<&[u8]>,
+    log_sink: Option<&LogSink>,
+) -> Option<thread::JoinHandle<()>> {
     use std::io::Write as _;
-    let Some(bytes) = stdin_bytes else {
-        return;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(bytes);
-    }
+    let bytes = stdin_bytes?.to_vec();
+    let mut stdin = child.stdin.take()?;
+    let sink = log_sink.cloned();
+    Some(thread::spawn(move || {
+        if let Err(err) = stdin.write_all(&bytes)
+            && err.kind() != ErrorKind::BrokenPipe
+        {
+            let msg = format!("child stdin write error: {err}");
+            eprintln!("[rpmx] {msg}");
+            if let Some(ref log) = sink {
+                log("WARN", &msg);
+            }
+        }
+    }))
 }
 
 /// Spawns `command` with closed/piped `stdin` and piped `stdout`/`stderr`, mapping `NotFound` or `I/O` errors to [`BackendError`].
@@ -2730,5 +2750,37 @@ mod tests {
             .expect("sh stdin pipe check");
         assert_eq!(piped_out.exit_code, 0);
         assert_eq!(piped_out.stdout, "n");
+    }
+
+    #[test]
+    fn system_runner_stdin_writer_tolerates_broken_pipe() {
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink_logs = Arc::clone(&logs);
+        let logged_runner = SystemRunner {
+            timeout: Some(Duration::from_secs(2)),
+            log_sink: Some(Arc::new(move |_lvl, msg| {
+                sink_logs.lock().expect("logs").push(msg.to_owned());
+            })),
+            ..SystemRunner::default()
+        };
+        let big_stdin = vec![b'y'; 256 * 1024];
+        let bp_out = logged_runner
+            .run_with_stdin(
+                &CommandRequest {
+                    program: "sh".to_owned(),
+                    args: vec!["-c".to_owned(), "true".to_owned()],
+                    elevate: false,
+                },
+                &big_stdin,
+            )
+            .expect("broken pipe child exits cleanly");
+        assert_eq!(bp_out.exit_code, 0);
+        assert!(
+            !logs
+                .lock()
+                .expect("logs")
+                .iter()
+                .any(|m| m.contains("child stdin write error"))
+        );
     }
 }

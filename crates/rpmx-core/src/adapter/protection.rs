@@ -12,6 +12,8 @@ const EXACT_PROTECTED_PACKAGES: &[&str] = &[
     "rpmx",
     "rpmx-gui",
     "yapa",
+    "yapa-cli",
+    "yapa-gui",
     "glibc",
     "rpm",
     "zypper",
@@ -144,6 +146,8 @@ mod tests {
             "rpmx",
             "rpmx-gui",
             "yapa",
+            "yapa-cli",
+            "yapa-gui",
             "systemd",
             "systemd-libs",
             "systemd-udev",
@@ -184,6 +188,8 @@ mod tests {
     fn protected_matching_strips_nevra_and_avoids_false_positives() {
         for protected in [
             "systemd-256.8-1.fc41.x86_64",
+            "yapa-cli-0.1.5-1.fc43.x86_64",
+            "yapa-gui-0.1.5-1.fc43.x86_64",
             "kernel-default-6.12.1-1.x86_64",
             "BASH.X86_64",
             "0:bash-5.2.32-1.fc41.x86_64",
