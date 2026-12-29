@@ -31,7 +31,7 @@ install_rust_toolchains() {
         tmp_dir="$(mktemp -d)"
         trap 'rm -rf "${tmp_dir:-}"' EXIT
 
-        curl -fsSL --retry 3 "https://static.rust-lang.org/rustup/dist/${RUST_TARGET}/rustup-init" \
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 "https://static.rust-lang.org/rustup/dist/${RUST_TARGET}/rustup-init" \
             -o "${tmp_dir}/rustup-init"
         chmod +x "${tmp_dir}/rustup-init"
         "${tmp_dir}/rustup-init" -y --no-modify-path --profile minimal \
@@ -52,11 +52,11 @@ install_from_tarball() {
         trap 'rm -rf "${tmp_dir:-}"' EXIT
 
         archive="${tmp_dir}/archive.tar.gz"
-        curl -fsSL --retry 3 "$url" -o "$archive"
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 "$url" -o "$archive"
 
         if [[ -n "$sha_url" ]]; then
             local expected actual
-            expected="$(curl -fsSL --retry 3 "$sha_url" | awk '{print $1}' | head -n1)"
+            expected="$(curl -fsSL --proto '=https' --tlsv1.2 --retry 3 "$sha_url" | awk '{print $1}' | head -n1)"
             actual="$(sha256sum "$archive" | awk '{print $1}')"
             if [[ -z "$expected" ]] || [[ "$expected" != "$actual" ]]; then
                 echo "SHA256 mismatch for ${bin_name}: expected '${expected}', got '${actual}'" >&2

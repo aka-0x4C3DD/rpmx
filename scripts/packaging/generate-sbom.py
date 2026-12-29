@@ -40,7 +40,7 @@ def _run_git(repo_root: Path, git_args: list[str]) -> str:
     git_bin = shutil.which("git")
     if not git_bin or not (repo_root / ".git").exists():
         return ""
-    proc = subprocess.run(  # nosec B603
+    proc = subprocess.run(  # nosec B603 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         [git_bin, "-C", str(repo_root), *git_args],
         capture_output=True,
         text=True,
@@ -97,7 +97,7 @@ def _load_cargo_metadata_licenses(repo_root: Path) -> dict[tuple[str, str], str]
     cargo_bin = shutil.which("cargo")
     if not cargo_bin:
         return {}
-    proc = subprocess.run(  # nosec B603
+    proc = subprocess.run(  # nosec B603 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         [cargo_bin, "metadata", "--format-version", "1", "--locked", "--offline", "--all-features"],
         cwd=repo_root,
         capture_output=True,

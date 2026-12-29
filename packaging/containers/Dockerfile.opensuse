@@ -58,7 +58,7 @@ RUN zypper --non-interactive refresh \
         trivy \
     && zypper clean --all \
     && /usr/local/share/rpmx-install-tooling.sh tools \
-    && npm install -g --no-audit --no-fund markdownlint-cli2@0.25.0 \
+    && npm install -g --ignore-scripts --no-audit --no-fund markdownlint-cli2@0.25.0 \
     && npm cache clean --force \
     && rm -f /usr/local/share/rpmx-install-tooling.sh
 

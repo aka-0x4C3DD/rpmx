@@ -4,15 +4,6 @@ on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
-    inputs:
-      tier:
-        description: "Visual matrix tier to execute"
-        type: choice
-        options:
-          - nightly
-          - release
-        required: false
-        default: nightly
 
 permissions:
   contents: read
@@ -22,7 +13,7 @@ env:
 
 jobs:
   nightly-multi-de-visual-matrix:
-    name: Full Multi-DE, Renderer & Visual Matrix (${{ inputs.tier || 'nightly' }})
+    name: Full Multi-DE, Renderer & Visual Matrix (nightly)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -39,12 +30,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends podman
       - name: Run full nightly multi-DE visual matrix (openSUSE & Fedora QA)
         env:
-          REQ_TIER: ${{ inputs.tier || 'nightly' }}
+          REQ_TIER: nightly
         run: |
           set -euo pipefail
           OUT_SUSE="$GITHUB_WORKSPACE/target/visual-artifacts/nightly-opensuse"
           OUT_FED="$GITHUB_WORKSPACE/target/visual-artifacts/nightly-fedora"
           mkdir -p "$OUT_SUSE" "$OUT_FED"
+          chmod 777 "$OUT_SUSE" "$OUT_FED"
 
           SUSE_IMG="ghcr.io/aka-0x4c3dd/rpmx-opensuse-qa:main"
           if ! podman pull "$SUSE_IMG" >/dev/null 2>&1; then

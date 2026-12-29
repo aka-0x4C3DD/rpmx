@@ -108,7 +108,8 @@ jobs:
               cargo fmt --all -- --check
               cargo clippy --workspace --all-targets --all-features --message-format=short -- -D warnings
               cargo test -p rpmx-core --no-default-features
-              cargo deny --offline --all-features check
+              cargo fetch --locked
+              cargo deny --locked --all-features check
 
               if [ "$TARGET_STAGE" = "qa" ]; then
                 for bin in mutter weston cage kwin_wayland Xvfb desktop-file-validate appstreamcli rpmbuild flatpak ostree magick; do

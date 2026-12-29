@@ -218,6 +218,7 @@ jobs:
           fi
           OUT_DIR="$GITHUB_WORKSPACE/target/visual-artifacts/$TIER"
           mkdir -p "$OUT_DIR"
+          chmod 777 "$OUT_DIR"
 
           QA_IMAGE="ghcr.io/aka-0x4c3dd/rpmx-opensuse-qa:main"
           if ! podman pull "$QA_IMAGE" >/dev/null 2>&1; then

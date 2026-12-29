@@ -16,8 +16,10 @@ This directory contains **host-agnostic, secret-free** configuration templates f
 ## Quick Setup
 
 1. Copy `.agents/templates/env.agent.example` to your local untracked environment file (never commit real secrets):
+
    ```bash
    cp .agents/templates/env.agent.example .env.agent.local
    ```
+
 2. Populate required tokens in your shell or OS keyring before launching your editor/agent.
 3. If your MCP client reads a project-local config, copy `.agents/templates/mcp-servers.example.json` to your local client path and ensure only `${ENV_VAR}` references are used.

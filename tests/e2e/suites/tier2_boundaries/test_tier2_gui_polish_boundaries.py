@@ -39,14 +39,25 @@ def _copy_doc_repo(env: IsolatedEnv, dest: Path) -> Path:
         "CONTRIBUTING.md",
         "SECURITY.md",
         "CHANGELOG.md",
+        "THIRD_PARTY_NOTICES.md",
         "LICENSE-MIT",
         "LICENSE-APACHE",
         "Cargo.toml",
+        "justfile",
+        "Makefile",
     ):
         src = PROJECT_ROOT / name
         if src.exists():
             shutil.copy2(src, dest / name)
-    for dname in ("crates", "docs", "scripts", "packaging"):
+    for dname in (
+        "crates",
+        "docs",
+        "scripts",
+        "packaging",
+        "screenshots",
+        ".devcontainer",
+        ".agents",
+    ):
         src_d = PROJECT_ROOT / dname
         if src_d.exists():
             shutil.copytree(

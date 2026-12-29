@@ -76,6 +76,7 @@ bash scripts/packaging/verify-packaging.sh --out /tmp/rpmx-pkg-out
 ```
 
 `verify-packaging.sh` executes:
+
 1. `platforms.toml` policy validation and DEB/Arch exclusion checks.
 2. `packaging/rpm/build-vendor-tarball.sh` + unpacking outside the repo root and compiling `--locked --offline` inside a `--network=none` Podman QA container.
 3. Deterministic portable `tar.gz` creation + unpacking into `mktemp -d` outside the repo root + `./rpmx --version`, `./rpmx detect`, and `xvfb-run` `./rpmx-gui --headless-smoke --offline`. (On `x86_64` hosts lacking `qemu-user-static` arm64 emulation, `aarch64` execution is explicitly reported `untested` locally and verified natively in CI on `ubuntu-24.04-arm`.)
@@ -86,6 +87,7 @@ bash scripts/packaging/verify-packaging.sh --out /tmp/rpmx-pkg-out
 ### GitHub Releases, Fedora COPR & openSUSE OBS
 
 `.github/workflows/release.yml` preserves:
+
 - Pre-publish `visual-regression-gate` job (`scripts/visual/run-visual-suite.sh --tier release`) gating `publish-release`.
 - Unified `v*` tag triggers (auto-marking `v0.*` and `-alpha`/`-beta`/`-rc` tags as prereleases).
 - `git-cliff` (`cliff.toml`) release note generation.

@@ -337,13 +337,13 @@ build_portable_bins() {
   mkdir -p "$host_src/.cargo"
   tar -C "$host_src" -xf "$vendor_tar"
   printf '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "vendor"\n' > "$host_src/.cargo/config.toml"
+  local host_target="$WORK_TMP/portable-host-target"
   (
     cd "$host_src"
-    export CARGO_TARGET_DIR="$WORK_TMP/portable-host-target"
-    cargo build --release --locked --offline -p rpmx >&2
-    cargo build --release --locked --offline -p rpmx-gui --features gtk >&2
-    cp "$CARGO_TARGET_DIR/release/rpmx" "$bin_out/rpmx"
-    cp "$CARGO_TARGET_DIR/release/rpmx-gui" "$bin_out/rpmx-gui"
+    CARGO_TARGET_DIR="$host_target" cargo build --release --locked --offline -p rpmx >&2
+    CARGO_TARGET_DIR="$host_target" cargo build --release --locked --offline -p rpmx-gui --features gtk >&2
+    cp "$host_target/release/rpmx" "$bin_out/rpmx"
+    cp "$host_target/release/rpmx-gui" "$bin_out/rpmx-gui"
   )
   echo "host-offline"
 }

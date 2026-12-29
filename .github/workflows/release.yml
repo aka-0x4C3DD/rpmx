@@ -144,6 +144,7 @@ jobs:
           set -euo pipefail
           OUT_DIR="$GITHUB_WORKSPACE/target/visual-artifacts/release"
           mkdir -p "$OUT_DIR"
+          chmod 777 "$OUT_DIR"
 
           QA_IMAGE="ghcr.io/aka-0x4c3dd/rpmx-opensuse-qa:main"
           if ! podman pull "$QA_IMAGE" >/dev/null 2>&1; then
@@ -357,10 +358,18 @@ jobs:
               mkdir -p "$TOP/SOURCES" "$TOP/SPECS" "$TOP/RPMS" "$TOP/SRPMS"
               cp /sources/rpmx-*.tar.gz /sources/rpmx-*-vendor.tar.xz "$TOP/SOURCES/"
               cp /sources/rpmx.spec "$TOP/SPECS/rpmx.spec"
-              rpmbuild --define "_topdir $TOP" --define "dist .${MATRIX_KIND}" -bs "$TOP/SPECS/rpmx.spec"
+              if [ "$MATRIX_KIND" = "fedora" ]; then
+                rpmbuild --define "_topdir $TOP" --define "dist .fedora" -bs "$TOP/SPECS/rpmx.spec"
+              else
+                rpmbuild --define "_topdir $TOP" --define "dist .opensuse" -bs "$TOP/SPECS/rpmx.spec"
+              fi
               SRPM_FILE="$(find "$TOP/SRPMS" -name "*.src.rpm" | head -n 1)"
               [ -n "$SRPM_FILE" ]
-              rpmbuild --define "_topdir $TOP/rebuild" --define "dist .${MATRIX_KIND}" --rebuild "$SRPM_FILE"
+              if [ "$MATRIX_KIND" = "fedora" ]; then
+                rpmbuild --define "_topdir $TOP/rebuild" --define "dist .fedora" --rebuild "$SRPM_FILE"
+              else
+                rpmbuild --define "_topdir $TOP/rebuild" --define "dist .opensuse" --rebuild "$SRPM_FILE"
+              fi
               find "$TOP/rebuild/RPMS" -name "*.rpm" ! -name "*-debuginfo-*" ! -name "*-debugsource-*" -exec cp {} /out/ \;
               cp "$SRPM_FILE" /srpm-out/
               bash /mnt/verify-rpm-upgrade-swap.sh --in-container --distro "$MATRIX_KIND" --rpm-dir /out

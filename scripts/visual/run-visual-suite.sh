@@ -211,6 +211,7 @@ if [[ "$IN_CONTAINER" != "none" ]]; then
         exit 1
     fi
     mkdir -p "$OUT_DIR"
+    chmod 777 "$OUT_DIR"
     cargo_reg="${CARGO_HOME:-${HOME}/.cargo}/registry"
     podman_args=(--rm --userns=keep-id -v "${REPO_ROOT}:/work:ro" -v "${OUT_DIR}:/out")
     if [[ -d "$cargo_reg" ]]; then
@@ -266,7 +267,7 @@ if [[ -z "$GTK_WIDGETS_BIN" ]] || [[ ! -x "$GTK_WIDGETS_BIN" ]]; then
 fi
 echo "[visual] using binary: $GTK_WIDGETS_BIN"
 
-MATRIX_NDJSON="$(mktemp "${OUT_DIR}/matrix-cells.XXXXXX.ndjson")"
+MATRIX_NDJSON="$(mktemp "${TMPDIR:-/tmp}/rpmx-matrix-cells.XXXXXX.ndjson")"
 trap 'rm -f "$MATRIX_NDJSON"' EXIT
 
 record_cell() {
