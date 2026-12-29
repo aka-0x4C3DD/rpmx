@@ -916,29 +916,38 @@ impl AppImageProvider<'_> {
         let _ = copy_regular_file_no_symlinks(desk_path, &dir.join(&dname), None)?;
         Ok((Some(dname), Some(compute_sha256(self.runner, desk_path)?)))
     }
+}
 
+struct AppImageBackupTarget<'a> {
+    id: &'a str,
+    bin_path: &'a Path,
+    launchers: &'a [PathBuf],
+    is_adopted: bool,
+}
+
+impl AppImageProvider<'_> {
     fn assemble_backup_meta(
-        id: &str,
-        bin_path: &Path,
+        target: &AppImageBackupTarget<'_>,
         primary_desk: Option<&Path>,
-        is_adopted: bool,
         bin_meta: (u32, String),
         primary: (Option<String>, Option<String>),
         extra_launchers: Vec<AppImageExtraLauncherBackup>,
     ) -> AppImageBackupMeta {
         let (mode, bin_sha256) = bin_meta;
         let (desktop_blob, desktop_sha256) = primary;
-        let dest_desktop_path = (is_adopted && desktop_blob.is_some())
+        let dest_desktop_path = (target.is_adopted && desktop_blob.is_some())
             .then(|| primary_desk.map(|p| p.to_string_lossy().into_owned()))
             .flatten();
         AppImageBackupMeta {
-            id: id.to_owned(),
+            id: target.id.to_owned(),
             bin_blob: "app.AppImage".to_owned(),
             bin_sha256: Some(bin_sha256),
             desktop_blob,
             desktop_sha256,
             mode,
-            dest_bin_path: is_adopted.then(|| bin_path.to_string_lossy().into_owned()),
+            dest_bin_path: target
+                .is_adopted
+                .then(|| target.bin_path.to_string_lossy().into_owned()),
             dest_desktop_path,
             extra_launchers,
         }
@@ -946,22 +955,17 @@ impl AppImageProvider<'_> {
 
     fn snapshot_appimage_backup(
         &self,
-        id: &str,
-        bin_path: &Path,
-        launchers: &[PathBuf],
-        is_adopted: bool,
+        target: &AppImageBackupTarget<'_>,
         dir: &Path,
     ) -> Result<AppImageBackupMeta, BackendError> {
-        let mode = copy_regular_file_no_symlinks(bin_path, &dir.join("app.AppImage"), None)?;
-        let primary_desk = launchers.first().map(PathBuf::as_path);
+        let mode = copy_regular_file_no_symlinks(target.bin_path, &dir.join("app.AppImage"), None)?;
+        let primary_desk = target.launchers.first().map(PathBuf::as_path);
         let primary = self.snapshot_primary_desktop(primary_desk, dir)?;
-        let extra_launchers = self.snapshot_extra_launchers(launchers, dir)?;
-        let bin_sha = compute_sha256(self.runner, bin_path)?;
+        let extra_launchers = self.snapshot_extra_launchers(target.launchers, dir)?;
+        let bin_sha = compute_sha256(self.runner, target.bin_path)?;
         let meta = Self::assemble_backup_meta(
-            id,
-            bin_path,
+            target,
             primary_desk,
-            is_adopted,
             (mode, bin_sha),
             primary,
             extra_launchers,
@@ -974,13 +978,10 @@ impl AppImageProvider<'_> {
         &self,
         store: &StateStore,
         jid: i64,
-        id: &str,
-        bin_path: &Path,
-        launchers: &[PathBuf],
-        is_adopted: bool,
+        target: &AppImageBackupTarget<'_>,
     ) -> Result<(), BackendError> {
         let dir = reserve_backup_dir(store, StateScope::User, "appimage", jid)?;
-        let meta = match self.snapshot_appimage_backup(id, bin_path, launchers, is_adopted, &dir) {
+        let meta = match self.snapshot_appimage_backup(target, &dir) {
             Ok(m) => m,
             Err(err) => {
                 let _ = fs::remove_dir_all(&dir);
@@ -1004,10 +1005,7 @@ impl AppImageProvider<'_> {
 
     fn persist_appimage_journal_backup(
         &self,
-        id: &str,
-        bin_path: &Path,
-        target_launchers: &[PathBuf],
-        is_adopted: bool,
+        target: &AppImageBackupTarget<'_>,
         op: &str,
         origin_hint: Option<&str>,
     ) -> Result<(), BackendError> {
@@ -1017,14 +1015,14 @@ impl AppImageProvider<'_> {
             &NewJournalEntry {
                 source: "appimage",
                 op,
-                target: id,
+                target: target.id,
                 previous_ref: origin_hint,
                 backup_dir: None,
                 metadata_json: None,
                 ts: unix_now_secs(),
             },
         )?;
-        self.persist_backup_snapshot(&store, jid, id, bin_path, target_launchers, is_adopted)?;
+        self.persist_backup_snapshot(&store, jid, target)?;
         let _ = store.prune_backup_dirs(StateScope::User, "appimage", self.max_backups)?;
         Ok(())
     }
@@ -1054,14 +1052,13 @@ impl AppImageProvider<'_> {
         } else {
             launchers
         };
-        self.persist_appimage_journal_backup(
+        let target = AppImageBackupTarget {
             id,
             bin_path,
-            target_launchers,
+            launchers: target_launchers,
             is_adopted,
-            op,
-            origin_hint,
-        )
+        };
+        self.persist_appimage_journal_backup(&target, op, origin_hint)
     }
 
     fn restore_desktop_file(
@@ -2234,8 +2231,15 @@ mod tests {
         fs::write(&gh_ai, b"\x7fELF\x02\x01\x01gh").expect("write gh");
         let runner = ShaOkTestRunner;
         let prov = AppImageProvider::with_paths(paths.clone(), false, &runner);
+        let desk_slice = [desk];
+        let target = AppImageBackupTarget {
+            id: "id",
+            bin_path: &reg_file,
+            launchers: &desk_slice,
+            is_adopted: false,
+        };
         let meta = prov
-            .snapshot_appimage_backup("id", &reg_file, &[desk], false, &bdir)
+            .snapshot_appimage_backup(&target, &bdir)
             .expect("backup");
         assert_eq!(meta.dest_desktop_path, None);
         assert!(open_optional_appimages_dir(&reg_file).is_err());

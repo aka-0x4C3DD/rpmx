@@ -1172,9 +1172,28 @@ fn adopted_out_of_prefix_user_binary_round_trip_and_strict_prefix_guards() {
 }
 
 #[cfg(feature = "provider-appimage")]
+fn test_adopted_appimage_provider<'a>(
+    paths: &rpmx_core::source::AdoptPaths,
+    home: &Path,
+    runner: &'a ShaRunner,
+) -> AppImageProvider<'a> {
+    AppImageProvider::with_paths(
+        AppImagePaths {
+            appimages_dir: paths.appimages_dir.clone(),
+            applications_dir: paths.applications_dir.clone(),
+            state: paths.state.clone(),
+        },
+        false,
+        runner,
+    )
+    .with_home_dir(home.to_path_buf())
+    .with_xdg_dirs(Some(home.join(".local/share")), Some(home.join(".cache")))
+}
+
+#[cfg(feature = "provider-appimage")]
 #[test]
-fn adopted_appimage_retargeted_desktop_and_multi_launcher_and_missing_apps_dir_rollback() {
-    let base = workspace_tmp("rpmx-ai-m1-guards");
+fn adopted_appimage_skips_retargeted_desktop() {
+    let base = workspace_tmp("rpmx-ai-m1-retarget");
     let home = base.join("home");
     let paths = build_adopt_paths(&base, &home);
     let runner = ShaRunner::new();
@@ -1192,9 +1211,7 @@ fn adopted_appimage_retargeted_desktop_and_multi_launcher_and_missing_apps_dir_r
         ),
     )
     .expect("write desk a");
-
     apply_adopt_target_with_paths(&paths, &old_ai, None, None, &runner).expect("adopt old");
-    // Retarget .desktop to NewTool.AppImage before removing OldTool
     fs::write(
         &desktop_a,
         format!(
@@ -1204,18 +1221,7 @@ fn adopted_appimage_retargeted_desktop_and_multi_launcher_and_missing_apps_dir_r
     )
     .expect("retarget desk a");
 
-    let provider = AppImageProvider::with_paths(
-        AppImagePaths {
-            appimages_dir: paths.appimages_dir.clone(),
-            applications_dir: paths.applications_dir.clone(),
-            state: paths.state.clone(),
-        },
-        false,
-        &runner,
-    )
-    .with_home_dir(home.clone())
-    .with_xdg_dirs(Some(home.join(".local/share")), Some(home.join(".cache")));
-
+    let provider = test_adopted_appimage_provider(&paths, &home, &runner);
     provider
         .apply(&MutatingOp::Remove {
             pkg: "OldTool".to_owned(),
@@ -1227,8 +1233,18 @@ fn adopted_appimage_retargeted_desktop_and_multi_launcher_and_missing_apps_dir_r
         desktop_a.is_file(),
         "retargeted .desktop must NOT be trashed when removing old AppImage"
     );
+    let _ = fs::remove_dir_all(&base);
+}
 
-    // Multi-launcher backup/remove/rollback + missing applications_dir + outside applications_dir
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn adopted_appimage_multi_launcher_and_missing_apps_dir_rollback() {
+    let base = workspace_tmp("rpmx-ai-m1-multi");
+    let home = base.join("home");
+    let paths = build_adopt_paths(&base, &home);
+    let runner = ShaRunner::new();
+    fs::create_dir_all(&paths.applications_dir).expect("mkdir apps");
+    let provider = test_adopted_appimage_provider(&paths, &home, &runner);
     let multi_ai = home.join("Apps/MultiTool.AppImage");
     write_elf_appimage(&multi_ai, "multi");
     let desk_1 = paths.applications_dir.join("multi-1.desktop");
@@ -1278,5 +1294,22 @@ fn adopted_appimage_retargeted_desktop_and_multi_launcher_and_missing_apps_dir_r
     assert!(desk_1.is_file());
     assert!(desk_2.is_file());
     assert!(desk_out.is_file());
+    let (restored_row, restored_files) = store
+        .find_manifest_for_source(StateScope::User, "appimage", "MultiTool")
+        .expect("find restored")
+        .expect("restored manifest must persist after rollback");
+    assert_eq!(restored_row.version, "adopted");
+    assert!(
+        restored_files
+            .iter()
+            .any(|f| Path::new(&f.path) == desk_out)
+    );
+    provider
+        .apply(&MutatingOp::Remove {
+            pkg: "MultiTool".to_owned(),
+            delete_data: false,
+        })
+        .expect("re-remove rolled-back adopted appimage");
+    assert!(!multi_ai.exists() && !desk_out.exists());
     let _ = fs::remove_dir_all(&base);
 }

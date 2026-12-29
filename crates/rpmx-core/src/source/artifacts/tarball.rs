@@ -2485,11 +2485,18 @@ mod tests {
 
         let stage = ArchiveStage::new(StateScope::User).expect("stage");
         let home = stage.path.join("home");
-        fs::create_dir_all(&home).expect("mkdir home");
+        let real_sub = home.join("real/sub");
+        fs::create_dir_all(&real_sub).expect("mkdir real sub");
+        let sym_ancestor = home.join("link");
+        std::os::unix::fs::symlink(home.join("real"), &sym_ancestor).expect("sym ancestor");
         let canon_home = fs::canonicalize(&home).expect("canon home");
         assert_eq!(
             resolve_verified_home("/tmp/p", Some(&home)).expect("home"),
-            (home, canon_home)
+            (home.clone(), canon_home)
+        );
+        assert!(
+            validate_adopted_user_prefix(&sym_ancestor.join("sub").to_string_lossy(), Some(&home),)
+                .is_err()
         );
         assert!(ensure_non_traversal_abs_prefix("rel/bin").is_err());
         assert!(ensure_non_traversal_abs_prefix("/tmp/../etc").is_err());
