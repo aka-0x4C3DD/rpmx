@@ -302,6 +302,19 @@ impl<'r> AppImageProvider<'r> {
         Ok(())
     }
 
+    /// Rejects installing an `AppImage` whose derived ID collides with an existing adopted `AppImage`.
+    fn ensure_not_adopted_collision(&self, id: &str, dest_bin: &Path) -> Result<(), BackendError> {
+        for (adopted_id, adopted_bin, _) in self.adopted_external_records()? {
+            if adopted_id.eq_ignore_ascii_case(id) && adopted_bin != dest_bin {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "an adopted AppImage `{adopted_id}` already exists at `{}`; remove it first before installing `{id}`",
+                    adopted_bin.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Appends an `appimage` history record to user state, ignoring storage errors.
     pub(super) fn record_history_best_effort(&self, command: &str, summary: Option<&str>) {
         let _ = self.state_store().record_history(
@@ -650,6 +663,7 @@ impl AppImageProvider<'_> {
         let id = derive_app_id(&metadata_uri(target))?;
         let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
         self.ensure_not_github_owned(&dest_bin)?;
+        self.ensure_not_adopted_collision(&id, &dest_bin)?;
         if !is_http_url(target) {
             let src = Path::new(target);
             if !src.is_file() {
@@ -1233,6 +1247,7 @@ impl AppImageProvider<'_> {
         desktop_dest: &Path,
     ) -> Result<(), BackendError> {
         self.ensure_not_github_owned(dest_bin)?;
+        self.ensure_not_adopted_collision(id, dest_bin)?;
         self.prepare_install_dirs(desktop_dest)?;
         regular_file_exists(dest_bin)?;
         let stage = self.stage_validated_appimage(target)?;

@@ -57,8 +57,8 @@ pub use validate::{validate_formula_name, validate_optional_tap_url, validate_ta
 /// Fetches a `Homebrew` `JSON` `API` endpoint via `curl` allowing long single-line payloads.
 fn run_curl_json(runner: &dyn CommandRunner, url: String) -> Result<CommandOutput, BackendError> {
     let opts = CommandOptions {
-        extra_env: Vec::new(),
         allow_long_stdout_lines: true,
+        ..CommandOptions::default()
     };
     run_checked_with_options(runner, "curl", &["-fsSL".to_owned(), url], false, &opts)
 }

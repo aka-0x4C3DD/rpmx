@@ -927,10 +927,34 @@ mod tests {
     #[cfg(unix)]
     fn write_mock_script(dir: &Path, name: &str, body: &str) {
         use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write mock script");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod mock script");
+        let tmp = dir.join(format!(
+            ".{name}.tmp-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).expect("write mock script");
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).expect("chmod mock script");
+        fs::rename(&tmp, &path).expect("rename mock script");
+    }
+
+    #[cfg(unix)]
+    fn retry_etxtbsy<T>(mut op: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        for attempt in 0..5 {
+            match op() {
+                Err(err)
+                    if attempt < 4
+                        && (err.contains("Text file busy") || err.contains("os error 26")) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                res => return res,
+            }
+        }
+        unreachable!("loop always returns on final attempt")
     }
 
     #[cfg(unix)]
@@ -948,9 +972,13 @@ mod tests {
         let (gdbus, ctl) = (dir.join("gdbus"), dir.join("systemctl"));
         assert!(!send_headless_update_notification_with(&gdbus, 0));
         assert!(send_headless_update_notification_with(&gdbus, 4));
-        let ok = run_systemctl_user_with(&ctl, &s_args(&["is-enabled", TIMER_UNIT_NAME])).unwrap();
+        let ok = retry_etxtbsy(|| {
+            run_systemctl_user_with(&ctl, &s_args(&["is-enabled", TIMER_UNIT_NAME]))
+        })
+        .unwrap();
         assert_eq!(ok, "mock-systemctl:is-enabled rpmx-update-check.timer\n");
-        let err = run_systemctl_user_with(&ctl, &s_args(&["fail-now"])).unwrap_err();
+        let err =
+            retry_etxtbsy(|| run_systemctl_user_with(&ctl, &s_args(&["fail-now"]))).unwrap_err();
         assert!(err.contains("mock-ctl-err"));
         let log = fs::read_to_string(dir.join("gdbus.log")).unwrap_or_default();
         let _ = fs::remove_dir_all(&dir);
@@ -969,9 +997,9 @@ mod tests {
         let spawn_sh = "case \"$*\" in *fail-host*) printf 'mock-host-err\\n' >&2; exit 4;; esac\nprintf 'mock-flatpak-spawn:%s\\n' \"$*\"";
         write_mock_script(&dir, "flatpak-spawn", spawn_sh);
         let spawn = dir.join("flatpak-spawn");
-        let ok = run_host_command_with(&spawn, &["echo", "probe"]).unwrap();
+        let ok = retry_etxtbsy(|| run_host_command_with(&spawn, &["echo", "probe"])).unwrap();
         assert_eq!(ok, "mock-flatpak-spawn:--host echo probe\n");
-        let err = run_host_command_with(&spawn, &["fail-host"]).unwrap_err();
+        let err = retry_etxtbsy(|| run_host_command_with(&spawn, &["fail-host"])).unwrap_err();
         let _ = fs::remove_dir_all(&dir);
         assert!(err.contains("mock-host-err"));
         assert!(!probe_cmd_ok("true", &[]));

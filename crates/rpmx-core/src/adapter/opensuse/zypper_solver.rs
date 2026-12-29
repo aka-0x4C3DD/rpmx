@@ -123,24 +123,33 @@ pub fn parse_zypper_remove_xml(xml: &str) -> ZypperRemovePlan {
     }
 }
 
+fn is_non_package_solvable_name(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    ["pattern:", "product:", "patch:", "srcpackage:"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+fn parse_zypper_package_cell(raw_name: &str) -> Option<String> {
+    if raw_name.eq_ignore_ascii_case("name")
+        || raw_name.starts_with('<')
+        || is_non_package_solvable_name(raw_name)
+        || raw_name.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    let name = strip_rpm_arch(raw_name);
+    validate_non_flag(&name, "package name")
+        .is_ok()
+        .then_some(name)
+}
+
 fn parse_zypper_user_installed_row(line: &str) -> Option<String> {
     let cols: Vec<&str> = line.split('|').map(str::trim).collect();
-    if cols.len() < 2 || cols[0] != "i+" {
+    if cols.len() < 5 || cols[0] != "i+" {
         return None;
     }
-    if cols.get(2).is_some_and(|kind| {
-        matches!(
-            kind.to_ascii_lowercase().as_str(),
-            "pattern" | "product" | "patch" | "srcpackage"
-        )
-    }) {
-        return None;
-    }
-    let name = strip_rpm_arch(cols[1]);
-    (!name.eq_ignore_ascii_case("name")
-        && !name.contains(char::is_whitespace)
-        && validate_non_flag(&name, "package name").is_ok())
-    .then_some(name)
+    parse_zypper_package_cell(cols[2])
 }
 
 /// Parses `zypper --non-interactive --no-refresh packages --installed-only` table rows for `i+` entries.
@@ -151,6 +160,38 @@ pub fn parse_zypper_user_installed(stdout: &str) -> Option<HashSet<String>> {
         .filter_map(parse_zypper_user_installed_row)
         .collect();
     (!set.is_empty()).then_some(set)
+}
+
+fn parse_zypper_unneeded_table_row(line: &str) -> Option<PlannedChange> {
+    let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+    if cols.len() < 5 || !cols[0].starts_with('i') {
+        return None;
+    }
+    let name = parse_zypper_package_cell(cols[2])?;
+    let version = cols
+        .get(3)
+        .copied()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("version"))
+        .map(str::to_owned);
+    Some(PlannedChange {
+        action: "remove".to_owned(),
+        name,
+        version,
+        source: "native".to_owned(),
+    })
+}
+
+fn collect_unneeded_table_rows(
+    text: &str,
+    out: &mut Vec<PlannedChange>,
+    seen: &mut HashSet<String>,
+) {
+    for change in text.lines().filter_map(parse_zypper_unneeded_table_row) {
+        if seen.insert(change.name.clone()) {
+            out.push(change);
+        }
+    }
 }
 
 fn collect_unneeded_tags(
@@ -178,13 +219,14 @@ fn collect_unneeded_tags(
     }
 }
 
-/// Parses `zypper --non-interactive --xmlout packages --unneeded` XML output into [`PlannedChange`] rows.
+/// Parses `zypper --non-interactive [--xmlout] packages --unneeded` table/XML output into [`PlannedChange`] rows.
 #[must_use]
 pub fn parse_zypper_unneeded_xml(xml: &str) -> Vec<PlannedChange> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     collect_unneeded_tags(xml, "package", &mut out, &mut seen);
     collect_unneeded_tags(xml, "solvable", &mut out, &mut seen);
+    collect_unneeded_table_rows(xml, &mut out, &mut seen);
     out
 }
 
@@ -334,7 +376,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_zypper_to_remove_xml_user_installed_and_unneeded() {
+    fn parses_zypper_to_remove_xml_and_user_installed() {
         let rm_xml = r#"<?xml version='1.0'?>
 <stream>
 <install-summary download-size="0" space-usage-diff="-2097152">
@@ -354,20 +396,56 @@ mod tests {
         );
 
         let table = "\
-S  | Name    | Type    | Version    | Arch   | Repository
----+---------+---------+------------+--------+-----------
-i+ | bat     | package | 0.24.0-1.1 | x86_64 | Main
-i  | libgit2 | package | 1.8.0-1.1  | x86_64 | Main
-i+ | devel   | pattern | 1.0-1.1    | x86_64 | Main
+S  | Repository              | Name                              | Version                        | Arch
+---+-------------------------+-----------------------------------+--------------------------------+-------
+i+ | @System                 | aaa_base                          | 84.87+git20260924.144354a1-2.1 | x86_64
+v  | openSUSE-Tumbleweed-Oss | aaa_base                          | 84.87+git20260924.144354a1-2.1 | x86_64
+i+ | openSUSE-Tumbleweed-Oss | bat                               | 0.24.0-1.1                     | x86_64
+i  | openSUSE-Tumbleweed-Oss | libgit2                           | 1.8.0-1.1                      | x86_64
+i+ | openSUSE-Tumbleweed-Oss | pattern:devel                     | 1.0-1.1                        | x86_64
 ";
         let user_set = parse_zypper_user_installed(table).expect("i+ set");
-        assert!(user_set.contains("bat"));
-        assert!(!user_set.contains("libgit2"));
-        assert!(!user_set.contains("devel"));
+        assert!(user_set.contains("aaa_base") && user_set.contains("bat"));
+        assert!(
+            !user_set.contains("libgit2")
+                && !user_set.contains("@System")
+                && !user_set.contains("openSUSE-Tumbleweed-Oss")
+                && !user_set.contains("pattern:devel")
+        );
+    }
 
-        let unneeded_xml = r#"<stream><package-list><package name="liborphan" edition="1.0-1.1"/></package-list></stream>"#;
-        let orphans = parse_zypper_unneeded_xml(unneeded_xml);
-        assert_eq!(orphans.len(), 1);
-        assert_eq!(orphans[0].name, "liborphan");
+    #[test]
+    fn parses_zypper_unneeded_table_and_xml() {
+        let unneeded_live = "\
+<?xml version='1.0'?>
+<stream>
+<message type=\"info\">Loading repository data...</message>
+<message type=\"info\">Reading installed packages...</message>
+S  | Repository              | Name     | Version   | Arch
+---+-------------------------+----------+-----------+-------
+i  | openSUSE-Tumbleweed-Oss | libjq1   | 1.8.2-3.2 | x86_64
+i  | @System                 | stray    | 1.0
+i  | @System                 | emptyv   |           | x86_64
+i  | @System                 | hdrver   | Version   | x86_64
+</stream>
+";
+        let orphans = parse_zypper_unneeded_xml(unneeded_live);
+        assert_eq!(orphans.len(), 3);
+        assert_eq!(orphans[0].name, "libjq1");
+        assert_eq!(orphans[0].version.as_deref(), Some("1.8.2-3.2"));
+        assert_eq!(
+            (orphans[1].name.as_str(), &orphans[1].version),
+            ("emptyv", &None)
+        );
+        assert_eq!(
+            (orphans[2].name.as_str(), &orphans[2].version),
+            ("hdrver", &None)
+        );
+
+        let xml_orphans = parse_zypper_unneeded_xml(
+            r#"<stream><package-list><package name="liborphan" edition="1.0-1.1"/></package-list></stream>"#,
+        );
+        assert_eq!(xml_orphans.len(), 1);
+        assert_eq!(xml_orphans[0].name, "liborphan");
     }
 }

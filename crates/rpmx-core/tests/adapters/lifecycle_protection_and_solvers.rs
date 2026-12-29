@@ -460,12 +460,21 @@ fn zypper_solver_preview_and_exit5_rpm_fallback_enforce_protection() {
 #[test]
 fn zypper_user_installed_and_unneeded_autoremove_work_cleanly() {
     let user_table = "\
-S  | Name    | Type    | Version    | Arch   | Repository
----+---------+---------+------------+--------+-----------
-i+ | bat     | package | 0.24.0-1.1 | x86_64 | Main
-i  | libgit2 | package | 1.8.0-1.1  | x86_64 | Main
+S  | Repository              | Name    | Version    | Arch
+---+-------------------------+---------+------------+-------
+i+ | openSUSE-Tumbleweed-Oss | bat     | 0.24.0-1.1 | x86_64
+i  | openSUSE-Tumbleweed-Oss | libgit2 | 1.8.0-1.1  | x86_64
 ";
-    let unneeded_xml = r#"<stream><package-list><package name="liborphan" edition="1.0-1.1"/></package-list></stream>"#;
+    let unneeded_xml = "\
+<?xml version='1.0'?>
+<stream>
+<message type=\"info\">Loading repository data...</message>
+<message type=\"info\">Reading installed packages...</message>
+S  | Repository              | Name      | Version   | Arch
+---+-------------------------+-----------+-----------+-------
+i  | openSUSE-Tumbleweed-Oss | liborphan | 1.0-1.1   | x86_64
+</stream>
+";
     let orphan_rm_xml = r#"<stream><to-remove><solvable name="liborphan" edition="1.0-1.1" size="1024"/></to-remove></stream>"#;
 
     let runner = StubRunner::new(vec![
@@ -539,6 +548,40 @@ i  | libgit2 | package | 1.8.0-1.1  | x86_64 | Main
             .len(),
         1
     );
+}
+
+#[test]
+fn zypper_autoremove_enforces_cascade_protection_on_live_table_output() {
+    let live_unneeded = "\
+<?xml version='1.0'?>
+<stream>
+<message type=\"info\">Loading repository data...</message>
+<message type=\"info\">Reading installed packages...</message>
+S  | Repository              | Name   | Version   | Arch
+---+-------------------------+--------+-----------+-------
+i  | openSUSE-Tumbleweed-Oss | libjq1 | 1.8.2-3.2 | x86_64
+</stream>
+";
+    let libjq_rm_xml = r#"<stream><to-remove><solvable name="libjq1" edition="1.8.2-3.2" size="1024"/></to-remove></stream>"#;
+    let runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "packages", "--unneeded"],
+            expect_elevate: Some(false),
+            output: ok(live_unneeded),
+        },
+        MockResponse {
+            expect_program: "zypper",
+            expect_args_contain: &["--non-interactive", "--xmlout", "rm", "--dry-run", "libjq1"],
+            expect_elevate: Some(false),
+            output: ok(libjq_rm_xml),
+        },
+    ]);
+    let zyp = ZypperAdapter::new(UpgradeMode::Dup, &runner);
+    let plan = zyp.plan_autoremove().expect("live libjq1 autoremove");
+    assert_eq!(plan.changes.len(), 1);
+    assert_eq!(plan.changes[0].name, "libjq1");
+    assert_eq!(plan.changes[0].version.as_deref(), Some("1.8.2-3.2"));
 }
 
 #[test]
@@ -1207,10 +1250,10 @@ fn zypper_solver_covers_fractions_self_closing_and_rpm_empty_sizes() {
         None
     );
 
-    let table = "\nno pipe\ni+\ni+ |\ni+ | Name | package\ni+ | bad name | package\ni+ | -flag | package\ni+ | good.x86_64 | package\ni+ | two_col\n";
+    let table = "\nno pipe\ni+\ni+ |\ni+ | @System | Name | 1.0 | x86_64\ni+ | @System | bad name | 1.0 | x86_64\ni+ | @System | -flag | 1.0 | x86_64\ni+ | @System | good.x86_64 | 1.0 | x86_64\ni+ | four | cols | only\n";
     assert_eq!(
         parse_zypper_user_installed(table),
-        Some(HashSet::from(["good".to_owned(), "two_col".to_owned()]))
+        Some(HashSet::from(["good".to_owned()]))
     );
     let unneeded = parse_zypper_unneeded_xml(
         r#"<stream><solvable name="-bad"/><solvable name="ok" edition=""/></stream>"#,
@@ -1242,7 +1285,9 @@ fn zypper_solver_covers_fractions_self_closing_and_rpm_empty_sizes() {
 fn transactional_update_covers_pending_notfound_missing_bin_and_nothing_to_do() {
     let pending = ok("number,default,active\n1,no,yes\n2,yes,no\n");
     let runner = ExactArgsRunner::new(vec![
-        Ok(ok("i+ | bat | package\n")),
+        Ok(ok(
+            "i+ | openSUSE-Tumbleweed-Oss | bat | 0.24.0-1.1 | x86_64\n",
+        )),
         Ok(pending.clone()),
         Ok(CommandOutput {
             exit_code: 104,

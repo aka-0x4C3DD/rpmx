@@ -1238,6 +1238,47 @@ fn adopted_appimage_skips_retargeted_desktop() {
 
 #[cfg(feature = "provider-appimage")]
 #[test]
+fn appimage_install_rejects_collision_with_adopted_appimage_id() {
+    let base = workspace_tmp("rpmx-ai-adopted-collision");
+    let home = base.join("home");
+    let paths = build_adopt_paths(&base, &home);
+    let runner = ShaRunner::new();
+    let ext_ai = home.join("Apps/CollisionTool.AppImage");
+    let staged_ai = base.join("download/CollisionTool.AppImage");
+    write_elf_appimage(&ext_ai, "adopted");
+    write_elf_appimage(&staged_ai, "fresh");
+    fs::create_dir_all(&paths.applications_dir).expect("mkdir apps");
+    apply_adopt_target_with_paths(&paths, &ext_ai, None, None, &runner).expect("adopt");
+
+    let provider = test_adopted_appimage_provider(&paths, &home, &runner);
+    let install_op = MutatingOp::Install {
+        target: staged_ai.to_string_lossy().into_owned(),
+    };
+    assert!(matches!(
+        provider.plan(&install_op),
+        Err(BackendError::UnsupportedOp(msg)) if msg.contains("adopted AppImage")
+    ));
+    assert!(matches!(
+        provider.apply(&install_op),
+        Err(BackendError::UnsupportedOp(msg)) if msg.contains("adopted AppImage")
+    ));
+    let other_ai = base.join("download/OtherTool.AppImage");
+    write_elf_appimage(&other_ai, "other");
+    let other_plan = provider
+        .plan(&MutatingOp::Install {
+            target: other_ai.to_string_lossy().into_owned(),
+        })
+        .expect("unrelated appimage install must not collide with adopted CollisionTool");
+    assert_eq!(other_plan.changes[0].name, "OtherTool");
+
+    let installed = provider.list(ListFilter::Installed).expect("list");
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].name, "CollisionTool");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
 fn adopted_appimage_multi_launcher_and_missing_apps_dir_rollback() {
     let base = workspace_tmp("rpmx-ai-m1-multi");
     let home = base.join("home");

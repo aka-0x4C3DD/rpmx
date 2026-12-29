@@ -1664,8 +1664,11 @@ impl AppModel {
         apply_args.extend(plan_args.iter().cloned());
         let label = format!("Remove {} packages", targets.len());
         let locks = self.build_batch_remove_locks(&targets);
-        self.pending_batch_remove_task =
-            self.dispatch_two_phase(&label, &plan_args, &apply_args, locks);
+        let tid = self.dispatch_two_phase(&label, &plan_args, &apply_args, locks);
+        if let Some(id) = tid {
+            self.model.mark_explicit_scope_task(id);
+        }
+        self.pending_batch_remove_task = tid;
     }
 
     fn handle_clean_unused_msg(&mut self) {

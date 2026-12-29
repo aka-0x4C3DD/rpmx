@@ -308,6 +308,12 @@ impl ConfirmationDraft {
         }
     }
 
+    /// Disables global scope override controls for tasks whose CLI args already carry explicit `--target-spec` scopes.
+    pub const fn disable_scope_override(&mut self) {
+        self.allow_scope_choice = false;
+        self.selected_scope = None;
+    }
+
     /// Attaches a stacked-transaction warning when an immutable reboot is already pending.
     #[must_use]
     pub fn with_pending_reboot_warning(mut self, warning: Option<String>) -> Self {
@@ -1488,6 +1494,7 @@ pub struct GuiModel {
     latest_progress: HashMap<TaskId, (String, Option<f32>, bool)>,
     activity_logs: VecDeque<String>,
     pending_confirmations: VecDeque<ConfirmationDraft>,
+    explicit_scope_tasks: HashSet<TaskId>,
     pending_two_steps: HashMap<TaskId, TwoStepRepoTrust>,
     ready_two_steps: HashMap<TaskId, TwoStepRepoTrust>,
 }
@@ -1574,6 +1581,7 @@ impl GuiModel {
             latest_progress: HashMap::new(),
             activity_logs: VecDeque::with_capacity(MAX_ACTIVITY_LOG_LINES),
             pending_confirmations: VecDeque::new(),
+            explicit_scope_tasks: HashSet::new(),
             pending_two_steps: HashMap::new(),
             ready_two_steps: HashMap::new(),
         }
@@ -2258,6 +2266,11 @@ impl GuiModel {
             .contains(&BatchSelectionTarget::from_package(pkg))
     }
 
+    /// Marks `task_id` as already explicitly scoped (`--target-spec`), suppressing confirmation scope overrides.
+    pub fn mark_explicit_scope_task(&mut self, task_id: TaskId) {
+        self.explicit_scope_tasks.insert(task_id);
+    }
+
     /// Updates batch selection state for `target`, ignoring ineligible packages.
     pub fn set_installed_pkg_selected(&mut self, target: &BatchSelectionTarget, selected: bool) {
         if !selected {
@@ -2605,6 +2618,9 @@ impl GuiModel {
         self.push_log(format!("[task {}] plan ready: {}", task_id.0, plan.summary));
         let mut draft =
             ConfirmationDraft::from_plan(task_id, plan.clone(), delta.cloned(), &self.config);
+        if self.explicit_scope_tasks.contains(&task_id) {
+            draft.disable_scope_override();
+        }
         if self.distro.as_ref().is_some_and(|d| d.is_immutable)
             && matches!(self.banner, UiBanner::RebootRequired { .. })
             && (plan.requires_elevation || plan.source.trim().eq_ignore_ascii_case("native"))
@@ -2634,6 +2650,7 @@ impl GuiModel {
         summary: Option<&str>,
     ) {
         self.pending_confirmations.retain(|d| d.task_id != task_id);
+        self.explicit_scope_tasks.remove(&task_id);
         if self.active_browse_task == Some(task_id) {
             self.browse_loading = false;
         }

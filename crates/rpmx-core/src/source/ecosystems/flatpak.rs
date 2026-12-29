@@ -165,11 +165,14 @@ impl<'r> FlatpakProvider<'r> {
     /// Returns [`BackendError`] when executing `flatpak` fails or reports an error without unused candidates.
     pub fn plan_remove_unused(&self) -> Result<ActionOutcome, BackendError> {
         let args = self.scoped_args(&["uninstall", "--unused"]);
-        let out = self.runner.run(&CommandRequest {
-            program: "flatpak".to_owned(),
-            args,
-            elevate: false,
-        })?;
+        let out = self.runner.run_with_stdin(
+            &CommandRequest {
+                program: "flatpak".to_owned(),
+                args,
+                elevate: false,
+            },
+            b"n\n",
+        )?;
         let mut refs = parse_unused_flatpak_refs(&out.stdout);
         if refs.is_empty() {
             refs = parse_unused_flatpak_refs(&out.stderr);
@@ -369,7 +372,7 @@ fn strip_numbered_prefix(line: &str) -> Option<&str> {
 fn is_unused_header_or_prose(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     line.ends_with([':', '?'])
-        || ["error:", "warning:", "info:"]
+        || ["error:", "warning:", "info:", "proceed with these changes"]
             .iter()
             .any(|p| lower.starts_with(p))
 }
@@ -1862,5 +1865,48 @@ org.two words\n";
             stdout: "1. org.kde.Platform".to_owned(),
             stderr: String::new(),
         }));
+    }
+
+    #[test]
+    fn plan_remove_unused_pipes_decline_stdin_and_parses_aborted_prompt() {
+        struct StdinCaptureRunner(std::cell::RefCell<Option<Vec<u8>>>);
+        impl CommandRunner for StdinCaptureRunner {
+            fn run(
+                &self,
+                _req: &CommandRequest,
+            ) -> Result<crate::adapter::CommandOutput, BackendError> {
+                panic!("plan_remove_unused must use run_with_stdin, not run");
+            }
+            fn run_with_stdin(
+                &self,
+                req: &CommandRequest,
+                stdin_bytes: &[u8],
+            ) -> Result<crate::adapter::CommandOutput, BackendError> {
+                assert_eq!(req.program, "flatpak");
+                assert!(!req.elevate);
+                assert!(req.args.contains(&"uninstall".to_owned()));
+                assert!(req.args.contains(&"--unused".to_owned()));
+                assert!(
+                    !req.args
+                        .iter()
+                        .any(|a| a == "-y" || a == "--noninteractive")
+                );
+                *self.0.borrow_mut() = Some(stdin_bytes.to_vec());
+                Ok(crate::adapter::CommandOutput {
+                    exit_code: 1,
+                    stdout: " 1.\t   \torg.test.Unused\t1.0\tr\nProceed with these changes to the user installation? [Y/n]: n\n".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let runner = StdinCaptureRunner(std::cell::RefCell::new(None));
+        let fp = FlatpakProvider::new(FlatpakScope::User, &runner);
+        let plan = fp
+            .plan_remove_unused()
+            .expect("aborted unused preview succeeds");
+        assert_eq!(runner.0.borrow().as_deref(), Some(b"n\n".as_slice()));
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0].name, "org.test.Unused");
+        assert_eq!(plan.changes[0].version.as_deref(), Some("1.0"));
     }
 }

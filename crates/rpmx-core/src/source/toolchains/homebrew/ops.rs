@@ -280,7 +280,7 @@ pub(super) fn run_brew_checked(
 ) -> Result<CommandOutput, BackendError> {
     let opts = CommandOptions {
         extra_env: vec![("HOMEBREW_NO_ANALYTICS".to_owned(), "1".to_owned())],
-        allow_long_stdout_lines: false,
+        ..CommandOptions::default()
     };
     run_checked_with_options(runner, brew, args, false, &opts)
 }

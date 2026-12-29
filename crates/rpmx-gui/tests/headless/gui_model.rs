@@ -5996,6 +5996,73 @@ fn confirmation_draft_tarball_non_ask_and_native_configured_scope() {
     );
 }
 
+#[test]
+fn explicit_scope_batch_suppresses_confirmation_scope_override_under_flatpak_ask() {
+    let cfg = RpmxConfig {
+        enabled: vec!["native".to_owned(), "flatpak".to_owned()],
+        flatpak_scope_setting: ScopeSetting::Ask,
+        ..Default::default()
+    };
+    let bridge = CliBridge::Direct {
+        program: "rpmx".to_owned(),
+    };
+    let mut model = GuiModel::new(cfg, bridge);
+    let tid = TaskId(90);
+    model.mark_explicit_scope_task(tid);
+
+    let fp_plan = ConfirmPlan {
+        action: "remove".to_owned(),
+        source: "flatpak".to_owned(),
+        requires_elevation: true,
+        reboot_required: false,
+        summary: "Remove 2 Flatpak apps".to_owned(),
+        changes: vec![
+            PlannedChange {
+                action: "remove".to_owned(),
+                name: "org.example.UserApp".to_owned(),
+                version: None,
+                source: "flatpak".to_owned(),
+            },
+            PlannedChange {
+                action: "remove".to_owned(),
+                name: "org.example.SysApp".to_owned(),
+                version: None,
+                source: "flatpak".to_owned(),
+            },
+        ],
+    };
+    for _ in 0..2 {
+        model.ingest_events(&[SchedulerEvent::PlanReady {
+            task_id: tid,
+            plan: fp_plan.clone(),
+            delta: None,
+        }]);
+        let draft = model.pending_confirmation().expect("confirm draft");
+        assert!(!draft.allow_scope_choice);
+        assert_eq!(draft.selected_scope, None);
+        let ov = draft.validate_before_confirm().expect("valid");
+        assert_eq!(ov.scope, None);
+        assert_eq!(ov.locks, None);
+        assert_eq!(ov.requires_elevation, None);
+    }
+
+    model.ingest_events(&[SchedulerEvent::Finished {
+        task_id: tid,
+        state: TaskState::Succeeded,
+        exit_code: 0,
+        staged: false,
+        reboot_required: false,
+        summary: Some("Done".to_owned()),
+    }]);
+    model.ingest_events(&[SchedulerEvent::PlanReady {
+        task_id: tid,
+        plan: fp_plan,
+        delta: None,
+    }]);
+    let reused_draft = model.pending_confirmation().expect("reused task id");
+    assert!(reused_draft.allow_scope_choice);
+}
+
 struct CaptureCleanupExec(Arc<Mutex<Vec<CommandInvocation>>>);
 impl CommandExecutor for CaptureCleanupExec {
     fn spawn(

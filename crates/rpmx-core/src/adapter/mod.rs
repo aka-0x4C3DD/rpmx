@@ -58,6 +58,8 @@ pub struct CommandOptions {
     pub extra_env: Vec<(String, String)>,
     /// Allows `stdout` payloads without newline-delimited `1 MiB` line caps (up to `32 MiB` total).
     pub allow_long_stdout_lines: bool,
+    /// Optional raw bytes written to the child's `stdin` pipe (default `Stdio::null()`).
+    pub stdin_bytes: Option<Vec<u8>>,
 }
 
 /// Captured child-process output.
@@ -95,6 +97,19 @@ pub trait CommandRunner {
         opts: &CommandOptions,
     ) -> Result<CommandOutput, BackendError> {
         let _ = opts;
+        self.run(req)
+    }
+
+    /// Executes the requested command feeding `stdin_bytes` to its `stdin` pipe.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on spawn failure, cancellation, or elevation denial.
+    fn run_with_stdin(
+        &self,
+        req: &CommandRequest,
+        stdin_bytes: &[u8],
+    ) -> Result<CommandOutput, BackendError> {
+        let _ = stdin_bytes;
         self.run(req)
     }
 
@@ -171,7 +186,14 @@ impl CommandRunner for SystemRunner {
         // nosemgrep: AIK_Rust-command-injection
         let mut command = Command::new(&exec_bin);
         self.apply_runner_env(&mut command, opts);
-        let child = spawn_command_child(&exec_bin, &exec_args, command, via_pkexec)?;
+        let mut child = spawn_command_child(
+            &exec_bin,
+            &exec_args,
+            command,
+            via_pkexec,
+            opts.stdin_bytes.is_some(),
+        )?;
+        write_child_stdin(&mut child, opts.stdin_bytes.as_deref());
         let out = collect_child_output(
             child,
             &req.program,
@@ -181,6 +203,20 @@ impl CommandRunner for SystemRunner {
         )?;
         log_child_completion(self.log_sink.as_ref(), &req.program, &out);
         Ok(out)
+    }
+
+    fn run_with_stdin(
+        &self,
+        req: &CommandRequest,
+        stdin_bytes: &[u8],
+    ) -> Result<CommandOutput, BackendError> {
+        self.run_with_options(
+            req,
+            &CommandOptions {
+                stdin_bytes: Some(stdin_bytes.to_vec()),
+                ..CommandOptions::default()
+            },
+        )
     }
 
     fn emit_progress(
@@ -279,15 +315,32 @@ impl SystemRunner {
     }
 }
 
-/// Spawns `command` with piped stdout/stderr and maps `NotFound` or `I/O` errors to [`BackendError`].
+fn write_child_stdin(child: &mut std::process::Child, stdin_bytes: Option<&[u8]>) {
+    use std::io::Write as _;
+    let Some(bytes) = stdin_bytes else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(bytes);
+    }
+}
+
+/// Spawns `command` with closed/piped `stdin` and piped `stdout`/`stderr`, mapping `NotFound` or `I/O` errors to [`BackendError`].
 fn spawn_command_child(
     exec_bin: &Path,
     exec_args: &[String],
     mut command: Command,
     via_pkexec: bool,
+    pipe_stdin: bool,
 ) -> Result<std::process::Child, BackendError> {
+    let stdin_cfg = if pipe_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     command
         .args(exec_args)
+        .stdin(stdin_cfg)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -2009,8 +2062,8 @@ mod tests {
         use std::ffi::OsStr;
 
         let brew_opts = CommandOptions {
-            extra_env: vec![("HOMEBREW_NO_ANALYTICS".to_owned(), "1".to_owned())],
-            allow_long_stdout_lines: false,
+            extra_env: Vec::from([("HOMEBREW_NO_ANALYTICS".to_owned(), "1".to_owned())]),
+            ..CommandOptions::default()
         };
         let has_analytics = |cmd: &Command| {
             cmd.get_envs()
@@ -2077,6 +2130,7 @@ mod tests {
         let opts = CommandOptions {
             extra_env: vec![("K".to_owned(), "V".to_owned())],
             allow_long_stdout_lines: true,
+            stdin_bytes: None,
         };
         let out = RunOnlyStub.run_with_options(&req, &opts).unwrap();
         assert_eq!(out.stdout, "probe");
@@ -2107,8 +2161,8 @@ mod tests {
         );
 
         let opts = CommandOptions {
-            extra_env: Vec::new(),
             allow_long_stdout_lines: true,
+            ..CommandOptions::default()
         };
         let out = run_sh_cmd(
             &SystemRunner::default(),
@@ -2145,6 +2199,7 @@ mod tests {
         let opts = CommandOptions {
             extra_env: vec![("A".to_owned(), "B".to_owned())],
             allow_long_stdout_lines: true,
+            stdin_bytes: None,
         };
         assert!(run_checked_with_options(&OptStub(0, ""), "tool", &[], false, &opts).is_ok());
         assert!(matches!(
@@ -2638,5 +2693,42 @@ mod tests {
                 ("rollback", target)
             );
         }
+    }
+
+    #[test]
+    fn system_runner_closes_default_stdin_and_writes_explicit_stdin_bytes() {
+        let runner = SystemRunner {
+            timeout: Some(Duration::from_secs(2)),
+            ..SystemRunner::default()
+        };
+        let null_out = runner
+            .run(&CommandRequest {
+                program: "sh".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    "if IFS= read -r line; then printf 'GOT:%s' \"$line\"; else printf 'EOF'; fi"
+                        .to_owned(),
+                ],
+                elevate: false,
+            })
+            .expect("sh stdin null check");
+        assert_eq!(null_out.exit_code, 0);
+        assert_eq!(null_out.stdout, "EOF");
+
+        let piped_out = runner
+            .run_with_stdin(
+                &CommandRequest {
+                    program: "sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "IFS= read -r line; printf '%s' \"$line\"".to_owned(),
+                    ],
+                    elevate: false,
+                },
+                b"n\n",
+            )
+            .expect("sh stdin pipe check");
+        assert_eq!(piped_out.exit_code, 0);
+        assert_eq!(piped_out.stdout, "n");
     }
 }

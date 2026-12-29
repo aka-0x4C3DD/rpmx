@@ -47,7 +47,11 @@ impl AdoptPaths {
     /// Resolves adoption paths from environment variables and user XDG defaults.
     #[must_use]
     pub fn from_env() -> Self {
-        let home_dir = env::var_os("HOME").and_then(is_clean_absolute_dir_var);
+        Self::from_env_with(|k| env::var_os(k))
+    }
+
+    fn from_env_with(get_var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        let home_dir = get_var("HOME").and_then(is_clean_absolute_dir_var);
         let state = resolve_state_paths();
         let user_prefix = resolve_default_user_prefix(home_dir.as_deref());
         let (appimages_dir, applications_dir) = resolve_default_appimage_dirs(home_dir.as_deref());
@@ -57,8 +61,23 @@ impl AdoptPaths {
             appimages_dir,
             applications_dir,
             state,
-            external_appimage_dirs: Vec::new(),
+            external_appimage_dirs: resolve_default_external_appimage_dirs_with(get_var),
         }
+    }
+}
+
+fn resolve_default_external_appimage_dirs_with(
+    get_var: impl FnOnce(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    #[cfg(feature = "provider-appimage")]
+    {
+        crate::source::appimage_external::parse_external_appimage_dirs_with(get_var)
+            .unwrap_or_default()
+    }
+    #[cfg(not(feature = "provider-appimage"))]
+    {
+        let _ = get_var;
+        Vec::new()
     }
 }
 
@@ -526,5 +545,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, BackendError::UnsupportedOp(_)));
+    }
+
+    #[cfg(feature = "provider-appimage")]
+    #[test]
+    fn adopt_paths_from_env_loads_external_appimage_dirs() {
+        let ext = "/tmp/rpmx-adopt-ext-root";
+        let paths = AdoptPaths::from_env_with(|k| match k {
+            "RPMX_EXTERNAL_APPIMAGE_DIRS" => Some(std::ffi::OsString::from(ext)),
+            _ => None,
+        });
+        assert_eq!(paths.external_appimage_dirs, vec![PathBuf::from(ext)]);
+        assert_eq!(
+            AdoptPaths::from_env_with(|_| None).external_appimage_dirs,
+            Vec::<PathBuf>::new()
+        );
     }
 }
