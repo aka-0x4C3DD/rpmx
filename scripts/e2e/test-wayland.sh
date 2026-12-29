@@ -36,7 +36,8 @@ export RPMX_WAYLAND_SCALING_CSS="${RPMX_WAYLAND_SCALING_CSS:-$default_mode}"
 
 # Start a new bus and compositor unconditionally. Keep the virtual keyboard
 # connected for the entire test, without sending events to the desktop.
-dbus-run-session -- mutter --wayland --headless --no-x11 --virtual-monitor 1440x900 -- \
+virtual_monitor="${RPMX_VIRTUAL_MONITOR:-1440x900}"
+dbus-run-session -- mutter --wayland --headless --no-x11 --virtual-monitor "$virtual_monitor" -- \
     python3 -I -c '
 import os
 import shutil

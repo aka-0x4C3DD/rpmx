@@ -10,9 +10,9 @@ on:
       - "crates/rpmx-gui/**"
       - "packaging/**"
       - "scripts/**"
+      - "tests/visual/**"
       - ".github/workflows/gui-ci.yml"
   push:
-    branches: [main]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -21,6 +21,7 @@ on:
       - "crates/rpmx-gui/**"
       - "packaging/**"
       - "scripts/**"
+      - "tests/visual/**"
       - ".github/workflows/gui-ci.yml"
   schedule:
     - cron: "37 6 * * 1"
@@ -189,3 +190,67 @@ jobs:
           fi
           cargo build --locked -p rpmx
           sh scripts/integration/offline-container-smoke.sh target/debug/rpmx
+
+  visual-regression:
+    name: Visual Regression & Multi-DE Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - name: Install Podman for deterministic QA visual container
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman
+      - name: Run per-commit or PR multi-DE visual regression suite
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          TIER="pr"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TIER="per-commit"
+          fi
+          OUT_DIR="$GITHUB_WORKSPACE/target/visual-artifacts/$TIER"
+          mkdir -p "$OUT_DIR"
+
+          QA_IMAGE="ghcr.io/aka-0x4c3dd/rpmx-opensuse-qa:main"
+          if ! podman pull "$QA_IMAGE" >/dev/null 2>&1; then
+            QA_IMAGE="localhost/rpmx-opensuse-qa-ci:local"
+            podman build --target qa -f packaging/containers/Dockerfile.opensuse -t "$QA_IMAGE" .
+          fi
+
+          CARGO_REG="${CARGO_HOME:-$HOME/.cargo}/registry"
+          POD_ARGS=(--rm --userns=keep-id -v "$GITHUB_WORKSPACE:/work:ro" -v "$OUT_DIR:/out")
+          if [ -d "$CARGO_REG" ]; then
+            POD_ARGS+=(-v "$CARGO_REG:/cargo/registry:ro")
+          fi
+
+          podman run "${POD_ARGS[@]}" \
+            -e CARGO_HOME=/cargo \
+            -e CARGO_TARGET_DIR=/tmp/rpmx-vis-target \
+            -e GITHUB_ACTIONS=true \
+            "$QA_IMAGE" \
+            sh -eu -c '
+              mkdir -p /tmp/rpmx-src
+              tar -C /work --exclude=target --exclude=.git --exclude=graphify-out -cf - . | tar -C /tmp/rpmx-src -xf -
+              cd /tmp/rpmx-src
+              exec bash scripts/visual/run-visual-suite.sh --tier "$1" --suite core --out-dir /out --no-containers --no-hardware-gpu
+            ' _ "$TIER"
+      - name: Upload visual regression diffs, report, and matrix
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visual-regression-${{ github.event_name }}-${{ github.run_id }}
+          path: |
+            target/visual-artifacts/*/diffs/
+            target/visual-artifacts/*/reports/
+            target/visual-artifacts/*/visual-report.json
+            target/visual-artifacts/*/visual-matrix.json
+          if-no-files-found: ignore
+          retention-days: 14

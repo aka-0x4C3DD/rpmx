@@ -1,0 +1,142 @@
+name: Nightly Multi-DE Visual & Soak QA
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Visual matrix tier to execute"
+        type: choice
+        options:
+          - nightly
+          - release
+        required: false
+        default: nightly
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  nightly-multi-de-visual-matrix:
+    name: Full Multi-DE, Renderer & Visual Matrix (${{ inputs.tier || 'nightly' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - name: Install Podman on Ubuntu runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman
+      - name: Run full nightly multi-DE visual matrix (openSUSE & Fedora QA)
+        env:
+          REQ_TIER: ${{ inputs.tier || 'nightly' }}
+        run: |
+          set -euo pipefail
+          OUT_SUSE="$GITHUB_WORKSPACE/target/visual-artifacts/nightly-opensuse"
+          OUT_FED="$GITHUB_WORKSPACE/target/visual-artifacts/nightly-fedora"
+          mkdir -p "$OUT_SUSE" "$OUT_FED"
+
+          SUSE_IMG="ghcr.io/aka-0x4c3dd/rpmx-opensuse-qa:main"
+          if ! podman pull "$SUSE_IMG" >/dev/null 2>&1; then
+            SUSE_IMG="localhost/rpmx-opensuse-qa-nightly:local"
+            podman build --target qa -f packaging/containers/Dockerfile.opensuse -t "$SUSE_IMG" .
+          fi
+
+          FED_IMG="ghcr.io/aka-0x4c3dd/rpmx-fedora-qa:main"
+          if ! podman pull "$FED_IMG" >/dev/null 2>&1; then
+            FED_IMG="localhost/rpmx-fedora-qa-nightly:local"
+            podman build --target qa -f packaging/containers/Dockerfile.fedora -t "$FED_IMG" .
+          fi
+
+          CARGO_REG="${CARGO_HOME:-$HOME/.cargo}/registry"
+          REG_MOUNT=()
+          if [ -d "$CARGO_REG" ]; then
+            REG_MOUNT=(-v "$CARGO_REG:/cargo/registry:ro")
+          fi
+
+          echo "=== Nightly Multi-DE Visual Matrix (openSUSE Tumbleweed QA / suite=core) ==="
+          podman run --rm --userns=keep-id \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$OUT_SUSE:/out" \
+            "${REG_MOUNT[@]}" \
+            -e CARGO_HOME=/cargo \
+            -e CARGO_TARGET_DIR=/tmp/rpmx-vis-target \
+            -e GITHUB_ACTIONS=true \
+            "$SUSE_IMG" \
+            sh -eu -c '
+              mkdir -p /tmp/rpmx-src
+              tar -C /work --exclude=target --exclude=.git --exclude=graphify-out -cf - . | tar -C /tmp/rpmx-src -xf -
+              cd /tmp/rpmx-src
+              exec bash scripts/visual/run-visual-suite.sh --tier "$1" --suite core --out-dir /out --no-containers --no-hardware-gpu
+            ' _ "$REQ_TIER"
+
+          echo "=== Nightly Visual Parity (Fedora 43 QA / suite=fedora43) ==="
+          podman run --rm --userns=keep-id \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$OUT_FED:/out" \
+            "${REG_MOUNT[@]}" \
+            -e CARGO_HOME=/cargo \
+            -e CARGO_TARGET_DIR=/tmp/rpmx-vis-target \
+            -e GITHUB_ACTIONS=true \
+            "$FED_IMG" \
+            sh -eu -c '
+              mkdir -p /tmp/rpmx-src
+              tar -C /work --exclude=target --exclude=.git --exclude=graphify-out -cf - . | tar -C /tmp/rpmx-src -xf -
+              cd /tmp/rpmx-src
+              exec bash scripts/visual/run-visual-suite.sh --tier "$1" --suite fedora43 --out-dir /out --no-containers --no-hardware-gpu
+            ' _ "$REQ_TIER"
+      - name: Upload nightly visual matrix, reports, and diffs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-visual-matrix-${{ github.run_id }}
+          path: |
+            target/visual-artifacts/nightly-*/diffs/
+            target/visual-artifacts/nightly-*/reports/
+            target/visual-artifacts/nightly-*/visual-report.json
+            target/visual-artifacts/nightly-*/visual-matrix.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  nightly-e2e-and-proptest-soak:
+    name: Nightly E2E Tiers 1-4 & Proptest Soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install GTK4, Libadwaita, Xvfb & Python E2E dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libadwaita-1-dev pkg-config xvfb xauth dbus-x11 \
+            adwaita-icon-theme fonts-dejavu-core gcc python3-gi
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - name: Build CLI and GTK GUI
+        run: |
+          cargo build --locked -p rpmx --all-features
+          cargo build --locked -p rpmx-gui --features gtk
+      - name: Run full E2E suite (Tiers 1-4)
+        run: |
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+            ./scripts/e2e/run-e2e-suite.sh --tier all -v
+      - name: Run extended proptest soak (2048 cases)
+        env:
+          PROPTEST_CASES: "2048"
+        run: |
+          cargo test --locked -p rpmx-core --all-features --test property_tests
+          cargo test --locked -p rpmx-gui --no-default-features --test gui_model

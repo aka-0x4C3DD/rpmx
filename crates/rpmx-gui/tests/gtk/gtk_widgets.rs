@@ -192,15 +192,28 @@ fn collect_all_labels(root: &gtk::Widget, out: &mut Vec<String>) {
     }
 }
 
+struct RendererUnrealizeGuard(gsk::Renderer);
+impl Drop for RendererUnrealizeGuard {
+    fn drop(&mut self) {
+        self.0.unrealize();
+    }
+}
+
 fn capture_png(widget: &gtk::Widget, path: &Path, width: i32, height: i32) {
     flush_events(12);
     let paintable = gtk::WidgetPaintable::new(Some(widget));
     let snapshot = gtk::Snapshot::new();
     paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
     let Some(node) = snapshot.to_node() else {
+        assert!(
+            env::var_os("RPMX_VISUAL_STRICT").is_none(),
+            "capture_png: empty snapshot node for {}",
+            path.display()
+        );
         return;
     };
-    let prefer_cairo = env::var_os("GSK_RENDERER").is_some_and(|v| v == "cairo");
+    let requested_renderer = env::var("GSK_RENDERER").ok();
+    let prefer_cairo = requested_renderer.as_deref() == Some("cairo");
     let gpu_renderer = if prefer_cairo {
         None
     } else {
@@ -209,6 +222,12 @@ fn capture_png(widget: &gtk::Widget, path: &Path, width: i32, height: i32) {
             .and_then(|n| n.surface())
             .and_then(|s| gsk::Renderer::for_surface(&s))
     };
+    if let Some(ref req) = requested_renderer
+        && matches!(req.as_str(), "gl" | "ngl" | "vulkan")
+        && gpu_renderer.is_none()
+    {
+        panic!("GSK_RENDERER={req} requested, but gsk::Renderer::for_surface returned None");
+    }
     let renderer: gsk::Renderer = if let Some(r) = gpu_renderer {
         r
     } else {
@@ -221,18 +240,29 @@ fn capture_png(widget: &gtk::Widget, path: &Path, width: i32, height: i32) {
             |s| cairo.realize(Some(&s)),
         );
         if realized.is_err() {
+            assert!(
+                env::var_os("RPMX_VISUAL_STRICT").is_none(),
+                "capture_png: CairoRenderer realize failed for {}",
+                path.display()
+            );
             return;
         }
         cairo.upcast()
     };
+    let renderer = RendererUnrealizeGuard(renderer);
     #[allow(clippy::cast_precision_loss)]
     let rect = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
-    let tex = renderer.render_texture(&node, Some(&rect));
+    let tex = renderer.0.render_texture(&node, Some(&rect));
+    assert!(
+        tex.width() > 0 && tex.height() > 0,
+        "capture_png: 0-sized render for {}",
+        path.display()
+    );
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).expect("create screenshot directory");
     }
-    let _ = tex.save_to_png(path);
-    renderer.unrealize();
+    tex.save_to_png(path)
+        .unwrap_or_else(|e| panic!("save_to_png {} failed: {e}", path.display()));
 }
 
 fn set_test_color_scheme(win: &adw::ApplicationWindow, dark: bool) {
@@ -801,6 +831,14 @@ fn run_widget_checks() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&icon_dir).expect("mkdir icon_dir");
 
+    let shots_dir = env::var_os("RPMX_SHOTS_DIR").map(PathBuf::from);
+    if env::var_os("RPMX_VISUAL_ONLY").is_some_and(|v| v == "1") {
+        let tier = env::var("RPMX_VISUAL_TIER").unwrap_or_else(|_| "pr".to_owned());
+        run_visual_matrix_suite(&dir, shots_dir.as_deref(), &tier);
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+
     verify_f3_system_theme_and_icon_adherence(&dir);
     verify_distro_calm_typography_and_startup_icon(&dir);
     verify_sidebar_brand_icon_and_stale_cache_refresh(&dir);
@@ -821,7 +859,6 @@ fn run_widget_checks() {
         1280,
         800,
     );
-    let shots_dir = env::var_os("RPMX_SHOTS_DIR").map(PathBuf::from);
     set_test_color_scheme(&win, false);
 
     assert_desktop_tab_flows(&mut controller, &win, &scheduler, shots_dir.as_deref());
@@ -858,6 +895,11 @@ fn run_widget_checks() {
     verify_dialog_and_pagination_edge_paths(&dir);
     verify_part3_package_row_alignment_and_responsive(&dir, shots_dir.as_deref());
     verify_part1_installed_lifecycle_ui(&dir, shots_dir.as_deref());
+    verify_extended_matrix_behaviors(&dir);
+    if shots_dir.is_some() {
+        let tier = env::var("RPMX_VISUAL_TIER").unwrap_or_else(|_| "pr".to_owned());
+        run_visual_matrix_suite(&dir, shots_dir.as_deref(), &tier);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -9425,6 +9467,56 @@ fn emit_part1_installed_list(args: &[String], on_event: &mut Box<dyn FnMut(Event
     }));
 }
 
+fn build_part1_remove_confirm_plan(
+    args: &[String],
+) -> (String, String, bool, bool, Vec<PlannedChange>) {
+    let spec_targets: Vec<PlannedChange> = args
+        .windows(2)
+        .filter(|w| w[0] == "--target-spec")
+        .filter_map(|w| {
+            let (lhs, pkg) = w[1].split_once('=')?;
+            let src = lhs.split_once(':').map_or(lhs, |(s, _)| s);
+            Some(PlannedChange {
+                action: "remove".to_owned(),
+                name: pkg.to_owned(),
+                version: Some("1.0".to_owned()),
+                source: src.to_owned(),
+            })
+        })
+        .collect();
+    if !spec_targets.is_empty() {
+        let single_source = spec_targets
+            .first()
+            .map(|first| first.source.as_str())
+            .filter(|first| spec_targets.iter().all(|c| c.source == *first))
+            .map_or_else(|| "mixed".to_owned(), ToOwned::to_owned);
+        return (
+            "remove".to_owned(),
+            single_source,
+            false,
+            false,
+            spec_targets,
+        );
+    }
+    let src = args
+        .windows(2)
+        .find(|w| w[0] == "--from")
+        .map_or_else(|| "mixed".to_owned(), |w| w[1].clone());
+    let targets: Vec<PlannedChange> = args
+        .iter()
+        .skip_while(|a| *a != "remove")
+        .skip(1)
+        .filter(|a| !a.starts_with('-') && **a != src)
+        .map(|n| PlannedChange {
+            action: "remove".to_owned(),
+            name: n.clone(),
+            version: Some("1.0".to_owned()),
+            source: src.clone(),
+        })
+        .collect();
+    ("remove".to_owned(), src, false, false, targets)
+}
+
 fn build_part1_confirm_plan(
     cmd: &str,
     args: &[String],
@@ -9483,25 +9575,7 @@ fn build_part1_confirm_plan(
                 }],
             )
         }
-        _ => {
-            let src = args
-                .windows(2)
-                .find(|w| w[0] == "--from")
-                .map_or_else(|| "mixed".to_owned(), |w| w[1].clone());
-            let targets: Vec<PlannedChange> = args
-                .iter()
-                .skip_while(|a| *a != "remove")
-                .skip(1)
-                .filter(|a| !a.starts_with('-') && **a != src)
-                .map(|n| PlannedChange {
-                    action: "remove".to_owned(),
-                    name: n.clone(),
-                    version: Some("1.0".to_owned()),
-                    source: src.clone(),
-                })
-                .collect();
-            ("remove".to_owned(), src, false, false, targets)
-        }
+        _ => build_part1_remove_confirm_plan(args),
     }
 }
 
@@ -9767,8 +9841,12 @@ fn assert_part1_select_batch_and_cleanup(
     assert!(wait_for_condition(Duration::from_secs(3), || {
         calls.lock().expect("calls").iter().any(|c| {
             c.args.iter().any(|a| a == "--yes")
-                && c.args.iter().any(|a| a == "firefox")
-                && c.args.iter().any(|a| a == "org.gnome.Calculator")
+                && c.args
+                    .windows(2)
+                    .any(|w| w[0] == "--target-spec" && w[1] == "native=firefox")
+                && c.args
+                    .windows(2)
+                    .any(|w| w[0] == "--target-spec" && w[1] == "flatpak:user=org.gnome.Calculator")
         })
     }));
     close_visible_dialog(win);
@@ -9934,20 +10012,27 @@ fn run_xdg_isolated_reexec() {
     for d in [&cache_dir, &gtk4_dir, &data_dir, &state_dir] {
         let _ = fs::create_dir_all(d);
     }
-    let _ = fs::write(
-        gtk4_dir.join("settings.ini"),
-        "[Settings]\ngtk-enable-animations=0\n",
-    );
+    let visual_mode =
+        env::var_os("RPMX_SHOTS_DIR").is_some() || env::var_os("RPMX_VISUAL_ONLY").is_some();
+    let settings_ini = if visual_mode {
+        "[Settings]\ngtk-enable-animations=0\ngtk-cursor-blink=0\ngtk-overlay-scrolling=0\ngtk-font-name=DejaVu Sans 10\ngtk-decoration-layout=:close\n"
+    } else {
+        "[Settings]\ngtk-enable-animations=0\n"
+    };
+    let _ = fs::write(gtk4_dir.join("settings.ini"), settings_ini);
     let exe = env::current_exe().expect("current_exe for gtk_widgets isolation");
-    let status = std::process::Command::new(exe)
-        .args(env::args_os().skip(1))
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(env::args_os().skip(1))
         .env("RPMX_GTK_TEST_ISOLATED", "1")
         .env("XDG_CACHE_HOME", &cache_dir)
         .env("XDG_CONFIG_HOME", &config_dir)
         .env("XDG_DATA_HOME", &data_dir)
-        .env("XDG_STATE_HOME", &state_dir)
-        .status()
-        .expect("spawn isolated gtk_widgets");
+        .env("XDG_STATE_HOME", &state_dir);
+    if visual_mode {
+        cmd.env("GSETTINGS_BACKEND", "memory")
+            .env("GTK_A11Y", "none");
+    }
+    let status = cmd.status().expect("spawn isolated gtk_widgets");
     drop(iso_guard);
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
@@ -10214,6 +10299,348 @@ fn init_live_display_or_skip() -> bool {
     true
 }
 
+struct VisualSettingsGuard {
+    settings: gtk::Settings,
+    font_name: Option<String>,
+    icon_theme: Option<String>,
+    decoration_layout: Option<String>,
+    animations: bool,
+    cursor_blink: bool,
+    overlay_scrolling: bool,
+    dpi: i32,
+}
+
+impl VisualSettingsGuard {
+    fn enter_deterministic() -> Self {
+        let settings = gtk::Settings::default().expect("gtk::Settings");
+        let guard = Self {
+            font_name: settings.gtk_font_name().map(|s| s.to_string()),
+            icon_theme: settings.gtk_icon_theme_name().map(|s| s.to_string()),
+            decoration_layout: settings.gtk_decoration_layout().map(|s| s.to_string()),
+            animations: settings.is_gtk_enable_animations(),
+            cursor_blink: settings.is_gtk_cursor_blink(),
+            overlay_scrolling: settings.is_gtk_overlay_scrolling(),
+            dpi: settings.gtk_xft_dpi(),
+            settings,
+        };
+        guard.settings.set_gtk_enable_animations(false);
+        guard.settings.set_gtk_cursor_blink(false);
+        guard.settings.set_gtk_overlay_scrolling(false);
+        guard.settings.set_gtk_font_name(Some("DejaVu Sans 10"));
+        guard.settings.set_gtk_icon_theme_name(Some("Adwaita"));
+        guard.settings.set_gtk_decoration_layout(Some(":close"));
+        guard.settings.set_gtk_xft_dpi(96 * 1024);
+        guard
+    }
+}
+
+impl Drop for VisualSettingsGuard {
+    fn drop(&mut self) {
+        self.settings.set_gtk_font_name(self.font_name.as_deref());
+        self.settings
+            .set_gtk_icon_theme_name(self.icon_theme.as_deref());
+        self.settings
+            .set_gtk_decoration_layout(self.decoration_layout.as_deref());
+        self.settings.set_gtk_enable_animations(self.animations);
+        self.settings.set_gtk_cursor_blink(self.cursor_blink);
+        self.settings
+            .set_gtk_overlay_scrolling(self.overlay_scrolling);
+        self.settings.set_gtk_xft_dpi(self.dpi);
+    }
+}
+
+fn capture_visual_shot(
+    shots_dir: Option<&Path>,
+    win: &adw::ApplicationWindow,
+    scenario: &str,
+    width: i32,
+    height: i32,
+) {
+    win.set_default_size(width, height);
+    let _ = wait_for_condition(Duration::from_secs(2), || {
+        win.width() == width && win.height() == height
+    });
+    flush_events(12);
+    if let Some(sd) = shots_dir {
+        capture_png(
+            win.upcast_ref(),
+            &sd.join(format!("{scenario}.png")),
+            width,
+            height,
+        );
+    }
+}
+
+fn seed_visual_matrix_model(icon_dir: &Path) -> GuiModel {
+    let mut model = seed_demo_model(icon_dir);
+    let mut cfg = model.config().clone();
+    cfg.ui.theme = rpmx_core::config::UiTheme::Cobalt;
+    cfg.ui.surface = rpmx_core::config::UiSurfaceStyle::Subtle;
+    model.apply_config(cfg);
+    model
+}
+
+fn run_high_contrast_capture_child(shots_dir: Option<&Path>) {
+    let exe = env::current_exe().expect("current_exe for high contrast");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--capture-high-contrast")
+        .env("ADW_DEBUG_HIGH_CONTRAST", "1")
+        .env("RPMX_ISOLATED_DISPLAY", "1")
+        .env("RPMX_GTK_TEST_ISOLATED", "1")
+        .env("GSETTINGS_BACKEND", "memory")
+        .env("GTK_A11Y", "none");
+    if let Some(sd) = shots_dir {
+        cmd.arg(sd);
+    }
+    let out = cmd.output().expect("spawn high contrast capture child");
+    assert!(
+        out.status.success(),
+        "high-contrast capture child failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn capture_high_contrast_scenario(shots_dir: Option<&Path>) {
+    assert!(
+        adw::StyleManager::default().is_high_contrast(),
+        "ADW_DEBUG_HIGH_CONTRAST=1 must enable AdwStyleManager::is_high_contrast"
+    );
+    let _vis_guard = VisualSettingsGuard::enter_deterministic();
+    let tmp = TempDirGuard::create_private("rpmx-gtk-hc");
+    let icon_dir = tmp.path().join("icons");
+    let _ = fs::create_dir_all(&icon_dir);
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let (ctrl, win) = launch_app_with_size(
+        tmp.path(),
+        "visual-hc",
+        seed_visual_matrix_model(&icon_dir),
+        sched,
+        Some(icon_dir),
+        1280,
+        800,
+    );
+    set_test_color_scheme(&win, false);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    capture_visual_shot(
+        shots_dir,
+        &win,
+        "dashboard-high-contrast-1280x800",
+        1280,
+        800,
+    );
+    close_controller(ctrl, &win);
+}
+
+fn verify_extended_matrix_behaviors(base_dir: &Path) {
+    let _vis_guard = VisualSettingsGuard::enter_deterministic();
+    let icon_dir = base_dir.join("icons-ext-matrix");
+    let _ = fs::create_dir_all(&icon_dir);
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    let (ctrl, win) = launch_app_with_size(
+        base_dir,
+        "ext-matrix",
+        seed_visual_matrix_model(&icon_dir),
+        sched,
+        Some(icon_dir),
+        1280,
+        800,
+    );
+    let gtk_settings = gtk::Settings::default().expect("gtk::Settings");
+    for (dpi, w, h, tag) in [
+        (96 * 1024 * 5 / 4, 1280, 800, "1.25x-1280x800"),
+        (96 * 1024, 1440, 900, "1.0x-1440x900"),
+        (96 * 1024, 1920, 1080, "1.0x-1920x1080"),
+        (96 * 1024, 920, 800, "1.0x-920x800"),
+    ] {
+        gtk_settings.set_gtk_xft_dpi(dpi);
+        win.set_default_size(w, h);
+        flush_events(10);
+        let grid =
+            find_first_grid(ctrl.widgets().content_box.upcast_ref()).expect("Dashboard stat grid");
+        assert_stat_strip_cells_unclipped(&grid, w, h, tag);
+    }
+    close_controller(ctrl, &win);
+    run_high_contrast_capture_child(None);
+}
+
+fn capture_visual_per_commit_tier(
+    base_dir: &Path,
+    icon_dir: &Path,
+    sched: &Arc<ExecutionScheduler>,
+    shots_dir: Option<&Path>,
+) {
+    let (ctrl, win) = launch_app_with_size(
+        base_dir,
+        "visual-core",
+        seed_visual_matrix_model(icon_dir),
+        Arc::clone(sched),
+        Some(icon_dir.to_path_buf()),
+        1280,
+        800,
+    );
+    set_test_color_scheme(&win, false);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    capture_visual_shot(shots_dir, &win, "dashboard-light-1280x800", 1280, 800);
+    set_test_color_scheme(&win, true);
+    capture_visual_shot(shots_dir, &win, "dashboard-dark-1280x800", 1280, 800);
+    set_test_color_scheme(&win, false);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Browse));
+    capture_visual_shot(shots_dir, &win, "browse-light-1280x800", 1280, 800);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Installed));
+    capture_visual_shot(shots_dir, &win, "installed-light-1280x800", 1280, 800);
+    close_controller(ctrl, &win);
+
+    let (c_ctrl, c_win) = launch_app_with_size(
+        base_dir,
+        "visual-compact",
+        seed_visual_matrix_model(icon_dir),
+        Arc::clone(sched),
+        Some(icon_dir.to_path_buf()),
+        320,
+        700,
+    );
+    set_test_color_scheme(&c_win, false);
+    c_ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    capture_visual_shot(shots_dir, &c_win, "dashboard-compact-320x700", 320, 700);
+    close_controller(c_ctrl, &c_win);
+}
+
+fn capture_visual_pr_and_nightly_tiers(
+    base_dir: &Path,
+    icon_dir: &Path,
+    sched: &Arc<ExecutionScheduler>,
+    shots_dir: Option<&Path>,
+    full_matrix: bool,
+) {
+    let gtk_settings = gtk::Settings::default().expect("gtk::Settings");
+    let (ctrl, win) = launch_app_with_size(
+        base_dir,
+        "visual-pr",
+        seed_visual_matrix_model(icon_dir),
+        Arc::clone(sched),
+        Some(icon_dir.to_path_buf()),
+        1440,
+        900,
+    );
+    set_test_color_scheme(&win, false);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    capture_visual_shot(shots_dir, &win, "dashboard-light-1440x900", 1440, 900);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Installed));
+    capture_visual_shot(shots_dir, &win, "installed-medium-920x800", 920, 800);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Sources));
+    capture_visual_shot(shots_dir, &win, "sources-light-1280x800", 1280, 800);
+    set_test_color_scheme(&win, true);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Updates));
+    capture_visual_shot(shots_dir, &win, "updates-dark-1280x800", 1280, 800);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Activity));
+    capture_visual_shot(shots_dir, &win, "activity-dark-1280x800", 1280, 800);
+
+    let cfg_snap = ctrl.model().state().config().clone();
+    let draft = simple_confirm_draft(
+        TaskId(901),
+        "install",
+        "native",
+        "ripgrep",
+        Some("14.1"),
+        "Install ripgrep",
+        &cfg_snap,
+    );
+    win.set_default_size(1024, 720);
+    dialogs::present_confirmation_dialog(&win, &draft, sched, |_| {});
+    capture_visual_shot(shots_dir, &win, "confirm-dark-1024x720", 1024, 720);
+    close_visible_dialog(&win);
+
+    let prefs = dialogs::present_preferences_dialog(&win, &cfg_snap, None, |_| {});
+    flush_events(12);
+    capture_visual_shot(shots_dir, &win, "prefs-dark-1024x720", 1024, 720);
+    prefs.close();
+
+    set_test_color_scheme(&win, false);
+    gtk_settings.set_gtk_xft_dpi(96 * 1024 * 5 / 4);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    capture_visual_shot(shots_dir, &win, "dashboard-scale-125-1280x800", 1280, 800);
+    gtk_settings.set_gtk_xft_dpi(96 * 1024);
+
+    let mut vivid_cfg = cfg_snap;
+    vivid_cfg.ui.theme = rpmx_core::config::UiTheme::Catppuccin;
+    vivid_cfg.ui.surface = rpmx_core::config::UiSurfaceStyle::Vivid;
+    ctrl.emit(AppMsg::ApplySavedConfig(Box::new(vivid_cfg)));
+    set_test_color_scheme(&win, true);
+    capture_visual_shot(
+        shots_dir,
+        &win,
+        "dashboard-catppuccin-vivid-dark-1280x800",
+        1280,
+        800,
+    );
+
+    if full_matrix {
+        let mut norm_cfg = ctrl.model().state().config().clone();
+        norm_cfg.ui.theme = rpmx_core::config::UiTheme::Cobalt;
+        norm_cfg.ui.surface = rpmx_core::config::UiSurfaceStyle::Subtle;
+        norm_cfg.ui.color_scheme = rpmx_core::config::UiColorScheme::Light;
+        ctrl.emit(AppMsg::ApplySavedConfig(Box::new(norm_cfg)));
+        flush_events(10);
+        set_test_color_scheme(&win, false);
+        ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+        capture_visual_shot(shots_dir, &win, "dashboard-light-1920x1080", 1920, 1080);
+        set_test_color_scheme(&win, true);
+        ctrl.emit(AppMsg::SelectTab(ViewTab::Browse));
+        capture_visual_shot(shots_dir, &win, "browse-dark-1920x1080", 1920, 1080);
+        set_test_color_scheme(&win, false);
+        gtk_settings.set_gtk_xft_dpi(96 * 1024 * 3 / 2);
+        ctrl.emit(AppMsg::SelectTab(ViewTab::Installed));
+        capture_visual_shot(shots_dir, &win, "installed-scale-150-1280x800", 1280, 800);
+        gtk_settings.set_gtk_xft_dpi(96 * 1024 * 2);
+        set_test_color_scheme(&win, true);
+        ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+        capture_visual_shot(shots_dir, &win, "dashboard-scale-200-1920x1080", 1920, 1080);
+        gtk_settings.set_gtk_xft_dpi(96 * 1024);
+    }
+    close_controller(ctrl, &win);
+
+    if full_matrix {
+        let (c_ctrl, c_win) = launch_app_with_size(
+            base_dir,
+            "visual-compact-dark",
+            seed_visual_matrix_model(icon_dir),
+            Arc::clone(sched),
+            Some(icon_dir.to_path_buf()),
+            320,
+            700,
+        );
+        set_test_color_scheme(&c_win, true);
+        c_ctrl.emit(AppMsg::SelectTab(ViewTab::Browse));
+        capture_visual_shot(shots_dir, &c_win, "browse-compact-320x700", 320, 700);
+        close_controller(c_ctrl, &c_win);
+    }
+    if env::var_os("ADW_DEBUG_HIGH_CONTRAST").is_none() {
+        run_high_contrast_capture_child(shots_dir);
+    }
+}
+
+fn run_visual_matrix_suite(base_dir: &Path, shots_dir: Option<&Path>, tier: &str) {
+    let _vis_guard = VisualSettingsGuard::enter_deterministic();
+    let icon_dir = base_dir.join("icons-visual");
+    let _ = fs::create_dir_all(&icon_dir);
+    let sched = Arc::new(ExecutionScheduler::new(
+        Arc::new(MockUiExecutor),
+        SchedulerConfig::default(),
+    ));
+    capture_visual_per_commit_tier(base_dir, &icon_dir, &sched, shots_dir);
+    match tier {
+        "per-commit" => {}
+        "pr" => capture_visual_pr_and_nightly_tiers(base_dir, &icon_dir, &sched, shots_dir, false),
+        _ => capture_visual_pr_and_nightly_tiers(base_dir, &icon_dir, &sched, shots_dir, true),
+    }
+}
+
 fn main() {
     if env::args().any(|a| a == "--list") {
         if !env::args().any(|a| a == "--ignored") {
@@ -10236,6 +10663,14 @@ fn main() {
 
     if env::args().any(|a| a == "--verify-isolated-child") {
         assert_isolated_child_env_and_no_display();
+        return;
+    }
+
+    if let Some(pos) = env::args().position(|a| a == "--capture-high-contrast") {
+        let out_dir = env::args_os().nth(pos + 1).map(PathBuf::from);
+        if init_live_display_or_skip() {
+            capture_high_contrast_scenario(out_dir.as_deref());
+        }
         return;
     }
 
