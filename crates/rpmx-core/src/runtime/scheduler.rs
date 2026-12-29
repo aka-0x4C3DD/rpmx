@@ -142,11 +142,12 @@ fn remove_subcommand_pos(args: &[String]) -> Option<usize> {
 }
 
 fn apply_cleanup_flatpak_scope(args: &mut Vec<String>, pos: usize, scope: ScopeChoice) {
-    let after = args.split_off(pos + 1);
-    let split_idx = after.iter().position(|a| a == "--").unwrap_or(after.len());
-    let mut iter = after.into_iter();
+    let mut head = args.split_off(pos + 1);
+    let split_idx = head.iter().position(|a| a == "--").unwrap_or(head.len());
+    let tail = head.split_off(split_idx);
+    let mut iter = head.into_iter();
     let mut cleaned = Vec::new();
-    while let Some(arg) = iter.by_ref().take(split_idx).next() {
+    while let Some(arg) = iter.next() {
         if arg == "--flatpak-scope" {
             let _ = iter.next();
         } else if !arg.starts_with("--flatpak-scope=") {
@@ -160,7 +161,23 @@ fn apply_cleanup_flatpak_scope(args: &mut Vec<String>, pos: usize, scope: ScopeC
     args.push("--flatpak-scope".to_owned());
     args.push(scope_val.to_owned());
     args.extend(cleaned);
-    args.extend(iter);
+    args.extend(tail);
+}
+
+fn scope_flag_insert_offset(head: &[String]) -> usize {
+    let Some(pos) = head
+        .iter()
+        .position(|a| a == "--output" || a.starts_with("--output="))
+    else {
+        return 0;
+    };
+    if head[pos].starts_with("--output=") {
+        pos + 1
+    } else if pos + 1 < head.len() {
+        pos + 2
+    } else {
+        0
+    }
 }
 
 fn apply_scope_override(args: &mut Vec<String>, scope: ScopeChoice) {
@@ -185,18 +202,7 @@ fn apply_scope_override(args: &mut Vec<String>, scope: ScopeChoice) {
         ScopeChoice::User => "--user",
         ScopeChoice::System => "--system",
     };
-    let insert_rel = head
-        .iter()
-        .position(|a| a == "--output" || a.starts_with("--output="))
-        .map_or(0, |pos| {
-            if head[pos].starts_with("--output=") {
-                pos + 1
-            } else if pos + 1 < head.len() {
-                pos + 2
-            } else {
-                0
-            }
-        });
+    let insert_rel = scope_flag_insert_offset(&head);
     head.insert(insert_rel, flag.to_owned());
     args.extend(head);
     args.extend(tail);
@@ -2826,6 +2832,56 @@ mod tests {
                 "system",
                 "--from",
                 "flatpak",
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_scope_override_cleanup_preserves_tail_flatpak_scope_and_dangling_flag_before_dash() {
+        let mut tail_flags = vec![
+            "cleanup".to_owned(),
+            "--from".to_owned(),
+            "flatpak".to_owned(),
+            "--".to_owned(),
+            "--flatpak-scope".to_owned(),
+            "user".to_owned(),
+            "--flatpak-scope=system".to_owned(),
+        ];
+        apply_scope_override(&mut tail_flags, ScopeChoice::System);
+        assert_eq!(
+            tail_flags,
+            vec![
+                "cleanup",
+                "--flatpak-scope",
+                "system",
+                "--from",
+                "flatpak",
+                "--",
+                "--flatpak-scope",
+                "user",
+                "--flatpak-scope=system",
+            ]
+        );
+
+        let mut dangling = vec![
+            "cleanup".to_owned(),
+            "--from".to_owned(),
+            "flatpak".to_owned(),
+            "--flatpak-scope".to_owned(),
+            "--".to_owned(),
+            "--literal".to_owned(),
+        ];
+        apply_scope_override(&mut dangling, ScopeChoice::User);
+        assert_eq!(
+            dangling,
+            vec![
+                "cleanup",
+                "--flatpak-scope",
+                "user",
+                "--from",
+                "flatpak",
+                "--",
+                "--literal",
             ]
         );
     }

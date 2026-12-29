@@ -1513,6 +1513,19 @@ fn ensure_non_traversal_abs_prefix(recorded_prefix: &str) -> Result<PathBuf, Bac
     Ok(prefix)
 }
 
+fn verify_adopted_prefix_ancestors(
+    prefix: &Path,
+    canon_prefix: &Path,
+    home: &Path,
+    canon_home: &Path,
+) -> Result<(), BackendError> {
+    verify_no_symlink_under_root(canon_home, canon_prefix)?;
+    if prefix.starts_with(home) {
+        verify_no_symlink_under_root(home, prefix)?;
+    }
+    Ok(())
+}
+
 /// Validates that an adopted user binary's recorded prefix is inside canonical `$HOME` and not in `FIXED_SYSTEM_DIRS`.
 fn validate_adopted_user_prefix(
     recorded_prefix: &str,
@@ -1531,10 +1544,7 @@ fn validate_adopted_user_prefix(
             home.display()
         )));
     }
-    verify_no_symlink_under_root(&canon_home, &canon_prefix)?;
-    if prefix.starts_with(&home) {
-        verify_no_symlink_under_root(&home, &prefix)?;
-    }
+    verify_adopted_prefix_ancestors(&prefix, &canon_prefix, &home, &canon_home)?;
     Ok(prefix)
 }
 

@@ -382,6 +382,26 @@ impl ConfirmationDraft {
         self.allow_scope_choice && self.plan.action.trim().eq_ignore_ascii_case("cleanup")
     }
 
+    fn validate_confirm_sha256(
+        sha_hex: &str,
+        requires_sha256: bool,
+    ) -> Result<Option<String>, String> {
+        let sha_clean = sha_hex.trim();
+        if sha_clean.is_empty() {
+            if requires_sha256 {
+                return Err(
+                    "SHA256 verification is required for tarball installs by security policy."
+                        .to_owned(),
+                );
+            }
+            return Ok(None);
+        }
+        if sha_clean.len() == 64 && sha_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Some(sha_clean.to_ascii_lowercase()));
+        }
+        Err("SHA256 checksum must be exactly 64 hexadecimal characters.".to_owned())
+    }
+
     /// Formats the active confirmation header subtitle reflecting any user-selected scope override.
     #[must_use]
     pub fn header_subtitle(&self) -> String {
@@ -395,49 +415,37 @@ impl ConfirmationDraft {
         Self::header_subtitle_for(&self.plan.source, elev, self.plan.reboot_required)
     }
 
+    fn resolve_confirm_scope_overrides(&self, scope: ScopeChoice) -> (Vec<ResourceLock>, bool) {
+        let scope_setting = match scope {
+            ScopeChoice::User => ScopeSetting::User,
+            ScopeChoice::System => ScopeSetting::System,
+        };
+        if self.is_cleanup_ask_scope() {
+            return (
+                clean_unused_locks(scope_setting),
+                self.plan.requires_elevation || scope == ScopeChoice::System,
+            );
+        }
+        let target = self.plan.changes.first().map_or("", |c| c.name.as_str());
+        (
+            infer_locks_for_action(&self.plan.source, scope_setting, scope_setting, target),
+            scope == ScopeChoice::System,
+        )
+    }
+
     /// Validates scope and optional/required SHA256 before returning [`ConfirmOverrides`].
     ///
     /// # Errors
     /// Returns a field validation error suitable for inline display next to the control.
     pub fn validate_before_confirm(&self) -> Result<ConfirmOverrides, String> {
-        let sha_clean = self.sha256_hex.trim();
-        let sha256 = if sha_clean.is_empty() {
-            if self.requires_sha256 {
-                return Err(
-                    "SHA256 verification is required for tarball installs by security policy."
-                        .to_owned(),
-                );
+        let sha256 = Self::validate_confirm_sha256(&self.sha256_hex, self.requires_sha256)?;
+        let (locks, requires_elevation) = match self.selected_scope {
+            Some(scope) => {
+                let (l, e) = self.resolve_confirm_scope_overrides(scope);
+                (Some(l), Some(e))
             }
-            None
-        } else if sha_clean.len() == 64 && sha_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-            Some(sha_clean.to_ascii_lowercase())
-        } else {
-            return Err("SHA256 checksum must be exactly 64 hexadecimal characters.".to_owned());
+            None => (None, None),
         };
-
-        let mut locks = None;
-        let mut requires_elevation = None;
-        if let Some(scope) = self.selected_scope {
-            let scope_setting = match scope {
-                ScopeChoice::User => ScopeSetting::User,
-                ScopeChoice::System => ScopeSetting::System,
-            };
-            if self.is_cleanup_ask_scope() {
-                locks = Some(clean_unused_locks(scope_setting));
-                requires_elevation =
-                    Some(self.plan.requires_elevation || scope == ScopeChoice::System);
-            } else {
-                let target = self.plan.changes.first().map_or("", |c| c.name.as_str());
-                locks = Some(infer_locks_for_action(
-                    &self.plan.source,
-                    scope_setting,
-                    scope_setting,
-                    target,
-                ));
-                requires_elevation = Some(scope == ScopeChoice::System);
-            }
-        }
-
         Ok(ConfirmOverrides {
             scope: self.selected_scope,
             sha256,
