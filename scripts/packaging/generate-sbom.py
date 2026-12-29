@@ -367,22 +367,15 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
-    """Generate CycloneDX 1.5, SPDX 2.3, and SLSA provenance JSON files."""
-    args = parse_args()
-    repo_root = Path(args.repo_root).resolve()
-    out_dir = Path(args.out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    artifacts_dir = Path(args.artifacts_dir).resolve() if args.artifacts_dir else None
-
+def _build_sbom_context(
+    args: argparse.Namespace, repo_root: Path, lock_path: Path
+) -> tuple[SbomContext, str, set[str]]:
+    """Build normalized SBOM metadata context from repository and CLI inputs."""
     version, ws_license, ws_members = _load_workspace_meta(repo_root)
     tag = args.tag or f"v{version}"
     prefix = args.prefix or f"yapa-{tag}"
     epoch = _resolve_source_date_epoch(repo_root, args.source_date_epoch)
     epoch_iso = datetime.fromtimestamp(epoch, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    git_commit = _resolve_git_commit(repo_root)
-
-    lock_path = repo_root / "Cargo.lock"
     lock_sha256 = _sha256_file(lock_path)
     ctx = SbomContext(
         tag=tag,
@@ -390,16 +383,15 @@ def main() -> int:
         ws_license=ws_license,
         epoch=epoch,
         epoch_iso=epoch_iso,
-        git_commit=git_commit,
+        git_commit=_resolve_git_commit(repo_root),
         lock_sha256=lock_sha256,
         seed_bytes=f"{tag}:{version}:{epoch}:{lock_sha256}".encode(),
     )
+    return ctx, prefix, ws_members
 
-    licenses_map = _load_cargo_metadata_licenses(repo_root) if args.enrich_licenses else {}
-    packages, deps_map = _load_lock_packages(lock_path, ws_members, ws_license, licenses_map)
-    subjects = _collect_subjects(artifacts_dir)
 
-    cdx = build_cyclonedx(ctx, packages, deps_map)
+def _validate_cyclonedx(cdx: dict[str, Any]) -> None:
+    """Validate CycloneDX bom-ref uniqueness and dependency closure."""
     bom_refs = [cdx["metadata"]["component"]["bom-ref"], *(c["bom-ref"] for c in cdx["components"])]
     if len(bom_refs) != len(set(bom_refs)):
         raise ValueError("Duplicate CycloneDX bom-ref detected")
@@ -408,6 +400,23 @@ def main() -> int:
         if dep["ref"] not in known_refs or not set(dep["dependsOn"]).issubset(known_refs):
             raise ValueError(f"Unresolved CycloneDX dependency ref: {dep['ref']}")
 
+
+def main() -> int:
+    """Generate CycloneDX 1.5, SPDX 2.3, and SLSA provenance JSON files."""
+    args = parse_args()
+    repo_root = Path(args.repo_root).resolve()
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    artifacts_dir = Path(args.artifacts_dir).resolve() if args.artifacts_dir else None
+
+    lock_path = repo_root / "Cargo.lock"
+    ctx, prefix, ws_members = _build_sbom_context(args, repo_root, lock_path)
+    licenses_map = _load_cargo_metadata_licenses(repo_root) if args.enrich_licenses else {}
+    packages, deps_map = _load_lock_packages(lock_path, ws_members, ctx.ws_license, licenses_map)
+    subjects = _collect_subjects(artifacts_dir)
+
+    cdx = build_cyclonedx(ctx, packages, deps_map)
+    _validate_cyclonedx(cdx)
     (out_dir / f"{prefix}.cdx.json").write_text(
         json.dumps(cdx, indent=2) + "\n", encoding="utf-8"
     )
@@ -417,7 +426,7 @@ def main() -> int:
     (out_dir / f"{prefix}-provenance.json").write_text(
         json.dumps(build_provenance(ctx, subjects), indent=2) + "\n", encoding="utf-8"
     )
-    print(f"SBOM_OK prefix={prefix} packages={len(packages)} subjects={len(subjects)} epoch={epoch}")
+    print(f"SBOM_OK prefix={prefix} packages={len(packages)} subjects={len(subjects)} epoch={ctx.epoch}")
     return 0
 
 

@@ -1478,11 +1478,17 @@ fn assert_dialog_smoke_and_vivid_theme(
     let mut themed_cfg = cfg_snap.clone();
     themed_cfg.ui.theme = rpmx_core::config::UiTheme::Catppuccin;
     themed_cfg.ui.surface = rpmx_core::config::UiSurfaceStyle::Vivid;
+    themed_cfg.ui.color_scheme = rpmx_core::config::UiColorScheme::Dark;
     controller.emit(AppMsg::ApplySavedConfig(Box::new(themed_cfg)));
     controller.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    flush_events(12);
     win.set_default_size(1280, 800);
     set_test_color_scheme(win, true);
     flush_events(14);
+    assert!(
+        adw::StyleManager::default().is_dark(),
+        "catppuccin vivid dark style manager must be dark"
+    );
     assert!(win.has_css_class("rpmx-vivid"));
     maybe_capture_shot(
         shots_dir,
@@ -10570,8 +10576,15 @@ fn capture_visual_pr_and_nightly_tiers(
     let mut vivid_cfg = cfg_snap;
     vivid_cfg.ui.theme = rpmx_core::config::UiTheme::Catppuccin;
     vivid_cfg.ui.surface = rpmx_core::config::UiSurfaceStyle::Vivid;
+    vivid_cfg.ui.color_scheme = rpmx_core::config::UiColorScheme::Dark;
     ctrl.emit(AppMsg::ApplySavedConfig(Box::new(vivid_cfg)));
+    flush_events(12);
     set_test_color_scheme(&win, true);
+    assert!(
+        adw::StyleManager::default().is_dark(),
+        "catppuccin vivid dark style manager must be dark before capture"
+    );
+    assert!(win.has_css_class("rpmx-vivid"));
     capture_visual_shot(
         shots_dir,
         &win,
@@ -10581,27 +10594,7 @@ fn capture_visual_pr_and_nightly_tiers(
     );
 
     if full_matrix {
-        let mut norm_cfg = ctrl.model().state().config().clone();
-        norm_cfg.ui.theme = rpmx_core::config::UiTheme::Cobalt;
-        norm_cfg.ui.surface = rpmx_core::config::UiSurfaceStyle::Subtle;
-        norm_cfg.ui.color_scheme = rpmx_core::config::UiColorScheme::Light;
-        ctrl.emit(AppMsg::ApplySavedConfig(Box::new(norm_cfg)));
-        flush_events(10);
-        set_test_color_scheme(&win, false);
-        ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
-        capture_visual_shot(shots_dir, &win, "dashboard-light-1920x1080", 1920, 1080);
-        set_test_color_scheme(&win, true);
-        ctrl.emit(AppMsg::SelectTab(ViewTab::Browse));
-        capture_visual_shot(shots_dir, &win, "browse-dark-1920x1080", 1920, 1080);
-        set_test_color_scheme(&win, false);
-        gtk_settings.set_gtk_xft_dpi(96 * 1024 * 3 / 2);
-        ctrl.emit(AppMsg::SelectTab(ViewTab::Installed));
-        capture_visual_shot(shots_dir, &win, "installed-scale-150-1280x800", 1280, 800);
-        gtk_settings.set_gtk_xft_dpi(96 * 1024 * 2);
-        set_test_color_scheme(&win, true);
-        ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
-        capture_visual_shot(shots_dir, &win, "dashboard-scale-200-1920x1080", 1920, 1080);
-        gtk_settings.set_gtk_xft_dpi(96 * 1024);
+        capture_visual_full_matrix(&ctrl, &win, &gtk_settings, shots_dir);
     }
     close_controller(ctrl, &win);
 
@@ -10623,6 +10616,35 @@ fn capture_visual_pr_and_nightly_tiers(
     if env::var_os("ADW_DEBUG_HIGH_CONTRAST").is_none() {
         run_high_contrast_capture_child(shots_dir);
     }
+}
+
+fn capture_visual_full_matrix(
+    ctrl: &relm4::Controller<AppModel>,
+    win: &adw::ApplicationWindow,
+    gtk_settings: &gtk::Settings,
+    shots_dir: Option<&Path>,
+) {
+    let mut norm_cfg = ctrl.model().state().config().clone();
+    norm_cfg.ui.theme = rpmx_core::config::UiTheme::Cobalt;
+    norm_cfg.ui.surface = rpmx_core::config::UiSurfaceStyle::Subtle;
+    norm_cfg.ui.color_scheme = rpmx_core::config::UiColorScheme::Light;
+    ctrl.emit(AppMsg::ApplySavedConfig(Box::new(norm_cfg)));
+    flush_events(10);
+    set_test_color_scheme(win, false);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    capture_visual_shot(shots_dir, win, "dashboard-light-1920x1080", 1920, 1080);
+    set_test_color_scheme(win, true);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Browse));
+    capture_visual_shot(shots_dir, win, "browse-dark-1920x1080", 1920, 1080);
+    set_test_color_scheme(win, false);
+    gtk_settings.set_gtk_xft_dpi(96 * 1024 * 3 / 2);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Installed));
+    capture_visual_shot(shots_dir, win, "installed-scale-150-1280x800", 1280, 800);
+    gtk_settings.set_gtk_xft_dpi(96 * 1024 * 2);
+    set_test_color_scheme(win, true);
+    ctrl.emit(AppMsg::SelectTab(ViewTab::Dashboard));
+    capture_visual_shot(shots_dir, win, "dashboard-scale-200-1920x1080", 1920, 1080);
+    gtk_settings.set_gtk_xft_dpi(96 * 1024);
 }
 
 fn run_visual_matrix_suite(base_dir: &Path, shots_dir: Option<&Path>, tier: &str) {

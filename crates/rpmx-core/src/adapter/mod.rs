@@ -7,6 +7,8 @@ mod dnf;
 pub mod dnf_solver;
 #[path = "fedora/ostree_overrides.rs"]
 pub mod ostree_overrides;
+#[path = "fedora/ostree_query.rs"]
+mod ostree_query;
 pub mod protection;
 #[path = "fedora/rpm_ostree.rs"]
 mod rpm_ostree;

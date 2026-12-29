@@ -113,16 +113,49 @@ pub(crate) fn emit_apply_result(
     }
 }
 
-fn run_adopt(
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn execute_adopt(
     ctx: &DispatchCtx<'_>,
     path: &Path,
     name: Option<&str>,
     github: Option<&str>,
 ) -> ExitCode {
     let output = ctx.cli.output;
+    let adopt_paths =
+        AdoptPaths::from_env().with_appimage_dir_config(ctx.config.appimage.dir.as_deref());
+    if ctx.cli.dry_run || !ctx.cli.yes {
+        let outcome =
+            match plan_adopt_target_with_paths(&adopt_paths, path, name, github, ctx.runner) {
+                Ok(out) => out,
+                Err(err) => return fail_backend(output, &err),
+            };
+        let source = outcome
+            .changes
+            .first()
+            .map_or("appimage", |c| c.source.as_str())
+            .to_owned();
+        let meta = PlanPromptMeta {
+            action: "adopt",
+            source: &source,
+            requires_elevation: false,
+        };
+        return emit_plan_or_confirm(output, ctx.cli.dry_run, &meta, outcome);
+    }
+    emit_apply_result(
+        output,
+        apply_adopt_target_with_paths(&adopt_paths, path, name, github, ctx.runner),
+    )
+}
+
+fn run_adopt(
+    ctx: &DispatchCtx<'_>,
+    path: &Path,
+    name: Option<&str>,
+    github: Option<&str>,
+) -> ExitCode {
     if ctx.cli.system {
         return fail_backend(
-            output,
+            ctx.cli.output,
             &BackendError::UnsupportedOp(
                 "`adopt` only supports user-scoped targets; omit `--system`".to_owned(),
             ),
@@ -130,36 +163,13 @@ fn run_adopt(
     }
     #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
     {
-        let adopt_paths =
-            AdoptPaths::from_env().with_appimage_dir_config(ctx.config.appimage.dir.as_deref());
-        if ctx.cli.dry_run || !ctx.cli.yes {
-            let outcome =
-                match plan_adopt_target_with_paths(&adopt_paths, path, name, github, ctx.runner) {
-                    Ok(out) => out,
-                    Err(err) => return fail_backend(output, &err),
-                };
-            let source = outcome
-                .changes
-                .first()
-                .map_or("appimage", |c| c.source.as_str())
-                .to_owned();
-            let meta = PlanPromptMeta {
-                action: "adopt",
-                source: &source,
-                requires_elevation: false,
-            };
-            return emit_plan_or_confirm(output, ctx.cli.dry_run, &meta, outcome);
-        }
-        emit_apply_result(
-            output,
-            apply_adopt_target_with_paths(&adopt_paths, path, name, github, ctx.runner),
-        )
+        execute_adopt(ctx, path, name, github)
     }
     #[cfg(not(any(feature = "provider-appimage", feature = "provider-tarball")))]
     {
         let _ = (path, name, github);
         fail_backend(
-            output,
+            ctx.cli.output,
             &BackendError::UnsupportedOp(
                 "adoption requires `provider-appimage` or `provider-tarball` feature".to_owned(),
             ),

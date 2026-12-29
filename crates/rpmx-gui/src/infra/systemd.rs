@@ -971,7 +971,21 @@ mod tests {
         write_mock_script(&dir, "systemctl", ctl_sh);
         let (gdbus, ctl) = (dir.join("gdbus"), dir.join("systemctl"));
         assert!(!send_headless_update_notification_with(&gdbus, 0));
-        assert!(send_headless_update_notification_with(&gdbus, 4));
+        let gdbus_log = dir.join("gdbus.log");
+        let sent = retry_etxtbsy(|| {
+            if send_headless_update_notification_with(&gdbus, 4) {
+                Ok(true)
+            } else if fs::read_to_string(&gdbus_log)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                Err("Text file busy".to_owned())
+            } else {
+                Ok(false)
+            }
+        })
+        .expect("gdbus retry");
+        assert!(sent);
         let ok = retry_etxtbsy(|| {
             run_systemctl_user_with(&ctl, &s_args(&["is-enabled", TIMER_UNIT_NAME]))
         })
@@ -980,7 +994,7 @@ mod tests {
         let err =
             retry_etxtbsy(|| run_systemctl_user_with(&ctl, &s_args(&["fail-now"]))).unwrap_err();
         assert!(err.contains("mock-ctl-err"));
-        let log = fs::read_to_string(dir.join("gdbus.log")).unwrap_or_default();
+        let log = fs::read_to_string(&gdbus_log).unwrap_or_default();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(log.lines().count(), 1);
         assert!(log.contains("4 software update(s) ready in YAPA."));

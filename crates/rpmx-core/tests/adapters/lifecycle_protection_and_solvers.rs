@@ -1477,3 +1477,38 @@ fn zypper_unpriv_exit5_rpm_fallback_enforces_cascade_protection() {
         "unexpected error: {err:?}"
     );
 }
+
+#[test]
+fn ostree_override_reset_allows_inactive_requested_overrides_and_rejects_unknown() {
+    let status = serde_json::json!({
+        "deployments": [{
+            "booted": true,
+            "staged": false,
+            "base-removals": [],
+            "base-local-replacements": [],
+            "base-remote-replacements": [],
+            "requested-base-local-replacements": ["foo-1.2-1.fc41.x86_64"],
+            "requested-base-remote-replacements": ["bar"],
+            "requested-base-removals": ["baz"]
+        }]
+    });
+    let status_s = status.to_string();
+    let runner = ExactArgsRunner::new(vec![
+        Ok(ok(&status_s)),
+        Ok(ok(&status_s)),
+        Ok(ok(&status_s)),
+        Ok(ok(&status_s)),
+    ]);
+    let adapter = RpmOstreeAdapter::new(&runner);
+    for pkg in ["foo", "bar", "baz"] {
+        let out = adapter
+            .plan_ostree_override(&OstreeOverrideOp::Reset(vec![pkg.into()]))
+            .expect("inactive requested override should be resettable");
+        assert_eq!(out.changes[0].action, "override-reset");
+        assert_eq!(out.changes[0].name, pkg);
+    }
+    let err = adapter
+        .plan_ostree_override(&OstreeOverrideOp::Reset(vec!["missing-pkg".into()]))
+        .expect_err("unknown package must still fail");
+    assert!(matches!(err, BackendError::NotFound(_)));
+}
