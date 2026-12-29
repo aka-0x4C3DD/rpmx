@@ -503,9 +503,9 @@ pub fn send_headless_update_notification(count: usize) {
     send_headless_update_notification_with(Path::new("gdbus"), count);
 }
 
-fn send_headless_update_notification_with(program: &Path, count: usize) -> bool {
+fn try_headless_update_notification_with(program: &Path, count: usize) -> Result<bool, String> {
     if count == 0 {
-        return false;
+        return Ok(false);
     }
     let body = format!("{count} software update(s) ready in YAPA.");
     // nosemgrep: AIK_Rust-command-injection
@@ -529,7 +529,12 @@ fn send_headless_update_notification_with(program: &Path, count: usize) -> bool 
             "5000",
         ])
         .output()
-        .is_ok_and(|o| o.status.success())
+        .map(|o| o.status.success())
+        .map_err(|e| format!("failed invoking `gdbus`: {e}"))
+}
+
+fn send_headless_update_notification_with(program: &Path, count: usize) -> bool {
+    try_headless_update_notification_with(program, count).unwrap_or(false)
 }
 
 fn write_file_atomic(dest: &Path, content: &[u8]) -> Result<(), String> {
@@ -862,6 +867,22 @@ mod tests {
             Path::new("false"),
             2
         ));
+        assert_eq!(
+            try_headless_update_notification_with(Path::new("true"), 0),
+            Ok(false)
+        );
+        assert_eq!(
+            try_headless_update_notification_with(Path::new("false"), 2),
+            Ok(false)
+        );
+        let notify_err =
+            try_headless_update_notification_with(Path::new("/nonexistent/rpmx-missing-tool"), 2)
+                .expect_err("missing gdbus binary");
+        assert!(notify_err.contains("failed invoking `gdbus`"));
+        assert!(!send_headless_update_notification_with(
+            Path::new("/nonexistent/rpmx-missing-tool"),
+            2
+        ));
 
         assert_eq!(
             run_command_capture(Path::new("sh"), &["-c", "printf 'hello'"], "sh-ok").as_deref(),
@@ -971,20 +992,8 @@ mod tests {
         write_mock_script(&dir, "systemctl", ctl_sh);
         let (gdbus, ctl) = (dir.join("gdbus"), dir.join("systemctl"));
         assert!(!send_headless_update_notification_with(&gdbus, 0));
-        let gdbus_log = dir.join("gdbus.log");
-        let sent = retry_etxtbsy(|| {
-            if send_headless_update_notification_with(&gdbus, 4) {
-                Ok(true)
-            } else if fs::read_to_string(&gdbus_log)
-                .unwrap_or_default()
-                .is_empty()
-            {
-                Err("Text file busy".to_owned())
-            } else {
-                Ok(false)
-            }
-        })
-        .expect("gdbus retry");
+        let sent = retry_etxtbsy(|| try_headless_update_notification_with(&gdbus, 4))
+            .expect("gdbus spawn");
         assert!(sent);
         let ok = retry_etxtbsy(|| {
             run_systemctl_user_with(&ctl, &s_args(&["is-enabled", TIMER_UNIT_NAME]))
@@ -994,7 +1003,7 @@ mod tests {
         let err =
             retry_etxtbsy(|| run_systemctl_user_with(&ctl, &s_args(&["fail-now"]))).unwrap_err();
         assert!(err.contains("mock-ctl-err"));
-        let log = fs::read_to_string(&gdbus_log).unwrap_or_default();
+        let log = fs::read_to_string(dir.join("gdbus.log")).unwrap_or_default();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(log.lines().count(), 1);
         assert!(log.contains("4 software update(s) ready in YAPA."));
