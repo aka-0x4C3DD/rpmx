@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess  # nosec B404
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -482,30 +483,62 @@ def _format_report(
     return json.dumps(report, indent=2) + "\n", (0 if failed_cnt == 0 else 1)
 
 
-def _resolve_report_target(out_dir: Path, report_json: Path | None) -> Path:
+def _trusted_bases() -> tuple[Path, ...]:
+    """Return canonical non-tainted base directories permitted for output files."""
+    return (
+        Path.cwd().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+        Path.home().resolve(),
+        Path("/out").resolve(),
+    )
+
+
+def _resolve_out_dir(parser: argparse.ArgumentParser, raw_out_dir: Path) -> Path:
+    """Anchor `--out-dir` to a trusted base directory and forbid `..` traversal."""
+    if ".." in raw_out_dir.parts:
+        parser.error(f"Refusing parent-traversal --out-dir: {raw_out_dir!r}")
+    resolved = raw_out_dir.resolve()
+    for base in _trusted_bases():
+        if resolved.is_relative_to(base):
+            rel = resolved.relative_to(base)
+            return base / rel
+    parser.error(f"--out-dir must reside under cwd, temp, home, or /out: {raw_out_dir!r}")
+
+
+def _validate_rel_parts(parser: argparse.ArgumentParser, rel: Path) -> Path:
+    """Validate every segment of `rel` and return `rel` or raise `parser.error`."""
+    try:
+        for part in rel.parts:
+            _validate_scenario_name(part)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return rel
+
+
+def _resolve_report_target(parser: argparse.ArgumentParser, out_dir: Path, report_json: Path | None) -> Path:
     """Resolve and strictly contain `--report-json` inside `out_dir`."""
     if report_json is None:
-        return _safe_child_path(out_dir, "visual-report.json")
+        return out_dir / "visual-report.json"
     if ".." in report_json.parts:
-        raise ValueError(f"Refusing parent-traversal report path: {report_json!r}")
-    _validate_scenario_name(report_json.name)
-    if report_json.is_absolute():
-        candidate = Path(os.path.realpath(str(report_json)))
-        if not candidate.is_relative_to(out_dir) or candidate == out_dir:
-            raise ValueError(f"Refusing report path outside {out_dir}: {report_json!r}")
-        return candidate
-    for part in report_json.parts:
-        _validate_scenario_name(part)
-    return _safe_child_path(out_dir, str(report_json))
+        parser.error(f"Refusing parent-traversal --report-json: {report_json!r}")
+    if not report_json.is_absolute() and len(report_json.parts) == 1:
+        return out_dir / _validate_rel_parts(parser, Path(report_json.name))
+    candidate = report_json.resolve()
+    if not candidate.is_relative_to(out_dir) or candidate == out_dir:
+        parser.error(f"--report-json must resolve inside --out-dir ({out_dir}): {report_json!r}")
+    return out_dir / _validate_rel_parts(parser, candidate.relative_to(out_dir))
 
 
 def main() -> int:
     """CLI entrypoint for visual regression diffing."""
     parser, args = _parse_args()
-    out_dir = Path(os.path.realpath(str(args.out_dir)))
-    report_path = _resolve_report_target(out_dir, args.report_json)
+    out_dir = _resolve_out_dir(parser, args.out_dir)
+    report_path = _resolve_report_target(parser, out_dir, args.report_json)
     diffs_dir = _safe_child_path(out_dir, "diffs")
-    jobs = _collect_jobs(parser, args, diffs_dir)
+    try:
+        jobs = _collect_jobs(parser, args, diffs_dir)
+    except ValueError as exc:
+        parser.error(str(exc))
     if not jobs:
         print("error: no PNG scenarios found to compare", file=sys.stderr)
         return 2
