@@ -491,6 +491,16 @@ Chronological record of every completed engineering run: **Before**, **During**,
   - **Showcase Screenshots & Documentation (M5):** Captured and visually verified live post-R1 `rpmx-gui` screenshots under [`screenshots/`](../../screenshots/README.md) (`dashboard-desktop.png`, `installed-3col.png`, `updates-dark.png`), updated [`README.md`](../../README.md) with live showcase embed, grounded Mermaid diagrams, packaging/container/QA documentation, and a portable `<div align="center">` `#yapa--rpmx` footer, and expanded [`CONTRIBUTING.md`](../../CONTRIBUTING.md) with clean-machine onboarding, container/visual/packaging workflows, external requirements, and troubleshooting.
 - **End** — Local documentation, drift, secret, and E2E doc-parity checks verified (`typos`, `lychee --offline --include-fragments`, `check-upstream-drift.sh --offline`, `gitleaks`, `aikido_scan_paths`, and `validate_readme_and_svgs` / `validate_contribution_docs`), preparing final Stage-3 gate verification prior to PR #18 replies, thread resolution, and push.
 
+## Run — 2026-12-30 — UI Shell Modularization (`<450` NLOC), Aikido Cache Repair & Hardware GPU Re-Verification (`feat/uninstall-lifecycle-headless-gtk-row-redesign` @ `4a89667`..HEAD)
+
+- **Before** — PR #18 (`4a89667`) had `52` passing GitHub checks and `37/37` resolved review threads, with `1` remaining `Codacy Static Code Analysis` file-length annotation on [`crates/rpmx-gui/src/ui/mod.rs`](../../crates/rpmx-gui/src/ui/mod.rs) (`3,620` NLOC vs `500`-NLOC threshold), plus missing local `~/.cache/aikido-mcp/` `opengrep-cli`/`checkov` binaries from an interrupted download.
+- **During** —
+  - Split [`crates/rpmx-gui/src/ui/mod.rs`](../../crates/rpmx-gui/src/ui/mod.rs) (`327` NLOC) into 11 focused private submodules under `crates/rpmx-gui/src/ui/shell/` (`callbacks.rs`, `component.rs`, `app_queries.rs`, `app_tabs.rs`, `app_actions.rs`, `app_dispatch.rs`, `shell_header.rs`, `shell_layout.rs`, `shell_scaffold.rs`, `shell_events.rs`, `shell_sync.rs`), keeping every file between `133` and `426` NLOC with zero public API changes, zero wildcard imports, and zero `lizard` warnings.
+  - Repaired local Aikido MCP cache (`opengrep-cli`, `345` SAST rules, `checkov`) and verified `aikido_scan_paths` across all 12 `ui/` files (`0` issues, `0` scanner errors).
+  - Re-verified `cargo fmt --all -- --check`, strict `cargo clippy` (`--all-features` + complexity + `--no-default-features`), `cargo nextest run -p rpmx-gui --all-features`, live `real_systemd_user_timer_and_dbus_integration` (`1 passed`), and `scripts/visual/run-visual-suite.sh --tier pr --no-containers` on `/dev/dri/renderD128` (`mutter-wayland-cairo` `15/15`, `mutter-wayland-llvmpipe-gl` `5/5`, hardware `mutter-wayland-hw-gl` `5/5`, and hardware `mutter-wayland-hw-vulkan` `5/5` passed).
+- **End** — Committing and pushing via full `pre-commit` / `pre-push` hooks to turn `Codacy Static Code Analysis` green on PR #18 before merging.
+
+
 
 
 
