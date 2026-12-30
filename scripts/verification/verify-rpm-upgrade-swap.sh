@@ -7,6 +7,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 RPM_DIR=""
+SRPM_DIR=""
+SAVE_RPM_DIR=""
 DISTRO="all"
 IN_CONTAINER=0
 
@@ -14,6 +16,14 @@ while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --rpm-dir)
       RPM_DIR="${2:?missing path after --rpm-dir}"
+      shift 2
+      ;;
+    --srpm-dir)
+      SRPM_DIR="${2:?missing path after --srpm-dir}"
+      shift 2
+      ;;
+    --save-rpm-dir)
+      SAVE_RPM_DIR="${2:?missing path after --save-rpm-dir}"
       shift 2
       ;;
     --distro)
@@ -26,7 +36,7 @@ while [[ "$#" -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<EOF
-Usage: $0 [--rpm-dir <dir>] [--distro fedora|opensuse|all] [--in-container]
+Usage: $0 [--rpm-dir <dir>] [--srpm-dir <dir>] [--save-rpm-dir <dir>] [--distro fedora|opensuse|all] [--in-container]
 EOF
       exit 0
       ;;
@@ -88,6 +98,23 @@ SPEC
   old_cli_rpm="$(find "$base_top/RPMS" -name 'yapa-cli-*.rpm' ! -name '*-debuginfo-*' ! -name '*-debugsource-*' | head -n 1)"
   [[ -n "$old_cli_rpm" ]]
 
+  echo "=== [$kind] 0. Verify RPM dependency metadata (rpm -qpR / --provides / --conflicts) ==="
+  cli_reqs="$(rpm -qpR "$cli_rpm")"
+  gui_reqs="$(rpm -qpR "$gui_rpm")"
+  cli_conflicts="$(rpm -qp --conflicts "$cli_rpm")"
+  gui_conflicts="$(rpm -qp --conflicts "$gui_rpm")"
+  grep -qE '^polkit([[:space:]]|$)' <<< "$cli_reqs"
+  grep -qE '^curl([[:space:]]|$)' <<< "$cli_reqs"
+  grep -qE '^polkit([[:space:]]|$)' <<< "$gui_reqs"
+  grep -qE '^curl([[:space:]]|$)' <<< "$gui_reqs"
+  grep -qE '^hicolor-icon-theme([[:space:]]|$)' <<< "$gui_reqs"
+  if grep -qE '^rpmx([[:space:]]|$)' <<< "$gui_reqs"; then
+    echo "[$kind] ERROR: standalone yapa-gui must not require external rpmx CLI package" >&2
+    exit 1
+  fi
+  grep -qE '^yapa-gui([[:space:]]|$)' <<< "$cli_conflicts"
+  grep -qE '^yapa-cli([[:space:]]|$)' <<< "$gui_conflicts"
+
   echo "=== [$kind] 1. Install baseline yapa-cli 0.1.0 -> upgrade to yapa-cli ${pkg_ver} ==="
   if [[ "$kind" == "fedora" ]]; then
     dnf install -y --setopt=install_weak_deps=False --setopt=timeout=15 --setopt=minrate=50000 \
@@ -134,6 +161,52 @@ SPEC
   [[ "$(/usr/bin/rpmx --version)" == *"$pkg_ver"* ]]
   [[ ! -e /usr/bin/rpmx-gui ]]
 
+  echo "=== [$kind] 4. Clean uninstall yapa-cli ==="
+  if [[ "$kind" == "fedora" ]]; then
+    dnf remove -y yapa-cli >/dev/null
+  else
+    zypper --non-interactive remove yapa-cli >/dev/null
+  fi
+  if rpm -q yapa-cli >/dev/null 2>/dev/null; then
+    echo "[$kind] ERROR: yapa-cli remained installed after uninstall" >&2
+    exit 1
+  fi
+  [[ ! -e /usr/bin/rpmx ]]
+  [[ ! -e /usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy ]]
+
+  echo "=== [$kind] 5. Fresh install yapa-gui -> clean uninstall yapa-gui ==="
+  if [[ "$kind" == "fedora" ]]; then
+    dnf install -y --setopt=install_weak_deps=False "$gui_rpm" >/dev/null
+  else
+    zypper --non-interactive --no-gpg-checks install --no-recommends "$gui_rpm" >/dev/null
+  fi
+  [[ "$(rpm -q --queryformat '%{VERSION}' yapa-gui)" == "$pkg_ver" ]]
+  [[ -x /usr/bin/rpmx ]]
+  [[ -x /usr/bin/rpmx-gui ]]
+  if [[ "$kind" == "fedora" ]]; then
+    dnf remove -y yapa-gui >/dev/null
+  else
+    zypper --non-interactive remove yapa-gui >/dev/null
+  fi
+  if rpm -q yapa-gui >/dev/null 2>/dev/null; then
+    echo "[$kind] ERROR: yapa-gui remained installed after uninstall" >&2
+    exit 1
+  fi
+  for orphan in \
+    /usr/bin/rpmx \
+    /usr/bin/rpmx-gui \
+    /usr/share/polkit-1/actions/io.github.aka_0x4C3DD.rpmx.policy \
+    /usr/share/applications/io.github.aka_0x4C3DD.rpmx.desktop \
+    /usr/share/metainfo/io.github.aka_0x4C3DD.rpmx.metainfo.xml \
+    /usr/share/icons/hicolor/scalable/apps/io.github.aka_0x4C3DD.rpmx.svg \
+    /usr/lib/systemd/user/rpmx-update-check.service \
+    /usr/lib/systemd/user/rpmx-update-check.timer; do
+    if [[ -e "$orphan" ]]; then
+      echo "[$kind] ERROR: orphan file remained after yapa-gui uninstall: $orphan" >&2
+      exit 1
+    fi
+  done
+
   rm -rf "$base_tmp"
   echo "[$kind] RPM_UPGRADE_SWAP_CASE_OK"
 }
@@ -176,11 +249,12 @@ run_container_distro() {
         bash /mnt/verify.sh --in-container --distro '$kind' --rpm-dir /rpms
       "
   else
-    mkdir -p "$WORK_TMP/rpms-$kind"
+    mkdir -p "$WORK_TMP/rpms-$kind" "$WORK_TMP/srpms-$kind"
     podman run --rm --security-opt label=disable \
       -v "$REPO_ROOT/scripts/verification/verify-rpm-upgrade-swap.sh:/mnt/verify.sh:ro" \
       -v "$WORK_TMP/sources:/sources:ro" \
       -v "$WORK_TMP/rpms-$kind:/out" \
+      -v "$WORK_TMP/srpms-$kind:/srpm-out" \
       "$image" bash -euo pipefail -c "
         if [[ '$kind' == 'fedora' ]]; then
           dnf install -y --setopt=install_weak_deps=False --setopt=timeout=15 --setopt=minrate=50000 \
@@ -195,10 +269,22 @@ run_container_distro() {
         mkdir -p \"\$TOP/SOURCES\" \"\$TOP/SPECS\" \"\$TOP/RPMS\" \"\$TOP/SRPMS\"
         cp /sources/rpmx-*.tar.gz /sources/rpmx-*-vendor.tar.xz \"\$TOP/SOURCES/\"
         cp /sources/rpmx.spec \"\$TOP/SPECS/rpmx.spec\"
-        rpmbuild --define \"_topdir \$TOP\" --define \"dist .$kind\" -bb \"\$TOP/SPECS/rpmx.spec\" >/dev/null
-        find \"\$TOP/RPMS\" -name '*.rpm' ! -name '*-debuginfo-*' ! -name '*-debugsource-*' -exec cp {} /out/ \;
+        rpmbuild --define \"_topdir \$TOP\" --define \"dist .$kind\" -bs \"\$TOP/SPECS/rpmx.spec\" >/dev/null
+        SRPM_FILE=\$(find \"\$TOP/SRPMS\" -name '*.src.rpm' | head -n 1)
+        [[ -n \"\$SRPM_FILE\" ]]
+        rpmbuild --define \"_topdir \$TOP/rebuild\" --define \"dist .$kind\" --rebuild \"\$SRPM_FILE\" >/dev/null
+        find \"\$TOP/rebuild/RPMS\" -name '*.rpm' ! -name '*-debuginfo-*' ! -name '*-debugsource-*' -exec cp {} /out/ \;
+        cp \"\$SRPM_FILE\" /srpm-out/
         bash /mnt/verify.sh --in-container --distro '$kind' --rpm-dir /out
       "
+    if [[ -n "$SRPM_DIR" ]]; then
+      mkdir -p "$SRPM_DIR"
+      cp -f "$WORK_TMP/srpms-$kind"/*.src.rpm "$SRPM_DIR/"
+    fi
+    if [[ -n "$SAVE_RPM_DIR" ]]; then
+      mkdir -p "$SAVE_RPM_DIR"
+      cp -f "$WORK_TMP/rpms-$kind"/*.rpm "$SAVE_RPM_DIR/"
+    fi
   fi
 }
 

@@ -68,7 +68,7 @@ as_test_user() {
 }
 
 echo "=== 1. Workspace & Xvfb GTK widget tests ($KIND) ==="
-as_test_user dbus-run-session -- sh -c "RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' cargo test --workspace --all-features $CARGO_OFFLINE"
+as_test_user dbus-run-session -- sh -c "RPMX_ISOLATED_DISPLAY=1 RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' cargo test --workspace --all-features $CARGO_OFFLINE"
 as_test_user cargo test -p rpmx-core --no-default-features $CARGO_OFFLINE
 as_test_user cargo build --workspace --all-features $CARGO_OFFLINE
 

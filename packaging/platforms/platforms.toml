@@ -1,0 +1,99 @@
+# Extensible Platform Packaging Manifest for YAPA / rpmx
+#
+# Defines supported distribution targets, build/verification entrypoints,
+# reproducibility/SBOM policies, and explicit platform exclusions.
+# New distribution targets may only be promoted from "excluded" to "supported"
+# after their distribution backend is implemented in `crates/rpmx-core/src/platform/distro.rs`
+# (`rpmx_core::distro::DistroFamily`).
+
+[metadata]
+schema_version = 1
+project = "yapa"
+workspace_crate = "rpmx"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aka-0x4C3DD/rpmx"
+
+[policy]
+require_source_date_epoch = true
+require_sboms = ["cyclonedx-1.5", "spdx-2.3"]
+require_checksums = ["SHA256SUMS", "SHA256SUMS.txt", "SOURCE-SHA256SUMS"]
+require_provenance = true
+forbidden_artifact_globs = ["*.deb", "*.udeb", "PKGBUILD", "*.pkg.tar.zst", "*.pkg.tar.xz"]
+forbidden_archive_paths = [".agents/", ".env", ".env.*", "tests/", ".git/", "target/"]
+required_license_files = ["LICENSE-MIT", "LICENSE-APACHE"]
+
+[targets.fedora-rpm]
+status = "supported"
+supported = true
+format = "rpm"
+distro_backends = ["dnf", "dnf5", "rpm-ostree"]
+architectures = ["x86_64", "aarch64"]
+packages = ["yapa-cli", "yapa-gui"]
+spec = "packaging/rpm/rpmx.spec"
+verifier = "scripts/verification/verify-rpm-upgrade-swap.sh"
+container_image = "registry.fedoraproject.org/fedora:43"
+notes = "Split yapa-cli and standalone yapa-gui RPMs; offline vendored build."
+
+[targets.opensuse-rpm]
+status = "supported"
+supported = true
+format = "rpm"
+distro_backends = ["zypper", "transactional-update"]
+architectures = ["x86_64", "aarch64"]
+packages = ["yapa-cli", "yapa-gui"]
+spec = "packaging/rpm/rpmx.spec"
+verifier = "scripts/verification/verify-rpm-upgrade-swap.sh"
+container_image = "registry.opensuse.org/opensuse/tumbleweed:latest"
+notes = "Split yapa-cli and standalone yapa-gui RPMs; offline vendored build."
+
+[targets.srpm]
+status = "supported"
+supported = true
+format = "src.rpm"
+distro_backends = ["dnf", "dnf5", "rpm-ostree", "zypper", "transactional-update"]
+architectures = ["src"]
+spec = "packaging/rpm/rpmx.spec"
+builder = "packaging/rpm/build-vendor-tarball.sh"
+notes = "Verified via rpmbuild -bs and offline rpmbuild --rebuild in clean Fedora/openSUSE containers; staged in srpms-* / COPR / OBS, excluded from end-user GitHub Release uploads."
+
+[targets.flatpak]
+status = "supported"
+supported = true
+format = "flatpak"
+app_id = "io.github.aka_0x4C3DD.rpmx"
+manifest = "packaging/flatpak/io.github.aka_0x4C3DD.rpmx.yml"
+architectures = ["x86_64"]
+packages = ["yapa-gui"]
+verifier = "scripts/integration/flatpak-integration.sh"
+notes = "Sandboxed GUI bundle invoking host rpmx CLI via flatpak-spawn --host rpmx."
+
+[targets.portable-tarball]
+status = "supported"
+supported = true
+format = "tar.gz"
+architectures = ["x86_64", "aarch64"]
+packages = ["yapa-cli", "yapa-gui"]
+baseline_image = "registry.opensuse.org/opensuse/leap:16.0"
+notes = "Portable glibc-2.40 archives built deterministically with SOURCE_DATE_EPOCH."
+
+[targets.vendor-source]
+status = "supported"
+supported = true
+format = "tar.gz+tar.xz"
+architectures = ["src"]
+builder = "packaging/rpm/build-vendor-tarball.sh"
+notes = "Offline source tarball plus cargo vendor --locked archive for --offline builds; excluded from end-user GitHub Release uploads."
+
+[targets.deb]
+status = "excluded"
+supported = false
+format = "deb"
+required_distro_backend = "rpmx_core::distro::DistroFamily (apt/dpkg)"
+reason = "DEB packaging is explicitly excluded until a Debian/Ubuntu distribution backend exists in rpmx_core::distro."
+
+[targets.arch-pkgbuild]
+status = "excluded"
+supported = false
+format = "pkgbuild"
+required_distro_backend = "rpmx_core::distro::DistroFamily (pacman)"
+reason = "Arch PKGBUILD packaging is explicitly excluded until an Arch Linux distribution backend exists in rpmx_core::distro."

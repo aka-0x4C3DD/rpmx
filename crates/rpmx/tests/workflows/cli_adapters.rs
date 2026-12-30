@@ -5080,3 +5080,5 @@ fn diagnostics_and_unknown_source_cli_error_paths_return_expected_codes() {
         assert_eq!(unk.status.code(), Some(15));
     }
 }
+
+mod cli_lifecycle;

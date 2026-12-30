@@ -10,9 +10,9 @@ on:
       - "crates/rpmx-gui/**"
       - "packaging/**"
       - "scripts/**"
+      - "tests/visual/**"
       - ".github/workflows/gui-ci.yml"
   push:
-    branches: [main]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -21,6 +21,7 @@ on:
       - "crates/rpmx-gui/**"
       - "packaging/**"
       - "scripts/**"
+      - "tests/visual/**"
       - ".github/workflows/gui-ci.yml"
   schedule:
     - cron: "37 6 * * 1"
@@ -80,7 +81,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy -p rpmx-gui --all-targets --features gtk -- -D warnings
-      - run: dbus-run-session -- sh -c "RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' cargo test -p rpmx-gui --features gtk"
+      - run: dbus-run-session -- sh -c "RPMX_ISOLATED_DISPLAY=1 RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s '-screen 0 1440x900x24' cargo test -p rpmx-gui --features gtk"
       - run: cargo build --locked -p rpmx-gui --features gtk
       - name: Test GTK widgets and startup on native Wayland
         run: |
@@ -179,7 +180,7 @@ jobs:
       - name: Run full workspace, Xvfb/Wayland GTK, and live systemd user timer tests
         run: |
           cargo test --workspace --all-features
-          RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1440x900x24" cargo test -p rpmx-gui --features gtk --test gtk_widgets
+          RPMX_ISOLATED_DISPLAY=1 RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1440x900x24" cargo test -p rpmx-gui --features gtk --test gtk_widgets
           scripts/e2e/test-wayland.sh
           if command -v systemctl >/dev/null 2>&1 && systemctl --user is-system-running >/dev/null 2>&1; then
             RPMX_REAL_SYSTEMD_TEST=1 cargo test -p rpmx-gui --features gtk --test gui_model real_systemd_user_timer_and_dbus_integration -- --nocapture
@@ -189,3 +190,74 @@ jobs:
           fi
           cargo build --locked -p rpmx
           sh scripts/integration/offline-container-smoke.sh target/debug/rpmx
+
+  visual-regression:
+    name: Visual Regression & Multi-DE Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - name: Fetch locked Cargo dependencies on runner
+        run: cargo fetch --locked
+      - name: Install Podman for deterministic QA visual container
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman
+      - name: Run per-commit or PR multi-DE visual regression suite
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          TIER="pr"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TIER="per-commit"
+          fi
+          OUT_DIR="$GITHUB_WORKSPACE/target/visual-artifacts/$TIER"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+          chmod 777 "$OUT_DIR"
+
+          QA_IMAGE="ghcr.io/aka-0x4c3dd/rpmx-opensuse-qa:main"
+          if ! podman pull "$QA_IMAGE" >/dev/null 2>&1; then
+            QA_IMAGE="localhost/rpmx-opensuse-qa-ci:local"
+            podman build --target qa -f packaging/containers/Dockerfile.opensuse -t "$QA_IMAGE" .
+          fi
+
+          CARGO_REG="${CARGO_HOME:-$HOME/.cargo}/registry"
+          POD_ARGS=(--rm --userns=keep-id -v "$GITHUB_WORKSPACE:/work:ro" -v "$OUT_DIR:/out")
+          if [ -d "$CARGO_REG" ]; then
+            POD_ARGS+=(-v "$CARGO_REG:/work-cargo-reg:ro")
+          fi
+
+          podman run "${POD_ARGS[@]}" \
+            -e CARGO_HOME=/tmp/rpmx-cargo \
+            -e CARGO_TARGET_DIR=/tmp/rpmx-vis-target \
+            -e GITHUB_ACTIONS=true \
+            "$QA_IMAGE" \
+            sh -eu -c '
+              mkdir -p /tmp/rpmx-cargo /tmp/rpmx-src
+              if [ -d /work-cargo-reg ]; then
+                cp -a /work-cargo-reg /tmp/rpmx-cargo/registry
+              fi
+              tar -C /work --exclude=target --exclude=.git --exclude=graphify-out -cf - . | tar -C /tmp/rpmx-src -xf -
+              cd /tmp/rpmx-src
+              exec bash scripts/visual/run-visual-suite.sh --tier "$1" --suite core --out-dir /out --no-containers --no-hardware-gpu
+            ' _ "$TIER"
+      - name: Upload visual regression diffs, report, and matrix
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visual-regression-${{ github.event_name }}-${{ github.run_id }}
+          path: |
+            target/visual-artifacts/*/diffs/
+            target/visual-artifacts/*/reports/
+            target/visual-artifacts/*/visual-report.json
+            target/visual-artifacts/*/visual-matrix.json
+          if-no-files-found: ignore
+          retention-days: 14

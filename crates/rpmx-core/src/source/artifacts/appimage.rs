@@ -1,5 +1,6 @@
 //! User-scoped `AppImage` [`SourceProvider`] with desktop entry generation and `AppImageUpdate`.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 #[cfg(unix)]
@@ -12,13 +13,19 @@ use crate::adapter::{
 };
 use crate::distro::is_binary_available;
 use crate::events::{PlannedChange, unix_now_secs};
+use crate::source::appimage_desktop::{
+    collect_matching_desktop_launchers, desktop_targets_canon_bin,
+};
+use crate::source::appimage_external::parse_external_appimage_dirs_env;
 use crate::source::staging::ArchiveStage;
+use crate::source::xdg_trash::move_to_xdg_trash;
 use crate::source::{
     SourceProvider, UserXdgDirs, cleanup_user_xdg_dirs, compute_sha256,
-    copy_regular_file_no_symlinks, ensure_unprivileged_for_data_cleanup, is_http_url, metadata_uri,
-    parse_rollback_id, preflight_user_xdg_dirs, regular_file_exists, reserve_backup_dir,
-    resolve_user_xdg_dirs, safe_single_component, strip_version_and_arch_suffix,
-    validate_sha256_hex, verified_backup_dir, xdg_candidates_for_name,
+    copy_regular_file_no_symlinks, ensure_unprivileged_for_data_cleanup, is_clean_absolute_dir_var,
+    is_http_url, metadata_uri, parse_rollback_id, preflight_user_xdg_dirs, regular_file_exists,
+    reserve_backup_dir, resolve_user_xdg_dirs, safe_single_component,
+    strip_version_and_arch_suffix, validate_sha256_hex, verified_backup_dir,
+    xdg_candidates_for_name,
 };
 use crate::state::{
     JournalEntry, NewJournalEntry, StatePaths, StateScope, StateStore, resolve_state_paths,
@@ -59,24 +66,58 @@ pub fn resolve_appimage_paths() -> AppImagePaths {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HomeExternalScan {
+    Disabled,
+    DefaultHomeDirs,
+}
+
 /// User-scoped `AppImage` provider (`~/.local/share/rpmx/appimages`).
 pub struct AppImageProvider<'r> {
-    paths: AppImagePaths,
+    pub(super) paths: AppImagePaths,
     xdg_dirs: UserXdgDirs,
+    pub(super) home_dir: Option<PathBuf>,
+    pub(super) external_dirs: Option<Vec<PathBuf>>,
+    pub(super) home_external_scan: HomeExternalScan,
     has_updater: bool,
     desktop_entry: bool,
     backup_on_overwrite: bool,
     max_backups: usize,
-    runner: &'r dyn CommandRunner,
+    pub(super) runner: &'r dyn CommandRunner,
+}
+
+fn is_env_var_unset(
+    get_var: &mut impl FnMut(&str) -> Option<std::ffi::OsString>,
+    name: &str,
+) -> bool {
+    get_var(name)
+        .as_deref()
+        .is_none_or(std::ffi::OsStr::is_empty)
+}
+
+fn home_external_scan_policy_with(
+    mut get_var: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> HomeExternalScan {
+    if is_env_var_unset(&mut get_var, "RPMX_APPIMAGE_DIR")
+        && is_env_var_unset(&mut get_var, "MOCK_BACKEND")
+    {
+        HomeExternalScan::DefaultHomeDirs
+    } else {
+        HomeExternalScan::Disabled
+    }
 }
 
 impl<'r> AppImageProvider<'r> {
     /// Creates an [`AppImageProvider`] using paths and updater availability resolved from the environment.
     #[must_use]
     pub fn from_env(runner: &'r dyn CommandRunner) -> Self {
+        let home_external_scan = home_external_scan_policy_with(|k| env::var_os(k));
         Self {
             paths: resolve_appimage_paths(),
             xdg_dirs: resolve_user_xdg_dirs(),
+            home_dir: env::var_os("HOME").and_then(is_clean_absolute_dir_var),
+            external_dirs: parse_external_appimage_dirs_env(),
+            home_external_scan,
             has_updater: is_binary_available("AppImageUpdate"),
             desktop_entry: true,
             backup_on_overwrite: true,
@@ -98,12 +139,30 @@ impl<'r> AppImageProvider<'r> {
                 data_home: None,
                 cache_home: None,
             },
+            home_dir: None,
+            external_dirs: None,
+            home_external_scan: HomeExternalScan::Disabled,
             has_updater,
             desktop_entry: true,
             backup_on_overwrite: true,
             max_backups: 5,
             runner,
         }
+    }
+
+    /// Configures explicit external directories scanned for unadopted `AppImage` binaries.
+    #[must_use]
+    pub fn with_external_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.external_dirs = Some(dirs);
+        self
+    }
+
+    /// Overrides the `$HOME` root used for external `AppImage` discovery and adoption.
+    #[must_use]
+    pub fn with_home_dir(mut self, home: PathBuf) -> Self {
+        self.home_dir = Some(home);
+        self.home_external_scan = HomeExternalScan::DefaultHomeDirs;
+        self
     }
 
     /// Applies `config.appimage` directory (unless `$RPMX_APPIMAGE_DIR` overrides it) and `.desktop` policy.
@@ -114,7 +173,7 @@ impl<'r> AppImageProvider<'r> {
             .is_none_or(std::ffi::OsStr::is_empty)
             && let Some(custom) = dir.map(str::trim).filter(|s| !s.is_empty())
         {
-            self.paths.appimages_dir = expand_tilde_path(custom);
+            self.paths.appimages_dir = crate::source::expand_tilde_path(custom);
         }
         self.desktop_entry = desktop_entry;
         self
@@ -154,7 +213,7 @@ impl<'r> AppImageProvider<'r> {
     }
 
     /// Constructs a [`StateStore`] backed by this provider's configured DB paths.
-    fn state_store(&self) -> StateStore {
+    pub(super) fn state_store(&self) -> StateStore {
         StateStore::with_paths(
             self.paths.state.user_db.clone(),
             self.paths.state.system_db.clone(),
@@ -182,37 +241,38 @@ impl<'r> AppImageProvider<'r> {
             .ok_or_else(|| BackendError::NotFound(pkg.to_owned()))
     }
 
-    /// Scans `appimages_dir` for managed `AppImage` files, excluding `github-releases`-owned binaries.
-    fn installed_images(&self) -> Result<Vec<(String, PathBuf)>, BackendError> {
-        let scan_error =
-            |err| BackendError::Io(format!("failed scanning installed AppImages: {err}"));
-        let entries = match fs::read_dir(&self.paths.appimages_dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(scan_error(e)),
+    /// Scans `appimages_dir` and adopted manifests for managed `AppImage` files, excluding `github-releases`-owned binaries.
+    pub(super) fn installed_images(&self) -> Result<Vec<(String, PathBuf)>, BackendError> {
+        let mut images = self.scan_managed_appimages_dir()?;
+        let mut seen_paths: HashSet<PathBuf> = images.iter().map(|(_, p)| p.clone()).collect();
+        for (id, bin_path, _) in self.adopted_external_records()? {
+            if seen_paths.insert(bin_path.clone()) {
+                images.push((id, bin_path));
+            }
+        }
+        Ok(images)
+    }
+
+    fn scan_managed_appimages_dir(&self) -> Result<Vec<(String, PathBuf)>, BackendError> {
+        let Some(entries) = open_optional_appimages_dir(&self.paths.appimages_dir)? else {
+            return Ok(Vec::new());
         };
         let gh_owned = self.github_owned_appimage_paths()?;
         let mut images = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(scan_error)?;
-            let path = entry.path();
-            if !entry.file_type().map_err(scan_error)?.is_file() || gh_owned.contains(&path) {
-                continue;
-            }
-            if let Some(name) = path.file_name().and_then(|s| s.to_str())
-                && has_appimage_ext(name)
+            let entry = entry.map_err(|e| appimage_scan_error(&e))?;
+            if let Some(item) = read_managed_appimage_entry(&entry, &gh_owned)
+                .map_err(|e| appimage_scan_error(&e))?
             {
-                images.push((strip_appimage_ext(name).to_owned(), path));
+                images.push(item);
             }
         }
         Ok(images)
     }
 
     /// Collects all `AppImage` paths owned by the `github-releases` provider in user state.
-    fn github_owned_appimage_paths(
-        &self,
-    ) -> Result<std::collections::HashSet<PathBuf>, BackendError> {
-        let mut owned = std::collections::HashSet::new();
+    pub(super) fn github_owned_appimage_paths(&self) -> Result<HashSet<PathBuf>, BackendError> {
+        let mut owned = HashSet::new();
         let store = self.state_store();
         // A failed ownership lookup must not expose GitHub-managed files to removal.
         let rows = store.list_manifests_for_source(Some(StateScope::User), "github-releases")?;
@@ -242,8 +302,21 @@ impl<'r> AppImageProvider<'r> {
         Ok(())
     }
 
+    /// Rejects installing an `AppImage` whose derived ID collides with an existing adopted `AppImage`.
+    fn ensure_not_adopted_collision(&self, id: &str, dest_bin: &Path) -> Result<(), BackendError> {
+        for (adopted_id, adopted_bin, _) in self.adopted_external_records()? {
+            if adopted_id.eq_ignore_ascii_case(id) && adopted_bin != dest_bin {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "an adopted AppImage `{adopted_id}` already exists at `{}`; remove it first before installing `{id}`",
+                    adopted_bin.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Appends an `appimage` history record to user state, ignoring storage errors.
-    fn record_history_best_effort(&self, command: &str, summary: Option<&str>) {
+    pub(super) fn record_history_best_effort(&self, command: &str, summary: Option<&str>) {
         let _ = self.state_store().record_history(
             StateScope::User,
             "appimage",
@@ -260,36 +333,103 @@ impl<'r> AppImageProvider<'r> {
         bin_path: &Path,
     ) -> Result<Vec<String>, BackendError> {
         let mut cands = xdg_candidates_for_name(id, false);
-        let scan_error =
-            |err| BackendError::Io(format!("failed checking for shared AppImage data: {err}"));
-        for entry in fs::read_dir(&self.paths.appimages_dir).map_err(scan_error)? {
-            let path = entry.map_err(scan_error)?.path();
-            if path == bin_path {
+        for (other_id, other_bin) in self.installed_images()? {
+            if other_bin == bin_path {
                 continue;
             }
-            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !has_appimage_ext(fname) {
-                continue;
-            }
-            let other_id = strip_appimage_ext(fname);
-            let stem = strip_version_and_arch_suffix(other_id);
+            let stem = strip_version_and_arch_suffix(&other_id);
             // Even an exact ID can be the shared stem of a versioned sibling.
-            cands.retain(|c| !c.eq_ignore_ascii_case(other_id) && !c.eq_ignore_ascii_case(stem));
+            cands.retain(|c| !c.eq_ignore_ascii_case(&other_id) && !c.eq_ignore_ascii_case(stem));
         }
         Ok(cands)
     }
 
-    /// Resolves an installed `AppImage` binary path and optional `.desktop` launcher for removal.
-    fn removal_files(&self, pkg: &str) -> Result<(String, PathBuf, Option<PathBuf>), BackendError> {
-        let (id, bin) = self.find_installed(pkg)?;
+    /// Resolves an installed `AppImage` binary path and verified `.desktop` launchers for removal.
+    fn removal_files(&self, pkg: &str) -> Result<(String, PathBuf, Vec<PathBuf>), BackendError> {
+        let (id, bin) = match self.find_installed(pkg) {
+            Ok(pair) => pair,
+            Err(BackendError::NotFound(_)) => return Err(self.classify_unmanaged_target(pkg)),
+            Err(err) => return Err(err),
+        };
         if !regular_file_exists(&bin)? {
             return Err(BackendError::NotFound(pkg.to_owned()));
         }
-        let desktop = self.desktop_path(&id);
-        let launcher = regular_file_exists(&desktop)?.then_some(desktop);
-        Ok((id, bin, launcher))
+        let launchers = self.collect_verified_launchers(&id, &bin)?;
+        Ok((id, bin, launchers))
+    }
+
+    fn classify_unmanaged_target(&self, pkg: &str) -> BackendError {
+        if ensure_unprivileged_for_data_cleanup().is_ok()
+            && let Ok(externals) = self.discover_external_appimages()
+        {
+            let trimmed = pkg.trim();
+            let needle = strip_appimage_ext(trimmed);
+            let is_external = externals.iter().any(|ext| {
+                ext.id.eq_ignore_ascii_case(needle) || ext.binary_path == Path::new(trimmed)
+            });
+            if is_external {
+                return BackendError::UnsupportedOp(format!(
+                    "`{pkg}` is an external AppImage; run `Manage with YAPA` (`rpmx adopt`) before removing it"
+                ));
+            }
+        }
+        BackendError::NotFound(pkg.to_owned())
+    }
+
+    fn collect_verified_launchers(
+        &self,
+        id: &str,
+        bin_path: &Path,
+    ) -> Result<Vec<PathBuf>, BackendError> {
+        let mut launchers = Vec::new();
+        let mut seen = HashSet::new();
+        let managed = self.desktop_path(id);
+        if regular_file_exists(&managed)? {
+            push_unique_launcher(&mut launchers, &mut seen, managed);
+        }
+        self.append_adopted_launchers(id, bin_path, &mut launchers, &mut seen)?;
+        self.append_matching_desktop_launchers(bin_path, &mut launchers, &mut seen);
+        Ok(launchers)
+    }
+
+    fn append_adopted_launchers(
+        &self,
+        id: &str,
+        bin_path: &Path,
+        launchers: &mut Vec<PathBuf>,
+        seen: &mut HashSet<PathBuf>,
+    ) -> Result<(), BackendError> {
+        let Some((_, files)) =
+            self.state_store()
+                .find_manifest_for_source(StateScope::User, "appimage", id)?
+        else {
+            return Ok(());
+        };
+        let canon_bin = fs::canonicalize(bin_path).ok();
+        for f in files.iter().filter(|f| f.path.ends_with(".desktop")) {
+            let p = PathBuf::from(&f.path);
+            if regular_file_exists(&p)?
+                && canon_bin
+                    .as_deref()
+                    .is_some_and(|cb| desktop_targets_canon_bin(&p, cb))
+            {
+                push_unique_launcher(launchers, seen, p);
+            }
+        }
+        Ok(())
+    }
+
+    fn append_matching_desktop_launchers(
+        &self,
+        bin_path: &Path,
+        launchers: &mut Vec<PathBuf>,
+        seen: &mut HashSet<PathBuf>,
+    ) {
+        if let Ok(canon_bin) = fs::canonicalize(bin_path) {
+            for p in collect_matching_desktop_launchers(&self.paths.applications_dir, &canon_bin) {
+                push_unique_launcher(launchers, seen, p);
+            }
+        }
     }
 
     /// Collects verified non-symlink portable `.home` and `.config` sidecar directories for `id`.
@@ -395,32 +535,39 @@ impl SourceProvider for AppImageProvider<'_> {
             .collect())
     }
 
-    /// Returns metadata for an installed `AppImage` matching `pkg`.
+    /// Returns metadata for an installed or discovered external `AppImage` matching `pkg`.
     fn info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
-        let (id, bin_path) = self.find_installed(pkg)?;
-        let desktop_path = self.desktop_path(&id);
-        let summary = read_desktop_origin(&desktop_path)
-            .unwrap_or_else(|| format!("Installed at {}", bin_path.display()));
-        Ok(PackageDetails {
-            name: id,
-            version: "installed".to_owned(),
-            source: "appimage".to_owned(),
-            installed: true,
-            summary: Some(summary),
-            description: Some(format!("Managed AppImage binary: {}", bin_path.display())),
-            arch: None,
-            repo: Some(self.paths.appimages_dir.to_string_lossy().into_owned()),
-            license: None,
-        })
+        match self.find_installed(pkg) {
+            Ok((id, bin_path)) => {
+                let desktop_path = self.desktop_path(&id);
+                let summary = read_desktop_origin(&desktop_path)
+                    .unwrap_or_else(|| format!("Installed at {}", bin_path.display()));
+                Ok(PackageDetails {
+                    name: id,
+                    version: "installed".to_owned(),
+                    source: "appimage".to_owned(),
+                    installed: true,
+                    summary: Some(summary),
+                    description: Some(format!("Managed AppImage binary: {}", bin_path.display())),
+                    arch: None,
+                    repo: Some(self.paths.appimages_dir.to_string_lossy().into_owned()),
+                    license: None,
+                })
+            }
+            Err(BackendError::NotFound(_)) => self.external_info(pkg),
+            Err(err) => Err(err),
+        }
     }
 
-    /// Lists installed user-scoped `AppImages` (returns empty for [`ListFilter::Updates`]).
+    /// Lists installed user-scoped and discovered external `AppImages` (returns empty for [`ListFilter::Updates`]).
     fn list(&self, filter: ListFilter) -> Result<Vec<PackageSummary>, BackendError> {
         if filter == ListFilter::Updates {
             return Ok(Vec::new());
         }
         let mut items = Vec::new();
+        let mut seen_names = HashSet::new();
         for (id, path) in self.installed_images()? {
+            seen_names.insert(id.to_ascii_lowercase());
             let desktop_path = self.desktop_path(&id);
             let summary = read_desktop_origin(&desktop_path)
                 .or_else(|| Some(path.to_string_lossy().into_owned()));
@@ -434,6 +581,7 @@ impl SourceProvider for AppImageProvider<'_> {
                 scope: Some("user".to_owned()),
             });
         }
+        self.append_external_summaries(&mut items, &mut seen_names)?;
         items.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(items)
     }
@@ -487,6 +635,13 @@ impl SourceProvider for AppImageProvider<'_> {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+struct AppImageExtraLauncherBackup {
+    blob: String,
+    sha256: String,
+    dest_path: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 struct AppImageBackupMeta {
     id: String,
     bin_blob: String,
@@ -495,6 +650,12 @@ struct AppImageBackupMeta {
     bin_sha256: Option<String>,
     desktop_sha256: Option<String>,
     mode: u32,
+    #[serde(default)]
+    dest_bin_path: Option<String>,
+    #[serde(default)]
+    dest_desktop_path: Option<String>,
+    #[serde(default)]
+    extra_launchers: Vec<AppImageExtraLauncherBackup>,
 }
 
 impl AppImageProvider<'_> {
@@ -502,6 +663,7 @@ impl AppImageProvider<'_> {
         let id = derive_app_id(&metadata_uri(target))?;
         let dest_bin = self.paths.appimages_dir.join(format!("{id}.AppImage"));
         self.ensure_not_github_owned(&dest_bin)?;
+        self.ensure_not_adopted_collision(&id, &dest_bin)?;
         if !is_http_url(target) {
             let src = Path::new(target);
             if !src.is_file() {
@@ -527,20 +689,21 @@ impl AppImageProvider<'_> {
         &self,
         pkg: &str,
         delete_data: bool,
-        op: &MutatingOp,
+        _op: &MutatingOp,
     ) -> Result<ActionOutcome, BackendError> {
-        let (id, bin_path, _) = self.removal_files(pkg)?;
+        let (id, bin_path, launchers) = self.removal_files(pkg)?;
         if delete_data {
             ensure_unprivileged_for_data_cleanup()?;
             let candidates = self.appimage_xdg_candidates(&id, &bin_path)?;
             preflight_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
             let _ = self.collect_verified_portable_sidecars(&id)?;
         }
-        let (_action, _, changes) = op_action_and_changes(op, "appimage");
+        let changes = build_appimage_remove_changes(&id, &bin_path, &launchers);
+        let paths_summary = format_appimage_remove_paths(&bin_path, &launchers);
         let summary = if delete_data {
-            format!("Remove AppImage {id} and user data/cache")
+            format!("Remove AppImage {id} ({paths_summary}) and user data/cache")
         } else {
-            format!("Remove AppImage {id}")
+            format!("Remove AppImage {id} ({paths_summary})")
         };
         Ok(ActionOutcome {
             staged: false,
@@ -588,6 +751,28 @@ impl AppImageProvider<'_> {
         })
     }
 
+    fn verify_backup_blob(
+        &self,
+        dir: &Path,
+        name: &str,
+        expected: &str,
+    ) -> Result<(), BackendError> {
+        safe_single_component(name, "AppImage backup blob")?;
+        validate_sha256_hex(expected)?;
+        let path = dir.join(name);
+        if !regular_file_exists(&path)? {
+            return Err(BackendError::Io(format!(
+                "missing AppImage backup blob `{name}`"
+            )));
+        }
+        if !compute_sha256(self.runner, &path)?.eq_ignore_ascii_case(expected) {
+            return Err(BackendError::Io(format!(
+                "AppImage backup SHA256 mismatch for `{name}`"
+            )));
+        }
+        Ok(())
+    }
+
     /// Verifies that every backup blob recorded in `meta` exists and matches its `SHA256` digest.
     fn verify_backup(&self, dir: &Path, meta: &AppImageBackupMeta) -> Result<(), BackendError> {
         if meta.bin_sha256.is_none() || meta.desktop_blob.is_some() != meta.desktop_sha256.is_some()
@@ -604,19 +789,10 @@ impl AppImageProvider<'_> {
         .into_iter()
         .flatten()
         {
-            safe_single_component(name, "AppImage backup blob")?;
-            validate_sha256_hex(expected)?;
-            let path = dir.join(name);
-            if !regular_file_exists(&path)? {
-                return Err(BackendError::Io(format!(
-                    "missing AppImage backup blob `{name}`"
-                )));
-            }
-            if !compute_sha256(self.runner, &path)?.eq_ignore_ascii_case(expected) {
-                return Err(BackendError::Io(format!(
-                    "AppImage backup SHA256 mismatch for `{name}`"
-                )));
-            }
+            self.verify_backup_blob(dir, name, expected)?;
+        }
+        for extra in &meta.extra_launchers {
+            self.verify_backup_blob(dir, &extra.blob, &extra.sha256)?;
         }
         Ok(())
     }
@@ -643,46 +819,189 @@ impl AppImageProvider<'_> {
         let meta: AppImageBackupMeta = serde_json::from_str(meta_raw)
             .map_err(|e| BackendError::Io(format!("invalid AppImage backup metadata: {e}")))?;
         safe_single_component(&meta.id, "AppImage ID")?;
-        let dest_bin = self
-            .paths
-            .appimages_dir
-            .join(format!("{}.AppImage", meta.id));
+        let (dest_bin, dest_desktop, extra_desktops) = self.resolve_rollback_destinations(&meta)?;
         self.ensure_not_github_owned(&dest_bin)?;
+        self.ensure_rollback_no_id_collision(&meta.id, &dest_bin)?;
         self.verify_backup(&dir, &meta)?;
         regular_file_exists(&dest_bin)?;
         if meta.desktop_blob.is_some() {
-            regular_file_exists(&self.desktop_path(&meta.id))?;
+            regular_file_exists(&dest_desktop)?;
+        }
+        for extra_dest in &extra_desktops {
+            regular_file_exists(extra_dest)?;
         }
         Ok((store, entry, meta, dir))
     }
 
-    fn snapshot_appimage_backup(
+    fn ensure_rollback_no_id_collision(
         &self,
         id: &str,
-        bin_path: &Path,
-        dir: &Path,
-    ) -> Result<AppImageBackupMeta, BackendError> {
-        let bin_blob = "app.AppImage".to_owned();
-        let desktop_path = self.desktop_path(id);
-        let mode = copy_regular_file_no_symlinks(bin_path, &dir.join(&bin_blob), None)?;
-        let (desktop_blob, desktop_sha256) = if regular_file_exists(&desktop_path)? {
-            let dname = "app.desktop".to_owned();
-            let _ = copy_regular_file_no_symlinks(&desktop_path, &dir.join(&dname), None)?;
-            (
-                Some(dname),
-                Some(compute_sha256(self.runner, &desktop_path)?),
-            )
-        } else {
-            (None, None)
+        dest_bin: &Path,
+    ) -> Result<(), BackendError> {
+        for (existing_id, existing_path) in self.installed_images()? {
+            if existing_id.eq_ignore_ascii_case(id) && existing_path != dest_bin {
+                return Err(BackendError::UnsupportedOp(format!(
+                    "cannot roll back `{id}`: another AppImage `{existing_id}` is already installed at `{}`",
+                    existing_path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_rollback_launcher_path(&self, raw_desk: &str) -> Result<PathBuf, BackendError> {
+        let target = Path::new(raw_desk);
+        let fname = validate_rollback_filename(
+            target,
+            |n| n.ends_with(".desktop"),
+            "AppImage launcher restore path",
+        )?;
+        let parent = target.parent().ok_or_else(|| {
+            BackendError::UnsupportedOp("invalid AppImage launcher restore path".to_owned())
+        })?;
+        let mut roots = self.adoption_allowed_roots().unwrap_or_default();
+        if let Some(canon) = crate::source::canonical_non_symlink_dir(&self.paths.applications_dir)
+        {
+            roots.push((Some(self.paths.applications_dir.clone()), canon));
+        }
+        if let Ok(canon_parent) =
+            verify_restore_parent_dir(parent, &roots, "AppImage launcher restore path")
+        {
+            return Ok(canon_parent.join(fname));
+        }
+        if is_missing_apps_dir_restore_target(parent, &self.paths.applications_dir)? {
+            return Ok(parent.join(fname));
+        }
+        Err(BackendError::UnsupportedOp(format!(
+            "refusing AppImage launcher restore path outside allowed directories `{raw_desk}`"
+        )))
+    }
+
+    fn resolve_rollback_bin_target(
+        &self,
+        meta: &AppImageBackupMeta,
+    ) -> Result<PathBuf, BackendError> {
+        match meta.dest_bin_path.as_deref() {
+            Some(raw_bin) => validate_rollback_external_path(
+                raw_bin,
+                &self.adoption_allowed_roots()?,
+                has_appimage_ext,
+                "AppImage restore path",
+            ),
+            None => Ok(self
+                .paths
+                .appimages_dir
+                .join(format!("{}.AppImage", meta.id))),
+        }
+    }
+
+    fn resolve_rollback_destinations(
+        &self,
+        meta: &AppImageBackupMeta,
+    ) -> Result<(PathBuf, PathBuf, Vec<PathBuf>), BackendError> {
+        let bin_target = self.resolve_rollback_bin_target(meta)?;
+        let desk_target = match meta.dest_desktop_path.as_deref() {
+            Some(raw_desk) => self.validate_rollback_launcher_path(raw_desk)?,
+            None => self.desktop_path(&meta.id),
         };
-        let meta = AppImageBackupMeta {
-            id: id.to_owned(),
-            bin_blob,
-            bin_sha256: Some(compute_sha256(self.runner, bin_path)?),
+        let mut extra_desktops = Vec::with_capacity(meta.extra_launchers.len());
+        for extra in &meta.extra_launchers {
+            extra_desktops.push(self.validate_rollback_launcher_path(&extra.dest_path)?);
+        }
+        Ok((bin_target, desk_target, extra_desktops))
+    }
+
+    fn snapshot_extra_launchers(
+        &self,
+        launchers: &[PathBuf],
+        dir: &Path,
+    ) -> Result<Vec<AppImageExtraLauncherBackup>, BackendError> {
+        let mut extras = Vec::new();
+        for (idx, path) in launchers.iter().enumerate().skip(1) {
+            if !regular_file_exists(path)? {
+                continue;
+            }
+            let blob = format!("extra-{idx}.desktop");
+            let _ = copy_regular_file_no_symlinks(path, &dir.join(&blob), None)?;
+            extras.push(AppImageExtraLauncherBackup {
+                blob,
+                sha256: compute_sha256(self.runner, path)?,
+                dest_path: path.to_string_lossy().into_owned(),
+            });
+        }
+        Ok(extras)
+    }
+
+    fn snapshot_primary_desktop(
+        &self,
+        desk: Option<&Path>,
+        dir: &Path,
+    ) -> Result<(Option<String>, Option<String>), BackendError> {
+        let Some(desk_path) = desk else {
+            return Ok((None, None));
+        };
+        if !regular_file_exists(desk_path)? {
+            return Ok((None, None));
+        }
+        let dname = "app.desktop".to_owned();
+        let _ = copy_regular_file_no_symlinks(desk_path, &dir.join(&dname), None)?;
+        Ok((Some(dname), Some(compute_sha256(self.runner, desk_path)?)))
+    }
+}
+
+struct AppImageBackupTarget<'a> {
+    id: &'a str,
+    bin_path: &'a Path,
+    launchers: &'a [PathBuf],
+    is_adopted: bool,
+}
+
+impl AppImageProvider<'_> {
+    fn assemble_backup_meta(
+        target: &AppImageBackupTarget<'_>,
+        primary_desk: Option<&Path>,
+        bin_meta: (u32, String),
+        primary: (Option<String>, Option<String>),
+        extra_launchers: Vec<AppImageExtraLauncherBackup>,
+    ) -> AppImageBackupMeta {
+        let (mode, bin_sha256) = bin_meta;
+        let (desktop_blob, desktop_sha256) = primary;
+        let dest_desktop_path = desktop_blob
+            .is_some()
+            .then(|| primary_desk.map(|p| p.to_string_lossy().into_owned()))
+            .flatten();
+        AppImageBackupMeta {
+            id: target.id.to_owned(),
+            bin_blob: "app.AppImage".to_owned(),
+            bin_sha256: Some(bin_sha256),
             desktop_blob,
             desktop_sha256,
             mode,
-        };
+            dest_bin_path: target
+                .is_adopted
+                .then(|| target.bin_path.to_string_lossy().into_owned()),
+            dest_desktop_path,
+            extra_launchers,
+        }
+    }
+
+    fn snapshot_appimage_backup(
+        &self,
+        target: &AppImageBackupTarget<'_>,
+        dir: &Path,
+    ) -> Result<AppImageBackupMeta, BackendError> {
+        let mode = copy_regular_file_no_symlinks(target.bin_path, &dir.join("app.AppImage"), None)?;
+        let primary_desk = target.launchers.first().map(PathBuf::as_path);
+        let primary = self.snapshot_primary_desktop(primary_desk, dir)?;
+        let extra_launchers = self.snapshot_extra_launchers(target.launchers, dir)?;
+        let bin_sha = compute_sha256(self.runner, target.bin_path)?;
+        let meta = Self::assemble_backup_meta(
+            target,
+            primary_desk,
+            (mode, bin_sha),
+            primary,
+            extra_launchers,
+        );
         self.verify_backup(dir, &meta)?;
         Ok(meta)
     }
@@ -691,11 +1010,10 @@ impl AppImageProvider<'_> {
         &self,
         store: &StateStore,
         jid: i64,
-        id: &str,
-        bin_path: &Path,
+        target: &AppImageBackupTarget<'_>,
     ) -> Result<(), BackendError> {
         let dir = reserve_backup_dir(store, StateScope::User, "appimage", jid)?;
-        let meta = match self.snapshot_appimage_backup(id, bin_path, &dir) {
+        let meta = match self.snapshot_appimage_backup(target, &dir) {
             Ok(m) => m,
             Err(err) => {
                 let _ = fs::remove_dir_all(&dir);
@@ -717,11 +1035,36 @@ impl AppImageProvider<'_> {
         Ok(self.backup_on_overwrite && self.max_backups > 0 && regular_file_exists(bin_path)?)
     }
 
-    /// Backs up an existing `AppImage` binary and optional `.desktop` file before overwrite or removal.
+    fn persist_appimage_journal_backup(
+        &self,
+        target: &AppImageBackupTarget<'_>,
+        op: &str,
+        origin_hint: Option<&str>,
+    ) -> Result<(), BackendError> {
+        let store = self.state_store();
+        let jid = store.record_journal(
+            StateScope::User,
+            &NewJournalEntry {
+                source: "appimage",
+                op,
+                target: target.id,
+                previous_ref: origin_hint,
+                backup_dir: None,
+                metadata_json: None,
+                ts: unix_now_secs(),
+            },
+        )?;
+        self.persist_backup_snapshot(&store, jid, target)?;
+        let _ = store.prune_backup_dirs(StateScope::User, "appimage", self.max_backups)?;
+        Ok(())
+    }
+
+    /// Backs up an existing `AppImage` binary and verified `.desktop` launchers before overwrite or removal.
     fn save_backup(
         &self,
         id: &str,
         bin_path: &Path,
+        launchers: &[PathBuf],
         op: &str,
         origin_hint: Option<&str>,
     ) -> Result<(), BackendError> {
@@ -729,43 +1072,102 @@ impl AppImageProvider<'_> {
             return Ok(());
         }
         safe_single_component(id, "AppImage ID")?;
-        let store = self.state_store();
-        let jid = store.record_journal(
-            StateScope::User,
-            &NewJournalEntry {
-                source: "appimage",
-                op,
-                target: id,
-                previous_ref: origin_hint,
-                backup_dir: None,
-                metadata_json: None,
-                ts: unix_now_secs(),
-            },
-        )?;
-        self.persist_backup_snapshot(&store, jid, id, bin_path)?;
-        let _ = store.prune_backup_dirs(StateScope::User, "appimage", self.max_backups)?;
+        let canon_managed = fs::canonicalize(&self.paths.appimages_dir).ok();
+        let is_adopted = !crate::source::appimage_external::is_inside_managed_dir(
+            bin_path,
+            &self.paths.appimages_dir,
+            canon_managed.as_deref(),
+        );
+        let default_launchers = [self.desktop_path(id)];
+        let target_launchers = if launchers.is_empty() && !is_adopted {
+            &default_launchers[..]
+        } else {
+            launchers
+        };
+        let target = AppImageBackupTarget {
+            id,
+            bin_path,
+            launchers: target_launchers,
+            is_adopted,
+        };
+        self.persist_appimage_journal_backup(&target, op, origin_hint)
+    }
+
+    fn restore_desktop_file(
+        dir: &Path,
+        blob: &str,
+        dest: &Path,
+        restored: &mut Vec<PathBuf>,
+    ) -> Result<(), BackendError> {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                BackendError::Io(format!("failed creating desktop restore dir: {e}"))
+            })?;
+        }
+        let _ = copy_regular_file_no_symlinks(&dir.join(blob), dest, None)?;
+        restored.push(dest.to_path_buf());
         Ok(())
     }
 
-    /// Restores an `AppImage` binary and optional `.desktop` entry from a verified backup directory.
-    fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
-        let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
-        let dest_bin = self
-            .paths
-            .appimages_dir
-            .join(format!("{}.AppImage", meta.id));
+    fn restore_rollback_bin(
+        dir: &Path,
+        meta: &AppImageBackupMeta,
+        dest_bin: &Path,
+    ) -> Result<(), BackendError> {
+        if let Some(parent) = dest_bin.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| BackendError::Io(format!("failed creating restore dir: {e}")))?;
+        }
         #[cfg(unix)]
         let restore_mode = Some(meta.mode | 0o755);
         #[cfg(not(unix))]
         let restore_mode = Some(meta.mode);
-        let _ = copy_regular_file_no_symlinks(&dir.join(&meta.bin_blob), &dest_bin, restore_mode)?;
+        let _ = copy_regular_file_no_symlinks(&dir.join(&meta.bin_blob), dest_bin, restore_mode)?;
+        Ok(())
+    }
+
+    fn restore_rollback_desktops(
+        dir: &Path,
+        meta: &AppImageBackupMeta,
+        dest_desktop: &Path,
+        extra_desktops: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, BackendError> {
+        let mut restored_desktops = Vec::new();
         if let Some(ref desk_blob) = meta.desktop_blob {
-            let _ = copy_regular_file_no_symlinks(
-                &dir.join(desk_blob),
-                &self.desktop_path(&meta.id),
-                None,
-            )?;
+            Self::restore_desktop_file(dir, desk_blob, dest_desktop, &mut restored_desktops)?;
         }
+        for (extra, extra_dest) in meta.extra_launchers.iter().zip(extra_desktops) {
+            Self::restore_desktop_file(dir, &extra.blob, extra_dest, &mut restored_desktops)?;
+        }
+        Ok(restored_desktops)
+    }
+
+    fn record_adopted_rollback_state(
+        &self,
+        meta: &AppImageBackupMeta,
+        dest_bin: &Path,
+        restored_desktops: &[PathBuf],
+    ) -> Result<(), BackendError> {
+        let (true, Some(bin_sha)) = (meta.dest_bin_path.is_some(), meta.bin_sha256.as_ref()) else {
+            return Ok(());
+        };
+        let entries = crate::source::appimage_external::build_adopted_file_entries(
+            self.runner,
+            dest_bin,
+            bin_sha.clone(),
+            restored_desktops,
+        )?;
+        self.persist_adopted_appimage(&meta.id, dest_bin, bin_sha.clone(), &entries)
+    }
+
+    /// Restores an `AppImage` binary and all backed-up `.desktop` entries from a verified backup directory.
+    fn apply_rollback(&self, tx_id: Option<&str>) -> Result<ActionOutcome, BackendError> {
+        let (store, entry, meta, dir) = self.resolve_rollback(tx_id)?;
+        let (dest_bin, dest_desktop, extra_desktops) = self.resolve_rollback_destinations(&meta)?;
+        Self::restore_rollback_bin(&dir, &meta, &dest_bin)?;
+        let restored_desktops =
+            Self::restore_rollback_desktops(&dir, &meta, &dest_desktop, &extra_desktops)?;
+        self.record_adopted_rollback_state(&meta, &dest_bin, &restored_desktops)?;
         store.mark_journal_rolled_back(StateScope::User, entry.id)?;
         Ok(ActionOutcome {
             staged: false,
@@ -863,6 +1265,7 @@ impl AppImageProvider<'_> {
         desktop_dest: &Path,
     ) -> Result<(), BackendError> {
         self.ensure_not_github_owned(dest_bin)?;
+        self.ensure_not_adopted_collision(id, dest_bin)?;
         self.prepare_install_dirs(desktop_dest)?;
         regular_file_exists(dest_bin)?;
         let stage = self.stage_validated_appimage(target)?;
@@ -870,6 +1273,7 @@ impl AppImageProvider<'_> {
         self.save_backup(
             id,
             dest_bin,
+            &[],
             "install",
             prev_origin.as_deref().or(Some("overwritten")),
         )?;
@@ -898,66 +1302,141 @@ impl AppImageProvider<'_> {
         })
     }
 
-    /// Backs up and removes an installed `AppImage`, launcher, and optional user data/sidecars.
+    /// Backs up and removes an installed `AppImage`, launchers, and optional user data/sidecars.
     fn apply_remove(
         &self,
         pkg: &str,
         delete_data: bool,
-        op: &MutatingOp,
+        _op: &MutatingOp,
     ) -> Result<ActionOutcome, BackendError> {
-        let (id, bin_path, launcher) = self.removal_files(pkg)?;
-        let (candidates, sidecars) = if delete_data {
-            ensure_unprivileged_for_data_cleanup()?;
-            let cands = self.appimage_xdg_candidates(&id, &bin_path)?;
-            preflight_user_xdg_dirs(&self.xdg_dirs, &cands)?;
-            let sc = self.collect_verified_portable_sidecars(&id)?;
-            (cands, sc)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let prev_origin = launcher.as_deref().and_then(read_desktop_origin);
+        ensure_unprivileged_for_data_cleanup()?;
+        let (id, bin_path, launchers) = self.removal_files(pkg)?;
+        let (candidates, sidecars) = self.preflight_remove_cleanup(&id, &bin_path, delete_data)?;
+        let prev_origin = launchers
+            .first()
+            .and_then(|p| read_desktop_origin(p.as_path()));
         self.save_backup(
             &id,
             &bin_path,
+            &launchers,
             "remove",
             prev_origin.as_deref().or(Some("installed")),
         )?;
-        fs::remove_file(&bin_path).map_err(|e| {
-            BackendError::Io(format!("failed removing {}: {e}", bin_path.display()))
-        })?;
-        if let Some(desktop) = launcher {
-            fs::remove_file(&desktop).map_err(|e| {
-                BackendError::Io(format!("failed removing {}: {e}", desktop.display()))
-            })?;
-        }
-        let cleaned_dirs = if delete_data {
-            let mut total = cleanup_user_xdg_dirs(&self.xdg_dirs, &candidates)?;
-            for sc in &sidecars {
-                fs::remove_dir_all(sc).map_err(|err| {
-                    BackendError::Io(format!(
-                        "failed removing AppImage sidecar `{}`: {err}",
-                        sc.display()
-                    ))
-                })?;
-                total += 1;
-            }
-            total
-        } else {
-            0
-        };
+        self.trash_remove_targets(&id, &bin_path, &launchers)?;
+        let cleaned_dirs = self.cleanup_remove_user_data(delete_data, &candidates, &sidecars)?;
         self.record_history_best_effort(&format!("remove {id}"), None);
-        let (_action, _, changes) = op_action_and_changes(op, "appimage");
-        let summary = if delete_data {
-            format!("Removed AppImage {id} (cleaned {cleaned_dirs} user data/cache dir(s))")
-        } else {
-            format!("Removed AppImage {id}")
-        };
-        Ok(ActionOutcome {
-            staged: false,
-            reboot_required: false,
-            summary,
-            changes,
-        })
+        Ok(build_appimage_remove_outcome(
+            &id,
+            &bin_path,
+            &launchers,
+            delete_data.then_some(cleaned_dirs),
+        ))
+    }
+
+    fn trash_remove_targets(
+        &self,
+        id: &str,
+        bin_path: &Path,
+        launchers: &[PathBuf],
+    ) -> Result<(), BackendError> {
+        let data_home = self.xdg_dirs.data_home.as_deref();
+        trash_or_unlink_file(bin_path, data_home)?;
+        for desktop in launchers {
+            trash_or_unlink_file(desktop, data_home)?;
+        }
+        self.state_store()
+            .remove_manifest_for_source(StateScope::User, "appimage", id)
+    }
+
+    fn preflight_remove_cleanup(
+        &self,
+        id: &str,
+        bin_path: &Path,
+        delete_data: bool,
+    ) -> Result<(Vec<String>, Vec<PathBuf>), BackendError> {
+        if !delete_data {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        ensure_unprivileged_for_data_cleanup()?;
+        let cands = self.appimage_xdg_candidates(id, bin_path)?;
+        preflight_user_xdg_dirs(&self.xdg_dirs, &cands)?;
+        let sc = self.collect_verified_portable_sidecars(id)?;
+        Ok((cands, sc))
+    }
+
+    fn cleanup_remove_user_data(
+        &self,
+        delete_data: bool,
+        candidates: &[String],
+        sidecars: &[PathBuf],
+    ) -> Result<usize, BackendError> {
+        if !delete_data {
+            return Ok(0);
+        }
+        let mut total = cleanup_user_xdg_dirs(&self.xdg_dirs, candidates)?;
+        for sc in sidecars {
+            fs::remove_dir_all(sc).map_err(|err| {
+                BackendError::Io(format!(
+                    "failed removing AppImage sidecar `{}`: {err}",
+                    sc.display()
+                ))
+            })?;
+            total += 1;
+        }
+        Ok(total)
+    }
+
+    fn external_info(&self, pkg: &str) -> Result<PackageDetails, BackendError> {
+        if ensure_unprivileged_for_data_cleanup().is_ok()
+            && let Ok(externals) = self.discover_external_appimages()
+        {
+            let trimmed = pkg.trim();
+            let needle = strip_appimage_ext(trimmed);
+            if let Some(ext) = externals
+                .into_iter()
+                .find(|e| e.id.eq_ignore_ascii_case(needle) || e.binary_path == Path::new(trimmed))
+            {
+                return Ok(PackageDetails {
+                    name: ext.id,
+                    version: "external".to_owned(),
+                    source: "appimage".to_owned(),
+                    installed: true,
+                    summary: Some(format!("External AppImage ({})", ext.binary_path.display())),
+                    description: Some(format!(
+                        "Unadopted external AppImage binary: {}",
+                        ext.binary_path.display()
+                    )),
+                    arch: None,
+                    repo: Some("external".to_owned()),
+                    license: None,
+                });
+            }
+        }
+        Err(BackendError::NotFound(pkg.to_owned()))
+    }
+
+    fn append_external_summaries(
+        &self,
+        items: &mut Vec<PackageSummary>,
+        seen_names: &mut HashSet<String>,
+    ) -> Result<(), BackendError> {
+        if ensure_unprivileged_for_data_cleanup().is_err() {
+            return Ok(());
+        }
+        for ext in self.discover_external_appimages()? {
+            let name = unique_external_name(&ext.id, &ext.binary_path, seen_names);
+            seen_names.insert(name.to_ascii_lowercase());
+            items.push(PackageSummary {
+                name,
+                version: None,
+                source: "appimage".to_owned(),
+                installed: true,
+                summary: Some(format!("External AppImage ({})", ext.binary_path.display())),
+                verified: Some(false),
+                scope: Some("external".to_owned()),
+            });
+        }
+        Ok(())
     }
 
     /// Updates one or all installed `AppImages` via `AppImageUpdate`.
@@ -1004,6 +1483,239 @@ pub(crate) fn has_appimage_ext(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
+}
+
+fn appimage_scan_error(err: &std::io::Error) -> BackendError {
+    BackendError::Io(format!("failed scanning installed AppImages: {err}"))
+}
+
+fn open_optional_appimages_dir(dir: &Path) -> Result<Option<fs::ReadDir>, BackendError> {
+    match fs::read_dir(dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(appimage_scan_error(&e)),
+    }
+}
+
+fn read_managed_appimage_entry(
+    entry: &fs::DirEntry,
+    gh_owned: &HashSet<PathBuf>,
+) -> std::io::Result<Option<(String, PathBuf)>> {
+    let path = entry.path();
+    if !entry.file_type()?.is_file() || gh_owned.contains(&path) {
+        return Ok(None);
+    }
+    let id = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|name| has_appimage_ext(name))
+        .map(|name| strip_appimage_ext(name).to_owned());
+    Ok(id.map(|name| (name, path)))
+}
+
+fn build_appimage_remove_outcome(
+    id: &str,
+    bin_path: &Path,
+    launchers: &[PathBuf],
+    cleaned_dirs: Option<usize>,
+) -> ActionOutcome {
+    let changes = build_appimage_remove_changes(id, bin_path, launchers);
+    let paths_summary = format_appimage_remove_paths(bin_path, launchers);
+    let summary = match cleaned_dirs {
+        Some(n) => {
+            format!("Removed AppImage {id} ({paths_summary}) (cleaned {n} user data/cache dir(s))")
+        }
+        None => format!("Removed AppImage {id} ({paths_summary})"),
+    };
+    ActionOutcome {
+        staged: false,
+        reboot_required: false,
+        summary,
+        changes,
+    }
+}
+
+fn push_unique_launcher(launchers: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
+    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if seen.insert(key) {
+        launchers.push(path);
+    }
+}
+
+fn build_appimage_remove_changes(
+    id: &str,
+    bin_path: &Path,
+    launchers: &[PathBuf],
+) -> Vec<PlannedChange> {
+    let mut changes = vec![
+        PlannedChange {
+            action: "remove".to_owned(),
+            name: id.to_owned(),
+            version: None,
+            source: "appimage".to_owned(),
+        },
+        PlannedChange {
+            action: "remove".to_owned(),
+            name: bin_path.display().to_string(),
+            version: None,
+            source: "appimage".to_owned(),
+        },
+    ];
+    for launcher in launchers {
+        changes.push(PlannedChange {
+            action: "remove".to_owned(),
+            name: launcher.display().to_string(),
+            version: None,
+            source: "appimage".to_owned(),
+        });
+    }
+    changes
+}
+
+fn format_appimage_remove_paths(bin_path: &Path, launchers: &[PathBuf]) -> String {
+    let mut parts = vec![bin_path.display().to_string()];
+    parts.extend(launchers.iter().map(|p| p.display().to_string()));
+    parts.join(", ")
+}
+
+fn verify_restore_parent_dir(
+    parent: &Path,
+    roots: &[crate::source::appimage_external::RootPair],
+    label: &str,
+) -> Result<PathBuf, BackendError> {
+    if let Some(canon_parent) = crate::source::canonical_non_symlink_dir(parent)
+        && roots.iter().any(|(raw_r, canon_r)| {
+            canon_parent == *canon_r && raw_r.as_deref().is_none_or(|r| r == parent)
+        })
+    {
+        return Ok(canon_parent);
+    }
+    crate::source::verify_path_strictly_inside_roots(
+        parent,
+        roots,
+        &format!("refusing {label} outside allowed directories"),
+    )
+}
+
+fn verify_existing_ancestor_non_symlink(applications_dir: &Path) -> Result<bool, BackendError> {
+    for ancestor in applications_dir.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => return Ok(!meta.file_type().is_symlink() && meta.is_dir()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(BackendError::Io(format!(
+                    "failed inspecting {}: {e}",
+                    ancestor.display()
+                )));
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn is_missing_apps_dir_restore_target(
+    parent: &Path,
+    applications_dir: &Path,
+) -> Result<bool, BackendError> {
+    if !parent.starts_with(applications_dir) {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(applications_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            verify_existing_ancestor_non_symlink(applications_dir)
+        }
+        Ok(_) | Err(_) => Ok(false),
+    }
+}
+
+fn validate_rollback_filename<'a, F>(
+    target: &'a Path,
+    ext_ok: F,
+    label: &str,
+) -> Result<&'a str, BackendError>
+where
+    F: Fn(&str) -> bool,
+{
+    if !target.is_absolute()
+        || target
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing unsafe {label} `{}`",
+            target.display()
+        )));
+    }
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| BackendError::UnsupportedOp(format!("invalid {label}")))?;
+    safe_single_component(fname, label)?;
+    if !ext_ok(fname) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "unexpected extension for {label} `{}`",
+            target.display()
+        )));
+    }
+    Ok(fname)
+}
+
+fn validate_rollback_external_path<F>(
+    raw: &str,
+    roots: &[crate::source::appimage_external::RootPair],
+    ext_ok: F,
+    label: &str,
+) -> Result<PathBuf, BackendError>
+where
+    F: Fn(&str) -> bool,
+{
+    let target = Path::new(raw);
+    let fname = validate_rollback_filename(target, ext_ok, label)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| BackendError::UnsupportedOp(format!("invalid {label}")))?;
+    let canon_parent = verify_restore_parent_dir(parent, roots, label)?;
+    Ok(canon_parent.join(fname))
+}
+
+fn trash_or_unlink_file(path: &Path, data_home: Option<&Path>) -> Result<(), BackendError> {
+    ensure_unprivileged_for_data_cleanup()?;
+    if let Some(dh) = data_home
+        && move_to_xdg_trash(path, Some(dh))?.is_some()
+    {
+        return Ok(());
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(BackendError::Io(format!(
+            "failed removing {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn unique_external_name(id: &str, bin_path: &Path, seen_names: &HashSet<String>) -> String {
+    if !seen_names.contains(&id.to_ascii_lowercase()) {
+        return id.to_owned();
+    }
+    if let Some(parent) = bin_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+    {
+        let candidate = format!("{id}@{parent}");
+        if !seen_names.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    for idx in 2..1000_usize {
+        let candidate = format!("{id}#{idx}");
+        if !seen_names.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    id.to_owned()
 }
 
 /// Strips a trailing `.appimage` extension (case-insensitive) when a non-empty stem remains.
@@ -1118,16 +1830,6 @@ fn read_desktop_origin(path: &Path) -> Option<String> {
     })
 }
 
-/// Expands a leading `~/` prefix using `$HOME` when present and non-empty.
-fn expand_tilde_path(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty())
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(raw)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,7 +1848,10 @@ mod tests {
 
     fn appimage_test_dir(tag: &str) -> PathBuf {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/rpmx-test-tmp")
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("target/rpmx-test-tmp")
             .join(format!("appimage-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("create test root");
@@ -1227,10 +1932,10 @@ mod tests {
     fn expand_tilde_and_payload_validation_reject_missing_and_empty() {
         let root = appimage_test_dir("payload");
         assert_eq!(
-            expand_tilde_path("/opt/A.AppImage"),
+            crate::source::expand_tilde_path("/opt/A.AppImage"),
             PathBuf::from("/opt/A.AppImage")
         );
-        let tilde = expand_tilde_path("~/A.AppImage");
+        let tilde = crate::source::expand_tilde_path("~/A.AppImage");
         if env::var_os("HOME").is_some_and(|h| !h.is_empty()) {
             assert_ne!(tilde, PathBuf::from("~/A.AppImage"));
         }
@@ -1437,6 +2142,271 @@ mod tests {
             AppImageProvider::with_paths(paths, false, &dl_runner).with_backup_policy(true, 1);
         assert!(!zero.should_save_backup(&bin).expect("zero backups"));
         assert!(one.should_save_backup(&bin).expect("one backup"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn setup_mock_ext_tree(root: &Path) -> (AppImagePaths, PathBuf, PathBuf, PathBuf) {
+        let (home, extra) = (root.join("home"), root.join("extra"));
+        let mut paths = test_appimage_paths(root, "managed");
+        paths.applications_dir = home.join(".local/share/applications");
+        for d in [
+            home.join("AppImages"),
+            home.join("Applications"),
+            paths.applications_dir.clone(),
+            extra.clone(),
+            paths.appimages_dir.clone(),
+        ] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        let home_ai = home.join("AppImages/HomeOnly.AppImage");
+        let apps_ai = home.join("Applications/AppsOnly.AppImage");
+        let extra_ai = extra.join("Explicit.AppImage");
+        for p in [&home_ai, &apps_ai, &extra_ai] {
+            fs::write(p, b"\x7fELFappimage").expect("write ai");
+        }
+        fs::write(
+            paths.applications_dir.join("leak.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nExec={}\n",
+                apps_ai.display()
+            ),
+        )
+        .expect("desktop");
+        (paths, home, extra, home_ai)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_backend_skips_home_external_scan_while_allowing_explicit_dirs_and_adopt() {
+        use std::ffi::OsString;
+        struct ShaStub;
+        impl CommandRunner for ShaStub {
+            fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: format!("{}  f\n", "a".repeat(64)),
+                    stderr: String::new(),
+                })
+            }
+        }
+        assert_eq!(
+            home_external_scan_policy_with(|k| (k == "MOCK_BACKEND").then(|| OsString::from("/m"))),
+            HomeExternalScan::Disabled
+        );
+        assert_eq!(
+            home_external_scan_policy_with(
+                |k| (k == "RPMX_APPIMAGE_DIR").then(|| OsString::from("/x"))
+            ),
+            HomeExternalScan::Disabled
+        );
+        assert_eq!(
+            home_external_scan_policy_with(|_| None),
+            HomeExternalScan::DefaultHomeDirs
+        );
+
+        let root = appimage_test_dir("mock-ext-scan");
+        let (paths, home, extra, home_ai) = setup_mock_ext_tree(&root);
+        let runner = ShaStub;
+        let mut p = AppImageProvider::with_paths(paths, false, &runner).with_home_dir(home);
+        p.home_external_scan = HomeExternalScan::Disabled;
+        assert_eq!(
+            p.discover_external_appimages().expect("none without ext"),
+            Vec::new()
+        );
+
+        let p_ext = p.with_external_dirs(vec![extra]);
+        let found = p_ext.discover_external_appimages().expect("only explicit");
+        assert_eq!(
+            found.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["Explicit"]
+        );
+        let adopted = p_ext
+            .adopt_external_appimage(&home_ai, None, false)
+            .expect("adopt ok");
+        assert_eq!(adopted.changes[0].source, "appimage");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct ShaOkTestRunner;
+    impl CommandRunner for ShaOkTestRunner {
+        fn run(&self, _req: &CommandRequest) -> Result<CommandOutput, BackendError> {
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!("{}  f\n", "a".repeat(64)),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn appimage_internal_backup_and_scan_guards() {
+        let root = appimage_test_dir("internal-guards-scan");
+        let paths = test_appimage_paths(&root, "appimages");
+        let reg_file = root.join("f.AppImage");
+        let desk = root.join("a.desktop");
+        let bdir = root.join("bkp");
+        fs::create_dir_all(paths.appimages_dir.join("Dir.AppImage")).expect("mkdir Dir");
+        fs::create_dir_all(&bdir).expect("mkdir bkp");
+        fs::write(&reg_file, b"\x7fELF\x02\x01\x01ok").expect("write app");
+        fs::write(&desk, b"[Desktop Entry]\n").expect("write desk");
+        let gh_ai = paths.appimages_dir.join("Gh.AppImage");
+        fs::write(&gh_ai, b"\x7fELF\x02\x01\x01gh").expect("write gh");
+        let runner = ShaOkTestRunner;
+        let prov = AppImageProvider::with_paths(paths.clone(), false, &runner);
+        let desk_slice = [desk];
+        let target = AppImageBackupTarget {
+            id: "id",
+            bin_path: &reg_file,
+            launchers: &desk_slice,
+            is_adopted: false,
+        };
+        let meta = prov
+            .snapshot_appimage_backup(&target, &bdir)
+            .expect("backup");
+        assert_eq!(meta.dest_bin_path, None);
+        assert_eq!(
+            meta.dest_desktop_path.as_deref(),
+            Some(desk_slice[0].to_string_lossy().as_ref())
+        );
+        assert!(open_optional_appimages_dir(&reg_file).is_err());
+        let gh_set = HashSet::from([gh_ai]);
+        for entry in fs::read_dir(&paths.appimages_dir)
+            .expect("readdir")
+            .flatten()
+        {
+            assert_eq!(
+                read_managed_appimage_entry(&entry, &gh_set).expect("ok"),
+                None
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn appimage_internal_restore_and_unlink_guards() {
+        let root = appimage_test_dir("internal-guards-unlink");
+        let reg_file = root.join("f.AppImage");
+        fs::write(&reg_file, b"\x7fELF\x02\x01\x01ok").expect("write app");
+        let canon_root = fs::canonicalize(&root).expect("canon");
+        assert!(
+            verify_restore_parent_dir(
+                &root,
+                &[(Some(PathBuf::from("/mismatch")), canon_root)],
+                "l"
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            validate_rollback_external_path("rel/A.AppImage", &[], has_appimage_ext, "l"),
+            Err(BackendError::UnsupportedOp(msg)) if msg.contains("refusing unsafe")
+        ));
+        assert!(matches!(
+            validate_rollback_external_path("/abs/../A.AppImage", &[], has_appimage_ext, "l"),
+            Err(BackendError::UnsupportedOp(msg)) if msg.contains("refusing unsafe")
+        ));
+        assert!(trash_or_unlink_file(&root.join("absent"), None).is_ok());
+        assert!(trash_or_unlink_file(&reg_file.join("child"), None).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn should_save_backup_and_missing_apps_dir_guards() {
+        let root = appimage_test_dir("backup-missing-apps-guards");
+        let paths = test_appimage_paths(&root, "appimages");
+        let reg = root.join("Tool.AppImage");
+        let missing = root.join("Missing.AppImage");
+        fs::create_dir_all(paths.state.user_db.parent().unwrap()).expect("mkdir state parent");
+        fs::write(&reg, b"\x7fELF\x02\x01\x01ok").expect("write reg");
+        let runner = ShaOkTestRunner;
+
+        let mut disabled = AppImageProvider::with_paths(paths.clone(), false, &runner);
+        disabled.backup_on_overwrite = false;
+        assert!(!disabled.should_save_backup(&reg).expect("ok"));
+        disabled.max_backups = 0;
+        disabled.backup_on_overwrite = true;
+        assert!(!disabled.should_save_backup(&reg).expect("ok"));
+
+        let enabled = AppImageProvider::with_paths(paths.clone(), false, &runner);
+        assert!(!enabled.should_save_backup(&missing).expect("ok"));
+        assert!(enabled.should_save_backup(&reg).expect("ok"));
+        enabled
+            .save_backup("missing", &missing, &[], "remove", None)
+            .expect("no-op for missing file");
+        assert!(matches!(
+            enabled
+                .state_store()
+                .list_journal(Some(StateScope::User), Some("appimage"))
+                .expect("journal")
+                .as_slice(),
+            []
+        ));
+
+        let existing_apps = root.join("existing-apps");
+        fs::create_dir_all(&existing_apps).expect("mkdir apps");
+        assert!(!is_missing_apps_dir_restore_target(&existing_apps, &existing_apps).expect("ok"));
+        let not_dir_apps = reg.join("apps");
+        assert!(!is_missing_apps_dir_restore_target(&not_dir_apps, &not_dir_apps).expect("ok"));
+        let sym_parent = root.join("sym-parent");
+        std::os::unix::fs::symlink(&existing_apps, &sym_parent).expect("sym");
+        let sym_apps = sym_parent.join("apps");
+        assert!(!is_missing_apps_dir_restore_target(&sym_apps, &sym_apps).expect("ok"));
+        assert!(!verify_existing_ancestor_non_symlink(&reg).expect("non-dir"));
+        assert!(verify_existing_ancestor_non_symlink(&reg.join("sub")).is_err());
+        let valid_missing = root.join("missing-apps/sub");
+        assert!(is_missing_apps_dir_restore_target(&valid_missing, &valid_missing).expect("ok"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_backup_desktop_fallback_respects_adopted_and_explicit_launchers() {
+        let root = appimage_test_dir("save-backup-launchers");
+        let paths = test_appimage_paths(&root, "appimages");
+        fs::create_dir_all(&paths.appimages_dir).expect("mkdir appimages");
+        fs::create_dir_all(&paths.applications_dir).expect("mkdir apps");
+        fs::create_dir_all(paths.state.user_db.parent().unwrap()).expect("mkdir state");
+        let managed_bin = paths.appimages_dir.join("Tool.AppImage");
+        let adopted_bin = root.join("ext/Ext.AppImage");
+        fs::create_dir_all(adopted_bin.parent().unwrap()).expect("mkdir ext");
+        fs::write(&managed_bin, b"\x7fELF\x02\x01\x01m").expect("write managed");
+        fs::write(&adopted_bin, b"\x7fELF\x02\x01\x01a").expect("write adopted");
+        let default_tool_desk = paths.applications_dir.join("rpmx-appimage-Tool.desktop");
+        let default_ext_desk = paths.applications_dir.join("rpmx-appimage-Ext.desktop");
+        let custom_desk = paths.applications_dir.join("custom-tool.desktop");
+        for d in [&default_tool_desk, &default_ext_desk, &custom_desk] {
+            fs::write(d, b"[Desktop Entry]\n").expect("write desktop");
+        }
+        let runner = ShaOkTestRunner;
+        let prov = AppImageProvider::with_paths(paths, false, &runner);
+
+        prov.save_backup("Tool", &managed_bin, &[], "remove", None)
+            .expect("managed default fallback");
+        prov.save_backup("Ext", &adopted_bin, &[], "remove", None)
+            .expect("adopted no default fallback");
+        prov.save_backup(
+            "Tool",
+            &managed_bin,
+            std::slice::from_ref(&custom_desk),
+            "remove",
+            None,
+        )
+        .expect("managed explicit launcher");
+
+        let metas: Vec<AppImageBackupMeta> = prov
+            .state_store()
+            .list_journal(Some(StateScope::User), Some("appimage"))
+            .expect("journal")
+            .into_iter()
+            .map(|e| serde_json::from_str(e.metadata_json.as_deref().unwrap()).unwrap())
+            .collect();
+        assert!(metas[2].desktop_sha256.is_some());
+        assert_eq!(metas[1].desktop_sha256, None);
+        assert_eq!(metas[0].dest_bin_path, None);
+        assert_eq!(
+            metas[0].dest_desktop_path.as_deref(),
+            Some(custom_desk.to_string_lossy().as_ref())
+        );
+        assert!(metas[0].desktop_sha256.is_some());
         let _ = fs::remove_dir_all(&root);
     }
 }

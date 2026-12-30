@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+      }
+    },
+    "rust-analyzer": {
+      "command": "rust-analyzer-mcp",
+      "args": ["--workspace", "${RPMX_WORKSPACE_DIR}"]
+    },
+    "gtk-mcp": {
+      "command": "gtk-mcp",
+      "args": [],
+      "env": {
+        "RPMX_CLI_BIN": "${RPMX_CLI_BIN}"
+      }
+    }
+  }
+}

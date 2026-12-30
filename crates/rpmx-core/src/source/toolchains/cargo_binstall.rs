@@ -2,8 +2,9 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use serde_json::Value;
 
@@ -13,6 +14,9 @@ use crate::adapter::{
     validate_query,
 };
 use crate::events::unix_now_secs;
+use crate::source::cargo_crates2::{
+    fallback_remove_crate, format_cargo_remove_outcome, read_crates2_records,
+};
 use crate::source::{SourceProvider, encode_query_component};
 use crate::state::{StatePaths, StateScope, StateStore, resolve_state_paths};
 
@@ -118,7 +122,10 @@ impl<'r> CargoBinstallProvider<'r> {
     }
 
     fn installed_crates(&self) -> Vec<(String, String)> {
-        parse_crates2_json(&self.paths.cargo_home.join(".crates2.json"))
+        read_crates2_records(&self.paths.cargo_home.join(".crates2.json"))
+            .into_iter()
+            .map(|r| (r.name, r.version))
+            .collect()
     }
 }
 
@@ -141,15 +148,7 @@ impl SourceProvider for CargoBinstallProvider<'_> {
                 .filter(|(name, _)| {
                     needle.is_empty() || name.to_ascii_lowercase().contains(&needle)
                 })
-                .map(|(name, version)| PackageSummary {
-                    name,
-                    version: Some(version),
-                    source: "cargo-binstall".to_owned(),
-                    installed: true,
-                    summary: Some("Installed Cargo binary (~/.cargo/bin)".to_owned()),
-                    verified: Some(false),
-                    scope: None,
-                })
+                .map(|(name, version)| installed_package_summary(name, version))
                 .collect());
         }
         let installed: HashSet<String> = self
@@ -162,17 +161,7 @@ impl SourceProvider for CargoBinstallProvider<'_> {
             crates_api_base().trim_end_matches('/'),
             encode_query_component(query.trim())
         );
-        let out = run_checked(
-            self.runner,
-            "curl",
-            &[
-                "-fsSL".to_owned(),
-                "-A".to_owned(),
-                CRATES_USER_AGENT.to_owned(),
-                url,
-            ],
-            false,
-        )?;
+        let out = self.crates_curl_get(&url)?;
         parse_crates_search_json(&out.stdout, &installed)
     }
 
@@ -203,17 +192,7 @@ impl SourceProvider for CargoBinstallProvider<'_> {
             crates_api_base().trim_end_matches('/'),
             encode_query_component(&name)
         );
-        let out = run_checked(
-            self.runner,
-            "curl",
-            &[
-                "-fsSL".to_owned(),
-                "-A".to_owned(),
-                CRATES_USER_AGENT.to_owned(),
-                url,
-            ],
-            false,
-        )?;
+        let out = self.crates_curl_get(&url)?;
         parse_crates_info_json(&out.stdout, &name, installed_match.is_some())
     }
 
@@ -224,15 +203,7 @@ impl SourceProvider for CargoBinstallProvider<'_> {
         Ok(self
             .installed_crates()
             .into_iter()
-            .map(|(name, version)| PackageSummary {
-                name,
-                version: Some(version),
-                source: "cargo-binstall".to_owned(),
-                installed: true,
-                summary: Some("Installed Cargo binary (~/.cargo/bin)".to_owned()),
-                verified: Some(false),
-                scope: None,
-            })
+            .map(|(name, version)| installed_package_summary(name, version))
             .collect())
     }
 
@@ -267,56 +238,22 @@ impl SourceProvider for CargoBinstallProvider<'_> {
                 false,
             )?;
         }
-        let (_action, base_summary, changes) = op_action_and_changes(op, "cargo-binstall");
-        Ok(ActionOutcome {
-            staged: false,
-            reboot_required: false,
-            summary: format!("{base_summary} (cargo-binstall)"),
-            changes,
-        })
+        if matches!(op, MutatingOp::Remove { .. }) {
+            return Ok(format_cargo_remove_outcome(
+                &self.paths.cargo_home,
+                &targets[0],
+                op,
+            ));
+        }
+        Ok(simple_binstall_outcome(op))
     }
 
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError> {
         validate_op(op)?;
         let targets = extract_validated_targets(op, &self.installed_crates())?;
-        let history_cmd = match op {
-            MutatingOp::Install { .. } => {
-                let pkg = &targets[0];
-                let _ = run_checked(
-                    self.runner,
-                    "cargo-binstall",
-                    &["--no-confirm".to_owned(), pkg.clone()],
-                    false,
-                )?;
-                format!("install {pkg}")
-            }
-            MutatingOp::Update { .. } => {
-                for pkg in &targets {
-                    let _ = run_checked(
-                        self.runner,
-                        "cargo-binstall",
-                        &["--no-confirm".to_owned(), pkg.clone()],
-                        false,
-                    )?;
-                }
-                format!("update {}", targets.join(" "))
-            }
-            MutatingOp::Remove { .. } => {
-                let pkg = &targets[0];
-                let _ = run_checked(
-                    self.runner,
-                    "cargo",
-                    &["uninstall".to_owned(), pkg.clone()],
-                    false,
-                )?;
-                format!("remove {pkg}")
-            }
-            _ => {
-                return Err(BackendError::UnsupportedOp(format!(
-                    "operation not supported on `cargo-binstall`: {op:?}"
-                )));
-            }
-        };
+        let planned_remove = matches!(op, MutatingOp::Remove { .. })
+            .then(|| format_cargo_remove_outcome(&self.paths.cargo_home, &targets[0], op));
+        let history_cmd = self.execute_binstall_mutation(op, &targets)?;
 
         let store = self.state_store();
         let _ = store.record_history(
@@ -327,13 +264,95 @@ impl SourceProvider for CargoBinstallProvider<'_> {
             Some("cargo-binstall user binary operation"),
         );
 
-        let (_action, base_summary, changes) = op_action_and_changes(op, "cargo-binstall");
-        Ok(ActionOutcome {
-            staged: false,
-            reboot_required: false,
-            summary: format!("{base_summary} (cargo-binstall)"),
-            changes,
-        })
+        Ok(planned_remove.unwrap_or_else(|| simple_binstall_outcome(op)))
+    }
+}
+
+fn installed_package_summary(name: String, version: String) -> PackageSummary {
+    PackageSummary {
+        name,
+        version: Some(version),
+        source: "cargo-binstall".to_owned(),
+        installed: true,
+        summary: Some("Installed Cargo binary (~/.cargo/bin)".to_owned()),
+        verified: Some(false),
+        scope: None,
+    }
+}
+
+fn simple_binstall_outcome(op: &MutatingOp) -> ActionOutcome {
+    let (_action, base_summary, changes) = op_action_and_changes(op, "cargo-binstall");
+    ActionOutcome {
+        staged: false,
+        reboot_required: false,
+        summary: format!("{base_summary} (cargo-binstall)"),
+        changes,
+    }
+}
+
+impl CargoBinstallProvider<'_> {
+    fn crates_curl_get(&self, url: &str) -> Result<crate::adapter::CommandOutput, BackendError> {
+        run_checked(
+            self.runner,
+            "curl",
+            &[
+                "-fsSL".to_owned(),
+                "-A".to_owned(),
+                CRATES_USER_AGENT.to_owned(),
+                url.to_owned(),
+            ],
+            false,
+        )
+    }
+
+    fn execute_binstall_mutation(
+        &self,
+        op: &MutatingOp,
+        targets: &[String],
+    ) -> Result<String, BackendError> {
+        match op {
+            MutatingOp::Install { .. } => {
+                let pkg = &targets[0];
+                let _ = run_checked(
+                    self.runner,
+                    "cargo-binstall",
+                    &["--no-confirm".to_owned(), pkg.clone()],
+                    false,
+                )?;
+                Ok(format!("install {pkg}"))
+            }
+            MutatingOp::Update { .. } => {
+                for pkg in targets {
+                    let _ = run_checked(
+                        self.runner,
+                        "cargo-binstall",
+                        &["--no-confirm".to_owned(), pkg.clone()],
+                        false,
+                    )?;
+                }
+                Ok(format!("update {}", targets.join(" ")))
+            }
+            MutatingOp::Remove { .. } => self.apply_remove_crate(&targets[0]),
+            _ => Err(BackendError::UnsupportedOp(format!(
+                "operation not supported on `cargo-binstall`: {op:?}"
+            ))),
+        }
+    }
+
+    fn apply_remove_crate(&self, pkg: &str) -> Result<String, BackendError> {
+        match run_checked(
+            self.runner,
+            "cargo",
+            &["uninstall".to_owned(), pkg.to_owned()],
+            false,
+        ) {
+            Ok(_) => Ok(format!("remove {pkg}")),
+            Err(BackendError::NotFound(_)) => {
+                fallback_remove_crate(&self.paths.cargo_home, pkg)?;
+                Ok(format!("remove {pkg}"))
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -372,27 +391,6 @@ fn extract_validated_targets(
             "operation not supported on `cargo-binstall`: {op:?}"
         ))),
     }
-}
-
-fn parse_crates2_json(path: &Path) -> Vec<(String, String)> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    let Some(installs) = json.get("installs").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for key in installs.keys() {
-        let mut parts = key.split_whitespace();
-        if let (Some(name), Some(ver)) = (parts.next(), parts.next()) {
-            out.push((name.to_owned(), ver.to_owned()));
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
 }
 
 fn parse_crates_search_json(
@@ -493,7 +491,7 @@ mod tests {
         assert!(parse_crates_search_json("{bad", &empty).is_err());
         assert!(parse_crates_info_json("{}", "bat", false).is_err());
         assert_eq!(
-            parse_crates2_json(Path::new("/nonexistent/rpmx-bad-crates2.json")),
+            read_crates2_records(Path::new("/nonexistent/rpmx-bad-crates2.json")),
             Vec::new()
         );
         for bad in ["-bad", "bad/name", "bad.name", "bad name", ""] {

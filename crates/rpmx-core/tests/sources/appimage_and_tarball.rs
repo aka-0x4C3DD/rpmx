@@ -2734,3 +2734,5 @@ fn tarball_listing_validator_and_public_plan_cover_bsd_dates_and_remote_urls() {
     assert!(plan.summary.contains("demo"));
     let _ = fs::remove_dir_all(&base);
 }
+
+mod xdg_trash_and_external;

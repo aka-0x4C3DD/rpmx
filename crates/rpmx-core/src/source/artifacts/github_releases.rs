@@ -94,6 +94,7 @@ pub fn normalize_github_repo(raw: &str) -> Result<String, BackendError> {
 /// [`crate::source::tarball::TarballProvider`] and [`crate::source::appimage::AppImageProvider`] handlers.
 pub struct GithubReleasesProvider<'r> {
     paths: GithubReleasePaths,
+    home_dir: Option<PathBuf>,
     xdg_dirs: UserXdgDirs,
     expected_sha256: Option<String>,
     desktop_entry: bool,
@@ -111,6 +112,7 @@ impl<'r> GithubReleasesProvider<'r> {
     pub fn from_env(expected_sha256: Option<String>, runner: &'r dyn CommandRunner) -> Self {
         Self {
             paths: resolve_github_release_paths(),
+            home_dir: env::var_os("HOME").and_then(crate::source::is_clean_absolute_dir_var),
             xdg_dirs: resolve_user_xdg_dirs(),
             expected_sha256,
             desktop_entry: true,
@@ -132,6 +134,7 @@ impl<'r> GithubReleasesProvider<'r> {
     ) -> Self {
         Self {
             paths,
+            home_dir: None,
             xdg_dirs: UserXdgDirs {
                 data_home: None,
                 cache_home: None,
@@ -151,6 +154,13 @@ impl<'r> GithubReleasesProvider<'r> {
     #[must_use]
     pub const fn with_offline(mut self, offline: bool) -> Self {
         self.offline = offline;
+        self
+    }
+
+    /// Overrides the `$HOME` root forwarded to delegated archive installs.
+    #[must_use]
+    pub fn with_home_dir(mut self, home: PathBuf) -> Self {
+        self.home_dir = Some(home);
         self
     }
 
@@ -224,7 +234,7 @@ impl<'r> GithubReleasesProvider<'r> {
     }
 
     fn tarball_delegate(&self) -> TarballProvider<'r> {
-        TarballProvider::with_paths(
+        let mut provider = TarballProvider::with_paths(
             StateScope::User,
             self.paths.tarball.clone(),
             self.expected_sha256.clone(),
@@ -237,7 +247,11 @@ impl<'r> GithubReleasesProvider<'r> {
             self.xdg_dirs.cache_home.clone(),
         )
         .with_accelerator(self.accelerator, self.parallel_downloads)
-        .with_backup_policy(self.backup_on_overwrite, self.max_backups)
+        .with_backup_policy(self.backup_on_overwrite, self.max_backups);
+        if let Some(ref home) = self.home_dir {
+            provider = provider.with_home_dir(home.clone());
+        }
+        provider
     }
 
     fn appimage_desktop_ids_for_repo(&self, repo: &str) -> Vec<String> {

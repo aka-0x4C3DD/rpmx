@@ -1,0 +1,100 @@
+# Docker Compose & Podman Compose definition for YAPA / rpmx dev & QA containers.
+# Usage:
+#   podman compose -f packaging/containers/compose.dev.yml up -d fedora-dev
+#   docker compose -f packaging/containers/compose.dev.yml run --rm fedora-qa just qa
+
+services:
+  fedora-dev:
+    build:
+      context: ../..
+      dockerfile: packaging/containers/Dockerfile.fedora
+      target: dev
+    image: rpmx-fedora-dev:local
+    user: "1000:1000"
+    working_dir: /workspace
+    init: true
+    stdin_open: true
+    tty: true
+    environment:
+      CARGO_HOME: /cargo
+      CARGO_TARGET_DIR: /target
+      RUSTUP_HOME: /usr/local/rustup
+      TMPDIR: /tmp
+    volumes:
+      - ../..:/workspace
+      - rpmx-cargo-cache:/cargo
+      - rpmx-fedora-target:/target
+    tmpfs:
+      - /tmp:rw,nosuid,nodev
+
+  opensuse-dev:
+    build:
+      context: ../..
+      dockerfile: packaging/containers/Dockerfile.opensuse
+      target: dev
+    image: rpmx-opensuse-dev:local
+    user: "1000:1000"
+    working_dir: /workspace
+    init: true
+    stdin_open: true
+    tty: true
+    environment:
+      CARGO_HOME: /cargo
+      CARGO_TARGET_DIR: /target
+      RUSTUP_HOME: /usr/local/rustup
+      TMPDIR: /tmp
+    volumes:
+      - ../..:/workspace
+      - rpmx-cargo-cache:/cargo
+      - rpmx-opensuse-target:/target
+    tmpfs:
+      - /tmp:rw,nosuid,nodev
+
+  fedora-qa:
+    build:
+      context: ../..
+      dockerfile: packaging/containers/Dockerfile.fedora
+      target: qa
+    image: rpmx-fedora-qa:local
+    user: "1000:1000"
+    working_dir: /workspace
+    init: true
+    environment:
+      CARGO_HOME: /cargo
+      CARGO_TARGET_DIR: /target
+      RUSTUP_HOME: /usr/local/rustup
+      TMPDIR: /tmp
+      GSK_RENDERER: cairo
+    volumes:
+      - ../..:/workspace:ro
+      - rpmx-cargo-cache:/cargo
+      - rpmx-fedora-target:/target
+    tmpfs:
+      - /tmp:rw,nosuid,nodev
+
+  opensuse-qa:
+    build:
+      context: ../..
+      dockerfile: packaging/containers/Dockerfile.opensuse
+      target: qa
+    image: rpmx-opensuse-qa:local
+    user: "1000:1000"
+    working_dir: /workspace
+    init: true
+    environment:
+      CARGO_HOME: /cargo
+      CARGO_TARGET_DIR: /target
+      RUSTUP_HOME: /usr/local/rustup
+      TMPDIR: /tmp
+      GSK_RENDERER: cairo
+    volumes:
+      - ../..:/workspace:ro
+      - rpmx-cargo-cache:/cargo
+      - rpmx-opensuse-target:/target
+    tmpfs:
+      - /tmp:rw,nosuid,nodev
+
+volumes:
+  rpmx-cargo-cache:
+  rpmx-fedora-target:
+  rpmx-opensuse-target:

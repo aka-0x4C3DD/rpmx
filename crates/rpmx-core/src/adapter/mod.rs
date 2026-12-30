@@ -3,12 +3,21 @@
 
 #[path = "fedora/dnf.rs"]
 mod dnf;
+#[path = "fedora/dnf_solver.rs"]
+pub mod dnf_solver;
+#[path = "fedora/ostree_overrides.rs"]
+pub mod ostree_overrides;
+#[path = "fedora/ostree_query.rs"]
+mod ostree_query;
+pub mod protection;
 #[path = "fedora/rpm_ostree.rs"]
 mod rpm_ostree;
 #[path = "opensuse/transactional_update.rs"]
 mod transactional_update;
 #[path = "opensuse/zypper.rs"]
 pub(crate) mod zypper;
+#[path = "opensuse/zypper_solver.rs"]
+pub mod zypper_solver;
 
 use std::collections::HashSet;
 use std::env;
@@ -30,8 +39,10 @@ use crate::distro::{DistroInfo, PackageManager, UpgradeMode, is_executable};
 use crate::events::{ExitCode, PlannedChange};
 
 pub use dnf::DnfAdapter;
+pub use ostree_overrides::{OstreeOverrideOp, OstreeOverridesSummary};
+pub use protection::{ensure_not_protected_package, is_protected_system_package};
 pub use rpm_ostree::RpmOstreeAdapter;
-pub use transactional_update::TransactionalUpdateAdapter;
+pub use transactional_update::{TransactionalUpdateAdapter, has_pending_unbooted_snapshot};
 pub use zypper::ZypperAdapter;
 
 /// Command invocation descriptor passed to a [`CommandRunner`].
@@ -49,6 +60,8 @@ pub struct CommandOptions {
     pub extra_env: Vec<(String, String)>,
     /// Allows `stdout` payloads without newline-delimited `1 MiB` line caps (up to `32 MiB` total).
     pub allow_long_stdout_lines: bool,
+    /// Optional raw bytes written to the child's `stdin` pipe (default `Stdio::null()`).
+    pub stdin_bytes: Option<Vec<u8>>,
 }
 
 /// Captured child-process output.
@@ -86,6 +99,19 @@ pub trait CommandRunner {
         opts: &CommandOptions,
     ) -> Result<CommandOutput, BackendError> {
         let _ = opts;
+        self.run(req)
+    }
+
+    /// Executes the requested command feeding `stdin_bytes` to its `stdin` pipe.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on spawn failure, cancellation, or elevation denial.
+    fn run_with_stdin(
+        &self,
+        req: &CommandRequest,
+        stdin_bytes: &[u8],
+    ) -> Result<CommandOutput, BackendError> {
+        let _ = stdin_bytes;
         self.run(req)
     }
 
@@ -162,7 +188,18 @@ impl CommandRunner for SystemRunner {
         // nosemgrep: AIK_Rust-command-injection
         let mut command = Command::new(&exec_bin);
         self.apply_runner_env(&mut command, opts);
-        let child = spawn_command_child(&exec_bin, &exec_args, command, via_pkexec)?;
+        let mut child = spawn_command_child(
+            &exec_bin,
+            &exec_args,
+            command,
+            via_pkexec,
+            opts.stdin_bytes.is_some(),
+        )?;
+        let stdin_rx = write_child_stdin(
+            &mut child,
+            opts.stdin_bytes.as_deref(),
+            self.log_sink.as_ref(),
+        );
         let out = collect_child_output(
             child,
             &req.program,
@@ -170,8 +207,23 @@ impl CommandRunner for SystemRunner {
             self,
             opts.allow_long_stdout_lines,
         )?;
+        finish_child_stdin_writer(stdin_rx)?;
         log_child_completion(self.log_sink.as_ref(), &req.program, &out);
         Ok(out)
+    }
+
+    fn run_with_stdin(
+        &self,
+        req: &CommandRequest,
+        stdin_bytes: &[u8],
+    ) -> Result<CommandOutput, BackendError> {
+        self.run_with_options(
+            req,
+            &CommandOptions {
+                stdin_bytes: Some(stdin_bytes.to_vec()),
+                ..CommandOptions::default()
+            },
+        )
     }
 
     fn emit_progress(
@@ -270,15 +322,72 @@ impl SystemRunner {
     }
 }
 
-/// Spawns `command` with piped stdout/stderr and maps `NotFound` or `I/O` errors to [`BackendError`].
+fn write_stdin_bytes<W: std::io::Write>(
+    mut writer: W,
+    bytes: &[u8],
+    sink: Option<&LogSink>,
+) -> Result<(), String> {
+    match writer.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => {
+            let msg = format!("child stdin write error: {err}");
+            eprintln!("[rpmx] {msg}");
+            if let Some(log) = sink {
+                log("WARN", &msg);
+            }
+            Err(msg)
+        }
+    }
+}
+
+fn write_child_stdin(
+    child: &mut std::process::Child,
+    stdin_bytes: Option<&[u8]>,
+    log_sink: Option<&LogSink>,
+) -> Option<std::sync::mpsc::Receiver<Result<(), String>>> {
+    let bytes = stdin_bytes?.to_vec();
+    let stdin = child.stdin.take()?;
+    let sink = log_sink.cloned();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let res = write_stdin_bytes(stdin, &bytes, sink.as_ref());
+        let _ = tx.send(res);
+    });
+    Some(rx)
+}
+
+fn finish_child_stdin_writer(
+    rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+) -> Result<(), BackendError> {
+    let Some(rx) = rx else {
+        return Ok(());
+    };
+    match rx.recv_timeout(Duration::from_millis(250)) {
+        Ok(Ok(())) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
+        Ok(Err(msg)) => Err(BackendError::Io(msg)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(BackendError::Io(
+            "child stdin writer thread failed".to_owned(),
+        )),
+    }
+}
+
+/// Spawns `command` with closed/piped `stdin` and piped `stdout`/`stderr`, mapping `NotFound` or `I/O` errors to [`BackendError`].
 fn spawn_command_child(
     exec_bin: &Path,
     exec_args: &[String],
     mut command: Command,
     via_pkexec: bool,
+    pipe_stdin: bool,
 ) -> Result<std::process::Child, BackendError> {
+    let stdin_cfg = if pipe_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     command
         .args(exec_args)
+        .stdin(stdin_cfg)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -927,6 +1036,94 @@ pub trait DistroAdapter {
     /// # Errors
     /// Returns [`BackendError`] if execution or elevation fails.
     fn apply(&self, op: &MutatingOp) -> Result<ActionOutcome, BackendError>;
+
+    /// Returns the set of explicitly user-installed package names when supported by the backend.
+    fn user_installed_packages(&self) -> Option<HashSet<String>> {
+        None
+    }
+
+    /// Plans removal of multiple packages in a single backend transaction.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if planning, validation, or protection checks fail.
+    fn plan_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        if pkgs.len() == 1 {
+            return self.plan(&MutatingOp::Remove {
+                pkg: pkgs[0].clone(),
+                delete_data: false,
+            });
+        }
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support batch package removal",
+            self.backend().as_str()
+        )))
+    }
+
+    /// Applies removal of multiple packages in a single backend transaction.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if execution, elevation, or protection checks fail.
+    fn apply_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        if pkgs.len() == 1 {
+            return self.apply(&MutatingOp::Remove {
+                pkg: pkgs[0].clone(),
+                delete_data: false,
+            });
+        }
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support batch package removal",
+            self.backend().as_str()
+        )))
+    }
+
+    /// Plans cleanup of unused/orphan dependencies (`autoremove` / `--unneeded`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if unsupported or if planning/protection checks fail.
+    fn plan_autoremove(&self) -> Result<ActionOutcome, BackendError> {
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support orphan package cleanup",
+            self.backend().as_str()
+        )))
+    }
+
+    /// Applies cleanup of unused/orphan dependencies (`autoremove` / `--unneeded`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if unsupported or if execution/protection checks fail.
+    fn apply_autoremove(&self) -> Result<ActionOutcome, BackendError> {
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support orphan package cleanup",
+            self.backend().as_str()
+        )))
+    }
+
+    /// Returns active `rpm-ostree` layered/override deployment status when applicable.
+    fn ostree_overrides_summary(&self) -> Option<OstreeOverridesSummary> {
+        None
+    }
+
+    /// Plans a Fedora Atomic `rpm-ostree override` operation without mutating state.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if unsupported or validation/protection checks fail.
+    fn plan_ostree_override(&self, _op: &OstreeOverrideOp) -> Result<ActionOutcome, BackendError> {
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support `rpm-ostree override`",
+            self.backend().as_str()
+        )))
+    }
+
+    /// Applies a Fedora Atomic `rpm-ostree override` operation.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if unsupported or execution/protection checks fail.
+    fn apply_ostree_override(&self, _op: &OstreeOverrideOp) -> Result<ActionOutcome, BackendError> {
+        Err(BackendError::UnsupportedOp(format!(
+            "backend `{}` does not support `rpm-ostree override`",
+            self.backend().as_str()
+        )))
+    }
 }
 
 /// Builds the matching [`DistroAdapter`] for a detected [`DistroInfo`].
@@ -992,7 +1189,7 @@ const ELEVATED_BACKENDS: &[&str] = &[
     "flatpak",
 ];
 
-const FIXED_SYSTEM_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
+pub(crate) const FIXED_SYSTEM_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
 
 fn parse_percent_before(line: &str, pct_idx: usize) -> Option<f32> {
     let prefix = &line.as_bytes()[..pct_idx];
@@ -1912,8 +2109,8 @@ mod tests {
         use std::ffi::OsStr;
 
         let brew_opts = CommandOptions {
-            extra_env: vec![("HOMEBREW_NO_ANALYTICS".to_owned(), "1".to_owned())],
-            allow_long_stdout_lines: false,
+            extra_env: Vec::from([("HOMEBREW_NO_ANALYTICS".to_owned(), "1".to_owned())]),
+            ..CommandOptions::default()
         };
         let has_analytics = |cmd: &Command| {
             cmd.get_envs()
@@ -1980,6 +2177,7 @@ mod tests {
         let opts = CommandOptions {
             extra_env: vec![("K".to_owned(), "V".to_owned())],
             allow_long_stdout_lines: true,
+            stdin_bytes: None,
         };
         let out = RunOnlyStub.run_with_options(&req, &opts).unwrap();
         assert_eq!(out.stdout, "probe");
@@ -2010,8 +2208,8 @@ mod tests {
         );
 
         let opts = CommandOptions {
-            extra_env: Vec::new(),
             allow_long_stdout_lines: true,
+            ..CommandOptions::default()
         };
         let out = run_sh_cmd(
             &SystemRunner::default(),
@@ -2048,6 +2246,7 @@ mod tests {
         let opts = CommandOptions {
             extra_env: vec![("A".to_owned(), "B".to_owned())],
             allow_long_stdout_lines: true,
+            stdin_bytes: None,
         };
         assert!(run_checked_with_options(&OptStub(0, ""), "tool", &[], false, &opts).is_ok());
         assert!(matches!(
@@ -2541,5 +2740,144 @@ mod tests {
                 ("rollback", target)
             );
         }
+    }
+
+    #[test]
+    fn system_runner_closes_default_stdin_and_writes_explicit_stdin_bytes() {
+        let runner = SystemRunner {
+            timeout: Some(Duration::from_secs(2)),
+            ..SystemRunner::default()
+        };
+        let null_out = runner
+            .run(&CommandRequest {
+                program: "sh".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    "if IFS= read -r line; then printf 'GOT:%s' \"$line\"; else printf 'EOF'; fi"
+                        .to_owned(),
+                ],
+                elevate: false,
+            })
+            .expect("sh stdin null check");
+        assert_eq!(null_out.exit_code, 0);
+        assert_eq!(null_out.stdout, "EOF");
+
+        let piped_out = runner
+            .run_with_stdin(
+                &CommandRequest {
+                    program: "sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "IFS= read -r line; printf '%s' \"$line\"".to_owned(),
+                    ],
+                    elevate: false,
+                },
+                b"n\n",
+            )
+            .expect("sh stdin pipe check");
+        assert_eq!(piped_out.exit_code, 0);
+        assert_eq!(piped_out.stdout, "n");
+    }
+
+    #[test]
+    fn system_runner_stdin_writer_tolerates_broken_pipe() {
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink_logs = Arc::clone(&logs);
+        let logged_runner = SystemRunner {
+            timeout: Some(Duration::from_secs(2)),
+            log_sink: Some(Arc::new(move |_lvl, msg| {
+                sink_logs.lock().expect("logs").push(msg.to_owned());
+            })),
+            ..SystemRunner::default()
+        };
+        let big_stdin = vec![b'y'; 256 * 1024];
+        let bp_out = logged_runner
+            .run_with_stdin(
+                &CommandRequest {
+                    program: "sh".to_owned(),
+                    args: vec!["-c".to_owned(), "true".to_owned()],
+                    elevate: false,
+                },
+                &big_stdin,
+            )
+            .expect("broken pipe child exits cleanly");
+        assert_eq!(bp_out.exit_code, 0);
+        assert!(
+            !logs
+                .lock()
+                .expect("logs")
+                .iter()
+                .any(|m| m.contains("child stdin write error"))
+        );
+    }
+
+    #[test]
+    fn finish_child_stdin_writer_handles_errors_disconnect_and_grandchild_timeout() {
+        assert!(finish_child_stdin_writer(None).is_ok());
+        let (tx_ok, rx_ok) = std::sync::mpsc::sync_channel(1);
+        tx_ok.send(Ok(())).unwrap();
+        assert!(finish_child_stdin_writer(Some(rx_ok)).is_ok());
+        let (tx_err, rx_err) = std::sync::mpsc::sync_channel(1);
+        tx_err.send(Err("write failed".to_owned())).unwrap();
+        assert!(matches!(
+            finish_child_stdin_writer(Some(rx_err)),
+            Err(BackendError::Io(m)) if m == "write failed"
+        ));
+        let (tx_drop, rx_drop) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        drop(tx_drop);
+        assert!(matches!(
+            finish_child_stdin_writer(Some(rx_drop)),
+            Err(BackendError::Io(m)) if m.contains("writer thread failed")
+        ));
+        let runner = SystemRunner {
+            timeout: Some(Duration::from_secs(3)),
+            ..SystemRunner::default()
+        };
+        let big_stdin = vec![b'z'; 256 * 1024];
+        let started = Instant::now();
+        let out = runner
+            .run_with_stdin(
+                &CommandRequest {
+                    program: "sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "sleep 1 </dev/stdin >/dev/null 2>&1 &".to_owned(),
+                    ],
+                    elevate: false,
+                },
+                &big_stdin,
+            )
+            .expect("grandchild holding stdin must not hang");
+        assert_eq!(out.exit_code, 0);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn write_stdin_bytes_distinguishes_broken_pipe_from_io_error() {
+        struct FailWriter(ErrorKind);
+        impl std::io::Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "boom"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink_logs = Arc::clone(&logs);
+        let sink: LogSink = Arc::new(move |_lvl, msg| {
+            sink_logs.lock().expect("logs").push(msg.to_owned());
+        });
+        assert!(write_stdin_bytes(FailWriter(ErrorKind::BrokenPipe), b"x", Some(&sink)).is_ok());
+        assert_eq!(logs.lock().expect("logs").len(), 0);
+        let err = write_stdin_bytes(FailWriter(ErrorKind::Other), b"x", Some(&sink))
+            .expect_err("non-broken-pipe error must propagate");
+        assert!(err.contains("child stdin write error"));
+        assert!(
+            logs.lock()
+                .expect("logs")
+                .iter()
+                .any(|m| m.contains("boom"))
+        );
     }
 }

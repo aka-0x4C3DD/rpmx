@@ -158,6 +158,237 @@ impl<'r> FlatpakProvider<'r> {
             .to_owned();
         Ok((store, entry, prev_commit))
     }
+
+    /// Previews unused Flatpak runtimes/extensions that `flatpak uninstall --unused` would remove.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] when executing `flatpak` fails or reports an error without unused candidates.
+    pub fn plan_remove_unused(&self) -> Result<ActionOutcome, BackendError> {
+        let args = self.scoped_args(&["uninstall", "--unused"]);
+        let out = self.runner.run_with_stdin(
+            &CommandRequest {
+                program: "flatpak".to_owned(),
+                args,
+                elevate: false,
+            },
+            b"n\n",
+        )?;
+        let mut refs = parse_unused_flatpak_refs(&out.stdout);
+        if refs.is_empty() {
+            refs = parse_unused_flatpak_refs(&out.stderr);
+        }
+        if out.exit_code != 0 && refs.is_empty() && !looks_like_nothing_unused(&out) {
+            return Err(BackendError::CommandFailed {
+                program: "flatpak".to_owned(),
+                exit_code: out.exit_code,
+                stderr: crate::adapter::redacted_first_non_empty(&out.stderr, &out.stdout),
+            });
+        }
+        Ok(unused_outcome(self.scope, &refs, false))
+    }
+
+    /// Removes unused Flatpak runtimes/extensions (`flatpak [--user|--system] uninstall --noninteractive -y --unused`).
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] when `flatpak` execution or elevation fails.
+    pub fn apply_remove_unused(&self) -> Result<ActionOutcome, BackendError> {
+        let elevate = self.scope == FlatpakScope::System;
+        let args = self.scoped_args(&["uninstall", "--noninteractive", "-y", "--unused"]);
+        let out = run_checked(self.runner, "flatpak", &args, elevate)?;
+        let refs = parse_unused_flatpak_refs(&out.stdout);
+        Ok(unused_outcome(self.scope, &refs, true))
+    }
+
+    /// Plans uninstalling multiple Flatpak applications in a single preview step.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] when `pkgs` is empty, contains invalid flags, or any target is not installed.
+    pub fn plan_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        let clean = validate_batch_remove_pkgs(pkgs)?;
+        let installed = self.list(ListFilter::Installed)?;
+        let mut changes = Vec::with_capacity(clean.len());
+        for pkg in &clean {
+            let Some(hit) = installed.iter().find(|p| p.name.eq_ignore_ascii_case(pkg)) else {
+                return Err(BackendError::NotFound(pkg.clone()));
+            };
+            changes.push(PlannedChange {
+                action: "remove".to_owned(),
+                name: hit.name.clone(),
+                version: hit.version.clone(),
+                source: "flatpak".to_owned(),
+            });
+        }
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!(
+                "Remove {} Flatpak app(s) (flatpak {})",
+                changes.len(),
+                self.scope.as_str()
+            ),
+            changes,
+        })
+    }
+
+    /// Uninstalls multiple Flatpak applications in a single `flatpak uninstall` transaction.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] when `pkgs` is invalid or `flatpak` execution or elevation fails.
+    pub fn apply_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        let clean = validate_batch_remove_pkgs(pkgs)?;
+        let elevate = self.scope == FlatpakScope::System;
+        let mut args = self.scoped_args(&["uninstall", "--noninteractive", "-y"]);
+        args.extend(clean.iter().cloned());
+        let _ = run_checked(self.runner, "flatpak", &args, elevate)?;
+        let changes: Vec<PlannedChange> = clean
+            .into_iter()
+            .map(|name| PlannedChange {
+                action: "remove".to_owned(),
+                name,
+                version: None,
+                source: "flatpak".to_owned(),
+            })
+            .collect();
+        Ok(ActionOutcome {
+            staged: false,
+            reboot_required: false,
+            summary: format!(
+                "Removed {} Flatpak app(s) (flatpak {})",
+                changes.len(),
+                self.scope.as_str()
+            ),
+            changes,
+        })
+    }
+}
+
+fn validate_batch_remove_pkgs(pkgs: &[String]) -> Result<Vec<String>, BackendError> {
+    if pkgs.is_empty() {
+        return Err(BackendError::UnsupportedOp(
+            "no Flatpak packages specified for batch removal".to_owned(),
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut clean = Vec::with_capacity(pkgs.len());
+    for raw in pkgs {
+        validate_non_flag(raw, "package name")?;
+        let trimmed = raw.trim().to_owned();
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            clean.push(trimmed);
+        }
+    }
+    Ok(clean)
+}
+
+fn looks_like_nothing_unused(out: &crate::adapter::CommandOutput) -> bool {
+    let combined = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
+    combined.contains("nothing unused")
+}
+
+fn unused_outcome(
+    scope: FlatpakScope,
+    refs: &[(String, Option<String>)],
+    applied: bool,
+) -> ActionOutcome {
+    let changes: Vec<PlannedChange> = refs
+        .iter()
+        .map(|(name, version)| PlannedChange {
+            action: "remove".to_owned(),
+            name: name.clone(),
+            version: version.clone(),
+            source: "flatpak".to_owned(),
+        })
+        .collect();
+    let summary = match (changes.len(), applied) {
+        (0, false) => format!(
+            "No unused Flatpak runtimes to remove (flatpak {})",
+            scope.as_str()
+        ),
+        (0, true) => format!(
+            "No unused Flatpak runtimes removed (flatpak {})",
+            scope.as_str()
+        ),
+        (n, false) => format!(
+            "Remove {n} unused Flatpak runtime(s) (flatpak {})",
+            scope.as_str()
+        ),
+        (n, true) => format!(
+            "Removed {n} unused Flatpak runtime(s) (flatpak {})",
+            scope.as_str()
+        ),
+    };
+    ActionOutcome {
+        staged: false,
+        reboot_required: false,
+        summary,
+        changes,
+    }
+}
+
+fn parse_unused_flatpak_refs(text: &str) -> Vec<(String, Option<String>)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some((name, ver)) = parse_unused_flatpak_line(line)
+            && seen.insert(name.clone())
+        {
+            out.push((name, ver));
+        }
+    }
+    out
+}
+
+fn parse_unused_flatpak_line(raw: &str) -> Option<(String, Option<String>)> {
+    let line = raw.trim();
+    if line.is_empty() || is_unused_header_or_prose(line) {
+        return None;
+    }
+    if let Some(rest) = strip_numbered_prefix(line) {
+        return parse_numbered_unused_row(rest);
+    }
+    if line.contains(char::is_whitespace) || !line.contains('.') || line.ends_with('.') {
+        return None;
+    }
+    let ver = line
+        .contains('/')
+        .then(|| {
+            line.rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .flatten();
+    Some((line.to_owned(), ver))
+}
+
+fn strip_numbered_prefix(line: &str) -> Option<&str> {
+    let (num, rest) = line.split_once('.')?;
+    (!num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && rest.starts_with(char::is_whitespace))
+    .then_some(rest)
+}
+
+fn is_unused_header_or_prose(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    line.ends_with([':', '?'])
+        || ["error:", "warning:", "info:", "proceed with these changes"]
+            .iter()
+            .any(|p| lower.starts_with(p))
+}
+
+fn parse_numbered_unused_row(rest: &str) -> Option<(String, Option<String>)> {
+    let cols: Vec<&str> = rest.split_whitespace().collect();
+    let name = (*cols.first()?).trim();
+    if name.is_empty() || !name.contains('.') {
+        return None;
+    }
+    let version = cols
+        .get(1)
+        .copied()
+        .filter(|v| !matches!(*v, "r" | "uninstall" | "-"))
+        .map(str::to_owned);
+    Some((name.to_owned(), version))
 }
 
 impl SourceProvider for FlatpakProvider<'_> {
@@ -1590,5 +1821,92 @@ mod tests {
         assert_eq!(out.get("org.x.App"), Some(&true));
         assert!(!out.contains_key("org.x.Deep"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unused_parser_handles_headers_numbered_rows_and_edge_lines() {
+        let sample = "\
+\n\
+Error: unrelated notice\n\
+Info: ignoring header\n\
+Warning:org.skip.Me\n\
+org.prompt.Header?\n\
+1.org.unnumbered.Ref\n\
+ID\tBranch\tOp\n\
+ID   Branch\n\
+These runtimes in installation 'user' are pinned:\n\
+1. org.kde.Platform/x86_64/6.7 6.7 r\n\
+2. runtimewithoutdot x86_64\n\
+org.gnome.Sdk/x86_64/47\n\
+org.example.Bare/\n\
+org.example.TrailingDot.\n\
+some prose without dot\n\
+org.two words\n";
+        let refs = parse_unused_flatpak_refs(sample);
+        assert_eq!(
+            refs,
+            vec![
+                ("1.org.unnumbered.Ref".to_owned(), None),
+                (
+                    "org.kde.Platform/x86_64/6.7".to_owned(),
+                    Some("6.7".to_owned())
+                ),
+                ("org.gnome.Sdk/x86_64/47".to_owned(), Some("47".to_owned())),
+                ("org.example.Bare/".to_owned(), None),
+            ]
+        );
+        assert!(looks_like_nothing_unused(&crate::adapter::CommandOutput {
+            exit_code: 0,
+            stdout: "Nothing unused to uninstall".to_owned(),
+            stderr: String::new(),
+        }));
+        assert!(!looks_like_nothing_unused(&crate::adapter::CommandOutput {
+            exit_code: 0,
+            stdout: "1. org.kde.Platform".to_owned(),
+            stderr: String::new(),
+        }));
+    }
+
+    #[test]
+    fn plan_remove_unused_pipes_decline_stdin_and_parses_aborted_prompt() {
+        struct StdinCaptureRunner(std::cell::RefCell<Option<Vec<u8>>>);
+        impl CommandRunner for StdinCaptureRunner {
+            fn run(
+                &self,
+                _req: &CommandRequest,
+            ) -> Result<crate::adapter::CommandOutput, BackendError> {
+                panic!("plan_remove_unused must use run_with_stdin, not run");
+            }
+            fn run_with_stdin(
+                &self,
+                req: &CommandRequest,
+                stdin_bytes: &[u8],
+            ) -> Result<crate::adapter::CommandOutput, BackendError> {
+                assert_eq!(req.program, "flatpak");
+                assert!(!req.elevate);
+                assert!(req.args.contains(&"uninstall".to_owned()));
+                assert!(req.args.contains(&"--unused".to_owned()));
+                assert!(
+                    !req.args
+                        .iter()
+                        .any(|a| a == "-y" || a == "--noninteractive")
+                );
+                *self.0.borrow_mut() = Some(stdin_bytes.to_vec());
+                Ok(crate::adapter::CommandOutput {
+                    exit_code: 1,
+                    stdout: " 1.\t   \torg.test.Unused\t1.0\tr\nProceed with these changes to the user installation? [Y/n]: n\n".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let runner = StdinCaptureRunner(std::cell::RefCell::new(None));
+        let fp = FlatpakProvider::new(FlatpakScope::User, &runner);
+        let plan = fp
+            .plan_remove_unused()
+            .expect("aborted unused preview succeeds");
+        assert_eq!(runner.0.borrow().as_deref(), Some(b"n\n".as_slice()));
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0].name, "org.test.Unused");
+        assert_eq!(plan.changes[0].version.as_deref(), Some("1.0"));
     }
 }

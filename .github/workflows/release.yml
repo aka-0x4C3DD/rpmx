@@ -31,13 +31,14 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       rpm_version: ${{ steps.meta.outputs.rpm_version }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Determine release tag and semantic version
+      - name: Determine release tag, semantic version, and SOURCE_DATE_EPOCH
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -50,28 +51,33 @@ jobs:
           fi
           VER="${TAG#v}"
           RPM_VER="${VER//-/\~}"
+          SDE="$(git log -1 --format=%ct 2>/dev/null || date -u +%s)"
           {
             echo "tag=$TAG"
             echo "version=$VER"
             echo "rpm_version=$RPM_VER"
+            echo "source_date_epoch=$SDE"
           } >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt
 
-      - name: Validate formatting, desktop entry, and AppStream metadata
+      - name: Validate formatting, platform policy, desktop entry, and AppStream metadata
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends desktop-file-utils appstream xz-utils
           cargo fmt --all -- --check
+          bash scripts/packaging/verify-packaging.sh --only policy
           desktop-file-validate packaging/desktop/io.github.aka_0x4C3DD.rpmx.desktop
           appstreamcli validate --no-net packaging/desktop/io.github.aka_0x4C3DD.rpmx.metainfo.xml
 
-      - name: Build offline source & vendor tarballs
+      - name: Build offline source & vendor tarballs, source SBOMs, and SOURCE-SHA256SUMS
         env:
+          TAG: ${{ steps.meta.outputs.tag }}
           VER: ${{ steps.meta.outputs.version }}
           RPM_VER: ${{ steps.meta.outputs.rpm_version }}
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
         run: |
           mkdir -p /tmp/release-sources
           sed -i "s/^Version:.*/Version:        ${RPM_VER}/" packaging/rpm/rpmx.spec
@@ -79,6 +85,18 @@ jobs:
             sed -i "1i %global upstream_version ${VER}" packaging/rpm/rpmx.spec
           fi
           sh packaging/rpm/build-vendor-tarball.sh "${VER}" /tmp/release-sources
+          python3 scripts/packaging/generate-sbom.py \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --out-dir /tmp/release-sources \
+            --artifacts-dir /tmp/release-sources \
+            --tag "$TAG" \
+            --prefix "yapa-sources-${TAG}" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
+          (
+            cd /tmp/release-sources
+            LC_ALL=C sha256sum rpmx-*.tar.gz rpmx-*-vendor.tar.xz yapa-sources-*.json | LC_ALL=C sort -k2 > SOURCE-SHA256SUMS
+            sha256sum -c SOURCE-SHA256SUMS
+          )
 
       - name: Install git-cliff
         continue-on-error: true
@@ -103,6 +121,65 @@ jobs:
         with:
           name: release-sources
           path: /tmp/release-sources/*
+
+  visual-regression-gate:
+    name: Pre-Publish Visual Regression Gate (Release Tier)
+    needs: verify-and-source
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-sources
+          path: /tmp/vis-sources
+      - name: Install Podman for release visual regression gate
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman
+      - name: Run release-tier visual regression suite
+        run: |
+          set -euo pipefail
+          OUT_DIR="$GITHUB_WORKSPACE/target/visual-artifacts/release"
+          mkdir -p "$OUT_DIR"
+          chmod 777 "$OUT_DIR"
+
+          QA_IMAGE="ghcr.io/aka-0x4c3dd/rpmx-opensuse-qa:main"
+          if ! podman pull "$QA_IMAGE" >/dev/null 2>&1; then
+            QA_IMAGE="localhost/rpmx-opensuse-qa-release:local"
+            podman build --target qa -f packaging/containers/Dockerfile.opensuse -t "$QA_IMAGE" .
+          fi
+
+          podman run --rm --userns=keep-id \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "/tmp/vis-sources:/sources:ro" \
+            -v "$OUT_DIR:/out" \
+            -e CARGO_HOME=/tmp/cargo-home \
+            -e CARGO_TARGET_DIR=/tmp/rpmx-vis-target \
+            -e GITHUB_ACTIONS=true \
+            "$QA_IMAGE" \
+            sh -eu -c '
+              mkdir -p /tmp/rpmx-src/.cargo
+              tar -C /work --exclude=target --exclude=.git --exclude=graphify-out -cf - . | tar -C /tmp/rpmx-src -xf -
+              tar -C /tmp/rpmx-src -xf /sources/rpmx-*-vendor.tar.xz
+              printf "[source.crates-io]\nreplace-with = \"vendored-sources\"\n[source.vendored-sources]\ndirectory = \"vendor\"\n" > /tmp/rpmx-src/.cargo/config.toml
+              cd /tmp/rpmx-src
+              exec bash scripts/visual/run-visual-suite.sh --tier release --suite core --out-dir /out --no-containers --no-hardware-gpu
+            '
+      - name: Upload release visual regression diffs, report, and matrix
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-visual-gate-${{ github.run_id }}
+          path: |
+            target/visual-artifacts/release/diffs/
+            target/visual-artifacts/release/reports/
+            target/visual-artifacts/release/visual-report.json
+            target/visual-artifacts/release/visual-matrix.json
+          if-no-files-found: ignore
+          retention-days: 14
 
   build-binaries:
     name: Build Release Binaries (${{ matrix.arch }})
@@ -131,10 +208,11 @@ jobs:
             sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs
           fi
 
-      - name: Build portable glibc-2.40 binaries & archives (${{ matrix.arch }})
+      - name: Build deterministic portable glibc-2.40 binaries & archives (${{ matrix.arch }})
         env:
           TAG: ${{ needs.verify-and-source.outputs.tag }}
           ARCH: ${{ matrix.arch }}
+          SOURCE_DATE_EPOCH: ${{ needs.verify-and-source.outputs.source_date_epoch }}
         run: |
           mkdir -p /tmp/bin-out /tmp/release-bins
           podman run --rm \
@@ -145,7 +223,7 @@ jobs:
               zypper --non-interactive refresh
               zypper --non-interactive install --no-recommends rust cargo gcc pkgconf gtk4-devel libadwaita-devel tar gzip xz
               mkdir -p /tmp/src/.cargo
-              tar -C /work --exclude=target --exclude=.git -cf /tmp/work.tar .
+              tar -C /work --exclude=target --exclude=.git --exclude=graphify-out -cf /tmp/work.tar .
               tar -C /tmp/src -xf /tmp/work.tar
               rm -f /tmp/work.tar
               tar -C /tmp/src -xf /sources/rpmx-*-vendor.tar.xz
@@ -156,20 +234,20 @@ jobs:
               cp /tmp/target/release/rpmx /out/rpmx
               cargo build --release --locked --offline -p rpmx-gui --features gtk
               cp /tmp/target/release/rpmx-gui /out/rpmx-gui
-              /out/rpmx --version
-              /out/rpmx-gui --version
-              rc=0
-              /out/rpmx --output json detect >/tmp/detect.json || rc=$?
-              [ "$rc" -eq 0 ] || [ "$rc" -eq 11 ]
             '
           mkdir -p /tmp/pkg-cli /tmp/pkg-gui
           cp /tmp/bin-out/rpmx packaging/policies/io.github.aka_0x4C3DD.rpmx.policy README.md LICENSE-MIT LICENSE-APACHE /tmp/pkg-cli/
           cli_tar="/tmp/release-bins/yapa-cli-${TAG}-linux-${ARCH}.tar.gz"
-          tar -C /tmp/pkg-cli -czf "$cli_tar" .
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C /tmp/pkg-cli -czf "$cli_tar" .
           cli_listing="$(tar -tzf "$cli_tar")"
           for f in rpmx io.github.aka_0x4C3DD.rpmx.policy LICENSE-MIT LICENSE-APACHE; do
             grep -qE "(^|/)${f}$" <<< "$cli_listing"
           done
+          if grep -qE "(^|/)(\.agents|\.env(\..*)?|tests|target|\.git)(/|$)" <<< "$cli_listing"; then
+            echo "Forbidden dev/test/agent path leaked into $cli_tar" >&2
+            exit 1
+          fi
 
           cp /tmp/bin-out/rpmx /tmp/bin-out/rpmx-gui \
              packaging/desktop/io.github.aka_0x4C3DD.rpmx.desktop \
@@ -180,11 +258,46 @@ jobs:
              packaging/systemd/rpmx-update-check.timer \
              README.md LICENSE-MIT LICENSE-APACHE /tmp/pkg-gui/
           gui_tar="/tmp/release-bins/yapa-gui-${TAG}-linux-${ARCH}.tar.gz"
-          tar -C /tmp/pkg-gui -czf "$gui_tar" .
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C /tmp/pkg-gui -czf "$gui_tar" .
           gui_listing="$(tar -tzf "$gui_tar")"
           for f in rpmx rpmx-gui icon.svg io.github.aka_0x4C3DD.rpmx.policy io.github.aka_0x4C3DD.rpmx.desktop io.github.aka_0x4C3DD.rpmx.metainfo.xml LICENSE-MIT LICENSE-APACHE; do
             grep -qE "(^|/)${f}$" <<< "$gui_listing"
           done
+          if grep -qE "(^|/)(\.agents|\.env(\..*)?|tests|target|\.git)(/|$)" <<< "$gui_listing"; then
+            echo "Forbidden dev/test/agent path leaked into $gui_tar" >&2
+            exit 1
+          fi
+
+      - name: Clean-environment unpack & headless smoke check (${{ matrix.arch }})
+        env:
+          TAG: ${{ needs.verify-and-source.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          cli_unpack="$(mktemp -d)"
+          gui_unpack="$(mktemp -d)"
+          trap 'rm -rf "$cli_unpack" "$gui_unpack"' EXIT
+          tar -C "$cli_unpack" -xzf "/tmp/release-bins/yapa-cli-${TAG}-linux-${ARCH}.tar.gz"
+          tar -C "$gui_unpack" -xzf "/tmp/release-bins/yapa-gui-${TAG}-linux-${ARCH}.tar.gz"
+          podman run --rm \
+            -v "${cli_unpack}:/cli:ro" \
+            -v "${gui_unpack}:/gui:ro" \
+            registry.opensuse.org/opensuse/leap:16.0 sh -eu -c '
+              zypper --non-interactive refresh >/dev/null
+              zypper --non-interactive install --no-recommends libgtk-4-1 libadwaita-1-0 adwaita-icon-theme xvfb-run dbus-1-daemon >/dev/null
+              cd /cli
+              ./rpmx --version
+              rc=0
+              ./rpmx --output json detect >/tmp/cli-detect.json || rc=$?
+              [ "$rc" -eq 0 ] || [ "$rc" -eq 11 ]
+              cd /gui
+              ./rpmx --version
+              rc=0
+              ./rpmx --output json detect >/tmp/gui-detect.json || rc=$?
+              [ "$rc" -eq 0 ] || [ "$rc" -eq 11 ]
+              GSK_RENDERER=cairo dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+                ./rpmx-gui --headless-smoke --offline
+            '
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -220,13 +333,21 @@ jobs:
           sudo apt-get install -y --no-install-recommends podman
 
       - name: Build & Verify RPMs and SRPM inside ${{ matrix.label }}
+        env:
+          MATRIX_IMAGE: ${{ matrix.image }}
+          MATRIX_KIND: ${{ matrix.kind }}
+          MATRIX_LABEL: ${{ matrix.label }}
+          TAG: ${{ needs.verify-and-source.outputs.tag }}
+          SOURCE_DATE_EPOCH: ${{ needs.verify-and-source.outputs.source_date_epoch }}
         run: |
           mkdir -p /tmp/rpm-out /tmp/srpm-out
           podman run --rm --security-opt label=disable \
+            -e MATRIX_KIND \
+            -e SOURCE_DATE_EPOCH \
             -v "$GITHUB_WORKSPACE/scripts/verification/verify-rpm-upgrade-swap.sh:/mnt/verify-rpm-upgrade-swap.sh:ro" \
             -v /tmp/rpm-sources:/sources:ro -v /tmp/rpm-out:/out -v /tmp/srpm-out:/srpm-out \
-            "${{ matrix.image }}" sh -eu -c '
-              if [ "${{ matrix.kind }}" = "fedora" ]; then
+            "$MATRIX_IMAGE" sh -eu -c '
+              if [ "$MATRIX_KIND" = "fedora" ]; then
                 dnf install -y --setopt=install_weak_deps=False rpm-build rpmdevtools cargo rust gcc gtk4-devel libadwaita-devel desktop-file-utils systemd-rpm-macros tar gzip xz findutils cpio
               else
                 zypper --non-interactive refresh
@@ -237,15 +358,34 @@ jobs:
               mkdir -p "$TOP/SOURCES" "$TOP/SPECS" "$TOP/RPMS" "$TOP/SRPMS"
               cp /sources/rpmx-*.tar.gz /sources/rpmx-*-vendor.tar.xz "$TOP/SOURCES/"
               cp /sources/rpmx.spec "$TOP/SPECS/rpmx.spec"
-              if [ "${{ matrix.kind }}" = "fedora" ]; then
-                rpmbuild --define "_topdir $TOP" --define "dist .fedora" -ba "$TOP/SPECS/rpmx.spec"
+              if [ "$MATRIX_KIND" = "fedora" ]; then
+                rpmbuild --define "_topdir $TOP" --define "dist .fedora" -bs "$TOP/SPECS/rpmx.spec"
               else
-                rpmbuild --define "_topdir $TOP" --define "dist .opensuse" -ba "$TOP/SPECS/rpmx.spec"
+                rpmbuild --define "_topdir $TOP" --define "dist .opensuse" -bs "$TOP/SPECS/rpmx.spec"
               fi
-              find "$TOP/RPMS" -name "*.rpm" ! -name "*-debuginfo-*" ! -name "*-debugsource-*" -exec cp {} /out/ \;
-              find "$TOP/SRPMS" -name "*.src.rpm" -exec cp {} /srpm-out/ \;
-              bash /mnt/verify-rpm-upgrade-swap.sh --in-container --distro "${{ matrix.kind }}" --rpm-dir /out
+              SRPM_FILE="$(find "$TOP/SRPMS" -name "*.src.rpm" | head -n 1)"
+              [ -n "$SRPM_FILE" ]
+              if [ "$MATRIX_KIND" = "fedora" ]; then
+                rpmbuild --define "_topdir $TOP/rebuild" --define "dist .fedora" --rebuild "$SRPM_FILE"
+              else
+                rpmbuild --define "_topdir $TOP/rebuild" --define "dist .opensuse" --rebuild "$SRPM_FILE"
+              fi
+              find "$TOP/rebuild/RPMS" -name "*.rpm" ! -name "*-debuginfo-*" ! -name "*-debugsource-*" -exec cp {} /out/ \;
+              cp "$SRPM_FILE" /srpm-out/
+              bash /mnt/verify-rpm-upgrade-swap.sh --in-container --distro "$MATRIX_KIND" --rpm-dir /out
             '
+          python3 scripts/packaging/generate-sbom.py \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --out-dir /tmp/srpm-out \
+            --artifacts-dir /tmp/srpm-out \
+            --tag "$TAG" \
+            --prefix "yapa-srpms-${TAG}-${MATRIX_LABEL}" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
+          (
+            cd /tmp/srpm-out
+            LC_ALL=C sha256sum yapa-* | LC_ALL=C sort -k2 > SOURCE-SHA256SUMS
+            sha256sum -c SOURCE-SHA256SUMS
+          )
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -255,7 +395,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: srpms-${{ matrix.label }}
-          path: /tmp/srpm-out/*.src.rpm
+          path: /tmp/srpm-out/*
 
   build-flatpak:
     name: Build Flatpak Bundle
@@ -283,6 +423,7 @@ jobs:
       - name: Build Leap 16.0 glibc-compatible binary & export Flatpak bundle
         env:
           TAG: ${{ needs.verify-and-source.outputs.tag }}
+          SOURCE_DATE_EPOCH: ${{ needs.verify-and-source.outputs.source_date_epoch }}
         run: |
           mkdir -p /tmp/fp-stage /tmp/fp-bundle
           podman run --rm \
@@ -353,22 +494,26 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release, COPR & OBS
-    needs: [verify-and-source, build-binaries, build-rpm, build-flatpak]
-    if: always() && startsWith(github.ref, 'refs/tags/') && needs.verify-and-source.result == 'success' && needs.build-binaries.result == 'success' && needs.build-rpm.result == 'success' && needs.build-flatpak.result == 'success'
+    needs: [verify-and-source, visual-regression-gate, build-binaries, build-rpm, build-flatpak]
+    if: always() && startsWith(github.ref, 'refs/tags/') && needs.verify-and-source.result == 'success' && needs.visual-regression-gate.result == 'success' && needs.build-binaries.result == 'success' && needs.build-rpm.result == 'success' && needs.build-flatpak.result == 'success'
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/all-artifacts
 
-      - name: Create GitHub Release with SHA256SUMS
+      - name: Stage release upload, SBOMs, provenance & SHA256SUMS
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.verify-and-source.outputs.tag }}
-          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          SOURCE_DATE_EPOCH: ${{ needs.verify-and-source.outputs.source_date_epoch }}
         run: |
           rm -rf /tmp/release-upload
           mkdir -p /tmp/release-upload
@@ -380,12 +525,35 @@ jobs:
             ls -la /tmp/release-upload >&2
             exit 1
           fi
+          python3 scripts/packaging/generate-sbom.py \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --out-dir /tmp/release-upload \
+            --artifacts-dir /tmp/release-upload \
+            --tag "$TAG" \
+            --prefix "yapa-${TAG}" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
           cp /tmp/all-artifacts/release-sources/release-notes.md /tmp/release-notes.md
           (
             cd /tmp/release-upload
-            rm -f SHA256SUMS.txt
-            sha256sum yapa-* > SHA256SUMS.txt
+            rm -f SHA256SUMS SHA256SUMS.txt
+            LC_ALL=C sha256sum yapa-* | LC_ALL=C sort -k2 > SHA256SUMS
+            cp SHA256SUMS SHA256SUMS.txt
+            sha256sum -c SHA256SUMS
+            sha256sum -c SHA256SUMS.txt
           )
+
+      - name: Attest SLSA build provenance for release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "/tmp/release-upload/yapa-*"
+
+      - name: Create GitHub Release with SHA256SUMS and SBOMs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify-and-source.outputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
           PRE_FLAG=""
           case "$TAG" in
             v0.*|*-alpha*|*-beta*|*-rc*)

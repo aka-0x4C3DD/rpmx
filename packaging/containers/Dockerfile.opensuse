@@ -1,0 +1,112 @@
+# syntax=docker/dockerfile:1
+# Multi-stage openSUSE Tumbleweed development and QA container for YAPA / rpmx.
+# Non-root user `rpmx` (UID 1000) is enforced by default across dev and qa targets.
+# Keep privileged package-manager (zypper/pkexec/rpm) checks strictly inside
+# disposable `--rm` QA container runs, never persistent dev containers.
+
+FROM registry.opensuse.org/opensuse/tumbleweed:latest@sha256:dc7670978c9c7067509b3cebbb64333ab9842c356e2d592212ba7c40db74d3a8 AS base
+
+ARG UID=1000
+ARG GID=1000
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    TMPDIR=/tmp \
+    PATH="/usr/local/cargo/bin:/usr/local/bin:${PATH}"
+
+RUN zypper --non-interactive refresh \
+    && zypper --non-interactive install --no-recommends \
+        ca-certificates \
+        curl \
+        findutils \
+        gcc \
+        git \
+        glycin-loaders \
+        gtk4-devel \
+        gzip \
+        libadwaita-devel \
+        librsvg-2-2 \
+        pkgconf \
+        python3 \
+        shadow \
+        tar \
+        xz \
+    && zypper clean --all
+
+COPY packaging/containers/install-tooling.sh /usr/local/share/rpmx-install-tooling.sh
+RUN chmod +x /usr/local/share/rpmx-install-tooling.sh \
+    && /usr/local/share/rpmx-install-tooling.sh rust \
+    && groupadd -g "${GID}" rpmx \
+    && useradd -u "${UID}" -g "${GID}" -m -d /home/rpmx -s /bin/bash rpmx \
+    && mkdir -p /home/rpmx /cargo /target /workspace \
+    && chown -R "${UID}:${GID}" /home/rpmx /cargo /target /workspace
+
+FROM base AS dev
+
+LABEL org.opencontainers.image.source="https://github.com/aka-0x4C3DD/rpmx" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.description="YAPA / rpmx openSUSE Tumbleweed non-root development container"
+
+RUN zypper --non-interactive refresh \
+    && zypper --non-interactive install --no-recommends \
+        ShellCheck \
+        gitleaks \
+        jq \
+        just \
+        libopenssl-devel \
+        make \
+        nodejs-default \
+        npm-default \
+        trivy \
+    && zypper clean --all \
+    && /usr/local/share/rpmx-install-tooling.sh tools \
+    && npm install -g --ignore-scripts --no-audit --no-fund markdownlint-cli2@0.25.0 \
+    && npm cache clean --force \
+    && rm -f /usr/local/share/rpmx-install-tooling.sh
+
+ENV CARGO_HOME=/cargo \
+    CARGO_TARGET_DIR=/target \
+    TMPDIR=/tmp \
+    PATH="/cargo/bin:/usr/local/cargo/bin:/usr/local/bin:${PATH}"
+
+USER rpmx
+WORKDIR /workspace
+
+CMD ["/bin/bash"]
+
+FROM dev AS qa
+
+LABEL org.opencontainers.image.source="https://github.com/aka-0x4C3DD/rpmx" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.description="YAPA / rpmx openSUSE Tumbleweed non-root QA & headless compositor container"
+
+USER root
+
+RUN zypper --non-interactive refresh \
+    && zypper --non-interactive install --no-recommends --force-resolution \
+        AppStream \
+        ImageMagick \
+        Mesa-dri \
+        adwaita-icon-theme \
+        cage \
+        dbus-1 \
+        dbus-1-daemon \
+        dbus-1-tools \
+        dejavu-fonts \
+        desktop-file-utils \
+        flatpak \
+        gawk \
+        kwin6 \
+        libostree \
+        libvulkan1 \
+        mutter \
+        python313-gobject \
+        rpm-build \
+        weston \
+        xvfb-run \
+    && zypper clean --all
+
+USER rpmx
+WORKDIR /workspace
+
+CMD ["/bin/bash"]

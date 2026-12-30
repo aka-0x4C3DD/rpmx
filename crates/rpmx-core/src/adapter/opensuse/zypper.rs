@@ -1,10 +1,15 @@
 //! openSUSE mutable package adapter (`zypper`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+use crate::adapter::protection::{ensure_all_unprotected, ensure_cascade_unprotected};
+use crate::adapter::zypper_solver::{
+    ZypperRemovePlan, format_zypper_remove_summary, parse_zypper_remove_xml,
+    parse_zypper_unneeded_xml, parse_zypper_user_installed, rpm_fallback_remove_plan,
+};
 use crate::adapter::{
     ActionOutcome, BackendError, CommandOutput, CommandRequest, CommandRunner, DistroAdapter,
     HistoryRecord, ListFilter, MutatingOp, PackageDetails, PackageSummary, RepoSource,
@@ -146,9 +151,9 @@ impl<'r> ZypperAdapter<'r> {
         args: &[String],
         elevate: bool,
         ignore_unprivileged_dry_run: bool,
-    ) -> Result<(), BackendError> {
+    ) -> Result<(String, bool), BackendError> {
         match run_checked(self.runner, "zypper", args, elevate) {
-            Ok(_) => Ok(()),
+            Ok(out) => Ok((out.stdout, false)),
             Err(BackendError::CommandFailed {
                 exit_code: 104,
                 stderr,
@@ -165,10 +170,88 @@ impl<'r> ZypperAdapter<'r> {
                     .to_ascii_lowercase()
                     .contains("root privileges are required") =>
             {
-                Ok(())
+                Ok((String::new(), true))
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn resolve_remove_outcome(
+        &self,
+        pkgs: &[String],
+        stdout: &str,
+        hit_unpriv_exit5: bool,
+    ) -> Result<ActionOutcome, BackendError> {
+        let parsed = parse_zypper_remove_xml(stdout);
+        if !parsed.changes.is_empty() {
+            ensure_cascade_unprotected(pkgs, &parsed.changes)?;
+            return Ok(ActionOutcome {
+                staged: false,
+                reboot_required: false,
+                summary: format_zypper_remove_summary(pkgs, &parsed),
+                changes: parsed.changes,
+            });
+        }
+        if hit_unpriv_exit5
+            && let Some(fallback_plan) = rpm_fallback_remove_plan(self.runner, pkgs)?
+        {
+            ensure_cascade_unprotected(pkgs, &fallback_plan.changes)?;
+            return Ok(ActionOutcome {
+                staged: false,
+                reboot_required: false,
+                summary: format_zypper_remove_summary(pkgs, &fallback_plan),
+                changes: fallback_plan.changes,
+            });
+        }
+        Ok(fallback_zypper_remove_outcome(pkgs))
+    }
+
+    /// Validates targets, runs `zypper --xmlout rm --dry-run`, and checks reverse-dep cascades.
+    pub(crate) fn plan_remove_many_outcome(
+        &self,
+        pkgs: &[String],
+    ) -> Result<ActionOutcome, BackendError> {
+        validate_zypper_remove_targets(pkgs)?;
+        let mut args = vec!["--non-interactive".to_owned()];
+        if self.offline {
+            args.push("--no-refresh".to_owned());
+        }
+        args.extend([
+            "--xmlout".to_owned(),
+            "rm".to_owned(),
+            "--dry-run".to_owned(),
+        ]);
+        args.extend(pkgs.iter().cloned());
+
+        let (stdout, hit_unpriv_exit5) = self.run_zypper_mutation(&args, false, true)?;
+        self.resolve_remove_outcome(pkgs, &stdout, hit_unpriv_exit5)
+    }
+
+    fn query_unneeded_targets(&self) -> Result<(Vec<String>, ActionOutcome), BackendError> {
+        let stdout = self.run_zypper(
+            &[
+                "--xmlout".to_owned(),
+                "packages".to_owned(),
+                "--unneeded".to_owned(),
+            ],
+            false,
+        )?;
+        let unneeded = parse_zypper_unneeded_xml(&stdout);
+        if unneeded.is_empty() {
+            return Ok((
+                Vec::new(),
+                ActionOutcome {
+                    staged: false,
+                    reboot_required: false,
+                    summary: "No unneeded packages to remove".to_owned(),
+                    changes: Vec::new(),
+                },
+            ));
+        }
+        ensure_cascade_unprotected(&[], &unneeded)?;
+        let names: Vec<String> = unneeded.into_iter().map(|c| c.name).collect();
+        let outcome = self.plan_remove_many_outcome(&names)?;
+        Ok((names, outcome))
     }
 
     fn annotate_opensuse_repo_verification(
@@ -374,11 +457,14 @@ impl DistroAdapter for ZypperAdapter<'_> {
         if let Some(outcome) = self.prepare_op_or_rollback(op, false)? {
             return Ok(outcome);
         }
+        if let MutatingOp::Remove { pkg, .. } = op {
+            return self.plan_remove_many(std::slice::from_ref(pkg));
+        }
         let mut args = self.build_mutating_args(op, true)?;
         if self.offline && !args.iter().any(|a| a == "--no-refresh") {
             args.insert(1, "--no-refresh".to_owned());
         }
-        self.run_zypper_mutation(&args, false, true)?;
+        let _ = self.run_zypper_mutation(&args, false, true)?;
         let (_action, summary, changes) = op_action_and_changes(op, "native");
         Ok(ActionOutcome {
             staged: false,
@@ -393,8 +479,11 @@ impl DistroAdapter for ZypperAdapter<'_> {
         if let Some(outcome) = self.prepare_op_or_rollback(op, true)? {
             return Ok(outcome);
         }
+        if let MutatingOp::Remove { pkg, .. } = op {
+            return self.apply_remove_many(std::slice::from_ref(pkg));
+        }
         let args = self.build_mutating_args(op, false)?;
-        self.run_zypper_mutation(&args, true, false)?;
+        let _ = self.run_zypper_mutation(&args, true, false)?;
         let (_action, base_summary, changes) = op_action_and_changes(op, "native");
         let summary = if matches!(op, MutatingOp::Upgrade) {
             upgrade_summary(self.upgrade_mode, false).to_owned()
@@ -407,6 +496,98 @@ impl DistroAdapter for ZypperAdapter<'_> {
             summary,
             changes,
         })
+    }
+
+    /// Queries explicitly user-installed packages (`i+`) from `zypper packages --installed-only`.
+    fn user_installed_packages(&self) -> Option<HashSet<String>> {
+        let out = self
+            .runner
+            .run(&CommandRequest {
+                program: "zypper".to_owned(),
+                args: vec![
+                    "--non-interactive".to_owned(),
+                    "--no-refresh".to_owned(),
+                    "packages".to_owned(),
+                    "--installed-only".to_owned(),
+                ],
+                elevate: false,
+            })
+            .ok()?;
+        if out.exit_code != 0 {
+            return None;
+        }
+        parse_zypper_user_installed(&out.stdout)
+    }
+
+    /// Plans a multi-package `zypper --xmlout rm --dry-run` transaction with cascade protection.
+    fn plan_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        self.plan_remove_many_outcome(pkgs)
+    }
+
+    /// Validates solver cascades and removes multiple packages via `zypper rm -y`.
+    fn apply_remove_many(&self, pkgs: &[String]) -> Result<ActionOutcome, BackendError> {
+        let plan = self.plan_remove_many_outcome(pkgs)?;
+        let mut args = vec![
+            "--non-interactive".to_owned(),
+            "rm".to_owned(),
+            "-y".to_owned(),
+        ];
+        args.extend(pkgs.iter().cloned());
+        let _ = self.run_zypper_mutation(&args, true, false)?;
+        Ok(plan)
+    }
+
+    /// Plans cleanup of unneeded orphan packages via `zypper --xmlout packages --unneeded`.
+    fn plan_autoremove(&self) -> Result<ActionOutcome, BackendError> {
+        let (_, outcome) = self.query_unneeded_targets()?;
+        Ok(outcome)
+    }
+
+    /// Removes unneeded orphan packages validated via `zypper --xmlout packages --unneeded`.
+    fn apply_autoremove(&self) -> Result<ActionOutcome, BackendError> {
+        let (names, outcome) = self.query_unneeded_targets()?;
+        if names.is_empty() {
+            return Ok(outcome);
+        }
+        let mut args = vec![
+            "--non-interactive".to_owned(),
+            "rm".to_owned(),
+            "-y".to_owned(),
+        ];
+        args.extend(names);
+        let _ = self.run_zypper_mutation(&args, true, false)?;
+        Ok(outcome)
+    }
+}
+
+fn validate_zypper_remove_targets(pkgs: &[String]) -> Result<(), BackendError> {
+    if pkgs.is_empty() {
+        return Err(BackendError::UnsupportedOp(
+            "remove requires at least one package name".to_owned(),
+        ));
+    }
+    for pkg in pkgs {
+        validate_non_flag(pkg, "package name")?;
+    }
+    ensure_all_unprotected(pkgs)
+}
+
+fn fallback_zypper_remove_outcome(pkgs: &[String]) -> ActionOutcome {
+    let empty_plan = ZypperRemovePlan::default();
+    let changes = pkgs
+        .iter()
+        .map(|name| PlannedChange {
+            action: "remove".to_owned(),
+            name: name.clone(),
+            version: None,
+            source: "native".to_owned(),
+        })
+        .collect();
+    ActionOutcome {
+        staged: false,
+        reboot_required: false,
+        summary: format_zypper_remove_summary(pkgs, &empty_plan),
+        changes,
     }
 }
 

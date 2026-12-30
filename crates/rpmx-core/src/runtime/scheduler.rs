@@ -112,7 +112,7 @@ fn rpmx_arg_start(args: &[String]) -> usize {
     0
 }
 
-fn remove_subcommand_pos(args: &[String]) -> Option<usize> {
+fn subcommand_pos(args: &[String], target: &str) -> Option<usize> {
     let mut idx = rpmx_arg_start(args);
     while idx < args.len() {
         let arg = args[idx].as_str();
@@ -131,15 +131,71 @@ fn remove_subcommand_pos(args: &[String]) -> Option<usize> {
         } else if arg.starts_with('-') {
             return None;
         } else {
-            return (arg == "remove").then_some(idx);
+            return (arg == target).then_some(idx);
         }
     }
     None
 }
 
+fn remove_subcommand_pos(args: &[String]) -> Option<usize> {
+    subcommand_pos(args, "remove")
+}
+
+fn apply_cleanup_flatpak_scope(args: &mut Vec<String>, pos: usize, scope: ScopeChoice) {
+    let mut head = args.split_off(pos + 1);
+    let split_idx = head.iter().position(|a| a == "--").unwrap_or(head.len());
+    let tail = head.split_off(split_idx);
+    let mut iter = head.into_iter();
+    let mut cleaned = Vec::new();
+    while let Some(arg) = iter.next() {
+        if arg == "--flatpak-scope" {
+            let _ = iter.next();
+        } else if !arg.starts_with("--flatpak-scope=") {
+            cleaned.push(arg);
+        }
+    }
+    let scope_val = match scope {
+        ScopeChoice::User => "user",
+        ScopeChoice::System => "system",
+    };
+    args.push("--flatpak-scope".to_owned());
+    args.push(scope_val.to_owned());
+    args.extend(cleaned);
+    args.extend(tail);
+}
+
+fn has_explicit_target_spec(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--target-spec" || a.starts_with("--target-spec="))
+}
+
+fn scope_flag_insert_offset(head: &[String]) -> usize {
+    let Some(pos) = head
+        .iter()
+        .position(|a| a == "--output" || a.starts_with("--output="))
+    else {
+        return 0;
+    };
+    if head[pos].starts_with("--output=") {
+        pos + 1
+    } else if pos + 1 < head.len() {
+        pos + 2
+    } else {
+        0
+    }
+}
+
 fn apply_scope_override(args: &mut Vec<String>, scope: ScopeChoice) {
+    if has_explicit_target_spec(args) {
+        return;
+    }
     let rpmx_start = rpmx_arg_start(args);
     if args.first().map(String::as_str) == Some("--host") && rpmx_start == 0 {
+        return;
+    }
+    if let Some(pos) = subcommand_pos(args, "cleanup") {
+        apply_cleanup_flatpak_scope(args, pos, scope);
         return;
     }
     let tail_start = args[rpmx_start..]
@@ -155,18 +211,7 @@ fn apply_scope_override(args: &mut Vec<String>, scope: ScopeChoice) {
         ScopeChoice::User => "--user",
         ScopeChoice::System => "--system",
     };
-    let insert_rel = head
-        .iter()
-        .position(|a| a == "--output" || a.starts_with("--output="))
-        .map_or(0, |pos| {
-            if head[pos].starts_with("--output=") {
-                pos + 1
-            } else if pos + 1 < head.len() {
-                pos + 2
-            } else {
-                0
-            }
-        });
+    let insert_rel = scope_flag_insert_offset(&head);
     head.insert(insert_rel, flag.to_owned());
     args.extend(head);
     args.extend(tail);
@@ -1004,6 +1049,52 @@ impl ExecutionScheduler {
         id
     }
 
+    fn effective_confirm_overrides(
+        apply_args: &[String],
+        overrides: &ConfirmOverrides,
+    ) -> ConfirmOverrides {
+        if has_explicit_target_spec(apply_args) {
+            ConfirmOverrides {
+                scope: None,
+                sha256: overrides.sha256.clone(),
+                locks: None,
+                requires_elevation: None,
+            }
+        } else {
+            overrides.clone()
+        }
+    }
+
+    fn apply_confirmed_elevation(task: &mut TaskRecord, effective: &ConfirmOverrides) {
+        if let Some(el) = effective.requires_elevation {
+            task.requires_elevation = el;
+            if let Some(ref mut plan) = task.confirmed_plan {
+                plan.requires_elevation = el;
+            }
+        } else if let Some(ref mut plan) = task.confirmed_plan {
+            if let Some(scope) = effective.scope {
+                plan.requires_elevation = scope == ScopeChoice::System;
+            }
+            task.requires_elevation = plan.requires_elevation;
+        }
+    }
+
+    fn apply_task_confirm_overrides(
+        task: &mut TaskRecord,
+        overrides: &ConfirmOverrides,
+        delete_data: bool,
+    ) {
+        let effective = Self::effective_confirm_overrides(&task.apply_inv.args, overrides);
+        if let Some(locks) = effective.locks.clone() {
+            task.locks = locks;
+        }
+        Self::apply_confirmed_elevation(task, &effective);
+        if let Some(ref mut p_inv) = task.plan_inv {
+            *p_inv = p_inv.apply_overrides(&effective, delete_data);
+        }
+        task.apply_inv = task.apply_inv.apply_overrides(&effective, delete_data);
+    }
+
     /// Confirms an `AwaitingConfirmation` task, optionally applying scope/`--sha256` overrides.
     ///
     /// # Errors
@@ -1043,24 +1134,7 @@ impl ExecutionScheduler {
                     actual: task.state,
                 });
             }
-            if let Some(locks) = overrides.locks.clone() {
-                task.locks = locks;
-            }
-            if let Some(el) = overrides.requires_elevation {
-                task.requires_elevation = el;
-                if let Some(ref mut plan) = task.confirmed_plan {
-                    plan.requires_elevation = el;
-                }
-            } else if let Some(ref mut plan) = task.confirmed_plan {
-                if let Some(scope) = overrides.scope {
-                    plan.requires_elevation = scope == ScopeChoice::System;
-                }
-                task.requires_elevation = plan.requires_elevation;
-            }
-            if let Some(ref mut p_inv) = task.plan_inv {
-                *p_inv = p_inv.apply_overrides(overrides, delete_data);
-            }
-            task.apply_inv = task.apply_inv.apply_overrides(overrides, delete_data);
+            Self::apply_task_confirm_overrides(task, overrides, delete_data);
             task.step = TaskStep::RevalidateAndApply;
             task.state = TaskState::Queued;
             inner.queue_order.push(task_id);
@@ -2750,5 +2824,329 @@ mod tests {
         let delta = PlanDelta::diff(&plan("1.0"), &plan("2.0")).expect("version delta");
         assert!(delta.added.is_empty() && delta.removed.is_empty());
         assert_eq!(delta.version_changed, vec![(ch("1.0"), ch("2.0"))]);
+    }
+
+    #[test]
+    fn apply_scope_override_cleanup_replaces_existing_and_preserves_tail() {
+        let mut args_at_zero = vec![
+            "cleanup".to_owned(),
+            "--flatpak-scope".to_owned(),
+            "system".to_owned(),
+            "--flatpak-scope=system".to_owned(),
+            "--from".to_owned(),
+            "flatpak".to_owned(),
+            "--".to_owned(),
+            "--extra".to_owned(),
+        ];
+        apply_scope_override(&mut args_at_zero, ScopeChoice::User);
+        assert_eq!(
+            args_at_zero,
+            vec![
+                "cleanup",
+                "--flatpak-scope",
+                "user",
+                "--from",
+                "flatpak",
+                "--",
+                "--extra",
+            ]
+        );
+
+        let mut args_with_prefix = vec![
+            "--output".to_owned(),
+            "json".to_owned(),
+            "cleanup".to_owned(),
+            "--from".to_owned(),
+            "flatpak".to_owned(),
+        ];
+        apply_scope_override(&mut args_with_prefix, ScopeChoice::System);
+        assert_eq!(
+            args_with_prefix,
+            vec![
+                "--output",
+                "json",
+                "cleanup",
+                "--flatpak-scope",
+                "system",
+                "--from",
+                "flatpak",
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_scope_override_cleanup_preserves_tail_flatpak_scope_and_dangling_flag_before_dash() {
+        let mut tail_flags = vec![
+            "cleanup".to_owned(),
+            "--from".to_owned(),
+            "flatpak".to_owned(),
+            "--".to_owned(),
+            "--flatpak-scope".to_owned(),
+            "user".to_owned(),
+            "--flatpak-scope=system".to_owned(),
+        ];
+        apply_scope_override(&mut tail_flags, ScopeChoice::System);
+        assert_eq!(
+            tail_flags,
+            vec![
+                "cleanup",
+                "--flatpak-scope",
+                "system",
+                "--from",
+                "flatpak",
+                "--",
+                "--flatpak-scope",
+                "user",
+                "--flatpak-scope=system",
+            ]
+        );
+
+        let mut dangling = vec![
+            "cleanup".to_owned(),
+            "--from".to_owned(),
+            "flatpak".to_owned(),
+            "--flatpak-scope".to_owned(),
+            "--".to_owned(),
+            "--literal".to_owned(),
+        ];
+        apply_scope_override(&mut dangling, ScopeChoice::User);
+        assert_eq!(
+            dangling,
+            vec![
+                "cleanup",
+                "--flatpak-scope",
+                "user",
+                "--from",
+                "flatpak",
+                "--",
+                "--literal",
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_scope_override_ignores_args_with_explicit_target_spec() {
+        let orig = vec![
+            "--output".to_owned(),
+            "json".to_owned(),
+            "--yes".to_owned(),
+            "remove".to_owned(),
+            "--target-spec".to_owned(),
+            "flatpak:user=org.a.User".to_owned(),
+            "--target-spec=flatpak:system=org.b.Sys".to_owned(),
+        ];
+        let mut got = orig.clone();
+        apply_scope_override(&mut got, ScopeChoice::User);
+        assert_eq!(got, orig);
+
+        let mut after_dash = vec![
+            "remove".to_owned(),
+            "--".to_owned(),
+            "--target-spec".to_owned(),
+        ];
+        apply_scope_override(&mut after_dash, ScopeChoice::System);
+        assert_eq!(
+            after_dash,
+            vec!["--system", "remove", "--", "--target-spec"]
+        );
+    }
+
+    struct TargetSpecNoCancel;
+    impl CancelHandle for TargetSpecNoCancel {
+        fn cancel(&self) {}
+    }
+    struct TargetSpecDoneCmd(i32);
+    impl RunningCommand for TargetSpecDoneCmd {
+        fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+            Arc::new(TargetSpecNoCancel)
+        }
+        fn wait(self: Box<Self>) -> Result<i32, String> {
+            Ok(self.0)
+        }
+    }
+    struct TargetSpecExec(Arc<std::sync::Mutex<Vec<CommandInvocation>>>);
+    impl CommandExecutor for TargetSpecExec {
+        fn spawn(
+            &self,
+            invocation: &CommandInvocation,
+            mut on_event: Box<dyn FnMut(EventEnvelope) + Send>,
+        ) -> Result<Box<dyn RunningCommand>, String> {
+            self.0.lock().expect("lock").push(invocation.clone());
+            let is_yes = invocation.args.iter().any(|a| a == "--yes");
+            let code = if is_yes {
+                on_event(EventEnvelope::now(Event::Done {
+                    ok: true,
+                    exit_code: 0,
+                    staged: false,
+                    reboot_required: false,
+                    summary: Some("Removed".to_owned()),
+                }));
+                0
+            } else {
+                let is_user = invocation.args.iter().any(|a| a == "--user");
+                on_event(EventEnvelope::now(Event::ConfirmRequired {
+                    action: "remove".to_owned(),
+                    source: "flatpak".to_owned(),
+                    requires_elevation: !is_user,
+                    reboot_required: false,
+                    summary: "Remove".to_owned(),
+                    changes: Vec::new(),
+                }));
+                10
+            };
+            Ok(Box::new(TargetSpecDoneCmd(code)))
+        }
+    }
+
+    fn make_rpmx_inv(extra: &[&str], tail: &[&str]) -> CommandInvocation {
+        CommandInvocation {
+            program: "rpmx".to_owned(),
+            args: ["--output", "json"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .chain(tail.iter().copied())
+                .map(str::to_owned)
+                .collect(),
+            env: Vec::new(),
+        }
+    }
+
+    fn wait_scheduler_event(
+        rx: &std::sync::mpsc::Receiver<SchedulerEvent>,
+        tid: TaskId,
+        want_finished: bool,
+    ) {
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+            let matched = if want_finished {
+                matches!(ev, SchedulerEvent::Finished { task_id, .. } if task_id == tid)
+            } else {
+                matches!(ev, SchedulerEvent::PlanReady { task_id, .. } if task_id == tid)
+            };
+            if matched {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn confirm_ignores_scope_and_locks_when_apply_uses_target_spec() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sched = ExecutionScheduler::new(
+            Arc::new(TargetSpecExec(Arc::clone(&seen))),
+            SchedulerConfig::default(),
+        );
+        let rx = sched.subscribe();
+        let combined_locks = vec![ResourceLock::FlatpakUser, ResourceLock::NativeSystem];
+        let spec = [
+            "remove",
+            "--target-spec",
+            "flatpak:user=org.a.User",
+            "--target-spec",
+            "flatpak:system=org.b.Sys",
+        ];
+        let tid = sched.submit(TaskRequest::two_phase(
+            "Batch remove".to_owned(),
+            make_rpmx_inv(&[], &spec),
+            make_rpmx_inv(&["--yes"], &spec),
+            combined_locks.clone(),
+            true,
+        ));
+        wait_scheduler_event(&rx, tid, false);
+        sched
+            .confirm(
+                tid,
+                &ConfirmOverrides {
+                    scope: Some(ScopeChoice::User),
+                    sha256: None,
+                    locks: Some(vec![ResourceLock::FlatpakUser]),
+                    requires_elevation: Some(false),
+                },
+            )
+            .expect("confirm target-spec task");
+        wait_scheduler_event(&rx, tid, true);
+        let snap = sched.snapshot();
+        let tsnap = snap.tasks.iter().find(|t| t.id == tid).expect("snap");
+        assert_eq!(tsnap.locks, combined_locks);
+        assert!(tsnap.requires_elevation);
+        let calls = seen.lock().expect("seen");
+        assert!(
+            !calls
+                .last()
+                .expect("apply")
+                .args
+                .iter()
+                .any(|a| a == "--user")
+        );
+    }
+
+    fn run_scope_elevation_case(
+        sched: &ExecutionScheduler,
+        rx: &std::sync::mpsc::Receiver<SchedulerEvent>,
+        scope: ScopeChoice,
+        init_user_flag: bool,
+        confirm_lock: ResourceLock,
+    ) -> bool {
+        let tail = ["remove", "--from", "flatpak", "org.example.App"];
+        let (init_flag, apply_flag, init_lock, init_elev) = if init_user_flag {
+            (
+                &["--user"][..],
+                &["--user", "--yes"][..],
+                ResourceLock::FlatpakUser,
+                false,
+            )
+        } else {
+            (&[][..], &["--yes"][..], ResourceLock::NativeSystem, true)
+        };
+        let tid = sched.submit(TaskRequest::two_phase(
+            "Rm scope".to_owned(),
+            make_rpmx_inv(init_flag, &tail),
+            make_rpmx_inv(apply_flag, &tail),
+            vec![init_lock],
+            init_elev,
+        ));
+        wait_scheduler_event(rx, tid, false);
+        sched
+            .confirm(
+                tid,
+                &ConfirmOverrides {
+                    scope: Some(scope),
+                    sha256: None,
+                    locks: Some(vec![confirm_lock]),
+                    requires_elevation: None,
+                },
+            )
+            .expect("confirm without explicit elevation");
+        wait_scheduler_event(rx, tid, true);
+        sched
+            .snapshot()
+            .tasks
+            .iter()
+            .find(|t| t.id == tid)
+            .expect("task")
+            .requires_elevation
+    }
+
+    #[test]
+    fn confirm_without_explicit_elevation_syncs_elevation_from_scope_override() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sched = ExecutionScheduler::new(
+            Arc::new(TargetSpecExec(Arc::clone(&seen))),
+            SchedulerConfig::default(),
+        );
+        let rx = sched.subscribe();
+        assert!(!run_scope_elevation_case(
+            &sched,
+            &rx,
+            ScopeChoice::User,
+            false,
+            ResourceLock::FlatpakUser,
+        ));
+        assert!(run_scope_elevation_case(
+            &sched,
+            &rx,
+            ScopeChoice::System,
+            true,
+            ResourceLock::NativeSystem,
+        ));
     }
 }

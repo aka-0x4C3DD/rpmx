@@ -1,0 +1,297 @@
+name: Containers & GHCR
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_OWNER: aka-0x4c3dd
+
+jobs:
+  build-and-publish:
+    name: Build, Validate & Scan (${{ matrix.image_name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: fedora
+            dockerfile: packaging/containers/Dockerfile.fedora
+            target: dev
+            image_name: rpmx-fedora-dev
+          - distro: fedora
+            dockerfile: packaging/containers/Dockerfile.fedora
+            target: qa
+            image_name: rpmx-fedora-qa
+          - distro: opensuse
+            dockerfile: packaging/containers/Dockerfile.opensuse
+            target: dev
+            image_name: rpmx-opensuse-dev
+          - distro: opensuse
+            dockerfile: packaging/containers/Dockerfile.opensuse
+            target: qa
+            image_name: rpmx-opensuse-qa
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build local OCI image (${{ matrix.image_name }})
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          load: true
+          push: false
+          tags: local/${{ matrix.image_name }}:ci
+          cache-from: type=gha,scope=${{ matrix.image_name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image_name }}
+
+      - name: Verify non-root user, workspace checks, and secret hygiene inside image
+        env:
+          LOCAL_IMAGE: local/${{ matrix.image_name }}:ci
+          TARGET_STAGE: ${{ matrix.target }}
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -e TARGET_STAGE \
+            "$LOCAL_IMAGE" \
+            bash -euo pipefail -c '
+              uid="$(id -u)"
+              if [ "$uid" -ne 1000 ]; then
+                echo "Expected non-root UID 1000, got ${uid}" >&2
+                exit 1
+              fi
+              test -w /home/rpmx
+              test -w /cargo
+              test -w /target
+
+              rustc --version
+              rustc +1.93.0 --version
+              cargo --version
+              pkg-config --modversion gtk4 libadwaita-1
+              actionlint --version
+              zizmor --version
+              typos --version
+              lychee --version
+              just --version
+              make --version
+              trivy --version
+              gitleaks version
+
+              rm -rf /tmp/work
+              mkdir -p /tmp/work
+              tar -C /src --exclude=target --exclude=.git -cf - . | tar -C /tmp/work -xf -
+              cd /tmp/work
+
+              gitleaks detect --no-git --no-banner --redact
+              cargo fmt --all -- --check
+              cargo clippy --workspace --all-targets --all-features --message-format=short -- -D warnings
+              cargo test -p rpmx-core --no-default-features
+              cargo fetch --locked
+              cargo deny --locked --all-features check
+
+              if [ "$TARGET_STAGE" = "qa" ]; then
+                for bin in mutter weston cage kwin_wayland Xvfb desktop-file-validate appstreamcli rpmbuild flatpak ostree magick; do
+                  command -v "$bin" >/dev/null
+                done
+                RPMX_ISOLATED_DISPLAY=1 RPMX_REQUIRE_DISPLAY=1 GSK_RENDERER=cairo \
+                  dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+                  cargo test --workspace --all-features
+                cargo build --locked -p rpmx --all-features
+                cargo build --locked -p rpmx-gui --features gtk
+                /target/debug/rpmx --version
+                GSK_RENDERER=cairo dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+                  /target/debug/rpmx-gui --headless-smoke --offline
+              else
+                cargo test --workspace --all-features
+              fi
+            '
+
+      - name: Scan built image with Trivy (CRITICAL fixable vulnerabilities)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: local/${{ matrix.image_name }}:ci
+          scan-type: image
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL
+
+      - name: Verify image metadata & environment contain zero embedded secrets
+        env:
+          LOCAL_IMAGE: local/${{ matrix.image_name }}:ci
+        run: |
+          docker inspect --format '{{json .Config.Env}}' "$LOCAL_IMAGE" > /tmp/img-env.json
+          if grep -Eqi '(token|secret|password|api_key|private_key)=' /tmp/img-env.json; then
+            echo "Detected potential secret in container image Config.Env" >&2
+            exit 1
+          fi
+          rm -f /tmp/img-env.json
+
+      - name: Extract OCI metadata & versioned GHCR tags
+        id: meta
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'aka-0x4C3DD/rpmx'
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image_name }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/aka-0x4C3DD/rpmx
+            org.opencontainers.image.licenses=MIT OR Apache-2.0
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Log in to GitHub Container Registry
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'aka-0x4C3DD/rpmx'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push versioned OCI image to GHCR
+        id: push
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'aka-0x4C3DD/rpmx'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image_name }}
+
+      - name: Record pushed image digest artifact
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'aka-0x4C3DD/rpmx'
+        env:
+          IMAGE_REPO: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image_name }}
+          IMAGE_NAME: ${{ matrix.image_name }}
+          IMAGE_TARGET: ${{ matrix.target }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p /tmp/image-digests
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          payload = {
+              "image": os.environ["IMAGE_REPO"],
+              "name": os.environ["IMAGE_NAME"],
+              "target": os.environ["IMAGE_TARGET"],
+              "digest": os.environ["IMAGE_DIGEST"],
+          }
+          Path(f"/tmp/image-digests/{os.environ['IMAGE_NAME']}.json").write_text(
+              json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+      - name: Upload image digest artifact
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'aka-0x4C3DD/rpmx'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-digest-${{ matrix.image_name }}
+          path: /tmp/image-digests/${{ matrix.image_name }}.json
+
+  dev-test:
+    name: Deploy & Verify Public GHCR Digests (dev-test)
+    needs: [build-and-publish]
+    if: >-
+      always() &&
+      needs.build-and-publish.result == 'success' &&
+      github.repository == 'aka-0x4C3DD/rpmx' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: dev-test
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download published image digest manifests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-digest-*
+          path: /tmp/published-digests
+          merge-multiple: true
+
+      - name: Anonymous digest pull & isolated disposable container smoke
+        run: |
+          ANON_DOCKER_CFG="$(mktemp -d)"
+          trap 'rm -rf "$ANON_DOCKER_CFG"' EXIT
+          export DOCKER_CONFIG="$ANON_DOCKER_CFG"
+
+          {
+            echo "### GHCR dev-test Digest Verification"
+            echo ""
+            echo "| Image | Target | Immutable Digest | Anonymous Pull | UID | Smoke |"
+            echo "| :--- | :--- | :--- | :--- | :--- | :--- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for manifest in /tmp/published-digests/*.json; do
+            image="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["image"])' "$manifest")"
+            target="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["target"])' "$manifest")"
+            digest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"])' "$manifest")"
+            ref="${image}@${digest}"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Invalid digest for ${image}: ${digest}" >&2
+              exit 1
+            fi
+
+            docker pull "$ref"
+            uid_out="$(docker run --rm "$ref" id -u)"
+            if [ "$uid_out" != "1000" ]; then
+              echo "Expected UID 1000 in ${ref}, got ${uid_out}" >&2
+              exit 1
+            fi
+
+            if [ "$target" = "qa" ]; then
+              docker run --rm -v "${GITHUB_WORKSPACE}:/src:ro" "$ref" bash -euo pipefail -c '
+                rm -rf /tmp/work && mkdir -p /tmp/work
+                tar -C /src --exclude=target --exclude=.git -cf - . | tar -C /tmp/work -xf -
+                cd /tmp/work
+                cargo build --locked -p rpmx --all-features
+                cargo build --locked -p rpmx-gui --features gtk
+                /target/debug/rpmx --version
+                GSK_RENDERER=cairo dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+                  /target/debug/rpmx-gui --headless-smoke --offline
+              '
+              smoke_status="rpmx --version + rpmx-gui --headless-smoke OK"
+            else
+              docker run --rm "$ref" bash -euo pipefail -c '
+                rustc --version && cargo --version && pkg-config --modversion gtk4 libadwaita-1
+              '
+              smoke_status="toolchain + GTK4 pkg-config OK"
+            fi
+
+            echo "| \`${image}\` | \`${target}\` | \`${digest}\` | verified | \`${uid_out}\` | ${smoke_status} |" >> "$GITHUB_STEP_SUMMARY"
+          done

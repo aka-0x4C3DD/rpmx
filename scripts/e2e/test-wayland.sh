@@ -29,14 +29,15 @@ cleanup() {
 trap cleanup EXIT INT TERM
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS
 export XDG_RUNTIME_DIR="$runtime" GSETTINGS_BACKEND=memory
-export GDK_BACKEND=wayland GSK_RENDERER="${GSK_RENDERER:-cairo}" RPMX_REQUIRE_DISPLAY=1
+export GDK_BACKEND=wayland GSK_RENDERER="${GSK_RENDERER:-cairo}" RPMX_REQUIRE_DISPLAY=1 RPMX_ISOLATED_DISPLAY=1
 # The private session may have no system journal for dbus-broker.
 export ATSPI_DBUS_IMPLEMENTATION="${ATSPI_DBUS_IMPLEMENTATION:-dbus-daemon}"
 export RPMX_WAYLAND_SCALING_CSS="${RPMX_WAYLAND_SCALING_CSS:-$default_mode}"
 
 # Start a new bus and compositor unconditionally. Keep the virtual keyboard
 # connected for the entire test, without sending events to the desktop.
-dbus-run-session -- mutter --wayland --headless --no-x11 --virtual-monitor 1440x900 -- \
+virtual_monitor="${RPMX_VIRTUAL_MONITOR:-1440x900}"
+dbus-run-session -- mutter --wayland --headless --no-x11 --virtual-monitor "$virtual_monitor" -- \
     python3 -I -c '
 import os
 import shutil

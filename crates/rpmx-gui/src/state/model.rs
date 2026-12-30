@@ -5,13 +5,15 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rpmx_core::adapter::{HistoryRecord, MutatingOp, PackageSummary, RepoSource};
+use rpmx_core::adapter::{
+    HistoryRecord, MutatingOp, OstreeOverridesSummary, PackageSummary, RepoSource,
+};
 use rpmx_core::config::{FlatpakScope, RpmxConfig, ScopeSetting, StartupTab};
 use rpmx_core::diagnostics::{
     DEFAULT_REPO_URL, DiagnosticLogger, DiagnosticReport, IssueTemplate, RedactionContext,
     build_github_issue_url, collect_diagnostics, export_report, redact_text,
 };
-use rpmx_core::distro::DistroInfo;
+use rpmx_core::distro::{DistroInfo, PackageManager};
 use rpmx_core::events::{Event, read_v1_stdout, unix_now_secs};
 use rpmx_core::scheduler::{
     CommandInvocation, ConfirmOverrides, ConfirmPlan, PlanDelta, ResourceLock, SchedulerEvent,
@@ -20,6 +22,19 @@ use rpmx_core::scheduler::{
 
 use crate::bridge::{CliBridge, infer_locks_for_action};
 use crate::catalog::AppStreamCatalog;
+
+#[path = "installed_state.rs"]
+mod installed_state;
+pub use installed_state::{
+    BatchSelectionTarget, ExternalAppImageMeta, InstalledFilterChip, InstalledMeta,
+    InstalledRowRole, build_batch_remove_plan_args, classify_installed_row, clean_unused_locks,
+    is_batch_selectable, parse_external_binary_from_summary,
+};
+#[path = "row_format.rs"]
+mod row_format;
+pub use row_format::{
+    format_package_row_subtitle, format_package_source_subtext, normalize_scope_label,
+};
 
 /// Upper bound of retained live log lines rendered inside the Activity view.
 pub const MAX_ACTIVITY_LOG_LINES: usize = 500;
@@ -209,6 +224,39 @@ pub struct ConfirmationDraft {
     pub pending_reboot_warning: Option<String>,
 }
 
+fn allow_scope_for_plan(action: &str, src: &str, config: &RpmxConfig) -> bool {
+    let is_cleanup_fp_ask = action.eq_ignore_ascii_case("cleanup")
+        && config.flatpak_scope_setting == ScopeSetting::Ask
+        && config.is_enabled("flatpak");
+    is_cleanup_fp_ask
+        || (src == "flatpak" && config.flatpak_scope_setting == ScopeSetting::Ask)
+        || (src == "tarball" && config.tarball_scope_setting == ScopeSetting::Ask)
+}
+
+fn resolve_flatpak_configured_scope(requires_elevation: bool, config: &RpmxConfig) -> ScopeSetting {
+    if config.flatpak_scope_setting == ScopeSetting::Ask {
+        return ScopeSetting::Ask;
+    }
+    if config.flatpak_scope_setting == ScopeSetting::System
+        || config.flatpak_scope == FlatpakScope::System
+        || requires_elevation
+    {
+        ScopeSetting::System
+    } else {
+        ScopeSetting::User
+    }
+}
+
+fn resolve_tarball_configured_scope(requires_elevation: bool, config: &RpmxConfig) -> ScopeSetting {
+    if config.tarball_scope_setting == ScopeSetting::Ask {
+        ScopeSetting::Ask
+    } else if config.tarball_scope_setting == ScopeSetting::System || requires_elevation {
+        ScopeSetting::System
+    } else {
+        ScopeSetting::User
+    }
+}
+
 impl ConfirmationDraft {
     /// Builds a confirmation state matching `config` scope/security policy.
     #[must_use]
@@ -219,47 +267,19 @@ impl ConfirmationDraft {
         config: &RpmxConfig,
     ) -> Self {
         let src = plan.source.trim().to_ascii_lowercase();
-        let allow_scope_choice = (src == "flatpak"
-            && config.flatpak_scope_setting == ScopeSetting::Ask)
-            || (src == "tarball" && config.tarball_scope_setting == ScopeSetting::Ask);
-        let selected_scope = if allow_scope_choice {
-            Some(if plan.requires_elevation {
+        let action = plan.action.trim();
+        let allow_scope_choice = allow_scope_for_plan(action, &src, config);
+        let selected_scope = allow_scope_choice.then_some(
+            if (src == "flatpak" || src == "tarball") && plan.requires_elevation {
                 ScopeChoice::System
             } else {
                 ScopeChoice::User
-            })
-        } else {
-            None
-        };
-        let configured_scope = match src.as_str() {
-            "flatpak" => {
-                if config.flatpak_scope_setting == ScopeSetting::Ask {
-                    ScopeSetting::Ask
-                } else if config.flatpak_scope_setting == ScopeSetting::System
-                    || config.flatpak_scope == FlatpakScope::System
-                    || plan.requires_elevation
-                {
-                    ScopeSetting::System
-                } else {
-                    ScopeSetting::User
-                }
-            }
-            "tarball" => {
-                if config.tarball_scope_setting == ScopeSetting::Ask {
-                    ScopeSetting::Ask
-                } else if config.tarball_scope_setting == ScopeSetting::System
-                    || plan.requires_elevation
-                {
-                    ScopeSetting::System
-                } else {
-                    ScopeSetting::User
-                }
-            }
-            _ if plan.requires_elevation => ScopeSetting::System,
-            _ => ScopeSetting::User,
-        };
+            },
+        );
+        let configured_scope =
+            Self::resolve_configured_scope(&src, plan.requires_elevation, config);
         let requires_sha256 = src == "tarball"
-            && plan.action.trim().eq_ignore_ascii_case("install")
+            && action.eq_ignore_ascii_case("install")
             && config.security.require_sha256;
 
         Self {
@@ -274,6 +294,25 @@ impl ConfirmationDraft {
             delete_data: false,
             pending_reboot_warning: None,
         }
+    }
+
+    fn resolve_configured_scope(
+        src: &str,
+        requires_elevation: bool,
+        config: &RpmxConfig,
+    ) -> ScopeSetting {
+        match src {
+            "flatpak" => resolve_flatpak_configured_scope(requires_elevation, config),
+            "tarball" => resolve_tarball_configured_scope(requires_elevation, config),
+            _ if requires_elevation => ScopeSetting::System,
+            _ => ScopeSetting::User,
+        }
+    }
+
+    /// Disables global scope override controls for tasks whose CLI args already carry explicit `--target-spec` scopes.
+    pub const fn disable_scope_override(&mut self) {
+        self.allow_scope_choice = false;
+        self.selected_scope = None;
     }
 
     /// Attaches a stacked-transaction warning when an immutable reboot is already pending.
@@ -292,6 +331,9 @@ impl ConfirmationDraft {
         let src = self.plan.source.trim().to_ascii_lowercase();
         if matches!(src.as_str(), "appimage" | "github-releases") {
             return !self.plan.requires_elevation;
+        }
+        if matches!(src.as_str(), "flatpak" | "tarball") && self.plan.changes.len() > 1 {
+            return false;
         }
         supports_delete_data_for(&self.plan.action, &src, self.configured_scope)
     }
@@ -343,13 +385,59 @@ impl ConfirmationDraft {
         sub
     }
 
+    fn is_cleanup_ask_scope(&self) -> bool {
+        self.allow_scope_choice && self.plan.action.trim().eq_ignore_ascii_case("cleanup")
+    }
+
+    fn validate_confirm_sha256(
+        sha_hex: &str,
+        requires_sha256: bool,
+    ) -> Result<Option<String>, String> {
+        let sha_clean = sha_hex.trim();
+        if sha_clean.is_empty() {
+            if requires_sha256 {
+                return Err(
+                    "SHA256 verification is required for tarball installs by security policy."
+                        .to_owned(),
+                );
+            }
+            return Ok(None);
+        }
+        if sha_clean.len() == 64 && sha_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Some(sha_clean.to_ascii_lowercase()));
+        }
+        Err("SHA256 checksum must be exactly 64 hexadecimal characters.".to_owned())
+    }
+
     /// Formats the active confirmation header subtitle reflecting any user-selected scope override.
     #[must_use]
     pub fn header_subtitle(&self) -> String {
-        let elev = self
-            .selected_scope
-            .map_or(self.plan.requires_elevation, |s| s == ScopeChoice::System);
+        let elev = match self.selected_scope {
+            Some(scope) if self.is_cleanup_ask_scope() => {
+                self.plan.requires_elevation || scope == ScopeChoice::System
+            }
+            Some(scope) => scope == ScopeChoice::System,
+            None => self.plan.requires_elevation,
+        };
         Self::header_subtitle_for(&self.plan.source, elev, self.plan.reboot_required)
+    }
+
+    fn resolve_confirm_scope_overrides(&self, scope: ScopeChoice) -> (Vec<ResourceLock>, bool) {
+        let scope_setting = match scope {
+            ScopeChoice::User => ScopeSetting::User,
+            ScopeChoice::System => ScopeSetting::System,
+        };
+        if self.is_cleanup_ask_scope() {
+            return (
+                clean_unused_locks(scope_setting),
+                self.plan.requires_elevation || scope == ScopeChoice::System,
+            );
+        }
+        let target = self.plan.changes.first().map_or("", |c| c.name.as_str());
+        (
+            infer_locks_for_action(&self.plan.source, scope_setting, scope_setting, target),
+            scope == ScopeChoice::System,
+        )
     }
 
     /// Validates scope and optional/required SHA256 before returning [`ConfirmOverrides`].
@@ -357,38 +445,14 @@ impl ConfirmationDraft {
     /// # Errors
     /// Returns a field validation error suitable for inline display next to the control.
     pub fn validate_before_confirm(&self) -> Result<ConfirmOverrides, String> {
-        let sha_clean = self.sha256_hex.trim();
-        let sha256 = if sha_clean.is_empty() {
-            if self.requires_sha256 {
-                return Err(
-                    "SHA256 verification is required for tarball installs by security policy."
-                        .to_owned(),
-                );
+        let sha256 = Self::validate_confirm_sha256(&self.sha256_hex, self.requires_sha256)?;
+        let (locks, requires_elevation) = match self.selected_scope {
+            Some(scope) => {
+                let (l, e) = self.resolve_confirm_scope_overrides(scope);
+                (Some(l), Some(e))
             }
-            None
-        } else if sha_clean.len() == 64 && sha_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-            Some(sha_clean.to_ascii_lowercase())
-        } else {
-            return Err("SHA256 checksum must be exactly 64 hexadecimal characters.".to_owned());
+            None => (None, None),
         };
-
-        let mut locks = None;
-        let mut requires_elevation = None;
-        if let Some(scope) = self.selected_scope {
-            let scope_setting = match scope {
-                ScopeChoice::User => ScopeSetting::User,
-                ScopeChoice::System => ScopeSetting::System,
-            };
-            let target = self.plan.changes.first().map_or("", |c| c.name.as_str());
-            locks = Some(infer_locks_for_action(
-                &self.plan.source,
-                scope_setting,
-                scope_setting,
-                target,
-            ));
-            requires_elevation = Some(scope == ScopeChoice::System);
-        }
-
         Ok(ConfirmOverrides {
             scope: self.selected_scope,
             sha256,
@@ -1187,6 +1251,7 @@ pub fn source_badge_label(source: &str) -> &'static str {
         "tarball" => "Tarball",
         "cargo-binstall" => "Cargo",
         "github-releases" => "GitHub",
+        "mixed" => "Multiple Sources",
         _ => "Source",
     }
 }
@@ -1378,6 +1443,7 @@ pub struct GuiModel {
     tab: ViewTab,
     layout: LayoutMode,
     stat_strip_compact: bool,
+    package_row_compact: bool,
     banner: UiBanner,
     distro: Option<DistroInfo>,
     catalog: AppStreamCatalog,
@@ -1411,6 +1477,10 @@ pub struct GuiModel {
     browse_page: usize,
     raw_installed_items: Vec<PackageSummary>,
     installed_items: Vec<PackageSummary>,
+    installed_meta: Option<InstalledMeta>,
+    installed_chip: InstalledFilterChip,
+    installed_select_mode: bool,
+    installed_selected: HashSet<BatchSelectionTarget>,
     installed_filter: String,
     installed_sort: PackageSortOrder,
     installed_page: usize,
@@ -1425,6 +1495,7 @@ pub struct GuiModel {
     latest_progress: HashMap<TaskId, (String, Option<f32>, bool)>,
     activity_logs: VecDeque<String>,
     pending_confirmations: VecDeque<ConfirmationDraft>,
+    explicit_scope_tasks: HashSet<TaskId>,
     pending_two_steps: HashMap<TaskId, TwoStepRepoTrust>,
     ready_two_steps: HashMap<TaskId, TwoStepRepoTrust>,
 }
@@ -1459,6 +1530,7 @@ impl GuiModel {
             tab: initial_tab,
             layout: LayoutMode::Desktop,
             stat_strip_compact: false,
+            package_row_compact: false,
             banner,
             distro: None,
             catalog: AppStreamCatalog::default(),
@@ -1492,6 +1564,10 @@ impl GuiModel {
             browse_page: 0,
             raw_installed_items: Vec::new(),
             installed_items: Vec::new(),
+            installed_meta: None,
+            installed_chip: InstalledFilterChip::UserInstalled,
+            installed_select_mode: false,
+            installed_selected: HashSet::new(),
             installed_filter: String::new(),
             installed_sort: PackageSortOrder::NameAsc,
             installed_page: 0,
@@ -1506,6 +1582,7 @@ impl GuiModel {
             latest_progress: HashMap::new(),
             activity_logs: VecDeque::with_capacity(MAX_ACTIVITY_LOG_LINES),
             pending_confirmations: VecDeque::new(),
+            explicit_scope_tasks: HashSet::new(),
             pending_two_steps: HashMap::new(),
             ready_two_steps: HashMap::new(),
         }
@@ -1514,6 +1591,9 @@ impl GuiModel {
     /// Sets preloaded offline `AppStream` catalog metadata.
     pub fn set_catalog(&mut self, catalog: AppStreamCatalog) {
         self.catalog = catalog;
+        if !self.raw_installed_items.is_empty() {
+            self.rebuild_installed_view();
+        }
     }
 
     /// Returns the loaded offline `AppStream` catalog.
@@ -1656,10 +1736,11 @@ impl GuiModel {
         self.layout
     }
 
-    /// Recomputes layout and compact stat-strip state for `width_px`.
+    /// Recomputes layout, compact stat-strip, and compact package-row state for `width_px`.
     pub fn set_width(&mut self, width_px: i32) {
         self.layout = LayoutMode::for_width(width_px);
         self.stat_strip_compact = width_px <= 960;
+        self.package_row_compact = width_px < 600;
     }
 
     /// Updates only the sidebar collapse layout mode, leaving `stat_strip_compact`
@@ -1681,6 +1762,17 @@ impl GuiModel {
     /// Sets whether the dashboard stat strip uses compact mode.
     pub fn set_stat_strip_compact(&mut self, compact: bool) {
         self.stat_strip_compact = compact;
+    }
+
+    /// Sets whether package rows use compact inline metadata layout.
+    pub fn set_package_row_compact(&mut self, compact: bool) {
+        self.package_row_compact = compact;
+    }
+
+    /// Returns whether package rows should render in compact inline metadata mode.
+    #[must_use]
+    pub const fn is_package_row_compact(&self) -> bool {
+        matches!(self.layout, LayoutMode::Compact) || self.package_row_compact
     }
 
     /// Returns whether the active tab is currently loading data.
@@ -1954,6 +2046,7 @@ impl GuiModel {
             self.installed_queried = false;
             self.raw_installed_items.clear();
             self.installed_items.clear();
+            self.installed_meta = None;
             self.installed_page = 0;
         }
     }
@@ -2104,13 +2197,144 @@ impl GuiModel {
     }
 
     fn rebuild_installed_view(&mut self) {
-        self.installed_items = filter_and_sort_packages(
+        self.installed_items = installed_state::filter_installed_packages(
             &self.raw_installed_items,
-            &self.installed_filter,
-            self.installed_sort,
-            &[],
+            &installed_state::InstalledFilterQuery {
+                chip: self.installed_chip,
+                meta: self.installed_meta.as_ref(),
+                catalog: &self.catalog,
+                text: &self.installed_filter,
+                sort: self.installed_sort,
+            },
         );
         self.installed_page = clamp_page_for(self.installed_items.len(), self.installed_page);
+        if !self.installed_loading {
+            self.prune_installed_selection();
+        }
+    }
+
+    fn prune_installed_selection(&mut self) {
+        if self.installed_selected.is_empty() {
+            return;
+        }
+        let meta = self.installed_meta.as_ref();
+        let eligible: HashSet<BatchSelectionTarget> = self
+            .installed_items
+            .iter()
+            .filter(|pkg| is_batch_selectable(pkg, meta))
+            .map(BatchSelectionTarget::from_package)
+            .collect();
+        self.installed_selected.retain(|k| eligible.contains(k));
+    }
+
+    /// Returns parsed `installed-meta` host metadata when received from `rpmx list --installed --include-meta`.
+    #[must_use]
+    pub const fn installed_meta(&self) -> Option<&InstalledMeta> {
+        self.installed_meta.as_ref()
+    }
+
+    /// Returns the active [`InstalledFilterChip`] on the `Installed` view.
+    #[must_use]
+    pub const fn installed_chip(&self) -> InstalledFilterChip {
+        self.installed_chip
+    }
+
+    /// Updates the active [`InstalledFilterChip`] and rebuilds the `Installed` view.
+    pub fn set_installed_chip(&mut self, chip: InstalledFilterChip) {
+        self.installed_chip = chip;
+        self.installed_page = 0;
+        self.rebuild_installed_view();
+    }
+
+    /// Returns whether opt-in `Select` batch removal mode is active on `Installed`.
+    #[must_use]
+    pub const fn is_installed_select_mode(&self) -> bool {
+        self.installed_select_mode
+    }
+
+    /// Enables or disables opt-in `Select` batch removal mode, clearing selections when turned off.
+    pub fn set_installed_select_mode(&mut self, active: bool) {
+        self.installed_select_mode = active;
+        if !active {
+            self.installed_selected.clear();
+        }
+    }
+
+    /// Returns `true` when `pkg` is currently checked in batch selection mode.
+    #[must_use]
+    pub fn is_installed_pkg_selected(&self, pkg: &PackageSummary) -> bool {
+        self.installed_selected
+            .contains(&BatchSelectionTarget::from_package(pkg))
+    }
+
+    /// Marks `task_id` as already explicitly scoped (`--target-spec`), suppressing confirmation scope overrides.
+    pub fn mark_explicit_scope_task(&mut self, task_id: TaskId) {
+        self.explicit_scope_tasks.insert(task_id);
+    }
+
+    /// Updates batch selection state for `target`, ignoring ineligible packages.
+    pub fn set_installed_pkg_selected(&mut self, target: &BatchSelectionTarget, selected: bool) {
+        if !selected {
+            self.installed_selected.remove(target);
+            return;
+        }
+        let meta = self.installed_meta.as_ref();
+        let eligible = self.installed_items.iter().any(|pkg| {
+            BatchSelectionTarget::from_package(pkg) == *target && is_batch_selectable(pkg, meta)
+        });
+        if eligible {
+            self.installed_selected.insert(target.clone());
+        }
+    }
+
+    /// Clears all selected packages in `Installed` batch selection mode.
+    pub fn clear_installed_selection(&mut self) {
+        self.installed_selected.clear();
+    }
+
+    /// Returns the number of selected packages in `Installed` batch selection mode.
+    #[must_use]
+    pub fn selected_installed_count(&self) -> usize {
+        self.installed_selected.len()
+    }
+
+    /// Returns deterministically ordered selected packages eligible for batch removal.
+    #[must_use]
+    pub fn selected_installed_targets(&self) -> Vec<BatchSelectionTarget> {
+        let mut out: Vec<BatchSelectionTarget> = self.installed_selected.iter().cloned().collect();
+        out.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.source.cmp(&b.source))
+                .then_with(|| a.scope.cmp(&b.scope))
+        });
+        out
+    }
+
+    /// Returns active `rpm-ostree` layered/override deployment status when available.
+    #[must_use]
+    pub fn ostree_overrides(&self) -> Option<&OstreeOverridesSummary> {
+        self.installed_meta
+            .as_ref()
+            .and_then(|m| m.ostree_overrides.as_ref())
+    }
+
+    /// Returns `true` when the detected host or `installed-meta` indicates `rpm-ostree`.
+    #[must_use]
+    pub fn is_rpm_ostree_host(&self) -> bool {
+        self.distro
+            .as_ref()
+            .is_some_and(|d| d.package_manager == PackageManager::RpmOstree)
+            || self.ostree_overrides().is_some()
+    }
+
+    /// Resolves external `.AppImage` metadata for `pkg`, if available.
+    #[must_use]
+    pub fn external_appimage_for(&self, pkg: &PackageSummary) -> Option<&ExternalAppImageMeta> {
+        self.installed_meta
+            .as_ref()
+            .and_then(|m| m.find_external_appimage(&pkg.name, pkg.summary.as_deref()))
     }
 
     fn rebuild_updates_view(&mut self) {
@@ -2395,6 +2619,9 @@ impl GuiModel {
         self.push_log(format!("[task {}] plan ready: {}", task_id.0, plan.summary));
         let mut draft =
             ConfirmationDraft::from_plan(task_id, plan.clone(), delta.cloned(), &self.config);
+        if self.explicit_scope_tasks.contains(&task_id) {
+            draft.disable_scope_override();
+        }
         if self.distro.as_ref().is_some_and(|d| d.is_immutable)
             && matches!(self.banner, UiBanner::RebootRequired { .. })
             && (plan.requires_elevation || plan.source.trim().eq_ignore_ascii_case("native"))
@@ -2424,11 +2651,13 @@ impl GuiModel {
         summary: Option<&str>,
     ) {
         self.pending_confirmations.retain(|d| d.task_id != task_id);
+        self.explicit_scope_tasks.remove(&task_id);
         if self.active_browse_task == Some(task_id) {
             self.browse_loading = false;
         }
         if self.active_installed_task == Some(task_id) {
             self.installed_loading = false;
+            self.prune_installed_selection();
         }
         if self.active_updates_task == Some(task_id) {
             self.updates_loading = false;
@@ -2647,6 +2876,15 @@ impl GuiModel {
                         self.raw_updates_items.push(pkg);
                         return (false, true);
                     }
+                }
+            }
+            "installed-meta" => {
+                if self.active_installed_task.is_none_or(|id| id == task_id)
+                    && let Some(meta) = InstalledMeta::from_json_value(data)
+                {
+                    self.installed_queried = true;
+                    self.installed_meta = Some(meta);
+                    return (true, false);
                 }
             }
             "source" => {

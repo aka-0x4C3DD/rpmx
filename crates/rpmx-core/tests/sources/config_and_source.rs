@@ -1496,3 +1496,142 @@ fn flatpak_search_fails_closed_on_missing_unreadable_or_sectionless_repo_config(
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_remove_unused_parses_table_and_applies_user_and_system() {
+    use rpmx_core::config::FlatpakScope;
+
+    let runner_plan = StubRunner::new(vec![MockResponse {
+        expect_program: "flatpak",
+        expect_args_contain: &["--user", "uninstall", "--unused"],
+        expect_elevate: Some(false),
+        output: CommandOutput {
+            exit_code: 1,
+            stdout: "\n        ID                             Branch        Op\n 1.     org.freedesktop.Platform       24.08         r\n 2.     org.gnome.Platform             47            r\n\nProceed with these changes to the user installation? [Y/n]: ".to_owned(),
+            stderr: String::new(),
+        },
+    }]);
+    let user_provider = FlatpakProvider::new(FlatpakScope::User, &runner_plan);
+    let unused_plan = user_provider.plan_remove_unused().expect("plan unused");
+    assert_eq!(unused_plan.changes.len(), 2);
+    assert_eq!(unused_plan.changes[0].name, "org.freedesktop.Platform");
+    assert_eq!(unused_plan.changes[1].name, "org.gnome.Platform");
+
+    let runner_none = StubRunner::new(vec![MockResponse {
+        expect_program: "flatpak",
+        expect_args_contain: &["--user", "uninstall", "--unused"],
+        expect_elevate: Some(false),
+        output: ok("Nothing unused to uninstall.\n"),
+    }]);
+    let none_plan = FlatpakProvider::new(FlatpakScope::User, &runner_none)
+        .plan_remove_unused()
+        .expect("nothing unused");
+    assert_eq!(none_plan.changes, Vec::new());
+
+    let runner_err = StubRunner::new(vec![MockResponse {
+        expect_program: "flatpak",
+        expect_args_contain: &["--user", "uninstall", "--unused"],
+        expect_elevate: Some(false),
+        output: CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "error: database lock failed".to_owned(),
+        },
+    }]);
+    assert!(matches!(
+        FlatpakProvider::new(FlatpakScope::User, &runner_err).plan_remove_unused(),
+        Err(BackendError::CommandFailed { .. })
+    ));
+
+    let runner_sys = StubRunner::new(vec![MockResponse {
+        expect_program: "flatpak",
+        expect_args_contain: &["--system", "uninstall", "-y", "--unused"],
+        expect_elevate: Some(true),
+        output: ok("Uninstall complete.\n"),
+    }]);
+    let sys_unused = FlatpakProvider::new(FlatpakScope::System, &runner_sys)
+        .apply_remove_unused()
+        .expect("apply unused system");
+    assert!(sys_unused.summary.contains("flatpak system"));
+}
+
+#[cfg(feature = "provider-flatpak")]
+#[test]
+fn flatpak_remove_many_validates_deduplicates_and_batches() {
+    use rpmx_core::config::FlatpakScope;
+
+    let empty_runner = StubRunner::new(vec![]);
+    let empty_provider = FlatpakProvider::new(FlatpakScope::User, &empty_runner);
+    assert!(matches!(
+        empty_provider.plan_remove_many(&[]),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+    assert!(matches!(
+        empty_provider.apply_remove_many(&["--user".to_owned()]),
+        Err(BackendError::UnsupportedOp(_))
+    ));
+
+    let list_missing_runner = StubRunner::new(vec![MockResponse {
+        expect_program: "flatpak",
+        expect_args_contain: &[
+            "--user",
+            "list",
+            "--app",
+            "--columns=application:f,name:f,version:f,description:f",
+        ],
+        expect_elevate: Some(false),
+        output: ok("org.mozilla.firefox\tFirefox\t132\tWeb browser\n"),
+    }]);
+    assert!(matches!(
+        FlatpakProvider::new(FlatpakScope::User, &list_missing_runner)
+            .plan_remove_many(&["org.gimp.GIMP".to_owned()]),
+        Err(BackendError::NotFound(_))
+    ));
+
+    let batch_runner = StubRunner::new(vec![
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &[
+                "--system",
+                "list",
+                "--app",
+                "--columns=application:f,name:f,version:f,description:f",
+            ],
+            expect_elevate: Some(false),
+            output: ok(
+                "org.mozilla.firefox\tFirefox\t132\tBrowser\norg.gimp.GIMP\tGIMP\t2.10\tEditor\n",
+            ),
+        },
+        MockResponse {
+            expect_program: "flatpak",
+            expect_args_contain: &[
+                "--system",
+                "uninstall",
+                "--noninteractive",
+                "-y",
+                "org.mozilla.firefox",
+                "org.gimp.GIMP",
+            ],
+            expect_elevate: Some(true),
+            output: ok(""),
+        },
+    ]);
+    let batch_provider = FlatpakProvider::new(FlatpakScope::System, &batch_runner);
+    let batch_plan = batch_provider
+        .plan_remove_many(&[
+            "org.mozilla.firefox".to_owned(),
+            "org.mozilla.firefox".to_owned(),
+            "org.gimp.GIMP".to_owned(),
+        ])
+        .expect("plan batch remove");
+    assert_eq!(batch_plan.changes.len(), 2);
+    let batch_outcome = batch_provider
+        .apply_remove_many(&[
+            "org.mozilla.firefox".to_owned(),
+            "org.mozilla.firefox".to_owned(),
+            "org.gimp.GIMP".to_owned(),
+        ])
+        .expect("batch remove");
+    assert_eq!(batch_outcome.changes.len(), 2);
+}

@@ -1,0 +1,37 @@
+{
+  "name": "YAPA / rpmx (Fedora Dev)",
+  "build": {
+    "dockerfile": "../packaging/containers/Dockerfile.fedora",
+    "context": "..",
+    "target": "dev"
+  },
+  "workspaceFolder": "/workspace",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=cached",
+  "mounts": [
+    "source=rpmx-cargo-cache,target=/cargo,type=volume",
+    "source=rpmx-target-cache,target=/target,type=volume"
+  ],
+  "containerEnv": {
+    "CARGO_HOME": "/cargo",
+    "CARGO_TARGET_DIR": "/target",
+    "RUSTUP_HOME": "/usr/local/rustup",
+    "TMPDIR": "/tmp"
+  },
+  "remoteUser": "rpmx",
+  "containerUser": "rpmx",
+  "updateRemoteUserUID": true,
+  "postCreateCommand": "rustc --version && cargo --version && pkg-config --modversion gtk4 libadwaita-1",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "skellock.just"
+      ],
+      "settings": {
+        "rust-analyzer.check.command": "clippy",
+        "rust-analyzer.cargo.features": "all"
+      }
+    }
+  }
+}

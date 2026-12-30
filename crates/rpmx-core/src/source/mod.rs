@@ -1,11 +1,23 @@
 //! Multi-source package providers (`SourceProvider`) routed via `config.toml`.
 
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+#[path = "artifacts/adopt.rs"]
+mod adopt;
 #[cfg(feature = "provider-appimage")]
 #[path = "artifacts/appimage.rs"]
 mod appimage;
+#[cfg(feature = "provider-appimage")]
+#[path = "artifacts/appimage_desktop.rs"]
+mod appimage_desktop;
+#[cfg(feature = "provider-appimage")]
+#[path = "artifacts/appimage_external.rs"]
+mod appimage_external;
 #[cfg(feature = "provider-cargo-binstall")]
 #[path = "toolchains/cargo_binstall.rs"]
 mod cargo_binstall;
+#[cfg(feature = "provider-cargo-binstall")]
+#[path = "toolchains/cargo_crates2.rs"]
+mod cargo_crates2;
 #[cfg(feature = "provider-copr")]
 #[path = "ecosystems/copr.rs"]
 mod copr;
@@ -30,9 +42,19 @@ mod tar_listing;
 #[cfg(feature = "provider-tarball")]
 #[path = "artifacts/tarball.rs"]
 mod tarball;
+#[cfg(feature = "provider-appimage")]
+#[path = "artifacts/xdg_trash.rs"]
+mod xdg_trash;
 
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub use adopt::{
+    AdoptPaths, apply_adopt_target, apply_adopt_target_with_paths, plan_adopt_target,
+    plan_adopt_target_with_paths,
+};
 #[cfg(feature = "provider-appimage")]
 pub use appimage::{AppImagePaths, AppImageProvider};
+#[cfg(feature = "provider-appimage")]
+pub use appimage_external::ExternalAppImage;
 #[cfg(feature = "provider-cargo-binstall")]
 pub use cargo_binstall::{CargoBinstallPaths, CargoBinstallProvider, validate_crate_name};
 #[cfg(feature = "provider-copr")]
@@ -51,6 +73,8 @@ pub use obs::{ObsProvider, obs_distro_target};
 pub use tar_listing::validate_tar_listing_text;
 #[cfg(feature = "provider-tarball")]
 pub use tarball::{TarballPaths, TarballProvider};
+#[cfg(feature = "provider-appimage")]
+pub use xdg_trash::move_to_xdg_trash;
 
 use crate::adapter::{
     ActionOutcome, BackendError, DistroAdapter, HistoryRecord, ListFilter, MutatingOp,
@@ -237,7 +261,11 @@ pub fn is_http_url(target: &str) -> bool {
 }
 
 /// Validates that `name` is a single safe path component with no separators or `NUL` bytes.
-#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+#[cfg(any(
+    feature = "provider-appimage",
+    feature = "provider-tarball",
+    feature = "provider-cargo-binstall"
+))]
 pub(crate) fn safe_single_component(name: &str, label: &str) -> Result<(), BackendError> {
     if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
         return Err(BackendError::UnsupportedOp(format!(
@@ -245,6 +273,98 @@ pub(crate) fn safe_single_component(name: &str, label: &str) -> Result<(), Backe
         )));
     }
     Ok(())
+}
+
+/// Rejects any symlink path components strictly below `root` along `target`.
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn verify_no_symlink_under_root(
+    root: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), BackendError> {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return Ok(());
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(BackendError::UnsupportedOp(format!(
+                "refusing symlinked path component `{}`",
+                cur.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Returns `Ok(canonical)` when `dir` exists as a non-symlink directory.
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn canonical_non_symlink_dir(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    // `symlink_metadata` uses `lstat`, so `is_dir()` is false for symlinks.
+    meta.is_dir()
+        .then(|| std::fs::canonicalize(dir).ok())
+        .flatten()
+}
+
+/// Normalizes a user-supplied target path, rejecting parent traversal (`..`) and resolving relative paths.
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn normalize_user_local_target(
+    target: &std::path::Path,
+) -> Result<std::path::PathBuf, BackendError> {
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing parent traversal in `{}`",
+            target.display()
+        )));
+    }
+    if target.is_absolute() {
+        return Ok(target.to_path_buf());
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(target))
+        .map_err(|e| BackendError::Io(format!("failed resolving cwd `{}`: {e}", target.display())))
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn matches_non_symlink_root(
+    path: &std::path::Path,
+    canon: &std::path::Path,
+    pair: &(Option<std::path::PathBuf>, std::path::PathBuf),
+) -> Result<bool, BackendError> {
+    let (raw_root, canon_root) = pair;
+    if canon == canon_root || !canon.starts_with(canon_root) {
+        return Ok(false);
+    }
+    verify_no_symlink_under_root(canon_root, canon)?;
+    if let Some(raw_r) = raw_root.as_deref().filter(|r| path.starts_with(r)) {
+        verify_no_symlink_under_root(raw_r, path)?;
+    }
+    Ok(true)
+}
+
+/// Canonicalizes `path` and verifies it sits strictly inside one of `roots` with no symlinked components.
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(crate) fn verify_path_strictly_inside_roots(
+    path: &std::path::Path,
+    roots: &[(Option<std::path::PathBuf>, std::path::PathBuf)],
+    deny_msg: &str,
+) -> Result<std::path::PathBuf, BackendError> {
+    let canon = std::fs::canonicalize(path).map_err(|e| {
+        BackendError::Io(format!("failed canonicalizing `{}`: {e}", path.display()))
+    })?;
+    for pair in roots {
+        if matches_non_symlink_root(path, &canon, pair)? {
+            return Ok(canon);
+        }
+    }
+    Err(BackendError::UnsupportedOp(format!(
+        "{deny_msg} `{}`",
+        path.display()
+    )))
 }
 
 /// Strips credentials, query strings, and fragments from `HTTP`/`HTTPS` `URI`s before storing metadata.
@@ -299,15 +419,29 @@ pub(crate) fn compute_sha256(
     Ok(digest.to_ascii_lowercase())
 }
 
+#[cfg(all(unix, any(feature = "provider-appimage", feature = "provider-tarball")))]
+fn ensure_single_hardlink(
+    path: &std::path::Path,
+    meta: &std::fs::Metadata,
+) -> Result<(), BackendError> {
+    if std::os::unix::fs::MetadataExt::nlink(meta) != 1 {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing hardlinked file `{}`",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Returns `Ok(true)` if `path` is a single-link regular file, `Ok(false)` if absent, or rejects symbolic and hard links.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
-pub(super) fn regular_file_exists(path: &std::path::Path) -> Result<bool, BackendError> {
+pub(crate) fn regular_file_exists(path: &std::path::Path) -> Result<bool, BackendError> {
     match std::fs::symlink_metadata(path) {
-        #[cfg(unix)]
-        Ok(meta) if meta.is_file() && std::os::unix::fs::MetadataExt::nlink(&meta) != 1 => Err(
-            BackendError::UnsupportedOp(format!("refusing hardlinked file `{}`", path.display())),
-        ),
-        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(meta) if meta.is_file() => {
+            #[cfg(unix)]
+            ensure_single_hardlink(path, &meta)?;
+            Ok(true)
+        }
         Ok(_) => Err(BackendError::UnsupportedOp(format!(
             "refusing symlink or non-regular file `{}`",
             path.display()
@@ -445,7 +579,8 @@ pub(crate) fn verified_backup_dir(
 #[cfg(any(
     feature = "provider-flatpak",
     feature = "provider-appimage",
-    feature = "provider-tarball"
+    feature = "provider-tarball",
+    feature = "provider-cargo-binstall"
 ))]
 /// Rejects user data/cache cleanup when running as root or under `pkexec`.
 pub(crate) fn ensure_unprivileged_for_data_cleanup() -> Result<(), BackendError> {
@@ -467,7 +602,7 @@ pub(crate) struct UserXdgDirs {
 
 /// Parses `raw` as an absolute, non-root directory path without `..` segments.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
-fn is_clean_absolute_dir_var(raw: std::ffi::OsString) -> Option<std::path::PathBuf> {
+pub(crate) fn is_clean_absolute_dir_var(raw: std::ffi::OsString) -> Option<std::path::PathBuf> {
     if raw.is_empty() {
         return None;
     }
@@ -680,28 +815,73 @@ pub(crate) fn xdg_candidates_for_name(raw: &str, is_github_repo: bool) -> Vec<St
     out
 }
 
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+const FORBIDDEN_XDG_BASES: &[&str] = &[
+    "/",
+    "/home",
+    "/var/home",
+    "/root",
+    "/tmp",
+    "/var",
+    "/var/tmp",
+    "/usr",
+    "/usr/local",
+    "/var/usrlocal",
+    "/etc",
+    "/opt",
+    "/run",
+    "/srv",
+];
+
+/// Expands a leading `~/` prefix using `$HOME` when present and non-empty.
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+pub(super) fn expand_tilde_path(raw: &str) -> std::path::PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+    {
+        return std::path::PathBuf::from(home).join(rest);
+    }
+    std::path::PathBuf::from(raw)
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn is_forbidden_xdg_dir(check: &std::path::Path, canon_tmp: Option<&std::path::Path>) -> bool {
+    check.parent().is_none()
+        || FORBIDDEN_XDG_BASES
+            .iter()
+            .any(|f| check == std::path::Path::new(f))
+        || canon_tmp == Some(check)
+}
+
+#[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
+fn check_xdg_base_candidate(
+    base_dir: &std::path::Path,
+    check: &std::path::Path,
+    canon_tmp: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+    canon_home: Option<&std::path::Path>,
+) -> Result<(), BackendError> {
+    if is_forbidden_xdg_dir(check, canon_tmp) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing root or shared system directory as XDG base `{}`",
+            base_dir.display()
+        )));
+    }
+    if home == Some(check) || canon_home == Some(check) {
+        return Err(BackendError::UnsupportedOp(format!(
+            "refusing `$HOME` root as XDG base directory `{}`",
+            base_dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Rejects relative, root, system, temp, or `$HOME` paths as `XDG` cleanup base directories.
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
-fn validate_xdg_base_root(
+pub(crate) fn validate_xdg_base_root(
     base_dir: &std::path::Path,
     canon_base: Option<&std::path::Path>,
 ) -> Result<(), BackendError> {
-    const FORBIDDEN_BASES: &[&str] = &[
-        "/",
-        "/home",
-        "/var/home",
-        "/root",
-        "/tmp",
-        "/var",
-        "/var/tmp",
-        "/usr",
-        "/usr/local",
-        "/var/usrlocal",
-        "/etc",
-        "/opt",
-        "/run",
-        "/srv",
-    ];
     if !base_dir.is_absolute()
         || base_dir
             .components()
@@ -712,37 +892,24 @@ fn validate_xdg_base_root(
             base_dir.display()
         )));
     }
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute());
+    let home = std::env::var_os("HOME").and_then(is_clean_absolute_dir_var);
     let canon_home = home.as_deref().and_then(|h| std::fs::canonicalize(h).ok());
     let canon_tmp = std::fs::canonicalize(std::env::temp_dir()).ok();
 
     for check in [Some(base_dir), canon_base].into_iter().flatten() {
-        if check.parent().is_none()
-            || FORBIDDEN_BASES
-                .iter()
-                .any(|f| check == std::path::Path::new(f))
-            || canon_tmp.as_deref() == Some(check)
-        {
-            return Err(BackendError::UnsupportedOp(format!(
-                "refusing root or shared system directory as XDG base `{}`",
-                base_dir.display()
-            )));
-        }
-        if home.as_deref() == Some(check) || canon_home.as_deref() == Some(check) {
-            return Err(BackendError::UnsupportedOp(format!(
-                "refusing `$HOME` root as XDG base directory `{}`",
-                base_dir.display()
-            )));
-        }
+        check_xdg_base_candidate(
+            base_dir,
+            check,
+            canon_tmp.as_deref(),
+            home.as_deref(),
+            canon_home.as_deref(),
+        )?;
     }
     Ok(())
 }
 
 #[cfg(any(feature = "provider-appimage", feature = "provider-tarball"))]
-fn resolve_verified_xdg_base_canon(
+pub(crate) fn resolve_verified_xdg_base_canon(
     base_dir: &std::path::Path,
 ) -> Result<Option<std::path::PathBuf>, BackendError> {
     validate_xdg_base_root(base_dir, None)?;
@@ -891,7 +1058,8 @@ pub(crate) fn cleanup_user_xdg_dirs(
         feature = "provider-appimage",
         feature = "provider-tarball",
         feature = "provider-copr",
-        feature = "provider-obs"
+        feature = "provider-obs",
+        feature = "provider-flatpak"
     )
 ))]
 pub(super) struct ScriptedRunner {
@@ -906,7 +1074,8 @@ pub(super) struct ScriptedRunner {
         feature = "provider-appimage",
         feature = "provider-tarball",
         feature = "provider-copr",
-        feature = "provider-obs"
+        feature = "provider-obs",
+        feature = "provider-flatpak"
     )
 ))]
 impl ScriptedRunner {
@@ -919,7 +1088,11 @@ impl ScriptedRunner {
         }
     }
 
-    #[cfg(any(feature = "provider-copr", feature = "provider-obs"))]
+    #[cfg(any(
+        feature = "provider-copr",
+        feature = "provider-obs",
+        feature = "provider-flatpak"
+    ))]
     pub(super) fn from_ok(stdouts: &[&str]) -> Self {
         let replies = stdouts
             .iter()
@@ -943,7 +1116,8 @@ impl ScriptedRunner {
         feature = "provider-appimage",
         feature = "provider-tarball",
         feature = "provider-copr",
-        feature = "provider-obs"
+        feature = "provider-obs",
+        feature = "provider-flatpak"
     )
 ))]
 impl crate::adapter::CommandRunner for ScriptedRunner {
@@ -1149,5 +1323,62 @@ mod tests {
         assert!(!is_version_suffix_token("app", "1.2-rc1"));
         assert!(is_version_suffix_token("app", "v1.2+git"));
         assert!(is_version_suffix_token("app", "V2.0.1"));
+    }
+
+    #[cfg(all(unix, any(feature = "provider-appimage", feature = "provider-tarball")))]
+    #[test]
+    fn verify_path_rejects_symlink_component_pointing_back_into_same_root() {
+        with_srcmod_dir("srcmod-self-sym", |dir, src| {
+            let real_sub = dir.join("real");
+            let real_file = real_sub.join("app.bin");
+            let sym_sub = dir.join("sym");
+            std::fs::create_dir_all(&real_sub).expect("mkdir real");
+            std::fs::write(&real_file, b"ok").expect("write real");
+            std::os::unix::fs::symlink(&real_sub, &sym_sub).expect("symlink sub");
+            let _ = src;
+            let canon_root = canonical_non_symlink_dir(dir).expect("canon dir");
+            assert_eq!(canonical_non_symlink_dir(&sym_sub), None);
+            let roots = [(Some(dir.to_path_buf()), canon_root)];
+            assert!(verify_path_strictly_inside_roots(&real_file, &roots, "outside").is_ok());
+            assert!(matches!(
+                verify_path_strictly_inside_roots(&sym_sub.join("app.bin"), &roots, "outside"),
+                Err(BackendError::UnsupportedOp(_))
+            ));
+        });
+    }
+
+    #[cfg(all(unix, any(feature = "provider-appimage", feature = "provider-tarball")))]
+    #[test]
+    fn check_xdg_base_candidate_rejects_symlink_home_and_canonical_home() {
+        with_srcmod_dir("srcmod-xdg-symhome", |dir, _| {
+            let real_home = dir.join("real-home");
+            let sym_home = dir.join("sym-home");
+            std::fs::create_dir_all(&real_home).expect("mkdir real home");
+            std::os::unix::fs::symlink(&real_home, &sym_home).expect("symlink home");
+            assert!(
+                check_xdg_base_candidate(
+                    &sym_home,
+                    &sym_home,
+                    None,
+                    Some(&sym_home),
+                    Some(&real_home),
+                )
+                .is_err()
+            );
+            assert!(
+                check_xdg_base_candidate(
+                    &real_home,
+                    &real_home,
+                    None,
+                    Some(&sym_home),
+                    Some(&real_home),
+                )
+                .is_err()
+            );
+            assert!(
+                check_xdg_base_candidate(dir, dir, None, Some(&sym_home), Some(&real_home),)
+                    .is_ok()
+            );
+        });
     }
 }
