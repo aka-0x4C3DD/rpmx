@@ -8976,12 +8976,14 @@ fn assert_trailing_track_alignment(group_widget: &gtk::Widget, ctx: &str) {
                 .unwrap_or_else(|| panic!("{ctx}: missing center bounds"))
         })
         .collect();
-    assert_center_column_and_subtext_alignment(group_widget, &center_bounds, ctx);
+    let track_right = max_x + max_w;
+    assert_center_column_and_subtext_alignment(group_widget, &center_bounds, track_right, ctx);
 }
 
 fn assert_center_column_and_subtext_alignment(
     group_widget: &gtk::Widget,
     center_bounds: &[graphene::Rect],
+    track_right: f32,
     ctx: &str,
 ) {
     let c_min_x = center_bounds
@@ -9040,8 +9042,8 @@ fn assert_center_column_and_subtext_alignment(
         .copied()
         .fold(f32::NEG_INFINITY, f32::max);
     assert!(
-        (a_max - a_min) <= 1.0,
-        "{ctx}: action column right-edge misaligned ({a_min}..{a_max})"
+        (a_max - a_min) <= 1.0 && (track_right - a_min).abs() <= 2.0,
+        "{ctx}: action column not flush with trailing track right edge (track_right={track_right}, action_rights={a_min}..{a_max})"
     );
 }
 

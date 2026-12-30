@@ -133,11 +133,12 @@ fn attach_row_trailing_columns(row: &adw::ExpanderRow, spec: &PackageRowSpec<'_>
     let action_col = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .css_classes(["rpmx-row-action-col"])
-        .homogeneous(true)
-        .hexpand(false)
+        .homogeneous(false)
+        .hexpand(true)
         .halign(gtk::Align::End)
         .valign(gtk::Align::Center)
         .build();
+    spec.suffix.set_hexpand(true);
     spec.suffix.set_halign(gtk::Align::End);
     action_col.append(spec.suffix);
     spec.columns.actions.add_widget(&action_col);
