@@ -1529,7 +1529,10 @@ fn ostree_overrides_decode_real_gvariant_av_avv_and_asv_shapes() {
                 [
                     ["mesa-libGL-compat-24.3-1.fc43.x86_64", "mesa-libGL-compat", "24.3-1.fc43", "x86_64"],
                     ["mesa-libGL-24.2-1.fc43.x86_64", "mesa-libGL", "24.2-1.fc43", "x86_64"]
-                ]
+                ],
+                ["twofield-1.0-1.fc43.x86_64", "spurious-second-field"],
+                [{"nevra": "objstr-1.0-1.fc43.x86_64"}, "spurious-after-obj"],
+                ["strobj-1.0-1.fc43.x86_64", {"nevra": "spurious-after-str"}]
             ],
             "base-remote-replacements": {
                 "updates-testing": [
@@ -1552,7 +1555,12 @@ fn ostree_overrides_decode_real_gvariant_av_avv_and_asv_shapes() {
     );
     assert_eq!(
         summary.base_local_replacements,
-        vec!["mesa-libGL-compat-24.3-1.fc43.x86_64"]
+        vec![
+            "mesa-libGL-compat-24.3-1.fc43.x86_64",
+            "twofield-1.0-1.fc43.x86_64",
+            "objstr-1.0-1.fc43.x86_64",
+            "strobj-1.0-1.fc43.x86_64"
+        ]
     );
     assert_eq!(
         summary.base_remote_replacements,
@@ -1566,6 +1574,9 @@ fn ostree_overrides_decode_real_gvariant_av_avv_and_asv_shapes() {
         Ok(ok(&status_s)),
         Ok(ok(&status_s)),
         Ok(ok(&status_s)),
+        Ok(ok(&status_s)),
+        Ok(ok(&status_s)),
+        Ok(ok(&status_s)),
     ]);
     let adapter = RpmOstreeAdapter::new(&runner);
     for pkg in ["firefox", "toolbox", "mesa-libGL", "nano", "vim-minimal"] {
@@ -1574,5 +1585,15 @@ fn ostree_overrides_decode_real_gvariant_av_avv_and_asv_shapes() {
             .expect("real GVariant override entry should match reset");
         assert_eq!(out.changes[0].action, "override-reset");
         assert_eq!(out.changes[0].name, pkg);
+    }
+    for spurious in [
+        "spurious-second-field",
+        "spurious-after-obj",
+        "spurious-after-str",
+    ] {
+        let err = adapter
+            .plan_ostree_override(&OstreeOverrideOp::Reset(vec![spurious.into()]))
+            .expect_err("2-element metadata tuple must not match spurious second element");
+        assert!(matches!(err, BackendError::NotFound(_)));
     }
 }

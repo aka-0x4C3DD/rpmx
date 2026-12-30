@@ -566,6 +566,25 @@ impl StateStore {
         Ok(Some((pkg, files)))
     }
 
+    /// Lists all recorded file paths for `source` in a single `scope` using one query.
+    /// Read-only: returns `Ok(Vec::new())` if the DB file or table does not exist.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] on invalid input or `SQLite` query failure.
+    pub fn list_manifest_files_for_source(
+        &self,
+        scope: StateScope,
+        source: &str,
+    ) -> Result<Vec<String>, BackendError> {
+        check_no_nul(source)?;
+        self.query_readonly_rows(
+            scope,
+            "SELECT path FROM package_files WHERE scope = ?1 AND source = ?2 ORDER BY path ASC",
+            params![scope.as_str(), source],
+            |row| row.get(0),
+        )
+    }
+
     /// Reads and merges user and system DB history read-only, newest first, without creating DBs.
     ///
     /// # Errors

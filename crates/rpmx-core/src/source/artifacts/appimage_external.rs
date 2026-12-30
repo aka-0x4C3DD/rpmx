@@ -230,21 +230,17 @@ impl AppImageProvider<'_> {
         Vec::new()
     }
 
-    fn tarball_owned_paths(&self) -> Result<HashSet<PathBuf>, BackendError> {
+    fn tarball_owned_paths(&self) -> HashSet<PathBuf> {
         let mut owned = HashSet::new();
         let store = self.state_store();
-        let rows = store.list_manifests_for_source(None, "tarball")?;
-        for row in rows {
-            let Some((_, files)) =
-                store.find_manifest_for_source(row.scope, "tarball", &row.name)?
-            else {
-                continue;
-            };
-            for file in files {
-                owned.insert(PathBuf::from(file.path));
+        for scope in [StateScope::User, StateScope::System] {
+            if let Ok(paths) = store.list_manifest_files_for_source(scope, "tarball") {
+                for p in paths {
+                    owned.insert(PathBuf::from(p));
+                }
             }
         }
-        Ok(owned)
+        owned
     }
 
     fn build_external_exclusions(&self) -> Result<ExternalExclusions, BackendError> {
@@ -255,7 +251,7 @@ impl AppImageProvider<'_> {
         for (_, adopted_bin, _) in self.adopted_external_records()? {
             insert_path_variants(&mut owned_paths, &adopted_bin);
         }
-        for tb_path in self.tarball_owned_paths()? {
+        for tb_path in self.tarball_owned_paths() {
             insert_path_variants(&mut owned_paths, &tb_path);
         }
         Ok(ExternalExclusions {

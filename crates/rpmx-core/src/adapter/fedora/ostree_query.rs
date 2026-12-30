@@ -316,6 +316,8 @@ fn decode_override_item(
     if include_pair_orig
         && let Value::Array(pair) = item
         && pair.len() == 2
+        && matches!(&pair[0], Value::Array(_) | Value::Object(_))
+        && matches!(&pair[1], Value::Array(_) | Value::Object(_))
     {
         push_unique_label(decode_pkg_variant(&pair[1]), out, seen);
     }

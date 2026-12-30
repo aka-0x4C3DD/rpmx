@@ -1780,5 +1780,76 @@ fn tarball_owned_appimage_is_excluded_from_external_discovery_and_adoption() {
             .expect_err("apply adopt must reject tarball-owned AppImage");
         assert!(matches!(apply_err, BackendError::UnsupportedOp(_)));
     }
+    assert!(
+        store
+            .list_manifest_files_for_source(StateScope::User, "bad\0src")
+            .is_err()
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "provider-appimage")]
+#[test]
+fn tarball_ownership_corrupt_system_db_is_non_fatal_for_discovery_and_adoption() {
+    let seq = EXT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "rpmx-tarball-corrupt-sysdb-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let scan_dir = home.join("AppImages");
+    fs::create_dir_all(&scan_dir).expect("mkdir scan_dir");
+
+    let user_owned = scan_dir.join("UserTar.AppImage");
+    let unrelated = scan_dir.join("Unrelated.AppImage");
+    write_elf_appimage(&user_owned, "u-tar");
+    write_elf_appimage(&unrelated, "unrelated");
+
+    let paths = build_adopt_paths(&base, &home);
+    fs::create_dir_all(paths.state.system_db.parent().expect("sysdb parent"))
+        .expect("mkdir sysdb parent");
+    fs::write(&paths.state.system_db, b"not-a-valid-sqlite-database").expect("corrupt sysdb");
+
+    let store = StateStore::with_paths(paths.state.user_db.clone(), paths.state.system_db.clone());
+    store
+        .record_tarball(
+            &InstalledTarball {
+                scope: StateScope::User,
+                source: "tarball".to_owned(),
+                name: "user-tar".to_owned(),
+                version: "1.0.0".to_owned(),
+                prefix: scan_dir.to_string_lossy().into_owned(),
+                sha256: Some("c".repeat(64)),
+                uri: None,
+                installed_at: 1,
+            },
+            &[InstalledFileEntry {
+                path: user_owned.to_string_lossy().into_owned(),
+                sha256: "c".repeat(64),
+            }],
+        )
+        .expect("record user tarball");
+
+    let sys = SystemRunner::default();
+    let provider = AppImageProvider::with_paths(
+        AppImagePaths {
+            appimages_dir: paths.appimages_dir.clone(),
+            applications_dir: paths.applications_dir.clone(),
+            state: paths.state.clone(),
+        },
+        false,
+        &sys,
+    )
+    .with_home_dir(home);
+    let discovered = provider
+        .discover_external_appimages()
+        .expect("corrupt system DB must not break external discovery");
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].id, "Unrelated");
+
+    let adopted = apply_adopt_target_with_paths(&paths, &unrelated, None, None, &sys)
+        .expect("corrupt system DB must not break adopting unrelated AppImage");
+    assert!(adopted.summary.contains("Unrelated"));
     let _ = fs::remove_dir_all(&base);
 }
