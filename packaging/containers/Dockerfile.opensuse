@@ -4,7 +4,7 @@
 # Keep privileged package-manager (zypper/pkexec/rpm) checks strictly inside
 # disposable `--rm` QA container runs, never persistent dev containers.
 
-FROM registry.opensuse.org/opensuse/tumbleweed:latest@sha256:dc4f3528c07a5fb8813f046c35ff11cdf5ec4f5fff23bc51d98bb51df8df9b4d AS base
+FROM registry.opensuse.org/opensuse/tumbleweed:latest@sha256:dc7670978c9c7067509b3cebbb64333ab9842c356e2d592212ba7c40db74d3a8 AS base
 
 ARG UID=1000
 ARG GID=1000

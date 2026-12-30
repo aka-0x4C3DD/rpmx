@@ -2,11 +2,28 @@
 
 use super::{
     AppModel, LIST_INSTALLED_ARGS, MutatingOp, QueryKind, ScopeSetting, TaskId, TaskRequest,
-    ToastItem, UiBanner, ViewTab, dialogs, infer_locks_for_action, pages,
+    ToastItem, TwoStepRepoTrust, UiBanner, ViewTab, dialogs, infer_locks_for_action, pages,
 };
 use relm4::adw;
 
 impl AppModel {
+    fn complete_two_step_install(&mut self, flow: &TwoStepRepoTrust, target: String) -> bool {
+        if flow.repo_source == "copr" && target.contains('/') {
+            self.toast_queue.push(ToastItem::plain(format!(
+                "Enabled COPR repository {}. Search for a package name to install from it.",
+                flow.repo_id
+            )));
+            return true;
+        }
+        let step2_source = if matches!(flow.repo_source.as_str(), "copr" | "obs") {
+            "native"
+        } else {
+            flow.repo_source.as_str()
+        };
+        self.dispatch_scoped_pkg_action("Install", "install", step2_source.to_owned(), target);
+        false
+    }
+
     pub(super) fn process_completed_mutations(&mut self, completed_mutations: Vec<TaskId>) {
         let mut need_refresh = false;
         for tid in completed_mutations {
@@ -14,43 +31,7 @@ impl AppModel {
             if let Some(flow) = self.model.take_ready_two_step(tid)
                 && let MutatingOp::Install { target } = flow.op_step_2()
             {
-                if flow.repo_source == "copr" && target.contains('/') {
-                    self.toast_queue.push(ToastItem::plain(format!(
-                        "Enabled COPR repository {}. Search for a package name to install from it.",
-                        flow.repo_id
-                    )));
-                    need_refresh = true;
-                } else {
-                    let step2_source = if matches!(flow.repo_source.as_str(), "copr" | "obs") {
-                        "native"
-                    } else {
-                        flow.repo_source.as_str()
-                    };
-                    let cfg = self.model.config();
-                    let locks = infer_locks_for_action(
-                        step2_source,
-                        cfg.flatpak_scope_setting,
-                        cfg.tarball_scope_setting,
-                        &target,
-                    );
-                    let _ = self.dispatch_two_phase(
-                        &format!("Install {target}"),
-                        &[
-                            "install".into(),
-                            "--from".into(),
-                            step2_source.into(),
-                            target.clone(),
-                        ],
-                        &[
-                            "--yes".into(),
-                            "install".into(),
-                            "--from".into(),
-                            step2_source.into(),
-                            target,
-                        ],
-                        locks,
-                    );
-                }
+                need_refresh |= self.complete_two_step_install(&flow, target);
             } else {
                 need_refresh = true;
             }
@@ -60,22 +41,28 @@ impl AppModel {
         }
     }
 
+    fn should_refresh_installed(&self) -> bool {
+        !self.model.is_installed_loading()
+            && (self.model.tab() == ViewTab::Installed
+                || self.model.has_queried_installed()
+                || !self.model.installed_items().is_empty())
+    }
+
+    fn should_refresh_sources(&self) -> bool {
+        !self.model.is_sources_loading()
+            && (self.model.tab() == ViewTab::Sources
+                || self.model.has_queried_sources()
+                || !self.model.sources_items().is_empty())
+    }
+
     pub(super) fn refresh_lists_after_mutation(&mut self) {
         if !self.model.is_updates_loading() {
             self.dispatch_query("Check updates", &["list", "--updates"], QueryKind::Updates);
         }
-        if !self.model.is_installed_loading()
-            && (self.model.tab() == ViewTab::Installed
-                || self.model.has_queried_installed()
-                || !self.model.installed_items().is_empty())
-        {
+        if self.should_refresh_installed() {
             self.dispatch_query("List installed", LIST_INSTALLED_ARGS, QueryKind::Installed);
         }
-        if !self.model.is_sources_loading()
-            && (self.model.tab() == ViewTab::Sources
-                || self.model.has_queried_sources()
-                || !self.model.sources_items().is_empty())
-        {
+        if self.should_refresh_sources() {
             self.dispatch_query("List sources", &["sources", "list"], QueryKind::Sources);
         }
     }

@@ -4,17 +4,18 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::{
-    APP_ID, AppCmd, AppInit, AppModel, AppMsg, AppWidgets, FocusContext, PackageSortOrder, TABS,
-    UiCallbacks, ViewTab, build_app_model, build_shell_widgets, capture_focus_state, desktop_icon,
-    dispatch_startup_queries, ensure_back_button_a11y, find_descendant_by_name_any,
-    focus_context_for_msg, init_runtime_deps, local_cache_root, pages, restore_focus_after_rebuild,
-    schedule_headless_smoke_close, should_show_list_filter, subscribe_scheduler_batches,
-    sync_banner, sync_content_stack, sync_nav_badges, sync_progress_pill, sync_top_bar_slot,
-    tab_title, themes,
+    APP_ID, AppCmd, AppInit, AppModel, AppMsg, AppWidgets, FocusContext, GuiModel,
+    PackageSortOrder, TABS, UiCallbacks, ViewTab, build_app_model, build_shell_widgets,
+    capture_focus_state, desktop_icon, dispatch_startup_queries, ensure_back_button_a11y,
+    find_descendant_by_name_any, focus_context_for_msg, init_runtime_deps, local_cache_root, pages,
+    restore_focus_after_rebuild, schedule_headless_smoke_close, should_show_list_filter,
+    subscribe_scheduler_batches, sync_banner, sync_content_stack, sync_nav_badges,
+    sync_progress_pill, sync_top_bar_slot, tab_title, themes,
 };
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::{Component, ComponentParts, ComponentSender, gtk};
+use rpmx_core::scheduler::SchedulerSnapshot;
 
 fn register_startup_app_icon(
     root: &adw::ApplicationWindow,
@@ -26,6 +27,128 @@ fn register_startup_app_icon(
     gtk::Window::set_default_icon_name(APP_ID);
     root.set_icon_name(Some(APP_ID));
     display
+}
+
+fn sync_chrome_snapshot(widgets: &AppWidgets, model: &GuiModel, snap: &SchedulerSnapshot) {
+    sync_progress_pill(
+        &widgets.pill_revealer,
+        &widgets.pill_btn,
+        &widgets.pill_label,
+        &widgets.pill_progress,
+        snap,
+    );
+    sync_nav_badges(
+        &widgets.nav_list,
+        &widgets.nav_updates_badge,
+        &widgets.nav_activity_badge,
+        model,
+        snap,
+    );
+    sync_banner(&widgets.banner, model);
+}
+
+fn sync_list_filter_controls(widgets: &AppWidgets, model: &GuiModel) {
+    let (expected_filter, expected_sort) = match model.tab() {
+        ViewTab::Installed => (model.installed_filter(), model.installed_sort()),
+        _ => (model.updates_filter(), model.updates_sort()),
+    };
+    let sort_idx = match expected_sort {
+        PackageSortOrder::NameAsc => 0,
+        PackageSortOrder::SourceThenName => 1,
+    };
+    widgets.syncing_list_bar.set(true);
+    if widgets.list_filter_entry.text().as_str() != expected_filter {
+        widgets.list_filter_entry.set_text(expected_filter);
+    }
+    if widgets.list_sort_dropdown.selected() != sort_idx {
+        widgets.list_sort_dropdown.set_selected(sort_idx);
+    }
+    widgets.syncing_list_bar.set(false);
+}
+
+fn sync_selected_sidebar_row(widgets: &AppWidgets, tab: ViewTab) {
+    if let Some(idx) = TABS.iter().position(|(_, _, t)| *t == tab)
+        && let Some(row) = widgets
+            .nav_list
+            .row_at_index(i32::try_from(idx).unwrap_or(0))
+        && widgets.nav_list.selected_row().as_ref() != Some(&row)
+    {
+        widgets.syncing_nav_list.set(true);
+        widgets.nav_list.select_row(Some(&row));
+        widgets.syncing_nav_list.set(false);
+    }
+}
+
+fn reset_search_controls(widgets: &AppWidgets) {
+    widgets.syncing_search_entry.set(true);
+    widgets.search_entry.set_text("");
+    widgets.source_dropdown.set_selected(0);
+    widgets.syncing_search_entry.set(false);
+}
+
+fn focus_active_filter_or_search(widgets: &AppWidgets, model: &GuiModel) {
+    if matches!(model.tab(), ViewTab::Installed | ViewTab::Updates)
+        && should_show_list_filter(model)
+    {
+        let _ = widgets.list_filter_entry.grab_focus();
+    } else {
+        let _ = widgets.search_entry.grab_focus();
+    }
+}
+
+fn sync_live_activity_log_view(widgets: &AppWidgets, model: &GuiModel) {
+    if model.tab() == ViewTab::Activity
+        && let Some(tv_w) =
+            find_descendant_by_name_any(widgets.content_box.upcast_ref(), "rpmx-activity-log-tv")
+        && let Ok(tv) = tv_w.downcast::<gtk::TextView>()
+    {
+        tv.buffer()
+            .set_text(&pages::format_activity_log_text(model));
+    }
+}
+
+impl AppModel {
+    fn populate_active_tab_content(&self, widgets: &AppWidgets, snap: &SchedulerSnapshot) {
+        let cb = UiCallbacks(self.sender.input_sender().clone());
+        match self.model.tab() {
+            ViewTab::Dashboard => {
+                pages::populate_dashboard(&widgets.content_box, &self.model, snap, &cb);
+            }
+            ViewTab::Browse => pages::populate_browse(
+                &widgets.content_box,
+                &self.model,
+                snap,
+                &self.icon_cache_dirs,
+                &cb,
+            ),
+            ViewTab::Installed => pages::populate_installed(
+                &widgets.content_box,
+                &self.model,
+                snap,
+                &self.icon_cache_dirs,
+                &cb,
+            ),
+            ViewTab::Updates => pages::populate_updates(
+                &widgets.content_box,
+                &self.model,
+                snap,
+                &self.icon_cache_dirs,
+                &cb,
+            ),
+            ViewTab::Sources => {
+                pages::populate_sources(
+                    &widgets.content_box,
+                    &widgets.sources_widgets,
+                    &self.model,
+                    snap,
+                    &cb,
+                );
+            }
+            ViewTab::Activity => {
+                pages::populate_activity(&widgets.content_box, &self.model, snap, &cb);
+            }
+        }
+    }
 }
 
 impl Component for AppModel {
@@ -125,101 +248,24 @@ impl Component for AppModel {
 
     fn update_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         let snap = self.scheduler.snapshot();
-        sync_progress_pill(
-            &widgets.pill_revealer,
-            &widgets.pill_btn,
-            &widgets.pill_label,
-            &widgets.pill_progress,
-            &snap,
-        );
-        sync_nav_badges(
-            &widgets.nav_list,
-            &widgets.nav_updates_badge,
-            &widgets.nav_activity_badge,
-            &self.model,
-            &snap,
-        );
-        let is_browse = self.model.tab() == ViewTab::Browse;
+        sync_chrome_snapshot(widgets, &self.model, &snap);
+
+        let tab = self.model.tab();
         let show_list_filter = should_show_list_filter(&self.model);
-        widgets.content_page.set_title(tab_title(self.model.tab()));
+        widgets.content_page.set_title(tab_title(tab));
         ensure_back_button_a11y(widgets.content_page.upcast_ref());
         sync_top_bar_slot(
             &widgets.top_bar_slot,
             &widgets.search_bar,
             &widgets.list_filter_bar,
-            is_browse,
+            tab == ViewTab::Browse,
             show_list_filter,
         );
         if show_list_filter {
-            let (expected_filter, expected_sort) = match self.model.tab() {
-                ViewTab::Installed => (self.model.installed_filter(), self.model.installed_sort()),
-                _ => (self.model.updates_filter(), self.model.updates_sort()),
-            };
-            let sort_idx = match expected_sort {
-                PackageSortOrder::NameAsc => 0,
-                PackageSortOrder::SourceThenName => 1,
-            };
-            widgets.syncing_list_bar.set(true);
-            if widgets.list_filter_entry.text().as_str() != expected_filter {
-                widgets.list_filter_entry.set_text(expected_filter);
-            }
-            if widgets.list_sort_dropdown.selected() != sort_idx {
-                widgets.list_sort_dropdown.set_selected(sort_idx);
-            }
-            widgets.syncing_list_bar.set(false);
+            sync_list_filter_controls(widgets, &self.model);
         }
-        sync_banner(&widgets.banner, &self.model);
-
-        if let Some(idx) = TABS.iter().position(|(_, _, t)| *t == self.model.tab())
-            && let Some(row) = widgets
-                .nav_list
-                .row_at_index(i32::try_from(idx).unwrap_or(0))
-            && widgets.nav_list.selected_row().as_ref() != Some(&row)
-        {
-            widgets.syncing_nav_list.set(true);
-            widgets.nav_list.select_row(Some(&row));
-            widgets.syncing_nav_list.set(false);
-        }
-
-        let cb = UiCallbacks(self.sender.input_sender().clone());
-        match self.model.tab() {
-            ViewTab::Dashboard => {
-                pages::populate_dashboard(&widgets.content_box, &self.model, &snap, &cb);
-            }
-            ViewTab::Browse => pages::populate_browse(
-                &widgets.content_box,
-                &self.model,
-                &snap,
-                &self.icon_cache_dirs,
-                &cb,
-            ),
-            ViewTab::Installed => pages::populate_installed(
-                &widgets.content_box,
-                &self.model,
-                &snap,
-                &self.icon_cache_dirs,
-                &cb,
-            ),
-            ViewTab::Updates => pages::populate_updates(
-                &widgets.content_box,
-                &self.model,
-                &snap,
-                &self.icon_cache_dirs,
-                &cb,
-            ),
-            ViewTab::Sources => {
-                pages::populate_sources(
-                    &widgets.content_box,
-                    &widgets.sources_widgets,
-                    &self.model,
-                    &snap,
-                    &cb,
-                );
-            }
-            ViewTab::Activity => {
-                pages::populate_activity(&widgets.content_box, &self.model, &snap, &cb);
-            }
-        }
+        sync_selected_sidebar_row(widgets, tab);
+        self.populate_active_tab_content(widgets, &snap);
         sync_content_stack(
             &widgets.content_stack,
             &widgets.content_scroll,
@@ -243,9 +289,7 @@ impl Component for AppModel {
         let handle_focus = matches!(message, AppMsg::FocusSearch);
         let clear_entry = matches!(message, AppMsg::ClearSearch);
         self.handle_input(message, root);
-        if let Some(ref before) = prev_priority
-            && self.model.config().priority == *before
-        {
+        if prev_priority.as_ref() == Some(&self.model.config().priority) {
             focus_ctx = FocusContext::Preserved;
         }
         self.flush_toasts(&widgets.toast_overlay);
@@ -254,10 +298,7 @@ impl Component for AppModel {
             self.pending_show_content = false;
         }
         if clear_entry {
-            widgets.syncing_search_entry.set(true);
-            widgets.search_entry.set_text("");
-            widgets.source_dropdown.set_selected(0);
-            widgets.syncing_search_entry.set(false);
+            reset_search_controls(widgets);
         }
         if self.content_dirty {
             self.update_view(widgets, sender);
@@ -270,30 +311,10 @@ impl Component for AppModel {
             );
         } else {
             let snap = self.scheduler.snapshot();
-            sync_progress_pill(
-                &widgets.pill_revealer,
-                &widgets.pill_btn,
-                &widgets.pill_label,
-                &widgets.pill_progress,
-                &snap,
-            );
-            sync_nav_badges(
-                &widgets.nav_list,
-                &widgets.nav_updates_badge,
-                &widgets.nav_activity_badge,
-                &self.model,
-                &snap,
-            );
-            sync_banner(&widgets.banner, &self.model);
+            sync_chrome_snapshot(widgets, &self.model, &snap);
         }
         if handle_focus {
-            if matches!(self.model.tab(), ViewTab::Installed | ViewTab::Updates)
-                && should_show_list_filter(&self.model)
-            {
-                let _ = widgets.list_filter_entry.grab_focus();
-            } else {
-                let _ = widgets.search_entry.grab_focus();
-            }
+            focus_active_filter_or_search(widgets, &self.model);
         }
     }
 
@@ -318,32 +339,9 @@ impl Component for AppModel {
                 &self.model,
             );
         } else {
-            if self.model.tab() == ViewTab::Activity
-                && let Some(tv_w) = find_descendant_by_name_any(
-                    widgets.content_box.upcast_ref(),
-                    "rpmx-activity-log-tv",
-                )
-                && let Ok(tv) = tv_w.downcast::<gtk::TextView>()
-            {
-                tv.buffer()
-                    .set_text(&pages::format_activity_log_text(&self.model));
-            }
+            sync_live_activity_log_view(widgets, &self.model);
             let snap = self.scheduler.snapshot();
-            sync_progress_pill(
-                &widgets.pill_revealer,
-                &widgets.pill_btn,
-                &widgets.pill_label,
-                &widgets.pill_progress,
-                &snap,
-            );
-            sync_nav_badges(
-                &widgets.nav_list,
-                &widgets.nav_updates_badge,
-                &widgets.nav_activity_badge,
-                &self.model,
-                &snap,
-            );
-            sync_banner(&widgets.banner, &self.model);
+            sync_chrome_snapshot(widgets, &self.model, &snap);
         }
     }
 }

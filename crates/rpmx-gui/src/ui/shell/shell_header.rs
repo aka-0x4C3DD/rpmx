@@ -104,35 +104,7 @@ pub(super) fn build_header_bar(
     header_bar
 }
 
-/// Constructs header-bar search widgets (`SearchBar`, `SearchEntry`, capability toggle, and source filter).
-pub(super) fn build_search_widgets() -> (
-    gtk::SearchBar,
-    gtk::Box,
-    gtk::SearchEntry,
-    gtk::ToggleButton,
-    gtk::DropDown,
-) {
-    let search_bar = gtk::SearchBar::new();
-    search_bar.connect_search_mode_enabled_notify(|bar| {
-        if bar.is_visible() && !bar.is_search_mode() {
-            bar.set_search_mode(true);
-        }
-    });
-    let search_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
-    let search_entry = gtk::SearchEntry::builder()
-        .hexpand(true)
-        .width_chars(8)
-        .placeholder_text("Search packages or file capabilities…")
-        .build();
-    search_entry.update_property(&[gtk::accessible::Property::Label("Search packages")]);
-
+fn build_search_filter_controls() -> (adw::WrapBox, gtk::ToggleButton, gtk::DropDown) {
     let filter_box = adw::WrapBox::builder()
         .child_spacing(6)
         .line_spacing(6)
@@ -164,6 +136,39 @@ pub(super) fn build_search_widgets() -> (
 
     filter_box.append(&source_dropdown);
     filter_box.append(&provides_toggle);
+    (filter_box, provides_toggle, source_dropdown)
+}
+
+/// Constructs header-bar search widgets (`SearchBar`, `SearchEntry`, capability toggle, and source filter).
+pub(super) fn build_search_widgets() -> (
+    gtk::SearchBar,
+    gtk::Box,
+    gtk::SearchEntry,
+    gtk::ToggleButton,
+    gtk::DropDown,
+) {
+    let search_bar = gtk::SearchBar::new();
+    search_bar.connect_search_mode_enabled_notify(|bar| {
+        if bar.is_visible() && !bar.is_search_mode() {
+            bar.set_search_mode(true);
+        }
+    });
+    let search_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    let search_entry = gtk::SearchEntry::builder()
+        .hexpand(true)
+        .width_chars(8)
+        .placeholder_text("Search packages or file capabilities…")
+        .build();
+    search_entry.update_property(&[gtk::accessible::Property::Label("Search packages")]);
+
+    let (filter_box, provides_toggle, source_dropdown) = build_search_filter_controls();
     search_box.append(&search_entry);
     search_box.append(&filter_box);
     search_bar.set_child(Some(&search_box));

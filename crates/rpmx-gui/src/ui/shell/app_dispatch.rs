@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::{
-    AppModel, AppMsg, ExecutionScheduler, GuiModel, MutatingOp, ResourceLock, ToastItem,
+    AppModel, AppMsg, ExecutionScheduler, GuiModel, MutatingOp, ResourceLock, TaskId, ToastItem,
     TwoStepRepoTrust, dialogs, infer_locks_for_action, move_source_priority,
 };
 use relm4::adw;
@@ -226,54 +226,54 @@ impl AppModel {
         }
     }
 
-    pub(super) fn handle_install(&mut self, source: String, pkg: String, repo: Option<&str>) {
+    fn dispatch_source_add_two_phase(&mut self, source: &str, name: &str) -> Option<TaskId> {
+        let plan = [
+            "sources".into(),
+            "add".into(),
+            "--from".into(),
+            source.to_owned(),
+            name.to_owned(),
+        ];
+        let apply = [
+            "--yes".into(),
+            "sources".into(),
+            "add".into(),
+            "--from".into(),
+            source.to_owned(),
+            name.to_owned(),
+        ];
+        self.dispatch_two_phase(
+            &format!("Enable repo {name}"),
+            &plan,
+            &apply,
+            vec![ResourceLock::NativeSystem],
+        )
+    }
+
+    fn try_start_two_step_install(&mut self, source: &str, pkg: &str, repo: Option<&str>) -> bool {
+        let Some(repo_id) = repo else {
+            return false;
+        };
         let cfg = self.model.config().clone();
-        if let Some(repo_id) = repo
-            && let Some(flow) = TwoStepRepoTrust::plan_if_needed(&source, repo_id, &pkg, &cfg)
-            && let MutatingOp::SourceAdd { name, .. } = flow.op_step_1()
-            && let Some(step1_id) = self.dispatch_two_phase(
-                &format!("Enable repo {name}"),
-                &[
-                    "sources".into(),
-                    "add".into(),
-                    "--from".into(),
-                    source.clone(),
-                    name.clone(),
-                ],
-                &[
-                    "--yes".into(),
-                    "sources".into(),
-                    "add".into(),
-                    "--from".into(),
-                    source.clone(),
-                    name,
-                ],
-                vec![ResourceLock::NativeSystem],
-            )
-        {
+        let Some(flow) = TwoStepRepoTrust::plan_if_needed(source, repo_id, pkg, &cfg) else {
+            return false;
+        };
+        let MutatingOp::SourceAdd { name, .. } = flow.op_step_1() else {
+            return false;
+        };
+        if let Some(step1_id) = self.dispatch_source_add_two_phase(source, &name) {
             self.model.register_two_step(step1_id, flow);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn handle_install(&mut self, source: String, pkg: String, repo: Option<&str>) {
+        if self.try_start_two_step_install(&source, &pkg, repo) {
             return;
         }
         if source.eq_ignore_ascii_case("copr") && pkg.contains('/') {
-            let _ = self.dispatch_two_phase(
-                &format!("Enable repo {pkg}"),
-                &[
-                    "sources".into(),
-                    "add".into(),
-                    "--from".into(),
-                    "copr".into(),
-                    pkg.clone(),
-                ],
-                &[
-                    "--yes".into(),
-                    "sources".into(),
-                    "add".into(),
-                    "--from".into(),
-                    "copr".into(),
-                    pkg,
-                ],
-                vec![ResourceLock::NativeSystem],
-            );
+            let _ = self.dispatch_source_add_two_phase("copr", &pkg);
             return;
         }
         let effective_source = if source.eq_ignore_ascii_case("obs") {

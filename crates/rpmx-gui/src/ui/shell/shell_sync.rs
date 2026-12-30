@@ -5,20 +5,29 @@ use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk;
 
+fn has_items_or_ready_filter(
+    has_items: bool,
+    filter: &str,
+    loading: bool,
+    has_error: bool,
+) -> bool {
+    has_items || (!filter.trim().is_empty() && !loading && !has_error)
+}
+
 pub(super) fn should_show_list_filter(model: &GuiModel) -> bool {
     match model.tab() {
-        ViewTab::Installed => {
-            model.installed_total_raw_items() > 0
-                || (!model.installed_filter().trim().is_empty()
-                    && !model.is_installed_loading()
-                    && model.installed_error().is_none())
-        }
-        ViewTab::Updates => {
-            !model.updates_items().is_empty()
-                || (!model.updates_filter().trim().is_empty()
-                    && !model.is_updates_loading()
-                    && model.updates_error().is_none())
-        }
+        ViewTab::Installed => has_items_or_ready_filter(
+            model.installed_total_raw_items() > 0,
+            model.installed_filter(),
+            model.is_installed_loading(),
+            model.installed_error().is_some(),
+        ),
+        ViewTab::Updates => has_items_or_ready_filter(
+            !model.updates_items().is_empty(),
+            model.updates_filter(),
+            model.is_updates_loading(),
+            model.updates_error().is_some(),
+        ),
         _ => false,
     }
 }
@@ -60,6 +69,32 @@ pub(super) fn sync_top_bar_slot(
     }
 }
 
+fn take_sole_status_page(content_box: &gtk::Box) -> Option<gtk::Widget> {
+    let first = content_box.first_child()?;
+    if first.next_sibling().is_none() && first.is::<adw::StatusPage>() {
+        content_box.remove(&first);
+        first.set_vexpand(true);
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn activate_stack_child(
+    stack: &gtk::Stack,
+    hide: &impl IsA<gtk::Widget>,
+    show: &impl IsA<gtk::Widget>,
+    name: &str,
+) {
+    if hide.parent().is_some() {
+        stack.remove(hide);
+    }
+    if show.parent().is_none() {
+        stack.add_named(show, Some(name));
+    }
+    stack.set_visible_child_name(name);
+}
+
 pub(super) fn sync_content_stack(
     stack: &gtk::Stack,
     content_scroll: &gtk::ScrolledWindow,
@@ -69,28 +104,11 @@ pub(super) fn sync_content_stack(
     while let Some(child) = status_box.first_child() {
         status_box.remove(&child);
     }
-    if let Some(first) = content_box.first_child()
-        && first.next_sibling().is_none()
-        && first.is::<adw::StatusPage>()
-    {
-        content_box.remove(&first);
-        first.set_vexpand(true);
-        status_box.append(&first);
-        if content_scroll.parent().is_some() {
-            stack.remove(content_scroll);
-        }
-        if status_box.parent().is_none() {
-            stack.add_named(status_box, Some("status"));
-        }
-        stack.set_visible_child_name("status");
+    if let Some(status_page) = take_sole_status_page(content_box) {
+        status_box.append(&status_page);
+        activate_stack_child(stack, content_scroll, status_box, "status");
     } else {
-        if status_box.parent().is_some() {
-            stack.remove(status_box);
-        }
-        if content_scroll.parent().is_none() {
-            stack.add_named(content_scroll, Some("content"));
-        }
-        stack.set_visible_child_name("content");
+        activate_stack_child(stack, status_box, content_scroll, "content");
     }
 }
 
@@ -155,20 +173,25 @@ pub(super) fn sync_nav_badges(
     );
 }
 
+const SOURCE_FILTER_IDS: [&str; 9] = [
+    "native",
+    "flatpak",
+    "copr",
+    "obs",
+    "appimage",
+    "tarball",
+    "cargo-binstall",
+    "github-releases",
+    "homebrew",
+];
+
 /// Resolves the selected source filter identifier from the browse source dropdown index.
 pub(super) fn selected_source_filter(dd: &gtk::DropDown) -> Option<String> {
-    match dd.selected() {
-        1 => Some("native".to_owned()),
-        2 => Some("flatpak".to_owned()),
-        3 => Some("copr".to_owned()),
-        4 => Some("obs".to_owned()),
-        5 => Some("appimage".to_owned()),
-        6 => Some("tarball".to_owned()),
-        7 => Some("cargo-binstall".to_owned()),
-        8 => Some("github-releases".to_owned()),
-        9 => Some("homebrew".to_owned()),
-        _ => None,
-    }
+    dd.selected()
+        .checked_sub(1)
+        .and_then(|idx| usize::try_from(idx).ok())
+        .and_then(|idx| SOURCE_FILTER_IDS.get(idx))
+        .map(|id| (*id).to_owned())
 }
 
 pub(super) fn sync_progress_pill(
@@ -211,67 +234,74 @@ pub(super) fn sync_progress_pill(
     }
 }
 
-pub(super) fn sync_banner(widget: &adw::Banner, model: &GuiModel) {
+fn offline_banner_spec(transient: bool) -> (String, &'static str) {
+    if transient {
+        (
+            "Offline Mode active for this session (--offline) — querying local caches only."
+                .to_owned(),
+            "Go Online",
+        )
+    } else {
+        (
+            "Offline Mode enabled — querying local caches only.".to_owned(),
+            "Preferences",
+        )
+    }
+}
+
+fn format_permission_banner_title(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("cancelled") || lower.contains("denied") {
+        message.to_owned()
+    } else {
+        format!("Authorization Cancelled: {message}")
+    }
+}
+
+fn format_error_banner_title(message: &str, hint: Option<&str>) -> String {
+    let Some(h) = hint.map(str::trim).filter(|h| !h.is_empty()) else {
+        return message.to_owned();
+    };
+    if message.contains(h) {
+        return message.to_owned();
+    }
+    if message.ends_with(['.', '!', '?']) {
+        format!("{message} {h}")
+    } else {
+        format!("{message}. {h}")
+    }
+}
+
+fn resolve_banner_spec(model: &GuiModel) -> Option<(String, &'static str)> {
     match model.banner() {
-        UiBanner::None => {
-            widget.set_button_label(None);
-            widget.set_revealed(false);
-        }
-        UiBanner::MissingHostCli => {
-            widget.set_title(
-                "Host rpmx CLI not found. Install yapa-cli or place rpmx on host PATH (/usr/bin/rpmx or /usr/local/bin/rpmx).",
-            );
-            widget.set_button_label(Some("Report Issue"));
-            widget.set_revealed(true);
-        }
-        UiBanner::Offline => {
-            if model.is_transient_offline() {
-                widget.set_title(
-                    "Offline Mode active for this session (--offline) — querying local caches only.",
-                );
-                widget.set_button_label(Some("Go Online"));
-            } else {
-                widget.set_title("Offline Mode enabled — querying local caches only.");
-                widget.set_button_label(Some("Preferences"));
-            }
-            widget.set_revealed(true);
-        }
+        UiBanner::None => None,
+        UiBanner::MissingHostCli => Some((
+            "Host rpmx CLI not found. Install yapa-cli or place rpmx on host PATH (/usr/bin/rpmx or /usr/local/bin/rpmx)."
+                .to_owned(),
+            "Report Issue",
+        )),
+        UiBanner::Offline => Some(offline_banner_spec(model.is_transient_offline())),
         UiBanner::RebootRequired { summary } => {
-            widget.set_title(&format!("Restart Required: {summary}"));
-            widget.set_button_label(Some("Dismiss"));
-            widget.set_revealed(true);
+            Some((format!("Restart Required: {summary}"), "Dismiss"))
         }
         UiBanner::PermissionDenied { message } => {
-            let lower = message.to_ascii_lowercase();
-            let title = if lower.contains("cancelled") || lower.contains("denied") {
-                message.clone()
-            } else {
-                format!("Authorization Cancelled: {message}")
-            };
-            widget.set_title(&title);
-            widget.set_button_label(Some("Dismiss"));
-            widget.set_revealed(true);
+            Some((format_permission_banner_title(message), "Dismiss"))
         }
         UiBanner::Error { message, hint, .. } => {
-            let title = match hint.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
-                Some(h) if !message.contains(h) => {
-                    if message.ends_with('.') || message.ends_with('!') || message.ends_with('?') {
-                        format!("{message} {h}")
-                    } else {
-                        format!("{message}. {h}")
-                    }
-                }
-                _ => message.clone(),
-            };
-            widget.set_title(&title);
-            widget.set_button_label(Some("Dismiss"));
-            widget.set_revealed(true);
+            Some((format_error_banner_title(message, hint.as_deref()), "Dismiss"))
         }
-        UiBanner::Success { message } => {
-            widget.set_title(message);
-            widget.set_button_label(Some("Dismiss"));
-            widget.set_revealed(true);
-        }
+        UiBanner::Success { message } => Some((message.clone(), "Dismiss")),
+    }
+}
+
+pub(super) fn sync_banner(widget: &adw::Banner, model: &GuiModel) {
+    if let Some((title, button_label)) = resolve_banner_spec(model) {
+        widget.set_title(&title);
+        widget.set_button_label(Some(button_label));
+        widget.set_revealed(true);
+    } else {
+        widget.set_button_label(None);
+        widget.set_revealed(false);
     }
 }
 
