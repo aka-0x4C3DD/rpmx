@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-30
+
+### Added
+
+- External application uninstall & adoption lifecycle across `rpmx-core`, `rpmx`, and `rpmx-gui`: critical system RPM protection, DNF/Zypper reverse-dependency cascade & freed-space previews, read-only external `.AppImage` discovery with `rpmx adopt` (plus `$HOME`-contained adopted tarball removal and multi-launcher backup/restore), Freedesktop XDG Trash default deletions, `.crates2.json` Cargo removal fallback, multi-package `rpmx remove <pkgs...>` with `--target-spec <SOURCE[:SCOPE]=PKG>`, `rpmx cleanup --flatpak-scope <user|system>`, `rpmx list --installed --include-meta`, and Fedora Atomic `rpmx ostree-override <remove|replace|reset>`.
+- Unprivileged Linux Homebrew (`homebrew`) `SourceProvider` supporting `/home/linuxbrew/.linuxbrew`, `/var/home/linuxbrew/.linuxbrew` (Fedora Atomic), and `$HOME/.linuxbrew` with Formulae API search, offline `Cellar` receipt scanning, `--dry-run` planning, and tap management.
+- Multi-DE, multi-compositor, and multi-renderer visual regression suite (`scripts/visual/run-visual-suite.sh`, `scripts/visual/compare-visual.py`, and 60 baselines under `tests/visual/baselines/`) covering GNOME `mutter`, KDE `kwin_wayland`, `weston`, `cage`, and `Xvfb` across software (`cairo`, `llvmpipe`, `lavapipe`) and hardware `/dev/dri/renderD128` (`gl`, `vulkan`) renderers.
+- Reproducible 4-layer packaging & distribution (`packaging/platforms/platforms.toml`, `scripts/packaging/generate-sbom.py`, `scripts/packaging/verify-packaging.sh`) generating deterministic **CycloneDX 1.5** (`*.cdx.json`), **SPDX 2.3** (`*.spdx.json`), and **SLSA v1** provenance (`*-provenance.json`) manifests, `SHA256SUMS`, sanitized `.agents/templates/`, and non-root Fedora & openSUSE OCI `dev`/`qa` containers published to GHCR with `dev-test` deployment verification.
+
+### Changed
+
+- Redesigned the YAPA application icon (`assets/app/icon.svg`), replaced `Sources` rank pills with geometric monochrome `-symbolic` provider logos, and introduced aligned 3-column desktop package rows (`<760sp` medium / `<600sp` compact reflow) with `Installed` filter chips (`User-Installed`, `Apps`, `All Packages`) and opt-in `Select` batch removal.
+- Reorganized the repository into modular domain and layer directories (`packaging/`, `docs/`, `scripts/`, `assets/`, `tests/e2e/`) and decomposed `crates/rpmx-gui/src/ui/` into `<450`-NLOC shell modules satisfying strict Clippy and Codacy Lizard complexity gates.
+- Added repository YAML automations for Codecov OIDC, Codacy, CodeFactor, Aikido, Dependabot (Cargo, GitHub Actions, Docker), and scheduled upstream Flathub/Rust MSRV EOL drift checks (`scripts/ci/check-upstream-drift.sh`).
+
+### Fixed
+
+- Eliminated openSUSE Tumbleweed green accent typography bleed in `rpmx-gui` while preserving native foreground contrast, semantic status indicators, and explicit custom theme presets across light, dark, and high-contrast modes.
+- Isolated `gtk_widgets` tests headless-by-default (`RPMX_GTK_TEST_ISOLATED=1`, stripping host `WAYLAND_DISPLAY`/`DISPLAY`/`DBUS_SESSION_BUS_ADDRESS` and `$XDG_*` paths) and automatically detected pending `transactional-update --continue` snapshots on openSUSE immutable hosts.
+
+### Security
+
+- Hardened GitHub Actions workflows, container non-root `USER rpmx` defaults, DNF `max_parallel_downloads > 0` validation, Zypper `rpm` fallback reverse-dependency protection checks, fail-closed dual-scope Flatpak `--delete-data` batch partitioning, and AppImage launcher canonical binary target revalidation.
+
 ## [0.1.5] - 2026-12-23
 
 ### Security
@@ -85,7 +109,7 @@ Initial **`v0.1.0`** pre-release of **YAPA** (*Yet Another Package management Ap
   - Searchable 4-page `adw::PreferencesDialog` (**Sources**, **Appearance**, **Updates & Behavior**, **Advanced**), guided 2-step COPR/OBS trust confirmation, explicit **Roll Back** actions in Activity & History, and packaging-aware `systemd --user` update-check timer management (`rpmx-gui --check-updates`).
   - Zero-auth **Diagnostics & Feedback** dialog (`Copy Redacted Bundle`, portal-safe `Save Redacted Bundle…`, collapsible read-only monospace redacted Markdown preview, and `Open on GitHub` with `Copy Issue URL` fallback).
 - **Headless CLI & Core (`yapa-cli` / `rpmx` / `rpmx-core`, `v0.1.0`):**
-  - Frozen `v1` NDJSON event stream (`start`, `item`, `progress`, `confirm-required`, `warning`, `error`, `done`) and deterministic exit codes (`0`, `1`, `2`, `10`–`15`) documented in [`docs/events.md`](docs/events.md).
+  - Frozen `v1` NDJSON event stream (`start`, `item`, `progress`, `confirm-required`, `warning`, `error`, `done`) and deterministic exit codes (`0`, `1`, `2`, `10`–`15`) documented in [`docs/specs/events.md`](docs/specs/events.md).
   - Mutable and immutable distro adapters for Fedora (`dnf5`/`dnf`, `rpm-ostree` with `staged` & `reboot_required` tracking) and openSUSE (`zypper`, `transactional-update` + `snapper` snapshots/rollback).
   - Multi-source `SourceProvider` routing across `native`, `flatpak` (`--user`/`--system`), `copr`, `obs`, `appimage`, SHA256-verified FHS `tarball`, `cargo-binstall`, and `github-releases`, plus `--delete-data` / `--purge-data` user-data cleanup safeguards.
   - Split embedded `rusqlite` (`0.43`, `DELETE` journal mode) state stores (`/var/lib/rpmx/state.db` and `$XDG_DATA_HOME/rpmx/state.db`) with `tx_journal` and two-phase rollback across native, immutable, Flatpak, tarball, AppImage, and GitHub Releases backends.
@@ -101,7 +125,8 @@ Initial **`v0.1.0`** pre-release of **YAPA** (*Yet Another Package management Ap
 - Enforced workspace-wide `#![forbid(unsafe_code)]` and `cargo-deny` (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Unicode-3.0`; zero ignored advisories).
 - Restricted Polkit action `io.github.aka_0x4C3DD.rpmx.pkexec` to `/usr/bin/rpmx --elevated-worker` (`auth_admin_keep`/`no`/`no`), `FIXED_SYSTEM_DIRS` backend resolution, `/etc/passwd` `PKEXEC_UID` lookup with zero root-owned files in `$HOME`, `validate_non_flag` option-injection guards, tarball symlink/hardlink/ancestor-symlink rejection, and automatic `$USER`/`$HOME`/credential/token redaction (`SECURITY.md`).
 
-[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/aka-0x4C3DD/rpmx/compare/v0.1.2...v0.1.3

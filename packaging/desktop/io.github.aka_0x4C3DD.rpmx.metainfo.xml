@@ -54,6 +54,23 @@
   </branding>
 
   <releases>
+    <release version="0.1.6" date="2026-12-30" type="development">
+      <description>
+        <p>
+          YAPA adds full external application uninstall and adoption workflows (multi-package
+          removal with scope-aware target specs, AppImage adoption, XDG Trash defaults,
+          unused runtime cleanup, Fedora Atomic base overrides, and critical system RPM
+          protection), Linux Homebrew support, a redesigned minimalist application icon with
+          monochrome symbolic source badges, openSUSE Tumbleweed theme typography fixes, and
+          aligned three-column package rows.
+        </p>
+        <p>
+          This pre-release also introduces headless-by-default GTK display isolation,
+          multi-desktop visual regression gates, CycloneDX 1.5 and SPDX 2.3 SBOMs with SLSA
+          build provenance, and non-root Fedora and openSUSE development and QA containers.
+        </p>
+      </description>
+    </release>
     <release version="0.1.5" date="2026-12-23" type="development">
       <description>
         <p>

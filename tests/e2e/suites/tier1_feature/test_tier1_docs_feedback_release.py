@@ -1183,7 +1183,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
             recent_logs: list[str] | None = None,
             issue_url: str = (
                 "https://github.com/aka-0x4C3DD/rpmx/issues/new"
-                "?template=bug_report.yml&labels=bug&rpmx_version=0.1.5"
+                "?template=bug_report.yml&labels=bug&rpmx_version=0.1.6"
                 "&distro=Fedora"
                 "&diagnostics=backend%3Ddnf5%0Asources%3Dnative%0Aapplication%20ready%0A"
             ),
@@ -1211,7 +1211,7 @@ class TestTier1R3LicensesAndPackaging(unittest.TestCase):
         leak_issue_diag_payload = make_diag_ndjson(
             issue_url=(
                 "https://github.com/aka-0x4C3DD/rpmx/issues/new"
-                "?template=bug_report.yml&labels=bug&rpmx_version=0.1.5"
+                "?template=bug_report.yml&labels=bug&rpmx_version=0.1.6"
                 "&distro=Fedora"
                 "&diagnostics=backend%3Ddnf5%0Asources%3Dnative%0Auser%20alice%20failed%0A"
             )

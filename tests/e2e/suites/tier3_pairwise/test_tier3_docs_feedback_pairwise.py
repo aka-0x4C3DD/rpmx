@@ -199,7 +199,7 @@ class TestTier3DocsFeedbackReleasePairwise(unittest.TestCase):
         cargo = tomllib.loads((PROJECT_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
         version = cargo["workspace"]["package"]["version"]
         lic = cargo["workspace"]["package"]["license"]
-        self.assertEqual(version, "0.1.5")
+        self.assertEqual(version, "0.1.6")
         self.assertEqual(lic, "MIT OR Apache-2.0")
 
         app_id = "io.github.aka_0x4C3DD.rpmx"
@@ -208,7 +208,7 @@ class TestTier3DocsFeedbackReleasePairwise(unittest.TestCase):
         self.assertEqual((meta.findtext("./project_license") or "").strip(), lic)
         self.assertTrue(
             any(
-                r.attrib.get("version") == version and r.attrib.get("date") == "2026-12-23"
+                r.attrib.get("version") == version and r.attrib.get("date") == "2026-12-30"
                 for r in meta.findall("./releases/release")
             )
         )
@@ -221,7 +221,7 @@ class TestTier3DocsFeedbackReleasePairwise(unittest.TestCase):
         self.assertIn("%package -n yapa-gui", spec)
         self.assertIn("Provides:       rpmx = %{version}-%{release}", spec)
         self.assertIn("upstream_version", spec)
-        self.assertRegex(spec, rf"(?m)^\* Wed Dec 23 2026 .* - {re.escape(version)}-1$")
+        self.assertRegex(spec, rf"(?m)^\* Wed Dec 30 2026 .* - {re.escape(version)}-1$")
 
         fp = (PROJECT_ROOT / "packaging" / "flatpak" / f"{app_id}.yml").read_text(encoding="utf-8")
         self.assertIn(f"id: {app_id}", fp)

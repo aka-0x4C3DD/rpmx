@@ -2,7 +2,7 @@
 %{!?upstream_version:%global upstream_version %{version}}
 
 Name:           yapa
-Version:        0.1.5
+Version:        0.1.6
 Release:        1%{?dist}
 Summary:        YAPA (Yet Another Package management Application) for Fedora and openSUSE
 
@@ -118,6 +118,11 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/io.github.aka_0x4C3DD
 %{_userunitdir}/rpmx-update-check.timer
 
 %changelog
+* Wed Dec 30 2026 aka-0x4C3DD <noreply@github.com> - 0.1.6-1
+- Add external app uninstall lifecycle (adopt, cleanup, batch remove, ostree-override, system RPM guards, and XDG Trash)
+- Add Linux Homebrew provider, minimalist YAPA icon, monochrome symbolic source badges, Tumbleweed theme fixes, and 3-column package rows
+- Add headless GTK display isolation, multi-DE visual regression gates, CycloneDX/SPDX SBOMs, SLSA provenance, and non-root GHCR containers
+
 * Wed Dec 23 2026 aka-0x4C3DD <noreply@github.com> - 0.1.5-1
 - Harden DNF and Flatpak provenance checks, tarball size caps, and URL/log secret redaction
 - Serialize intra-process SQLite writers with user_version schema gating and upgrade workflows to Node 24 SHAs
