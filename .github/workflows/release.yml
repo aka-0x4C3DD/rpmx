@@ -276,26 +276,31 @@ jobs:
         run: |
           cli_unpack="$(mktemp -d)"
           gui_unpack="$(mktemp -d)"
+          chmod 755 "$cli_unpack" "$gui_unpack"
           trap 'rm -rf "$cli_unpack" "$gui_unpack"' EXIT
           tar -C "$cli_unpack" -xzf "/tmp/release-bins/yapa-cli-${TAG}-linux-${ARCH}.tar.gz"
           tar -C "$gui_unpack" -xzf "/tmp/release-bins/yapa-gui-${TAG}-linux-${ARCH}.tar.gz"
+          chmod -R a+rX "$cli_unpack" "$gui_unpack"
           podman run --rm \
             -v "${cli_unpack}:/cli:ro" \
             -v "${gui_unpack}:/gui:ro" \
             registry.opensuse.org/opensuse/leap:16.0 sh -eu -c '
               zypper --non-interactive refresh >/dev/null
               zypper --non-interactive install --no-recommends libgtk-4-1 libadwaita-1-0 adwaita-icon-theme xvfb-run dbus-1-daemon >/dev/null
+              useradd -m -u 1000 smokeuser
+              install -d -m 0700 -o smokeuser -g smokeuser /tmp/smoke-xdg-rt
               cd /cli
-              ./rpmx --version
+              runuser -u smokeuser -- ./rpmx --version
               rc=0
-              ./rpmx --output json detect >/tmp/cli-detect.json || rc=$?
+              runuser -u smokeuser -- ./rpmx --output json detect >/tmp/cli-detect.json || rc=$?
               [ "$rc" -eq 0 ] || [ "$rc" -eq 11 ]
               cd /gui
-              ./rpmx --version
+              runuser -u smokeuser -- ./rpmx --version
               rc=0
-              ./rpmx --output json detect >/tmp/gui-detect.json || rc=$?
+              runuser -u smokeuser -- ./rpmx --output json detect >/tmp/gui-detect.json || rc=$?
               [ "$rc" -eq 0 ] || [ "$rc" -eq 11 ]
-              GSK_RENDERER=cairo dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+              runuser -u smokeuser -- env HOME=/home/smokeuser XDG_RUNTIME_DIR=/tmp/smoke-xdg-rt GSK_RENDERER=cairo \
+                dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
                 ./rpmx-gui --headless-smoke --offline
             '
 
